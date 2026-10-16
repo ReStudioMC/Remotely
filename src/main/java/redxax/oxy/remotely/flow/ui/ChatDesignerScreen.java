@@ -374,6 +374,11 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
+    protected Iterable<Widget> screenOverlayContainers() {
+        return initialized ? List.of(editorPane, previewPane) : super.screenOverlayContainers();
+    }
+
+    @Override
     protected boolean handleResourceMouseClicked(ReMouseEvent event) {
         return initialized && (
             previewToggleButton.isVisible() && Widget.dispatchMouseClicked(previewToggleButton, event)
