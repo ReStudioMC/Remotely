@@ -3925,43 +3925,47 @@ public class FlowManager {
             if (serverId == null || serverId.isBlank()) {
                 return;
             }
+            FlowEditorScreen studioScreen = FlowEditorScreen.getStudioScreen(serverId);
+            if (studioScreen == null) {
+                return;
+            }
             UUID closeRequest = UUID.randomUUID();
             if (closeRequests.putIfAbsent(serverId, closeRequest) != null) {
                 return;
             }
-            ServerConnectionToken token = captureServerConnectionToken(serverId);
-            ScreenManager.getInstance().execute(() -> runIfCurrentServerConnection(token, () -> closeNow(serverId, closeRequest)));
+            ScreenManager.getInstance().execute(() -> closeNow(serverId, closeRequest, studioScreen));
         }
 
-        void closeNow(String serverId, UUID closeRequest) {
+        void closeNow(String serverId, UUID closeRequest, FlowEditorScreen studioScreen) {
             if (serverId == null || serverId.isBlank()) {
                 return;
             }
-            if (!closeRequest.equals(closeRequests.remove(serverId))) {
+            if (!closeRequests.remove(serverId, closeRequest)
+                || FlowEditorScreen.getStudioScreen(serverId) != studioScreen) {
+                return;
+            }
+            ScreenManager screenManager = ScreenManager.getInstance();
+            Screen currentScreen = screenManager.getCurrentScreen();
+            Screen desktopSuperScreen = screenManager.getDesktopSuperScreen();
+            Screen hostScreen = client.getHost().getCurrentScreen();
+            if (currentScreen != studioScreen && desktopSuperScreen != studioScreen && hostScreen != studioScreen) {
                 return;
             }
             pendingTargets.remove(serverId);
             pendingSessions.remove(serverId);
             activeTargets.remove(serverId);
             Object returnParent = returnParents.remove(serverId);
-            FlowEditorScreen studioScreen = FlowEditorScreen.getStudioScreen(serverId);
-            ScreenManager screenManager = ScreenManager.getInstance();
-            Screen currentScreen = screenManager.getCurrentScreen();
-            Screen desktopSuperScreen = screenManager.getDesktopSuperScreen();
-            Screen hostScreen = client.getHost().getCurrentScreen();
-            if (studioScreen == null || (currentScreen != studioScreen && desktopSuperScreen != studioScreen && hostScreen != studioScreen)) {
-                return;
-            }
-            if (studioScreen != null) {
+            try {
                 studioScreen.dismissStudioWorkspace();
+            } finally {
                 if (desktopSuperScreen == studioScreen) {
                     screenManager.setDesktopSuperScreen(null);
                 }
-            }
-            if (returnParent != null && returnParent != studioScreen) {
-                client.getHost().openParentScreen(studioScreen, returnParent);
-            } else {
-                client.getHost().openParentScreen(studioScreen, null);
+                if (returnParent != null && returnParent != studioScreen) {
+                    client.getHost().openParentScreen(studioScreen, returnParent);
+                } else {
+                    client.getHost().openParentScreen(studioScreen, null);
+                }
             }
         }
 

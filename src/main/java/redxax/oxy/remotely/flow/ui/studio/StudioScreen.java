@@ -4999,13 +4999,21 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void updateFullEditorHeaderClose() {
-        boolean contentBrowserClosed = studioContentBrowser == null || studioContentBrowser.isSlideOutFinished();
-        ReSyncStudioView view = activeStudioView();
-        boolean editorClosed = !(view instanceof ScreenBackedStudioView screenView)
-            || screenView.closeAnimationFinished();
-        if (fullEditorHeaderCloseRequested && isTopHeaderAnimationFinished() && contentBrowserClosed && editorClosed) {
-            fullEditorHeaderCloseRequested = false;
-            closeFullEditorStudioScreen();
+        updateFullEditorHeaderClose(true);
+    }
+
+    protected void updateFullEditorHeaderClose(boolean animate) {
+        if (!fullEditorHeaderCloseRequested) {
+            return;
+        }
+        if (animate) {
+            boolean contentBrowserClosed = studioContentBrowser == null || studioContentBrowser.isSlideOutFinished();
+            ReSyncStudioView view = activeStudioView();
+            boolean editorClosed = !(view instanceof ScreenBackedStudioView screenView)
+                || screenView.closeAnimationFinished();
+            if (!isTopHeaderAnimationFinished() || !contentBrowserClosed || !editorClosed) {
+                return;
+            }
         }
     }
 
@@ -5028,6 +5036,8 @@ public class StudioScreen extends StudioInfiniteScreen {
         for (AnimatedWidget button : header().rightButtons) {
             if (button != null && button.visible) {
                 button.renderHintOverlay(context);
+        fullEditorHeaderCloseRequested = false;
+        closeFullEditorStudioScreen();
             }
         }
     }

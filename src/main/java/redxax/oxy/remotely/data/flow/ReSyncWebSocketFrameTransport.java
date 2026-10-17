@@ -284,6 +284,29 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
     }
 
     @Override
+    public void retireSession() {
+        BinaryWebSocket current;
+        ConnectionAttempt attempt;
+        synchronized (lifecycleLock) {
+            connectionGeneration.incrementAndGet();
+            current = socket;
+            attempt = pendingAttempt;
+            socket = null;
+            pendingAttempt = null;
+            state.set(State.CLOSED);
+        }
+        if (attempt != null) {
+            attempt.cancel();
+        }
+        if (current != null) {
+            try {
+                current.close(1000, "Session Retired");
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    @Override
     public void close() {
         Consumer<Throwable> handler = errorHandler;
         BinaryWebSocket current;

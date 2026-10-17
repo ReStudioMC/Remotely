@@ -67,6 +67,32 @@ class ReSyncWebSocketFrameTransportTest {
         assertEquals(1, closes.get());
     }
 
+    @Test
+    void recoveryAfterAnErrorDoesNotWaitForTheFailedSocketToClose() {
+        Transport sockets = new Transport();
+        ReSyncWebSocketFrameTransport transport = new ReSyncWebSocketFrameTransport("ws://localhost", sockets);
+        AtomicInteger errors = new AtomicInteger();
+        AtomicInteger closes = new AtomicInteger();
+        transport.setErrorHandler(ignored -> errors.incrementAndGet());
+        transport.setCloseHandler(closes::incrementAndGet);
+        transport.connect();
+        Socket old = sockets.latest();
+        sockets.connecting.complete(old);
+
+        old.listener.onError(new IllegalStateException("Connection Lost"));
+        transport.retireSession();
+        assertEquals(ReSyncFrameTransport.State.CLOSED, transport.state());
+        transport.connect();
+        assertEquals(2, sockets.sockets.size());
+        sockets.connecting.complete(sockets.latest());
+        old.listener.onClose(1006, "Late Close");
+        old.listener.onError(new IllegalStateException("Late Error"));
+
+        assertTrue(transport.isOpen());
+        assertEquals(1, errors.get());
+        assertEquals(0, closes.get());
+    }
+
     private static final class Transport implements WebSocketTransport {
         private final List<Socket> sockets = new ArrayList<>();
         private Async<BinaryWebSocket> connecting;

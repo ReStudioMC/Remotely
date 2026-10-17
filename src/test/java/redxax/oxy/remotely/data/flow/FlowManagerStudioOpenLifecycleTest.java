@@ -3,19 +3,23 @@ package redxax.oxy.remotely.data.flow;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
+import redxax.oxy.remotely.test.TestDrawContext;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 final class FlowManagerStudioOpenLifecycleTest {
     @Test
@@ -53,6 +57,40 @@ final class FlowManagerStudioOpenLifecycleTest {
     private static final class TestHost implements ApplicationHost {
         private final Async<ReSyncProvisioningService.StartupProbeResult> preparation = Async.pending();
         private Screen screen;
+    @Test
+    void disconnectedFullEditorClosesFromTheLoadingSurface() {
+        ThemeManager.initBrowserDefaults();
+        ApplicationHost previousHost = ApplicationHostRegistry.current();
+        RemotelyClient previousClient = RemotelyClient.INSTANCE;
+        TestHost host = new TestHost();
+        RemotelyClient client = new RemotelyClient(RemotelyComposition.browser(host).build());
+        FlowManager manager = new FlowManager(client, null);
+        manager.install();
+        ApplicationHostRegistry.install(host);
+        RemotelyClient.INSTANCE = client;
+        FlowEditorScreen studio = new FlowEditorScreen(new FlowGraph(), "disconnected-studio", null) {
+            @Override
+            public void tick() {
+            }
+        }.enableStudioMode();
+        studio.setLiveStudioFullEditorMode(true);
+        host.screen = studio;
+
+        try {
+            studio.close();
+            studio.renderHandler(new TestDrawContext(), 0, 0, 0.05f);
+            ScreenManager.getInstance().processTasks();
+
+            assertNull(host.screen);
+            assertNull(FlowEditorScreen.getStudioScreen("disconnected-studio"));
+        } finally {
+            studio.removed();
+            manager.shutdown();
+            ApplicationHostRegistry.install(previousHost);
+            RemotelyClient.INSTANCE = previousClient;
+        }
+    }
+
 
         @Override
         public void setScreen(Screen screen) {
@@ -89,6 +127,7 @@ final class FlowManagerStudioOpenLifecycleTest {
         }
 
         @Override
+            screen = parent instanceof Screen next ? next : null;
         public void setClipboard(String text) {
         }
 

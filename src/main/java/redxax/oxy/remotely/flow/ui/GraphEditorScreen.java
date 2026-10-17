@@ -3598,8 +3598,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     public void dismissStudioWorkspace() {
-        saveActiveStudioViewport();
-        closeLifecycle();
+        runCleanup(this::saveActiveStudioViewport, this::closeLifecycle);
     }
 
     public GraphEditorScreen setLiveStudioFullEditorMode(boolean fullEditorMode) {
@@ -11213,8 +11212,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     public void close() {
-        closeItemComponentEditor();
-        saveActiveStudioViewport();
+        runCleanup(this::closeItemComponentEditor, this::saveActiveStudioViewport, this::closeEditor);
+    }
+
+    private void closeEditor() {
         if (studioMode && liveStudioFullEditorMode && serverId != null && !serverId.isBlank()) {
             FlowManager manager = FlowManager.getInstance();
             if (manager != null) {
@@ -11223,18 +11224,22 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return;
             }
         }
-        closeLifecycle();
-        if (parent != null) {
-            client.setScreen(parent);
+        if (isDesktopWindow()) {
+            client.goBack(this, parent);
+            return;
+        }
+        try {
+            closeLifecycle();
+        } finally {
+            if (parent != null) {
+                client.setScreen(parent);
+            }
         }
     }
 
     @Override
     public void removed() {
-        closeItemComponentEditor();
-        closeLifecycle();
-        cleanupCoreWidgetTopology();
-        super.removed();
+        runCleanup(this::closeItemComponentEditor, this::closeLifecycle, this::cleanupCoreWidgetTopology, super::removed);
     }
 
     private void cleanupCoreWidgetTopology() {
@@ -11283,16 +11288,34 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (lifecycleClosed) {
             return;
         }
-        closeCoreLiveWorkspace();
         lifecycleClosed = true;
         lifecycleTaskGeneration++;
-        lifecycleTasks.close();
-        leaveWorkspace(null);
-        clearWorkspaceState();
-        clearWorkspaceUpdates();
         OPEN_SCREENS.remove(this);
         if (serverId != null) {
             CLOSING_LIVE_SCREENS.remove(serverId);
+        }
+        runCleanup(this::closeCoreLiveWorkspace, lifecycleTasks::close, () -> leaveWorkspace(null),
+            this::clearWorkspaceState, this::clearWorkspaceUpdates);
+    }
+
+    private static void runCleanup(Runnable... cleanups) {
+        Throwable failure = null;
+        for (Runnable cleanup : cleanups) {
+            try {
+                cleanup.run();
+            } catch (RuntimeException | Error error) {
+                if (failure == null) {
+                    failure = error;
+                } else if (failure != error) {
+                    failure.addSuppressed(error);
+                }
+            }
+        }
+        if (failure instanceof RuntimeException error) {
+            throw error;
+        }
+        if (failure instanceof Error error) {
+            throw error;
         }
     }
 
@@ -15626,6 +15649,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void renderStartupSurface(IDrawContext context, int mouseX, int mouseY, float delta) {
+        updateFullEditorHeaderClose(false);
         updateStartupWidgets();
         if (startupIcon != null) {
             startupIcon.render(context, mouseX, mouseY, delta);
