@@ -14,6 +14,7 @@ import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.widgets.LifecycleButtonWidget;
+import restudio.rebase.ui.widgets.StartCommandTerminal;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.HostedNetworkClient;
 import redxax.oxy.remotely.RemotelyClient;
@@ -2374,6 +2375,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     protected void refreshStartEntries() {
+        setStartTerminalProvider(StartCommandTerminal::new);
         setStartCategories(EnumSet.of(StartEntry.Category.SETTINGS, StartEntry.Category.FILES, StartEntry.Category.ACTIONS,
                 StartEntry.Category.SERVERS, StartEntry.Category.RESOURCES, StartEntry.Category.THEMES, StartEntry.Category.LOGS,
                 StartEntry.Category.BACKUPS, StartEntry.Category.UPDATES, StartEntry.Category.CALCULATOR));
