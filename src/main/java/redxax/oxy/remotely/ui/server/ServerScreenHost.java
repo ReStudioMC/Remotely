@@ -251,7 +251,7 @@ public interface ServerScreenHost {
 
     record HostView(String id, String name, String type, String address, int port, boolean connected, boolean panel,
                     String user, String authMode, String keyPath, String registryPath,
-                    String password, String apiKey, String keyPassphrase) {
+                    String password, String apiKey, String keyPassphrase, String homePath) {
         public HostView(String id, String name, String type, String address, int port, boolean connected, boolean panel) {
             this(id, name, type, address, port, connected, panel, "", "PASSWORD", "", "", "", "", "");
         }
@@ -259,6 +259,12 @@ public interface ServerScreenHost {
         public HostView(String id, String name, String type, String address, int port, boolean connected, boolean panel,
                         String user, String authMode, String keyPath, String registryPath) {
             this(id, name, type, address, port, connected, panel, user, authMode, keyPath, registryPath, "", "", "");
+        }
+
+        public HostView(String id, String name, String type, String address, int port, boolean connected, boolean panel,
+                        String user, String authMode, String keyPath, String registryPath,
+                        String password, String apiKey, String keyPassphrase) {
+            this(id, name, type, address, port, connected, panel, user, authMode, keyPath, registryPath, password, apiKey, keyPassphrase, "");
         }
 
         public HostView {
@@ -273,16 +279,22 @@ public interface ServerScreenHost {
             password = password == null ? "" : password;
             apiKey = apiKey == null ? "" : apiKey;
             keyPassphrase = keyPassphrase == null ? "" : keyPassphrase;
+            homePath = homePath == null ? "" : homePath;
         }
 
         public HostView withConnected(boolean value) {
             return new HostView(id, name, type, address, port, value, panel, user, authMode, keyPath, registryPath,
-                    password, apiKey, keyPassphrase);
+                    password, apiKey, keyPassphrase, homePath);
         }
     }
 
     record RemoteHostDraft(String id, String name, String user, String address, int port, String type, String authMode,
-                           String password, String apiKey, String keyPath, String keyPassphrase, String registryPath) {
+                           String password, String apiKey, String keyPath, String keyPassphrase, String registryPath, String homePath) {
+        public RemoteHostDraft(String id, String name, String user, String address, int port, String type, String authMode,
+                               String password, String apiKey, String keyPath, String keyPassphrase, String registryPath) {
+            this(id, name, user, address, port, type, authMode, password, apiKey, keyPath, keyPassphrase, registryPath, "");
+        }
+
         public RemoteHostDraft {
             id = id == null ? "" : id;
             name = name == null ? "" : name.trim();
@@ -295,6 +307,7 @@ public interface ServerScreenHost {
             keyPath = keyPath == null ? "" : keyPath.trim();
             keyPassphrase = keyPassphrase == null ? "" : keyPassphrase;
             registryPath = registryPath == null ? "" : registryPath.trim();
+            homePath = homePath == null ? "" : homePath.trim();
         }
     }
 

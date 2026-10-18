@@ -2765,6 +2765,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         remoteHost.setUser(draft.user());
         remoteHost.setPort(draft.port() <= 0 ? (remoteHost.isPanelHost() ? 443 : 22) : draft.port());
         remoteHost.setAuthMode(draft.authMode());
+        remoteHost.setHomePath(remoteHost.isPanelHost() ? null : draft.homePath());
         if (remoteHost.isPanelHost()) {
             if (draft.apiKey().isBlank() && (remoteHost.getApiKey() == null || remoteHost.getApiKey().isBlank())) {
                 throw new IllegalArgumentException("API Key Cannot Be Empty");
@@ -3921,7 +3922,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         return new ServerScreenHost.HostView(host.hostId, host.name, host.getType(), host.getIp(), host.getPort(),
                 host.isPanelHost() || host.getExistingSshManager() != null && host.getExistingSshManager().isConnected(), host.isPanelHost(),
                 host.getUser(), host.getAuthMode(), host.getKeyPath(), host.getInstanceRegistryPath(),
-                host.getPassword(), host.getApiKey(), host.getKeyPassphrase());
+                host.getPassword(), host.getApiKey(), host.getKeyPassphrase(), host.getHomePath());
     }
 
     private static RemoteHost findHost(ServerScreenHost.HostView view) {

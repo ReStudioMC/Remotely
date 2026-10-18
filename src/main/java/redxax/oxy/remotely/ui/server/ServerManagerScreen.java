@@ -97,6 +97,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private TextInputWidget remoteHostKeyPathInput;
     private TextInputWidget remoteHostKeyPassphraseInput;
     private TextInputWidget remoteHostRegistryPathInput;
+    private TextInputWidget remoteHostHomeInput;
     private RemoteHostType remoteHostType = RemoteHostType.SSH;
     private TabSwitchWidget remoteHostAuthModeSwitch;
     private TabsManager.Tab remoteHostEditTab;
@@ -173,6 +174,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private static final String ROW_REMOTE_HOST_KEY_PATH = "remoteHostKeyPath";
     private static final String ROW_REMOTE_HOST_PASSPHRASE = "remoteHostPassphrase";
     private static final String ROW_REMOTE_HOST_REGISTRY_PATH = "remoteHostRegistryPath";
+    private static final String ROW_REMOTE_HOST_HOME = "remoteHostHome";
 
     private enum RemoteHostType {
         SSH("SSH", "SSH", "Connect With A Password Or SSH Key", false),
@@ -3479,6 +3481,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         builder.addRow(ROW_REMOTE_HOST_KEY_PATH, "Key Path", remoteHostKeyPathInput);
         remoteHostKeyPassphraseInput = new TextInputWidget.Builder().size(18, 18).password(true).build();
         builder.addRow(ROW_REMOTE_HOST_PASSPHRASE, "Passphrase", remoteHostKeyPassphraseInput);
+        remoteHostHomeInput = new TextInputWidget.Builder().size(18, 18).placeholder("Leave Empty For SSH Default").build();
+        builder.addRow(ROW_REMOTE_HOST_HOME, "Home Directory", remoteHostHomeInput);
         remoteHostRegistryPathInput = new TextInputWidget.Builder().size(18, 18).placeholder("Optional File Path For Multiple Users").build();
         builder.addRow(ROW_REMOTE_HOST_REGISTRY_PATH, "Shared Registry File", remoteHostRegistryPathInput);
 
@@ -3492,11 +3496,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostPortInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostAuthModeSwitch.getCurrentIndex() == 1 ? remoteHostKeyPathInput : remoteHostPasswordInput));
         remoteHostPasswordInput.addOnEnter(w -> {
             if (remoteHostType == RemoteHostType.CRAFTY) onConfirmRemoteHost();
-            else remoteHostPopup.setFocusedWidget(isPanelHostSelected() ? remoteHostSftpPasswordInput : remoteHostRegistryPathInput);
+            else remoteHostPopup.setFocusedWidget(isPanelHostSelected() ? remoteHostSftpPasswordInput : remoteHostHomeInput);
         });
         remoteHostSftpPasswordInput.addOnEnter(w -> onConfirmRemoteHost());
         remoteHostKeyPathInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostKeyPassphraseInput));
-        remoteHostKeyPassphraseInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostRegistryPathInput));
+        remoteHostKeyPassphraseInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostHomeInput));
+        remoteHostHomeInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostRegistryPathInput));
         remoteHostRegistryPathInput.addOnEnter(w -> onConfirmRemoteHost());
     }
 
@@ -3518,6 +3523,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostKeyPathInput.setText("");
         remoteHostKeyPassphraseInput.setText("");
         remoteHostRegistryPathInput.setText("");
+        remoteHostHomeInput.setText("");
     }
 
     private void connectRemoteHostAsync(ServerScreenHost.HostView hostInfo, Runnable onSuccess, Runnable onFailure) {
@@ -3588,6 +3594,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostAuthModeSwitch.setCurrentIndex("KEY".equalsIgnoreCase(host.authMode()) ? 1 : 0);
             remoteHostKeyPathInput.setText(host.keyPath());
             remoteHostRegistryPathInput.setText(host.registryPath());
+            remoteHostHomeInput.setText(host.homePath());
         }
         remoteHostEditTab = editTab;
         remoteHostTypePopup.hide();
@@ -3634,7 +3641,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String id = isEditing && editTab.getData() instanceof ServerScreenHost.HostView host ? host.id() : "";
         ServerScreenHost.RemoteHostDraft draft = new ServerScreenHost.RemoteHostDraft(id, name, isPanel ? "" : remoteHostUserInput.getText(), address, port, type, authMode,
                 isPanel ? remoteHostSftpPasswordInput.getText() : remoteHostPasswordInput.getText(), isPanel ? remoteHostPasswordInput.getText() : "",
-                remoteHostKeyPathInput.getText(), remoteHostKeyPassphraseInput.getText(), remoteHostRegistryPathInput.getText());
+                remoteHostKeyPathInput.getText(), remoteHostKeyPassphraseInput.getText(), remoteHostRegistryPathInput.getText(),
+                isPanel ? "" : remoteHostHomeInput.getText());
         Notification notification = new Notification.Builder().message(isEditing ? "Saving Host" : "Testing Host").description("Connecting... 0%").type(Notification.Type.INFO).loading(true).progress(0, 100).autoSlideOut(false).build();
         Async<ServerScreenHost.HostView> save = isEditing ? serverHost().saveRemoteHost(draft) : serverHost().testAndSaveRemoteHost(draft);
         long generation = callbackGeneration;
@@ -3677,6 +3685,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_KEY_PATH, useKey);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSPHRASE, useKey);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_REGISTRY_PATH, !usePanel);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_HOME, !usePanel);
         }
         if (remoteHostUserInput != null) {
             remoteHostUserInput.setActive(!usePanel);
@@ -3705,6 +3714,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (remoteHostRegistryPathInput != null) {
             remoteHostRegistryPathInput.setActive(!usePanel);
             remoteHostRegistryPathInput.setVisible(!usePanel);
+        }
+        if (remoteHostHomeInput != null) {
+            remoteHostHomeInput.setActive(!usePanel);
+            remoteHostHomeInput.setVisible(!usePanel);
         }
         if (remoteHostAuthModeSwitch != null) {
             remoteHostAuthModeSwitch.setActive(!usePanel);
