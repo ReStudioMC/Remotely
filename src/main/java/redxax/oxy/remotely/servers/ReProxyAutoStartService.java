@@ -18,6 +18,7 @@ public final class ReProxyAutoStartService implements AuthStateListener, AutoClo
     private final Set<String> starting = BrowserSafeState.set();
     private final Runnable changed = this::refresh;
     private boolean active;
+    private final Set<String> retired = new HashSet<>();
 
     public ReProxyAutoStartService(InstanceManager instances) {
         this.instances = instances;
@@ -35,7 +36,7 @@ public final class ReProxyAutoStartService implements AuthStateListener, AutoClo
     private synchronized void refresh() {
         if (!active) return;
         Set<Instance> current = new HashSet<>();
-        instances.getAllInstances().stream().filter(ReProxyAutoStartService::isLocalServer).forEach(current::add);
+        instances.getAllInstances().stream().filter(ReProxyAutoStartService::isLocalServer).filter(instance -> !retired.contains(instance.getInstanceId())).forEach(current::add);
         listeners.entrySet().removeIf(entry -> {
             if (current.contains(entry.getKey())) return false;
             entry.getKey().removeStateListener(entry.getValue());
@@ -54,7 +55,7 @@ public final class ReProxyAutoStartService implements AuthStateListener, AutoClo
     }
 
     private synchronized void stateChanged(Instance instance, InstanceState state) {
-        if (!active) return;
+        if (!active || retired.contains(instance.getInstanceId())) return;
         String id = instance.getInstanceId();
         if (state != InstanceState.RUNNING) {
             starting.remove(id);
@@ -66,8 +67,15 @@ public final class ReProxyAutoStartService implements AuthStateListener, AutoClo
         if (starting.add(id)) ReProxyManager.startQuietly(JvmReProxyConnectorCapability.server(instance), () -> starting.remove(id));
     }
 
+    public synchronized void retire(Instance instance) {
+        retired.add(instance.getInstanceId());
+        Consumer<InstanceState> listener = listeners.remove(instance);
+        if (listener != null) instance.removeStateListener(listener);
+        starting.remove(instance.getInstanceId());
+    }
+
     private static boolean isLocalServer(Instance instance) {
-        return instance != null && instance.isServer() && (instance.getBackendConfig() == null || "LOCAL".equalsIgnoreCase(instance.getBackendConfig().type));
+        return instance != null && !ReProxyManager.retired(instance.getInstanceId()) && instance.isServer() && (instance.getBackendConfig() == null || "LOCAL".equalsIgnoreCase(instance.getBackendConfig().type));
     }
 
     @Override

@@ -7,6 +7,7 @@ import restudio.rebase.instance.InstanceStorageLayout;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.util.ApplicationStorageMigrator;
 import restudio.rebase.util.UserDataPaths;
+import restudio.rebase.process.ControllerLocalInstall;
 import restudio.rescreen.config.AppStoragePaths;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -52,6 +53,7 @@ public final class DesktopRemotelyPaths {
 
     public static Path initializeApplicationDir() {
         Path appDir = appDir();
+        ControllerLocalInstall.prepareApplication(appDir);
         try {
             Files.createDirectories(appDir);
             ApplicationStorageMigrator.organize(appDir);

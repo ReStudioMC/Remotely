@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.network;
 
+import restudio.rebase.backend.ServerConnectionInfo;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.feature.ServerInfoFeature;
@@ -46,7 +47,7 @@ public class NetworkProviderAllocationService {
         }
     }
 
-    NetworkProviderAllocation allocation(Instance instance, ServerInfoFeature.ServerConnectionInfo connection) {
+    NetworkProviderAllocation allocation(Instance instance, ServerConnectionInfo connection) {
         String address = connection == null || connection.hostIp() == null ? "" : connection.hostIp().trim();
         if (address.isBlank() || "unknown".equalsIgnoreCase(address) || "unavailable".equalsIgnoreCase(address)) {
             throw new IllegalStateException("Provider Allocation Address Is Unavailable For " + instance.getName());

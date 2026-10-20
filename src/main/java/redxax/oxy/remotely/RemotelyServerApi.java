@@ -1,5 +1,12 @@
 package redxax.oxy.remotely;
 
+import restudio.rebase.minecraft.PlayerRead;
+
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerHistory;
+import restudio.rebase.backend.player.PlayerCommand;
+import restudio.rebase.backend.player.PlayerActionResult;
+
 import redxax.oxy.remotely.network.HostedNetworkClient;
 
 import restudio.rescreen.platform.Async;
@@ -88,6 +95,22 @@ public interface RemotelyServerApi {
     Async<Void> setServerPower(String serverId, String signal);
 
     Async<Void> sendServerCommand(String serverId, String command);
+
+    default Async<PlayerRead.Result> readPlayer(String serverId, PlayerRead.Request request) {
+        return Async.completed(PlayerRead.Result.unavailable(request, "Player Data Is Unavailable"));
+    }
+
+    default Async<PlayerSnapshot> getPlayerSnapshot(String serverId) {
+        return Async.completed(PlayerSnapshot.unavailable(serverId, "Player State Is Unavailable"));
+    }
+
+    default Async<PlayerHistory> getPlayerHistory(String serverId, PlayerHistory.Query query) {
+        return Async.completed(PlayerHistory.unavailable(serverId, "Player History Is Unavailable"));
+    }
+
+    default Async<PlayerActionResult> executePlayerCommand(String serverId, PlayerCommand command) {
+        return Async.completed(PlayerActionResult.unavailable(command.operationId(), "Player Action Is Unavailable"));
+    }
 
     Async<PlayerList> getPlayers(String serverId);
 

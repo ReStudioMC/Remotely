@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.settings.controllers;
 
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import redxax.oxy.remotely.servers.ReProxyTarget;
 import restudio.rebase.reproxy.ReProxyClient;
 import restudio.rebase.reproxy.ReProxyModels.Address;
 import restudio.rebase.reproxy.ReProxyModels.AddressCheck;
@@ -50,6 +51,8 @@ import java.util.function.Supplier;
 
 final class ReProxyAccountSettings {
     private final ReProxySettingsCapability capability;
+    private final ReProxyTarget target;
+    private Supplier<Screen> owner = () -> ScreenManager.getInstance().getCurrentScreen();
     private final Runnable refresh;
     private final Setting status = new Setting.Builder("ReProxy").build();
     private final Setting connections = new Setting.Builder("Servers").build();
@@ -83,10 +86,13 @@ final class ReProxyAccountSettings {
     private Supplier<Async<Binding>> targetRetry;
     private Consumer<Operation> settled;
     private Operation receipt;
+    private Runnable loadedAction;
+    private Async<Void> controlResult;
 
-    ReProxyAccountSettings(ReProxySettingsCapability capability, Runnable refresh) {
+    ReProxyAccountSettings(ReProxySettingsCapability capability, Runnable refresh, ReProxyTarget target) {
         this.capability = capability;
         this.refresh = refresh;
+        this.target = target;
         overview = new MountableButtonWidget.Builder("Loading")
                 .description("Share Your Server With A Public Address")
                 .addButton(button("create.png", "Add Server", this::createConnection))
@@ -95,6 +101,69 @@ final class ReProxyAccountSettings {
         actionState = message("Ready");
         settings = List.of(status, connections, addresses);
         updateStatus();
+    }
+
+    void owner(Supplier<Screen> owner) {
+        this.owner = owner;
+    }
+
+    void startServer() {
+        if (summary == null) {
+            load(this::startServer);
+            return;
+        }
+        List<Connection> choices = visibleConnections();
+        if (choices.isEmpty()) createConnection();
+        else if (choices.size() == 1) selectConnection(choices.getFirst().id());
+        else {
+            Screen screen = owner.get();
+            if (screen == null) return;
+            long epoch = generation;
+            String identity = account;
+            ItemSelectorWidget.Builder builder = new ItemSelectorWidget.Builder(screen).searchPlaceholder("Search Servers");
+            for (Connection connection : choices) builder.addItem(connection.name(), () -> {
+                if (valid(epoch, identity)) selectConnection(connection.id());
+            });
+            builder.build().show(Math.max(4, screen.width / 2 - 150), Math.max(4, screen.height / 5));
+        }
+    }
+
+    private List<Connection> visibleConnections() {
+        return summary == null ? List.of() : summary.connections().stream().filter(connection -> target == null || target.matches(connection.binding())).toList();
+    }
+
+    Async<Void> changeServer(String id, boolean enabled) {
+        if (closed || busy || controlResult != null) return Async.failed(new IllegalStateException("The Connection Is Updating. Try Again Shortly"));
+        if (targetRetry != null) return Async.failed(new IllegalStateException("Finish Connecting This Server Before Starting ReProxy"));
+        Async<Void> result = Async.pending();
+        controlResult = result;
+        if (retry != null || receipt != null) {
+            retryAction();
+            return result.thenCompose(ignored -> changeServer(id, enabled));
+        }
+        load(() -> {
+            Connection connection = connectionValues.get(id);
+            if (connection == null) {
+                completeControl(new IllegalStateException("Refresh And Choose This Server's Connection"));
+                return;
+            }
+            String key = capability.operationKey();
+            mutate(() -> enabled ? capability.client().start(id, connection.revision(), key)
+                    : capability.client().stop(id, connection.revision(), key), this::changed);
+        });
+        return result;
+    }
+
+    private void completeControl(Throwable failure) {
+        Async<Void> result = controlResult;
+        controlResult = null;
+        if (result == null) return;
+        if (failure == null) result.complete(null);
+        else result.fail(failure);
+    }
+
+    private List<Binding> visibleBindings() {
+        return summary == null ? List.of() : summary.bindings().stream().filter(binding -> target == null || target.matches(binding)).toList();
     }
 
     List<Setting> settings() {
@@ -119,7 +188,9 @@ final class ReProxyAccountSettings {
         form++;
         loading = false;
         busy = false;
+        loadedAction = null;
         cancelObservation();
+        completeControl(new Async.Cancellation());
     }
 
     void activate() {
@@ -161,6 +232,8 @@ final class ReProxyAccountSettings {
         targetRetry = null;
         receipt = null;
         settled = null;
+        loadedAction = null;
+        completeControl(new Async.Cancellation());
         connectionValues.clear();
         addressValues.clear();
         connectionRows.clear();
@@ -187,7 +260,9 @@ final class ReProxyAccountSettings {
 
     private void load(Runnable ready) {
         adoptAccount();
-        if (closed || busy || loading || !capability.authenticated() || !capability.availability().available()) return;
+        if (closed || busy || !capability.authenticated() || !capability.availability().available()) return;
+        if (ready != null) loadedAction = ready;
+        if (loading) return;
         long id = ++request;
         long epoch = generation;
         String identity = account;
@@ -203,8 +278,10 @@ final class ReProxyAccountSettings {
             targetsRead = timeout(capability.serverTargets());
         } catch (RuntimeException failure) {
             loading = false;
+            loadedAction = null;
             error = failure(failure);
             notifyFailure(error);
+            completeControl(failure);
             updateStatus();
             refresh.run();
             return;
@@ -237,7 +314,10 @@ final class ReProxyAccountSettings {
                     if (!error.isBlank()) notifyFailure(error);
                     updateStatus();
                     refresh.run();
-                    if (error.isBlank() && ready != null) ready.run();
+                    Runnable action = loadedAction;
+                    loadedAction = null;
+                    if (error.isBlank() && action != null) action.run();
+                    else if (!error.isBlank()) completeControl(new IllegalStateException(error));
                 }));
     }
 
@@ -253,7 +333,7 @@ final class ReProxyAccountSettings {
         Map<String, PopupRow> nextRows = new LinkedHashMap<>();
         Map<String, Object> nextStamps = new LinkedHashMap<>();
         Map<String, PopupRow> nextEndpointRows = new LinkedHashMap<>();
-        for (Connection connection : value.connections()) {
+        for (Connection connection : visibleConnections()) {
             connectionValues.put(connection.id(), connection);
             String key = "connection:" + connection.id();
             ConnectionRowStamp revision = new ConnectionRowStamp(connection.revision(), connection.desiredState(), connection.state(), connection.observedAt(),
@@ -284,6 +364,8 @@ final class ReProxyAccountSettings {
         Map<String, PopupRow> nextAddressRows = new LinkedHashMap<>();
         for (Address address : value.addresses()) {
             addressValues.put(address.id(), address);
+            if (target != null && value.connections().stream().anyMatch(connection -> connection.address() != null
+                    && address.id().equals(connection.address().id()) && !target.matches(connection.binding()))) continue;
             String key = "address:" + address.id();
             AddressRowStamp revision = new AddressRowStamp(address, addressUse(address));
             PopupRow existing = addressRows.get(address.id());
@@ -346,7 +428,7 @@ final class ReProxyAccountSettings {
 
     private void updateStatus() {
         overview.setName(loading ? "Loading" : summary == null ? "ReProxy" : "Share Your Server");
-        overview.setDescription(summary == null ? "Connect With A Public Address" : plural(summary.connections().size(), "Server") + " | " + plural(summary.addresses().stream().filter(address -> !"DELETED".equals(address.status())).count(), "Address"));
+        overview.setDescription(target != null ? target.name() : summary == null ? "Connect With A Public Address" : plural(summary.connections().size(), "Server") + " | " + plural(summary.addresses().stream().filter(address -> !"DELETED".equals(address.status())).count(), "Address"));
         overview.setHiddenText("");
         overview.mountedWidgets.get(0).setActive(summary != null && !busy && !loading);
         overview.mountedWidgets.get(1).setActive(summary != null && !busy && !loading);
@@ -427,6 +509,11 @@ final class ReProxyAccountSettings {
     private void selectConnection(String id) {
         Connection connection = connectionValues.get(id);
         if (connection == null || busy) return;
+        if (target != null && !"ENABLED".equals(connection.desiredState())) {
+            String key = capability.operationKey();
+            mutate(() -> capability.client().start(id, connection.revision(), key), this::changed);
+            return;
+        }
         long epoch = generation;
         String identity = account;
         busy = true;
@@ -450,19 +537,19 @@ final class ReProxyAccountSettings {
             notifyFailure("No Domains Are Available");
             return;
         }
-        if (summary.bindings().isEmpty()) {
+        if (visibleBindings().isEmpty()) {
             creatingServer = true;
             registerTarget();
             return;
         }
         PopupWidget.Builder popup = popup("Add Server");
         if (popup == null) return;
-        TextInputWidget name = input("Server Name", "");
-        List<Binding> bindings = List.copyOf(summary.bindings());
-        ScrollSelectorWidget target = selector(bindings.stream().map(this::bindingText).toList(), 0);
+        TextInputWidget name = input("Server Name", target == null ? "" : target.name());
+        List<Binding> bindings = visibleBindings();
+        ScrollSelectorWidget server = selector(bindings.stream().map(this::bindingText).toList(), 0);
         String[] selectedAddress = {""};
         AnimatedButton addressChoice = new AnimatedButton.Builder().label("New Address").build();
-        popup.addRow("Name", name).addRow("Server", target).addRow("Saved Address", addressChoice);
+        popup.addRow("Name", name).addRow("Server", server).addRow("Saved Address", addressChoice);
         AddressForm address = new AddressForm(popup, null, List.of("TCP"), List.of("JAVA_HOSTNAME"));
         long epoch = generation;
         String identity = account;
@@ -473,7 +560,7 @@ final class ReProxyAccountSettings {
                 address.refreshCatalog();
                 return;
             }
-            Screen screen = ScreenManager.getInstance().getCurrentScreen();
+            Screen screen = owner.get();
             if (screen == null) return;
             ItemSelectorWidget.Builder choices = new ItemSelectorWidget.Builder(screen).searchPlaceholder("Search Addresses");
             choices.addItem("New Address", () -> {
@@ -505,7 +592,7 @@ final class ReProxyAccountSettings {
         AnimatedButton endpointCount = message("Add A Service Before Saving");
         popup.addRow("Ports", endpointCount);
         popup.addRow("", new AnimatedButton.Builder().label("Add Port").onClick(() -> {
-            Binding binding = bindings.get(target.getSelectedIndex());
+            Binding binding = bindings.get(server.getSelectedIndex());
             endpointDraft(binding, spec -> {
                 endpoints.add(spec);
                 endpointCount.setMessage(plural(endpoints.size(), "Port") + " | " + String.join(", ", endpoints.stream().map(EndpointSpec::name).toList()));
@@ -519,7 +606,7 @@ final class ReProxyAccountSettings {
                 notifyFailure("Add At Least One Port");
                 return;
             }
-            Binding binding = bindings.get(target.getSelectedIndex());
+            Binding binding = bindings.get(server.getSelectedIndex());
             if (endpoints.stream().anyMatch(endpoint -> !binding.id().equals(endpoint.target().bindingId()))) {
                 notifyFailure("Select The Same Server Used By The Ports");
                 return;
@@ -536,7 +623,7 @@ final class ReProxyAccountSettings {
             mutate(() -> capability.client().createConnection(spec, key), this::changed);
             popup.getWidget().setVisible(false);
         }, PopupWidget.TitleActionRole.PRIMARY);
-        popup.addTitleAction("Connect Another Server", () -> {
+        if (target == null) popup.addTitleAction("Connect Another Server", () -> {
             creatingServer = true;
             popup.getWidget().setVisible(false);
             registerTarget();
@@ -556,7 +643,7 @@ final class ReProxyAccountSettings {
         String identity = account;
         long formId = ++form;
         TextInputWidget name = input("Server Name", connection.name());
-        List<Binding> bindings = List.copyOf(summary.bindings());
+        List<Binding> bindings = visibleBindings();
         if (bindings.isEmpty()) return;
         int selected = 0;
         for (int index = 0; index < bindings.size(); index++) if (connection.binding().id().equals(bindings.get(index).id())) selected = index;
@@ -570,7 +657,7 @@ final class ReProxyAccountSettings {
                 load();
                 return;
             }
-            Screen screen = ScreenManager.getInstance().getCurrentScreen();
+            Screen screen = owner.get();
             if (screen == null) return;
             ItemSelectorWidget.Builder choices = new ItemSelectorWidget.Builder(screen).searchPlaceholder("Search Addresses");
             for (Address saved : summary.addresses()) {
@@ -638,7 +725,7 @@ final class ReProxyAccountSettings {
         PopupWidget.Builder popup = popup(endpoint == null ? "Add Port" : "Edit Port");
         if (popup == null) return;
         TextInputWidget name = input("Service Name", endpoint == null ? "" : endpoint.name());
-        TextInputWidget port = input("Server Port", endpoint == null ? "25565" : Integer.toString(endpoint.target().port()));
+        TextInputWidget port = input("Server Port", endpoint == null ? target == null ? "25565" : Integer.toString(target.port()) : Integer.toString(endpoint.target().port()));
         int service = endpoint == null ? connection == null || connection.endpoints().stream().noneMatch(value -> "JAVA_HOSTNAME".equals(value.routingMode())) ? 0 : 1
                 : "JAVA_HOSTNAME".equals(endpoint.routingMode()) ? 0 : "UDP".equals(endpoint.protocol()) ? 2 : 1;
         ScrollSelectorWidget type = selector(List.of("Minecraft Java", "TCP Port", "UDP Port"), service);
@@ -789,7 +876,7 @@ final class ReProxyAccountSettings {
         popup.addTitleAction("Delete", () -> {
             String key = capability.operationKey();
             boolean releaseAddress = release.getValue();
-            mutate(() -> capability.client().deleteConnection(id, releaseAddress, connection.revision(), key), operation -> capability.connectionDeleted(id));
+            mutate(() -> capability.detachConnection(connection).thenCompose(ignored -> capability.client().deleteConnection(id, releaseAddress, connection.revision(), key)), operation -> capability.connectionDeleted(id));
             popup.getWidget().setVisible(false);
         }, PopupWidget.TitleActionRole.DESTRUCTIVE);
         show(popup);
@@ -807,7 +894,8 @@ final class ReProxyAccountSettings {
         
         popup.addTitleAction("Delete", () -> {
             String key = capability.operationKey();
-            mutate(() -> capability.client().deleteAddress(id, address.revision(), key), operation -> affected.forEach(connection -> capability.connectionDeleted(connection.id())));
+            mutate(() -> Async.allOf(affected.stream().map(capability::detachConnection).toArray(Async<?>[]::new))
+                    .thenCompose(ignored -> capability.client().deleteAddress(id, address.revision(), key)), operation -> affected.forEach(connection -> capability.connectionDeleted(connection.id())));
             popup.getWidget().setVisible(false);
         }, PopupWidget.TitleActionRole.DESTRUCTIVE);
         show(popup);
@@ -879,19 +967,19 @@ final class ReProxyAccountSettings {
     private void observe(Operation operation, long epoch, String identity) {
         actionState.setMessage("Saving Changes");
         updateStatus();
-        if (operation.connection() != null) {
-            capability.connectionChanged(operation.connection());
-            if ("ENABLED".equals(operation.connection().desiredState()) && capability.connectionAvailability(operation.connection()).available()) {
-                AsyncTools.withTimeout(capability.attachConnection(operation.connection()), TaskSchedulers.current(), Duration.ofSeconds(90)).whenComplete((ignored, failure) -> ui(() -> {
-                    if (!valid(epoch, identity)) return;
-                    if (failure != null) {
-                        finish(null, failure, epoch, identity);
-                        return;
-                    }
-                    settle(operation, epoch, identity);
-                }));
-                return;
-            }
+        if (!operation.failed() && operation.connection() != null) {
+            Async<Void> reconciliation;
+            try { reconciliation = capability.reconcileConnection(operation.connection()); }
+            catch (RuntimeException failure) { reconciliation = Async.failed(failure); }
+            AsyncTools.withTimeout(reconciliation, TaskSchedulers.current(), Duration.ofSeconds(90)).whenComplete((ignored, failure) -> ui(() -> {
+                if (!valid(epoch, identity)) return;
+                if (failure != null) {
+                    finish(null, failure, epoch, identity);
+                    return;
+                }
+                settle(operation, epoch, identity);
+            }));
+            return;
         }
         settle(operation, epoch, identity);
     }
@@ -910,6 +998,7 @@ final class ReProxyAccountSettings {
                     : operation.error() == null ? "Operation Failed" : structured(operation.error());
             actionState.setMessage("Try Again");
             notifyFailure(error);
+            completeControl(new IllegalStateException(error));
         } else {
             receipt = null;
             retry = null;
@@ -917,6 +1006,7 @@ final class ReProxyAccountSettings {
             actionState.setMessage("Saved");
             if (settled != null) settled.accept(operation);
             settled = null;
+            completeControl(null);
             load();
         }
         updateStatus();
@@ -1098,12 +1188,12 @@ final class ReProxyAccountSettings {
     }
 
     private PopupWidget.Builder popup(String title) {
-        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        Screen screen = owner.get();
         return screen == null ? null : new PopupWidget.Builder(title).pos(50, screen.height / 5).width(440).setResizable(false);
     }
 
     private void show(PopupWidget.Builder builder) {
-        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        Screen screen = owner.get();
         if (screen == null) return;
         PopupWidget popup = builder.build();
         screen.addDrawableChild(popup);
@@ -1226,7 +1316,7 @@ final class ReProxyAccountSettings {
                 refreshCatalog();
                 return;
             }
-            Screen screen = ScreenManager.getInstance().getCurrentScreen();
+            Screen screen = owner.get();
             if (screen == null || suffixes.isEmpty()) return;
             ItemSelectorWidget.Builder choices = new ItemSelectorWidget.Builder(screen).searchPlaceholder("Search Domains");
             for (Suffix candidate : suffixes) choices.addItem(candidate.suffix(), () -> {

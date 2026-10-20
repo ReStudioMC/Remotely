@@ -1,8 +1,10 @@
 package redxax.oxy.remotely.ui.settings.controllers;
 
 import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.servers.ReProxyTarget;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -28,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 
 import static restudio.rescreen.util.SoundUtils.playSound;
@@ -62,8 +65,24 @@ public class ReProxySettingsController {
     private final Map<String, PopupRow> domainRows = new LinkedHashMap<>();
 
     public ReProxySettingsController(ReProxySettingsCapability capability) {
+        this(capability, null);
+    }
+
+    public ReProxySettingsController(ReProxySettingsCapability capability, ReProxyTarget target) {
         this.capability = capability == null ? ReProxySettingsCapability.unavailable(false, "ReProxy Is Unavailable") : capability;
-        accountSettings = this.capability.client() == null ? null : new ReProxyAccountSettings(this.capability, this::refreshReProxyTab);
+        accountSettings = this.capability.client() == null ? null : new ReProxyAccountSettings(this.capability, this::refreshReProxyTab, target);
+    }
+
+    public void owner(Supplier<Screen> owner) {
+        if (accountSettings != null) accountSettings.owner(owner);
+    }
+
+    public void startServer() {
+        if (accountSettings != null) accountSettings.startServer();
+    }
+
+    public Async<Void> changeServer(String id, boolean enabled) {
+        return accountSettings == null ? Async.failed(new IllegalStateException("ReProxy Is Unavailable")) : accountSettings.changeServer(id, enabled);
     }
 
     public void cleanup() {

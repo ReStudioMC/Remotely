@@ -21,6 +21,7 @@ import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.util.Notification;
 
+import java.util.UUID;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -43,7 +44,6 @@ public final class ServerScheduleSettingsController {
 
     private final ReScreen owner;
     private final AsyncServerScheduleFeature feature;
-    private long operationSequence;
     private long taskRowSequence;
     private final List<ServerScheduleModels.Schedule> schedules = new ArrayList<>();
     private boolean loaded;
@@ -565,7 +565,7 @@ public final class ServerScheduleSettingsController {
     }
 
     private String operationKey() {
-        return System.currentTimeMillis() + "-" + (++operationSequence);
+        return UUID.randomUUID().toString();
     }
 
     private String error(Throwable failure) {

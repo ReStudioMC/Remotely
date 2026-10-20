@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.ui.server;
 
+import restudio.rebase.restudio.api.models.ServerModels;
+
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskSchedulers;
@@ -73,32 +75,33 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
 
     @Override
     public Identifier getIconId(Object server) {
+        if (server instanceof ServerModels.ClientServerView view && "COLLABORATION".equals(view.backendType)) return ServerIconProvider.logical().getQuickIconId(server);
         return getIconId(asInstance(server));
     }
 
     private Identifier getIconId(Instance instance) {
-        if (instance == null || cacheDir == null) {
-            return getDefaultIconId(instance);
-        }
-        synchronized (assets) {
-            if (assets.closed) return getDefaultIconId(instance);
-            while (true) {
-                String key = getInstanceUniqueId(instance);
-                Optional<Identifier> cached = assets.icons.get(key);
-                if (cached == null) {
-                    Identifier image = loadFromCache(instance, key);
-                    if (image == null) image = loadFromInstance(instance, key);
-                    if (!key.equals(getInstanceUniqueId(instance))) continue;
-                    cached = Optional.ofNullable(image);
-                    assets.icons.put(key, cached);
+        if (instance == null || cacheDir == null) return getDefaultIconId(instance);
+        while (true) {
+            IconLoad load;
+            synchronized (assets) {
+                if (assets.closed) return getDefaultIconId(instance);
+                IconSource source = iconSource(instance);
+                Optional<Identifier> cached = assets.icons.get(source.key());
+                if (cached != null) return cached.orElseGet(() -> getDefaultIconId(instance));
+                load = assets.loads.get(source.key());
+                if (load == null || load.generation != assets.generation(source.key()) || !load.source.equals(source)) {
+                    load = new IconLoad(source, assets.generation(source.key()));
+                    assets.loads.put(source.key(), load);
                 }
-                return cached.orElseGet(() -> getDefaultIconId(instance));
             }
+            loadIcon(instance, load);
+            load.completion.join();
         }
     }
 
     @Override
     public Identifier getQuickIconId(Object server) {
+        if (server instanceof ServerModels.ClientServerView view && "COLLABORATION".equals(view.backendType)) return ServerIconProvider.logical().getQuickIconId(server);
         return getQuickIconId(asInstance(server));
     }
 
@@ -107,6 +110,7 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             return getDefaultIconId(null);
         }
         synchronized (assets) {
+            if (assets.closed) return getDefaultIconId(instance);
             Optional<Identifier> cached = assets.icons.get(getInstanceUniqueId(instance));
             return cached == null ? getDefaultIconId(instance) : cached.orElseGet(() -> getDefaultIconId(instance));
         }
@@ -119,25 +123,28 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         String key = getInstanceUniqueId(instance);
         long libraryRevision = ImportedIconLibrary.revision();
         synchronized (assets) {
-            if (assets.closed) return ServerIconProvider.super.getCustomization(server);
-            Optional<StoredCustomization> selected = assets.selections.get(key);
-            if (selected == null) {
-                selected = Optional.ofNullable(loadCustomization(instance));
-                assets.selections.put(key, selected);
+            if (!assets.closed) {
+                Optional<StoredCustomization> selected = assets.selections.get(key);
+                if (selected == null) {
+                    selected = Optional.ofNullable(loadCustomization(instance));
+                    assets.selections.put(key, selected);
+                }
+                if (selected.isPresent()) {
+                    StoredCustomization stored = selected.get();
+                    if (stored.libraryId().isBlank()) return new Customization(stored.image(), stored.tint(), stored.image(), "", "");
+                    CachedCustomization cached = assets.customizations.get(key);
+                    if (cached == null || cached.libraryRevision() != libraryRevision) {
+                        ImportedIconLibrary.Entry imported = ImportedIconLibrary.find(stored.libraryId());
+                        Identifier image = imported == null ? null : ScreenManager.getInstance().imageAssets().registerRemoteImage(imported.source());
+                        cached = new CachedCustomization(libraryRevision, image == null ? null
+                                : new Customization(image, stored.tint(), image, imported.source(), imported.id()));
+                        assets.customizations.put(key, cached);
+                    }
+                    if (cached.value() != null) return cached.value();
+                }
             }
-            if (selected.isEmpty()) return ServerIconProvider.super.getCustomization(server);
-            StoredCustomization stored = selected.get();
-            if (stored.libraryId().isBlank()) return new Customization(stored.image(), stored.tint(), stored.image(), "", "");
-            CachedCustomization cached = assets.customizations.get(key);
-            if (cached == null || cached.libraryRevision() != libraryRevision) {
-                ImportedIconLibrary.Entry imported = ImportedIconLibrary.find(stored.libraryId());
-                Identifier image = imported == null ? null : ScreenManager.getInstance().imageAssets().registerRemoteImage(imported.source());
-                cached = new CachedCustomization(libraryRevision, image == null ? null
-                        : new Customization(image, stored.tint(), image, imported.source(), imported.id()));
-                assets.customizations.put(key, cached);
-            }
-            return cached.value() == null ? ServerIconProvider.super.getCustomization(server) : cached.value();
         }
+        return ServerIconProvider.super.getCustomization(server);
     }
 
     @Override
@@ -148,45 +155,108 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
     @Override
     public void loadIconIdAsync(Object server, Consumer<Identifier> onLoaded) {
         Instance instance = asInstance(server);
-        if (onLoaded == null) {
-            return;
-        }
+        if (onLoaded == null) return;
         if (instance == null || cacheDir == null) {
             ScreenManager.getInstance().execute(() -> onLoaded.accept(getDefaultIconId(instance)));
             return;
         }
-        String key = getInstanceUniqueId(instance);
+        IconSource source;
         long generation;
+        IconLoad load = null;
+        boolean start = false;
         synchronized (assets) {
-            generation = assets.generation(key);
-            Optional<Identifier> cached = assets.icons.get(key);
-            if (cached != null) {
-                ScreenManager.getInstance().execute(() -> {
-                    Identifier current;
-                    synchronized (assets) {
-                        current = key.equals(getInstanceUniqueId(instance)) && generation == assets.generation(key)
-                                ? cached.orElseGet(() -> getDefaultIconId(instance)) : getIconId(instance);
-                    }
-                    onLoaded.accept(current);
-                });
-                return;
+            source = iconSource(instance);
+            generation = assets.generation(source.key());
+            if (!assets.closed && !assets.icons.containsKey(source.key())) {
+                load = assets.loads.get(source.key());
+                start = load == null || load.generation != generation || !load.source.equals(source);
+                if (start) {
+                    load = new IconLoad(source, generation);
+                    assets.loads.put(source.key(), load);
+                }
             }
         }
-        AsyncTools.run(TaskSchedulers.current(), () -> {
-            try {
-                Identifier loaded = getIconId(instance);
-                ScreenManager.getInstance().execute(() -> {
-                    Identifier current;
+        if (load == null) {
+            deliverIcon(instance, source, generation, onLoaded, null);
+            return;
+        }
+        IconLoad pending = load;
+        pending.completion.whenComplete((ignored, failure) -> deliverIcon(instance, source, generation, onLoaded, failure));
+        if (start) {
+            AsyncTools.run(TaskSchedulers.current(), () -> loadIcon(instance, pending)).whenComplete((ignored, failure) -> {
+                if (failure != null) {
                     synchronized (assets) {
-                        current = key.equals(getInstanceUniqueId(instance)) && generation == assets.generation(key) ? loaded : getIconId(instance);
+                        if (pending.started) return;
+                        assets.loads.remove(pending.source.key(), pending);
                     }
-                    onLoaded.accept(current);
-                });
-            } catch (Exception exception) {
-                devPrint("Failed to load icon: " + exception.getMessage());
-                ScreenManager.getInstance().execute(() -> onLoaded.accept(getDefaultIconId(instance)));
+                    devPrint("Failed to load icon: " + failure.getMessage());
+                    pending.completion.fail(failure);
+                }
+            });
+        }
+    }
+
+    private void deliverIcon(Instance instance, IconSource source, long generation, Consumer<Identifier> onLoaded, Throwable failure) {
+        ScreenManager.getInstance().execute(() -> {
+            Identifier current = null;
+            boolean retry = false;
+            synchronized (assets) {
+                if (assets.closed) {
+                    current = getDefaultIconId(instance);
+                } else if (!source.equals(iconSource(instance)) || generation != assets.generation(source.key())) {
+                    retry = true;
+                } else {
+                    Optional<Identifier> cached = assets.icons.get(source.key());
+                    if (cached != null) current = cached.orElseGet(() -> getDefaultIconId(instance));
+                    else if (failure != null) current = getDefaultIconId(instance);
+                    else retry = true;
+                }
             }
+            if (retry) loadIconIdAsync(instance, onLoaded);
+            else onLoaded.accept(current);
         });
+    }
+
+    private void loadIcon(Instance instance, IconLoad load) {
+        try {
+            boolean active;
+            synchronized (assets) {
+                active = activeLoad(instance, load) && !assets.icons.containsKey(load.source.key());
+                if (active) {
+                    if (load.started) return;
+                    load.started = true;
+                }
+            }
+            if (active) {
+                BufferedImage image = loadFromCache(load.source.key());
+                if (image == null) image = loadFromInstance(load.source);
+                synchronized (assets) {
+                    if (activeLoad(instance, load) && !assets.icons.containsKey(load.source.key())) {
+                        if (image == null) assets.icons.put(load.source.key(), Optional.empty());
+                        else cacheIcon(load.source.key(), image);
+                    }
+                }
+            }
+            synchronized (assets) {
+                assets.loads.remove(load.source.key(), load);
+            }
+            load.completion.complete(null);
+        } catch (Throwable failure) {
+            failLoad(load, failure);
+        }
+    }
+
+    private boolean activeLoad(Instance instance, IconLoad load) {
+        return !assets.closed && assets.loads.get(load.source.key()) == load
+                && load.generation == assets.generation(load.source.key()) && load.source.equals(iconSource(instance));
+    }
+
+    private void failLoad(IconLoad load, Throwable failure) {
+        synchronized (assets) {
+            assets.loads.remove(load.source.key(), load);
+        }
+        devPrint("Failed to load icon: " + failure.getMessage());
+        load.completion.fail(failure);
     }
 
     @Override
@@ -380,6 +450,7 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             Set<String> keys = new HashSet<>(assets.generations.keySet());
             keys.addAll(assets.icons.keySet());
             keys.addAll(assets.paths.keySet());
+            keys.addAll(assets.loads.keySet());
             keys.addAll(assets.remoteIconsLoaded);
             keys.forEach(assets::invalidate);
             assets.remoteIconsLoaded.clear();
@@ -390,21 +461,25 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
 
     @Override
     public void close() {
+        List<IconLoad> pending;
         synchronized (OWNERS) {
+            synchronized (assets) {
+                if (assets.closed) return;
+                assets.closed = true;
+                assets.icons.values().forEach(value -> value.ifPresent(DesktopServerIconProvider::releaseImageId));
+                assets.icons.clear();
+                assets.paths.clear();
+                assets.selections.clear();
+                assets.customizations.clear();
+                assets.generations.clear();
+                assets.keys.clear();
+                assets.remoteIconsLoaded.clear();
+                pending = List.copyOf(assets.loads.values());
+                assets.loads.clear();
+            }
             if (ownerKey != null && OWNERS.get(ownerKey) == assets) OWNERS.remove(ownerKey);
         }
-        synchronized (assets) {
-            if (assets.closed) return;
-            assets.closed = true;
-            assets.icons.values().forEach(value -> value.ifPresent(DesktopServerIconProvider::releaseImageId));
-            assets.icons.clear();
-            assets.paths.clear();
-            assets.selections.clear();
-            assets.customizations.clear();
-            assets.generations.clear();
-            assets.keys.clear();
-            assets.remoteIconsLoaded.clear();
-        }
+        pending.forEach(load -> load.completion.complete(null));
     }
 
     private File getCachePath(Instance instance) {
@@ -418,7 +493,6 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
     private static BufferedImage centerCrop(BufferedImage source) {
         int sourceWidth = source.getWidth();
         int sourceHeight = source.getHeight();
-        if (sourceWidth == 64 && sourceHeight == 64) return source;
         int size = Math.min(sourceWidth, sourceHeight);
         BufferedImage icon = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
         Graphics2D graphics = icon.createGraphics();
@@ -517,8 +591,13 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
     }
 
     private String getInstanceUniqueId(Instance instance) {
+        return iconSource(instance).key();
+    }
+
+    private IconSource iconSource(Instance instance) {
         BackendConfig config = instance == null ? null : instance.getBackendConfig();
-        String backendType = config == null || config.type == null ? "local" : config.type.toLowerCase(Locale.ROOT);
+        String type = config == null ? null : config.type;
+        String backendType = type == null ? "local" : type.toLowerCase(Locale.ROOT);
         Map<String, String> credentials = config != null && config.credentials != null ? config.credentials : Collections.emptyMap();
         String identity = switch (backendType) {
             case "restudio" -> credentials.getOrDefault("identifier", "unknown");
@@ -526,15 +605,19 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             case "local" -> "local";
             default -> credentials.getOrDefault("host", credentials.getOrDefault("hostId", "unknown"));
         };
-        String path = instance == null || instance.getPath() == null ? "" : instance.getPath();
+        String path = instance == null ? null : instance.getPath();
+        if (path == null) path = "";
         String stamp = backendType + "|" + identity + "|" + path;
         String instanceId = instance == null ? "" : instance.getInstanceId();
         synchronized (assets) {
             KeySnapshot cached = assets.keys.get(instanceId);
-            if (cached != null && cached.stamp().equals(stamp)) return cached.key();
-            String key = backendType + "_" + stableHash(identity + "|" + path);
-            assets.keys.put(instanceId, new KeySnapshot(stamp, key));
-            return key;
+            String key;
+            if (cached != null && cached.stamp().equals(stamp)) key = cached.key();
+            else {
+                key = backendType + "_" + stableHash(identity + "|" + path);
+                if (!assets.closed) assets.keys.put(instanceId, new KeySnapshot(stamp, key));
+            }
+            return new IconSource(key, stamp, path, config == null || "LOCAL".equalsIgnoreCase(type));
         }
     }
 
@@ -552,12 +635,12 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         }
     }
 
-    private Identifier loadFromCache(Instance instance, String key) {
+    private BufferedImage loadFromCache(String key) {
         try {
             File cacheFile = getCachePath(key);
             if (cacheFile != null && cacheFile.exists()) {
                 BufferedImage icon = ImageIO.read(cacheFile);
-                if (icon != null && key.equals(getInstanceUniqueId(instance))) return cacheIcon(key, icon);
+                if (icon != null) return icon;
             }
         } catch (IOException exception) {
             devPrint("Failed to load from cache: " + exception.getMessage());
@@ -565,14 +648,13 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         return null;
     }
 
-    private Identifier loadFromInstance(Instance instance, String key) {
+    private BufferedImage loadFromInstance(IconSource source) {
         try {
-            BackendConfig backendConfig = instance.getBackendConfig();
-            if (backendConfig == null || "LOCAL".equalsIgnoreCase(backendConfig.type)) {
-                File iconFile = new File(instance.getPath(), "icon.png");
+            if (source.local()) {
+                File iconFile = new File(source.path(), "icon.png");
                 if (iconFile.exists() && iconFile.isFile()) {
                     BufferedImage icon = ImageIO.read(iconFile);
-                    if (icon != null && key.equals(getInstanceUniqueId(instance))) return cacheIcon(key, icon);
+                    if (icon != null) return icon;
                 }
             }
         } catch (Exception exception) {
@@ -713,8 +795,24 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
     private record KeySnapshot(String stamp, String key) {
     }
 
+    private record IconSource(String key, String stamp, String path, boolean local) {
+    }
+
+    private static final class IconLoad {
+        private final IconSource source;
+        private final long generation;
+        private final Async<Void> completion = Async.pending();
+        private boolean started;
+
+        private IconLoad(IconSource source, long generation) {
+            this.source = source;
+            this.generation = generation;
+        }
+    }
+
     private static final class AssetOwner {
         private final Map<String, Optional<Identifier>> icons = new HashMap<>();
+        private final Map<String, IconLoad> loads = new HashMap<>();
         private final Map<String, Optional<Path>> paths = new HashMap<>();
         private final Map<String, Optional<StoredCustomization>> selections = new HashMap<>();
         private final Map<String, CachedCustomization> customizations = new HashMap<>();

@@ -1,16 +1,22 @@
 package redxax.oxy.remotely.ui.server;
 
+import restudio.rebase.minecraft.PlayerRead;
+import restudio.rebase.minecraft.PlayerReadWire;
+
+import restudio.rebase.backend.player.PlayerHistory;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerCommand;
+import restudio.rebase.backend.player.PlayerActionResult;
+import restudio.rebase.backend.player.PlayerDetails;
+
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.player.IPlayerHistoryCollector;
 import redxax.oxy.remotely.data.player.PlayerService;
 import redxax.oxy.remotely.data.player.source.IPlayerSource;
-import redxax.oxy.remotely.data.player.source.MsmpPlayerSource;
 import redxax.oxy.remotely.data.player.source.StandardFileSource;
-import redxax.oxy.remotely.data.player.source.StandardLogSource;
 import redxax.oxy.remotely.data.player.standard.StandardPlayerHistoryProvider;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
-import redxax.oxy.remotely.data.playerdata.sources.RconPlayerDataSource;
 import redxax.oxy.remotely.data.playerdata.sources.WorldPlayerDataSource;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
@@ -18,8 +24,10 @@ import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.management.PlayerOperation;
 import redxax.oxy.remotely.data.player.management.PlayerOperationResult;
 import redxax.oxy.remotely.data.player.management.ReSyncPlayerDataAdapter;
+import redxax.oxy.remotely.flow.data.FlowJson;
+import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.player.action.IActionExecutor;
-import redxax.oxy.remotely.data.playerdata.PlayerData;
+import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.packcontent.GlyphPreviewAccess;
 import redxax.oxy.remotely.packcontent.DesktopGlyphPreviewAccess;
 import restudio.rebase.api.RebaseApiFactory;
@@ -55,6 +63,61 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider {
+    @Override
+    default Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
+        if (server instanceof Instance instance && instance.getBackend() != null) {
+            return instance.getBackend().getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.details(request)))
+                    .orElseGet(() -> Async.failed(new UnsupportedOperationException("Player Details Are Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerDetails(server, request);
+    }
+
+    @Override
+    default Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) {
+        if (server instanceof Instance instance && instance.getBackend() != null) {
+            return instance.getBackend().getFeature(PlayerManagementFeature.class).map(feature -> JvmAsyncBridge.fromFuture(feature.snapshot().thenCompose(snapshot -> {
+                PlayerSnapshot.Stamp expected = request.expected();
+                if (snapshot == null || !snapshot.fresh(System.currentTimeMillis()) || expected == null || !expected.owner().equals(snapshot.owner())
+                        || !expected.epoch().equals(snapshot.epoch()) || !expected.generation().equals(snapshot.generation())) {
+                    return CompletableFuture.completedFuture(PlayerRead.Result.unavailable(request, "Server Generation Changed"));
+                }
+                return feature.read(request).thenApply(result -> PlayerReadWire.checked(request, result));
+            }))).orElseGet(() -> Async.completed(PlayerRead.Result.unavailable(request, "Player Data Is Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerRead(server, request);
+    }
+
+    @Override
+    default Async<PlayerSnapshot> playerSnapshot(Object server) {
+        if (server instanceof Instance instance && instance.getBackend() != null) {
+            return instance.getBackend().getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.snapshot()))
+                    .orElseGet(() -> Async.completed(PlayerSnapshot.unavailable(serverId(instance), "Player State Is Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerSnapshot(server);
+    }
+
+    @Override
+    default Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
+        if (server instanceof Instance instance && instance.getBackend() != null) {
+            return instance.getBackend().getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.history(query)))
+                    .orElseGet(() -> Async.completed(PlayerHistory.unavailable(serverId(instance), "Player History Is Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerHistory(server, query);
+    }
+
+    @Override
+    default Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) {
+        if (server instanceof Instance instance && instance.getBackend() != null) {
+            return instance.getBackend().getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.execute(command)))
+                    .orElseGet(() -> Async.completed(PlayerActionResult.unavailable(command.operationId(), "Player Action Is Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerCommand(server, command);
+    }
+
     default String serverId(Instance instance) {
         if (instance == null) return "";
         if (instance.getBackendConfig() != null && instance.getBackendConfig().credentials != null) {
@@ -309,13 +372,27 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                 value.put("item", edit.item() == null ? Map.of() : edit.item().tag());
                 return value;
             }).toList());
+            payload.put("drops", operation.inventoryDrops().stream().map(item -> {
+                Map<String, Object> value = new LinkedHashMap<>();
+                value.put("itemId", item.id());
+                value.put("count", item.count());
+                value.put("item", item.tag());
+                return value;
+            }).toList());
         } else {
             payload.put("text", operation.text());
             payload.put("flag", operation.flag());
         }
-        return flowManager.requestPlayerControl(serverId, action, operation.playerId(), payload)
-            .thenApply(response -> new PlayerOperationResult(operation.operationId(), response.has("success") && response.get("success").getAsBoolean(),
-                response.has("reason") ? response.get("reason").getAsString() : "", response.has("revision") ? response.get("revision").getAsLong() : 0L, null));
+        return flowManager.requestPlayerControl(serverId, action, operation.playerId(), payload).thenApply(response -> {
+            JsonObject data = response.has("playerData") && response.get("playerData").isJsonObject() ? response.getAsJsonObject("playerData") : null;
+            Map<String, Object> values = new LinkedHashMap<>();
+            if (data != null) data.entrySet().forEach(entry -> values.put(entry.getKey(), FlowJson.value(entry.getValue())));
+            var contribution = data == null ? null : ReSyncPlayerDataAdapter.adapt(values, System.currentTimeMillis(), 0L);
+            if (contribution != null && operation.type() == PlayerOperation.Type.INVENTORY_EDIT) flowManager.applyPlayerData(serverId, operation.playerId(), values);
+            long revision = contribution == null ? -1L : contribution.inventoryRevision();
+            return new PlayerOperationResult(operation.operationId(), response.has("success") && response.get("success").getAsBoolean(),
+                response.has("reason") ? response.get("reason").getAsString() : "", revision, contribution == null ? null : contribution.data());
+        });
     }
 
     default List<IPlayerSource> supplementalPlayerSources(Instance instance, TerminalWidget terminal) {
@@ -326,7 +403,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         return List.of();
     }
 
-    default Optional<ServerUiCapabilityProvider.PlayerHistory> playerHistory(Instance instance, RebaseAPI api,
+    default Optional<ServerUiCapabilityProvider.HistorySources> playerHistory(Instance instance, RebaseAPI api,
                                                                                TerminalWidget terminal, Function<String, UUID> uuidResolver) {
         return Optional.empty();
     }
@@ -434,29 +511,14 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
             return ServerUiCapabilityProvider.super.serverRunning(server);
         }
         Instance value = instance(server);
-        return value != null && (value.getState() == InstanceState.RUNNING
-                || value.getMSMPManager() != null && value.getMSMPManager().isConnected);
+        return value != null && value.getState() == InstanceState.RUNNING;
     }
 
     @Override
     default boolean serverStopped(Object server) {
         Instance value = instance(server);
         return value != null && (value.getState() == InstanceState.STOPPED || value.getState() == InstanceState.CRASHED
-                || value.getState() == InstanceState.SAVED) && (value.getMSMPManager() == null || !value.getMSMPManager().isConnected);
-    }
-
-    @Override
-    default void preparePlayerSources(Object server) {
-        if (server instanceof ServerModels.ClientServerView) {
-            ServerUiCapabilityProvider.super.preparePlayerSources(server);
-            return;
-        }
-        Instance value = instance(server);
-        if (value != null && value.getMSMPManager() != null
-                && Boolean.parseBoolean(value.getSettings().getProperty("provider.msmp.enabled", "true"))
-                && !value.getMSMPManager().isConnected) {
-            value.getMSMPManager().connect();
-        }
+                || value.getState() == InstanceState.SAVED);
     }
 
     default Async<List<ServerModels.PteroFileObjectAttributes>> listFiles(Object server, String directory) {
@@ -635,7 +697,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
     }
 
     @Override
-    default Optional<ServerUiCapabilityProvider.PlayerHistory> playerHistory(Object server, Object api, TerminalWidget terminal,
+    default Optional<ServerUiCapabilityProvider.HistorySources> playerHistory(Object server, Object api, TerminalWidget terminal,
                                                                                Function<String, UUID> uuidResolver) {
         if (server instanceof ServerModels.ClientServerView) {
             return ServerUiCapabilityProvider.super.playerHistory(server, api, terminal, uuidResolver);
@@ -863,7 +925,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         public Async<List<RemotelyServerApi.Player>> players(Instance instance) {
             PlayerManagementFeature players = instance.getBackend().getFeature(PlayerManagementFeature.class)
                     .orElseThrow(() -> new UnsupportedOperationException("Player Management Is Unavailable"));
-            if (!players.supportsOnlinePlayers()) return Async.completed(List.of());
+            if (!players.supportsOnlinePlayers()) return Async.failed(new UnsupportedOperationException("Online Player List Is Unavailable"));
             return JvmAsyncBridge.fromFuture(players.getOnlinePlayers().thenApply(values -> values.stream()
                     .map(player -> new RemotelyServerApi.Player(player.uuid(), player.name(), true, false, -1, ""))
                     .toList()));
@@ -926,29 +988,25 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override
         public List<IPlayerSource> supplementalPlayerSources(Instance instance, TerminalWidget terminal) {
-            if (instance == null || instance.getMSMPManager() == null || !Boolean.parseBoolean(instance.getSettings().getProperty("provider.msmp.enabled", "true"))) {
-                return List.of();
-            }
-            return List.of(new MsmpPlayerSource(instance.getMSMPManager()));
+            return List.of();
         }
 
         @Override
-        public Optional<ServerUiCapabilityProvider.PlayerHistory> playerHistory(Instance instance, RebaseAPI api, TerminalWidget terminal,
+        public Optional<ServerUiCapabilityProvider.HistorySources> playerHistory(Instance instance, RebaseAPI api, TerminalWidget terminal,
                                                                                  Function<String, UUID> uuidResolver) {
             if (instance == null || instance.getPath() == null) return Optional.empty();
             StandardPlayerHistoryProvider history = new StandardPlayerHistoryProvider(instance, api, terminal, Path.of(instance.getPath()), uuidResolver);
-            return Optional.of(new ServerUiCapabilityProvider.PlayerHistory(history, history));
+            return Optional.of(new ServerUiCapabilityProvider.HistorySources(history, null));
         }
 
         @Override
         public List<IPlayerSource> standardPlayerSources(Instance instance, RebaseAPI api, TerminalWidget terminal,
                                                           IPlayerHistoryCollector historyCollector) {
-            if (instance == null || !Boolean.parseBoolean(instance.getSettings().getProperty("provider.standard.enabled", "true"))) {
+            if (instance == null) {
                 return List.of();
             }
             List<IPlayerSource> sources = new ArrayList<>();
             sources.add(new ContentPlayerSourceAdapter(new StandardFileSource(instance, api)));
-            if (historyCollector != null) sources.add(new StandardLogSource(instance, historyCollector));
             return List.copyOf(sources);
         }
 
@@ -957,9 +1015,6 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
             if (instance == null) return List.of();
             List<PlayerDataSource> sources = new ArrayList<>();
             sources.add(new WorldPlayerDataSource(instance, api));
-            if (Boolean.parseBoolean(instance.getServerProperties().getProperty("enable-rcon", "false"))) {
-                sources.add(new RconPlayerDataSource(instance, false));
-            }
             return List.copyOf(sources);
         }
 
@@ -1008,7 +1063,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                         ? Availability.supported()
                         : Availability.missing(instance.getBackend().capability(CapabilityIds.FILES).detail());
                 case CONSOLE -> Availability.supported();
-                case PLAYERS -> (instance.getMSMPManager() != null && instance.getMSMPManager().isConnected) || instance.getBackend().getFeature(PlayerManagementFeature.class).isPresent()
+                case PLAYERS -> instance.getBackend().getFeature(PlayerManagementFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Player Management Is Unavailable");
                 case HEALTH -> instance.getBackend().getFeature(ServerHealthFeature.class).isPresent()
@@ -1103,6 +1158,13 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
     final class BoundDesktopServerUiCapabilities implements DesktopServerUiCapabilities {
         private final Instance instance;
+
+        @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
+        @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }
+        @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return DesktopServerUiCapabilities.desktop().playerSnapshot(instance); }
+        @Override public Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) { return DesktopServerUiCapabilities.desktop().playerHistory(instance, query); }
+        @Override public Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) { return DesktopServerUiCapabilities.desktop().playerCommand(instance, command); }
+
 
         @Override
         public boolean serverRunning(Object server) {
@@ -1236,7 +1298,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         }
 
         @Override
-        public Optional<ServerUiCapabilityProvider.PlayerHistory> playerHistory(Instance ignored, RebaseAPI api,
+        public Optional<ServerUiCapabilityProvider.HistorySources> playerHistory(Instance ignored, RebaseAPI api,
                                                                                  TerminalWidget terminal, Function<String, UUID> uuidResolver) {
             return DesktopServerUiCapabilities.desktop().playerHistory(instance, api, terminal, uuidResolver);
         }

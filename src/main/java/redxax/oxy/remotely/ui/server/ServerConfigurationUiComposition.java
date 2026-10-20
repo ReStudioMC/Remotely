@@ -3,19 +3,21 @@ package redxax.oxy.remotely.ui.server;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerBackupSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerGameRulesSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerGeneralSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerJvmSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsController;
-import redxax.oxy.remotely.ui.settings.controllers.ServerManagementSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerNetworkSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerPlanSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerScheduleSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerSubuserSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerStartupSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerStartupSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.SubuserSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsSettingsController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import restudio.rebase.settings.controllers.ModpackSettingsController;
@@ -166,23 +168,37 @@ public final class ServerConfigurationUiComposition {
         }
         if (state.editMode() && state.restudioBackend()) {
             ServerNetworkSettingsController network = new ServerNetworkSettingsController(screen, platform.portProvider());
-            ServerSubuserSettingsController subusers = new ServerSubuserSettingsController(screen, platform.subuserProvider(), screen instanceof ServerConfigurationScreen configuration ? configuration::settingsOwner : () -> screen);
             settings.put("Network", network::getSettings);
-            settings.put("Subusers", subusers::getSettings);
             cleanup.add(network::cleanup);
-            cleanup.add(subusers::cleanup);
         }
-        boolean compatible = platform.managementCompatible();
-        if (compatible) settings.put("Management", new ServerManagementSettingsController(platform.managementSettings())::getSettings);
-        boolean enabled = platform.managementEnabled();
+        if (state.editMode()) {
+            Supplier<Screen> settingsOwner = screen instanceof ServerConfigurationScreen configuration ? configuration::settingsOwner : () -> screen;
+            ServerCollaborationSettingsController collaboration = new ServerCollaborationSettingsController(settingsOwner,
+                    platform.collaborationSettingsProvider(), () -> {});
+            SubuserSettingsProvider subuserProvider = platform.subuserProvider();
+            if (subuserProvider == null) subuserProvider = SubuserSettingsProvider.unavailable("Subuser Feature Is Unavailable");
+            SubuserSettingsProvider residentSubusers = subuserProvider;
+            ServerSubuserSettingsController subusers = new ServerSubuserSettingsController(screen, residentSubusers, settingsOwner,
+                    () -> collaboration.resourceId().isBlank() ? residentSubusers.collaborationResourceId() : collaboration.resourceId());
+            settings.put("ReCollab", () -> {
+                List<Setting> result = new ArrayList<>();
+                result.addAll(collaboration.getSettings());
+                if (!collaboration.available() || !collaboration.resourceId().isBlank() || residentSubusers.available()) {
+                    result.addAll(subusers.getSettings());
+                }
+                return result;
+            });
+            cleanup.add(subusers::cleanup);
+            cleanup.add(collaboration::cleanup);
+        }
         if (state.editMode()) {
             PlayerActionsSettingsController actions = new PlayerActionsSettingsController(platform.playerActionsFileProvider());
             settings.put("Player Actions", actions::getSettings);
             cleanup.add(actions::cleanup);
-            if (compatible && enabled) {
-                var liveProvider = platform.liveSettingsProvider();
-                ServerGameRulesSettingsController rules = new ServerGameRulesSettingsController(liveProvider);
-                ServerLiveSettingsController live = new ServerLiveSettingsController(liveProvider);
+            var liveProvider = platform.liveSettingsProvider();
+            if (liveProvider != null) {
+                ServerGameRulesSettingsController rules = new ServerGameRulesSettingsController(liveProvider.scope(ServerLiveSettingsProvider.Capability.GAME_RULES));
+                ServerLiveSettingsController live = new ServerLiveSettingsController(liveProvider.scope(ServerLiveSettingsProvider.Capability.LIVE_SETTINGS));
                 settings.put("Live Settings", () -> {
                     List<Setting> result = new ArrayList<>(rules.getSettings());
                     result.addAll(live.getSettings());

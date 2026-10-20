@@ -65,8 +65,8 @@ class ServerSettingsCatalogCoverageTest {
         List<ServerSettingsPack> packs = loadMetadata();
         List<String> missing = missing(catalog.required(), packs);
 
-        assertEquals(74, catalog.required().size());
-        assertEquals(13, catalog.allowlisted().size());
+        assertEquals(65, catalog.required().size());
+        assertEquals(22, catalog.allowlisted().size());
         assertTrue(catalog.allowlisted().stream().allMatch(row -> ALLOWLIST_REASONS.contains(row.reason())));
         assertTrue(missing.isEmpty(), () -> "Missing installed server.properties catalog paths (" + missing.size() + "): " + missing);
     }

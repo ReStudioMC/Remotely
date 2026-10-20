@@ -8,6 +8,7 @@ import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.util.Notification;
 
 import java.util.Comparator;
 import java.util.ArrayList;
@@ -23,6 +24,8 @@ public class ServerGameRulesSettingsController {
     private final Map<String, String> shownValues = new LinkedHashMap<>();
     private PopupWidget.PopupRow statusRow;
     private boolean loading;
+    private boolean refreshPending;
+    private ServerLiveSettingsProvider.Lease shownLease = ServerLiveSettingsProvider.Lease.NONE;
     private ServerLiveSettingsProvider.Subscription stateSubscription = ServerLiveSettingsProvider.Subscription.NONE;
     private ServerLiveSettingsProvider.Subscription statusSubscription = ServerLiveSettingsProvider.Subscription.NONE;
     private boolean subscribed;
@@ -45,10 +48,10 @@ public class ServerGameRulesSettingsController {
         statusSubscription.close();
     }
 
-    private void onMsmpStatusChange(String text) {
+    private void onStatusChange(String text) {
         if (cleaned) return;
         setStatus(text);
-        if (("MSMP: Connected".equals(text) || provider.connected()) && gameRulesSetting != null && ruleRows.isEmpty()) {
+        if (provider.connected() && gameRulesSetting != null) {
             loadRules();
         }
     }
@@ -56,7 +59,7 @@ public class ServerGameRulesSettingsController {
     private void updateStatus() {
         if (cleaned) return;
         if (provider.connected()) {
-            setStatus("MSMP: Connected");
+            setStatus(provider.status());
             if (ruleRows.isEmpty()) {
                 loadRules();
             }
@@ -80,23 +83,36 @@ public class ServerGameRulesSettingsController {
         return List.of(gameRulesSetting);
     }
 
+    private void refreshRules() {
+        if (loading) refreshPending = true;
+        else loadRules();
+    }
+
     private void loadRules() {
         if (!provider.connected() || loading) {
             setStatus(provider.status());
             return;
         }
+        ServerLiveSettingsProvider.Lease lease = provider.lease();
+        if (!lease.current()) { setStatus("Game Rules Are Not Ready"); return; }
         loading = true;
-        provider.gameRules()
+        provider.gameRules(lease)
                 .thenAccept(rules -> ScreenManager.getInstance().execute(() -> {
                     if (cleaned) return;
                     loading = false;
+                    if (refreshPending) { refreshPending = false; loadRules(); return; }
+                    if (!lease.current()) { loadRules(); return; }
+                    if (!shownLease.current()) { ruleRows.clear(); shownValues.clear(); }
+                    shownLease = lease;
                     buildRulesUI(rules);
                 })
         ).exceptionally(e -> {
             ScreenManager.getInstance().execute(() -> {
                 if (cleaned) return;
                 loading = false;
-                setStatus("Failed to load rules: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()));
+                if (refreshPending) { refreshPending = false; loadRules(); return; }
+                if (!lease.current()) { loadRules(); return; }
+                setStatus("Failed To Load Rules: " + (e.getCause() != null ? e.getCause().getMessage() : e.getMessage()));
             });
             return null;
         });
@@ -107,10 +123,10 @@ public class ServerGameRulesSettingsController {
             ruleRows.clear();
             shownValues.clear();
             gameRulesSetting.setRows(List.of(statusRow));
-            setStatus("No game rules available");
+            setStatus("No Game Rules Available");
             return;
         }
-        setStatus(rules.size() + " rules loaded");
+        setStatus(rules.size() + " Rules Loaded");
 
         rules = new ArrayList<>(rules);
         rules.sort(Comparator.comparing(GameRuleValue::name));
@@ -123,7 +139,7 @@ public class ServerGameRulesSettingsController {
             if (existing != null) {
                 MountableButtonWidget old = (MountableButtonWidget) existing.getWidgets().getFirst();
                 boolean oldBoolean = !old.mountedWidgets.isEmpty() && old.mountedWidgets.getFirst() instanceof ToggleWidget;
-                if (oldBoolean != "boolean".equalsIgnoreCase(rule.type())) existing = null;
+                if (oldBoolean != (rule.schema().kind() == ServerLiveSettingsProvider.Kind.BOOLEAN)) existing = null;
             }
             if (existing != null) {
                 MountableButtonWidget widget = (MountableButtonWidget) existing.getWidgets().getFirst();
@@ -142,7 +158,7 @@ public class ServerGameRulesSettingsController {
             }
             MountableButtonWidget.Builder rowBuilder = new MountableButtonWidget.Builder(rule.name());
 
-            if ("boolean".equalsIgnoreCase(rule.type())) {
+            if (rule.schema().kind() == ServerLiveSettingsProvider.Kind.BOOLEAN) {
                 ToggleWidget toggle = new ToggleWidget.Builder().toggled(Boolean.parseBoolean(rule.value())).build();
                 toggle.onChange = () -> setRule(rule.name(), String.valueOf(toggle.getValue()));
                 rowBuilder.addWidget(toggle);
@@ -164,8 +180,32 @@ public class ServerGameRulesSettingsController {
     }
 
     private void setRule(String key, String value) {
-        if (!provider.connected()) return;
-        provider.setGameRule(key, value).exceptionally(e -> null);
+        ServerLiveSettingsProvider.Lease lease = shownLease;
+        if (!provider.connected() || !lease.current()) { restoreRule(key); loadRules(); return; }
+        provider.setGameRule(key, value, lease).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (cleaned) return;
+            if (!lease.current()) {
+                if (shownLease == lease) { restoreRule(key); refreshRules(); }
+                new Notification("Error", "Connection Changed Before The Rule Was Confirmed", Notification.Type.ERROR);
+                return;
+            }
+            if (failure != null) {
+                if (shownLease == lease) restoreRule(key);
+                setStatus("Failed To Set " + key);
+                new Notification("Error", "Failed To Set " + key + ": " + failure.getMessage(), Notification.Type.ERROR);
+            } else if (shownLease == lease) shownValues.put(key, value);
+            refreshRules();
+        }));
+    }
+
+    private void restoreRule(String key) {
+        PopupWidget.PopupRow row = ruleRows.get(key);
+        String value = shownValues.get(key);
+        if (row == null || value == null) return;
+        MountableButtonWidget widget = (MountableButtonWidget) row.getWidgets().getFirst();
+        if (widget.mountedWidgets.isEmpty()) return;
+        if (widget.mountedWidgets.getFirst() instanceof ToggleWidget toggle) toggle.setValue(Boolean.parseBoolean(value));
+        else if (widget.mountedWidgets.getFirst() instanceof TextInputWidget text) text.setText(value);
     }
 
     private void setStatus(String text) {
@@ -180,6 +220,6 @@ public class ServerGameRulesSettingsController {
         stateSubscription = provider.listenState(() -> {
             if (statusBadge != null) ScreenManager.getInstance().execute(this::updateStatus);
         });
-        statusSubscription = provider.listenStatus(this::onMsmpStatusChange);
+        statusSubscription = provider.listenStatus(text -> ScreenManager.getInstance().execute(() -> onStatusChange(text)));
     }
 }

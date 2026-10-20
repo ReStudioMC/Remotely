@@ -24,7 +24,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ScheduledExecutorService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -66,9 +65,7 @@ class DesktopScheduleOwnershipTest {
     @AfterEach
     void restore() throws Exception {
         if (backend != null) backend.close();
-        Field scheduler = BackupManager.class.getDeclaredField("autoBackupScheduler");
-        scheduler.setAccessible(true);
-        ((ScheduledExecutorService) scheduler.get(backups)).shutdownNow();
+        backups.close();
         global.set(null, previous);
         if (previousData == null) System.clearProperty("restudio.userDataDir");
         else System.setProperty("restudio.userDataDir", previousData);

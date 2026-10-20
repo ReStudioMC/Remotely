@@ -14,6 +14,9 @@ import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.resources.ResourceForwarding;
 
 import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.NetworkCreationMember;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
@@ -35,6 +38,7 @@ import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.storage.StorageBreakdownIndex;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.restudio.api.ReStudioAdminClient;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.health.ServerHealth;
@@ -63,6 +67,17 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 public interface ServerScreenHost {
+    default CollaborationComposition collaboration() { return null; }
+
+    default CollaborationGuestTarget collaborationGuest(Object target) {
+        CollaborationComposition composition = collaboration();
+        return composition == null ? null : composition.guest(target);
+    }
+
+    default ServerCollaborationSettingsProvider collaborationSettings(Object target) {
+        return ServerCollaborationSettingsProvider.unavailable();
+    }
+
     record StorageFiles(RemoteFileSystemProvider provider, RemotePath root,
                         Function<String, Async<StorageBreakdownIndex.IndexedDirectory>> indexed) {
         public StorageFiles(RemoteFileSystemProvider provider, RemotePath root) {
@@ -76,6 +91,8 @@ public interface ServerScreenHost {
     }
 
     default StorageFiles storageFiles(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        if (guest != null) return new StorageFiles(guest.files(), guest.files().initialPath());
         return new StorageFiles(RemoteFileSystemProvider.unavailable(), RemotePath.root());
     }
 
@@ -353,7 +370,7 @@ public interface ServerScreenHost {
     }
 
     record ConfigurationValues(String name, String version, String loader, String software, String build,
-                               boolean linkedModpack, boolean msmpCompatible, boolean msmpEnabled,
+                               boolean linkedModpack,
                                Map<String, String> properties) {
         public ConfigurationValues {
             name = name == null ? "" : name;
@@ -567,7 +584,7 @@ public interface ServerScreenHost {
     }
 
     default ConfigurationValues configurationValues(Object value) {
-        return new ConfigurationValues("", "", "", "", "", false, false, false, Map.of());
+        return new ConfigurationValues("", "", "", "", "", false, Map.of());
     }
 
     default ConfigurationUi createConfigurationUi(Screen owner, ConfigurationState state,
@@ -605,6 +622,8 @@ public interface ServerScreenHost {
     }
 
     default ServerUiCapabilityProvider capabilities(ServerModels.ClientServerView server) {
+        CollaborationGuestTarget guest = collaborationGuest(server);
+        if (guest != null) return guest.capabilities();
         return ServerUiCapabilityProvider.unavailable();
     }
 
@@ -617,6 +636,7 @@ public interface ServerScreenHost {
     default String collaborationResourceId(Object target) { return ""; }
 
     default ServerModels.ClientServerView serverView(Object target) {
+        if (target instanceof CollaborationGuestTarget guest) return guest.view();
         return target instanceof ServerModels.ClientServerView server ? server : null;
     }
 
@@ -640,6 +660,8 @@ public interface ServerScreenHost {
     }
 
     default ServerDetailsTarget detailsTarget(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        if (guest != null) return guest;
         if (target instanceof ServerDetailsTarget value) return value;
         if (target instanceof ServerModels.ClientServerView server) return new ClientServerDetailsTarget(server);
         return ServerDetailsTarget.unavailable(target);
@@ -660,6 +682,11 @@ public interface ServerScreenHost {
     }
 
     default void setState(Object target, ServerState state) {
+        if (CollaborationComposition.isGuest(target)) {
+            CollaborationGuestTarget guest = collaborationGuest(target);
+            if (guest != null) guest.setState(state);
+            return;
+        }
         detailsTarget(target).setState(state);
     }
 
@@ -674,13 +701,6 @@ public interface ServerScreenHost {
     }
 
     default void onServerTabSelected(Object target) {
-    }
-
-    default void onServerTabClosed(Object target) {
-    }
-
-    default String msmpStatus(Object target) {
-        return "Unavailable";
     }
 
     default boolean isServer(Object target) {
@@ -916,11 +936,78 @@ public interface ServerScreenHost {
         return false;
     }
 
+    final class InstanceRefresh {
+        private final ServerScreenHost host;
+        private boolean prepared;
+        private long lastReloadTime;
+
+        public InstanceRefresh(ServerScreenHost host) {
+            this.host = Objects.requireNonNull(host, "host");
+        }
+
+        public void prepare() {
+            if (prepared) {
+                refresh();
+                return;
+            }
+            host.prepareInstances();
+            reloaded();
+        }
+
+        public boolean refresh() {
+            if (!prepared) {
+                prepare();
+                return true;
+            }
+            if (System.currentTimeMillis() - lastReloadTime <= 5000) return false;
+            reload();
+            return true;
+        }
+
+        public void reload() {
+            host.reloadInstances();
+            reloaded();
+        }
+
+        public void reloaded() {
+            prepared = true;
+            lastReloadTime = System.currentTimeMillis();
+        }
+    }
+
+    default InstanceRefresh instanceRefresh() {
+        return new InstanceRefresh(this);
+    }
+
+    default void prepareInstances() {
+        reloadInstances();
+    }
+
     default void reloadInstances() {
     }
 
     default AccountIdentity accountIdentity() {
         return new AccountIdentity(authenticated(), "", "", "steve.png");
+    }
+
+    default ReStudioAdminClient adminClient() {
+        return null;
+    }
+
+    default boolean impersonating() {
+        return false;
+    }
+
+    default Async<Void> applyImpersonation(ReStudioAdminClient.Impersonation session) {
+        return Async.failed(new UnsupportedOperationException("Account Switching Is Unavailable"));
+    }
+
+    default Async<Void> endImpersonation() {
+        return Async.failed(new UnsupportedOperationException("Account Switching Is Unavailable"));
+    }
+
+    default Async<List<ServerModels.ClientServerView>> restudioServers(boolean allUsers) {
+        return allUsers ? Async.failed(new UnsupportedOperationException("Administrator Server Inventory Is Unavailable")) : restudioServers();
     }
 
     default Async<Identifier> accountAvatar() {
@@ -1355,6 +1442,7 @@ public interface ServerScreenHost {
     }
 
     default Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
         return api.setServerPower(serverId(server), signal);
     }
 
@@ -1381,11 +1469,16 @@ public interface ServerScreenHost {
     }
 
     default TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return size -> {
+            CollaborationGuestTarget guest = collaborationGuest(server);
+            if (guest == null) throw new UnsupportedOperationException("The Shared Session Has Ended");
+            return guest.terminal().open(size);
+        };
         return null;
     }
 
     default ServerTerminalPlatform terminalPlatform(RemotelyServerApi api, ServerModels.ClientServerView server) {
-        return ServerTerminalPlatform.NONE;
+        return CollaborationComposition.isGuest(server) ? ServerTerminalPlatform.collaboration(this, server) : ServerTerminalPlatform.NONE;
     }
 
     default NewTerminalTargetProvider newTerminalTargetProvider() {
@@ -1404,6 +1497,7 @@ public interface ServerScreenHost {
     default TerminalWidget createTerminal(RemotelyServerApi api, ServerModels.ClientServerView server, String id,
                                           int x, int y, int width, int height, TerminalSessionProvider provider) {
         TerminalSessionProvider resolved = provider == null ? terminalProvider(api, server) : provider;
+        if (CollaborationComposition.isGuest(server)) return new ServerTerminal(this, api, server, x, y, width, height, resolved);
         return ServerTerminal.getOrCreate(id, this, api, server, x, y, width, height, resolved);
     }
 
@@ -1450,6 +1544,7 @@ public interface ServerScreenHost {
     }
 
     default Async<ServerModels.ServerStatus> serverStatus(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).status(server);
         return api.getServerStatus(serverId(server));
     }
 
@@ -1592,6 +1687,7 @@ public interface ServerScreenHost {
     }
 
     default Async<Void> sendServerCommand(RemotelyServerApi api, ServerModels.ClientServerView server, String command) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).sendCommand(server, command);
         return api.sendServerCommand(serverId(server), command);
     }
 
@@ -1620,10 +1716,20 @@ public interface ServerScreenHost {
     }
 
     default void openFileExplorer(Screen current, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) {
+            if (collaboration() != null) collaboration().openFiles(current, server, application());
+            else unavailable(Action.FILE_EXPLORER);
+            return;
+        }
         application().openRemoteFiles(current, server);
     }
 
     default void openFileExplorer(Screen current, Object instance) {
+        if (CollaborationComposition.isGuest(instance)) {
+            if (collaboration() != null) collaboration().openFiles(current, instance, application());
+            else unavailable(Action.FILE_EXPLORER);
+            return;
+        }
         application().openRemoteFiles(current, instance);
     }
 

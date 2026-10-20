@@ -48,4 +48,12 @@ public class TerminalSessionManager {
             destroySession(tabId);
         }
     }
+
+    public void shutdown(Object instance) {
+        List<Object> tabIds;
+        synchronized (activeSessions) {
+            tabIds = activeSessions.values().stream().filter(session -> session.getInstance() == instance).map(TerminalSession::getTabId).toList();
+        }
+        tabIds.forEach(this::destroySession);
+    }
 }

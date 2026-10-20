@@ -1,39 +1,48 @@
 package redxax.oxy.remotely;
 
-import restudio.rebase.backend.FileExplorerProviders;
 import redxax.oxy.remotely.servers.ReProxyManager;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.util.Notification;
 
 import java.util.Objects;
 
 public final class RemotelySession implements AutoCloseable {
     private final RemotelyComposition composition;
     private final RemotelyClient client;
-    private boolean initialized;
     private boolean closed;
+    private boolean closing;
+    private boolean closeRunning;
+    private Async<Void> closeAttempt;
 
     public RemotelySession(RemotelyComposition composition) {
         this.composition = Objects.requireNonNull(composition, "composition");
         client = new RemotelyClient(composition);
     }
 
-    public synchronized RemotelyClient initialize() {
-        if (closed) {
-            throw new IllegalStateException("Session is closed");
+    public RemotelyClient initialize() {
+        try {
+            prepare();
+            return install();
+        } catch (RuntimeException | Error failure) {
+            close();
+            throw failure;
         }
-        if (!initialized) {
-            try {
-                client.initialize();
-                initialized = true;
-            } catch (RuntimeException exception) {
-                if (RemotelyClient.INSTANCE == client) {
-                    RemotelyClient.INSTANCE = null;
-                }
-                closeScheduler();
-                closed = true;
-                throw exception;
-            }
-        }
+    }
+
+    public RemotelyClient prepare() {
+        ensureOpen();
+        client.prepare();
         return client;
+    }
+
+    public RemotelyClient install() {
+        ensureOpen();
+        client.install();
+        return client;
+    }
+
+    private synchronized void ensureOpen() {
+        if (closed || closing) throw new IllegalStateException("Session Is Closing Or Closed");
     }
 
     public RemotelyComposition composition() {
@@ -45,38 +54,56 @@ public final class RemotelySession implements AutoCloseable {
     }
 
     public boolean isInitialized() {
-        return initialized;
+        return client.isInitialized();
     }
 
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        ReProxyManager.cancelAll();
-        try {
-            if (initialized) {
-                client.shutdownAllTerminals();
-            }
-        } finally {
-            initialized = false;
-            FileExplorerProviders.clearServerIconResolver(composition.serverIconProvider());
-            if (RemotelyClient.INSTANCE == client) {
-                RemotelyClient.INSTANCE = null;
-            }
-            closeScheduler();
-        }
+    public void close() {
+        drainedClose().whenComplete((ignored, failure) -> {
+            if (failure != null) client.getHost().execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
+                    .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
+                    .type(Notification.Type.WARN).action(this::close).build());
+        });
     }
 
-    private void closeScheduler() {
-        if (!(composition.scheduler() instanceof AutoCloseable closeable)) {
-            return;
+    public Async<Void> drainedClose() {
+        Async<Void> attempt;
+        synchronized (this) {
+            if (closed) return Async.completed(null);
+            if (closeRunning) return closeAttempt;
+            closing = true;
+            closeRunning = true;
+            attempt = Async.pending();
+            closeAttempt = attempt;
         }
-        try {
-            closeable.close();
-        } catch (Exception exception) {
-            throw new IllegalStateException("Could not close session scheduler", exception);
+        Async<Void> drain;
+        try { drain = client.drainedClose(); }
+        catch (Throwable failure) {
+            synchronized (this) { closeRunning = false; }
+            attempt.fail(failure);
+            return attempt;
         }
+        attempt.onCancel(drain::cancel);
+        drain.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                synchronized (this) { closeRunning = false; }
+                attempt.fail(failure);
+                return;
+            }
+            try {
+                if (client.wasInstalled()) ReProxyManager.cancelAll();
+                composition.closeScheduler();
+                synchronized (this) {
+                    closed = true;
+                    closing = false;
+                    closeRunning = false;
+                }
+                attempt.complete(null);
+            } catch (Throwable error) {
+                synchronized (this) { closeRunning = false; }
+                attempt.fail(error);
+            }
+        });
+        return attempt;
     }
 }

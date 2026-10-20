@@ -1,11 +1,11 @@
 package redxax.oxy.remotely;
 
+import restudio.rebase.instance.Instance;
+
 import redxax.oxy.remotely.util.BrowserSafeState;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.config.DesktopRemotelyConfigManager;
-import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
-import redxax.oxy.remotely.settings.server.DesktopServerSettingsRegistry;
 import restudio.rebase.backend.impl.ReStudioBackend;
 import restudio.rebase.backend.impl.CalagopusBackend;
 import restudio.rebase.backend.impl.CraftyBackend;
@@ -13,10 +13,27 @@ import restudio.rebase.update.ApplicationUpdateManager;
 import restudio.rebase.IRebaseManager;
 import restudio.rebase.account.AccountManager;
 import restudio.rebase.backup.BackupManager;
+import restudio.rebase.backup.ControllerBackupManager;
+import restudio.rebase.backup.DesktopControllerBackups;
+import restudio.rebase.content.app.DesktopPackRuntime;
+import restudio.rebase.content.app.DesktopContentPacks;
 import restudio.rebase.cache.CacheManager;
 import restudio.rebase.config.RebaseConfigManager;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.java.JavaManager;
+import restudio.rebase.controller.jvm.ControllerTransfers;
+import restudio.rebase.controller.jvm.DesktopControllerSession;
+import restudio.rebase.controller.jvm.DesktopSshController;
+import restudio.rebase.controller.jvm.ControllerEnrollment;
+import restudio.rescreen.debug.Profiler;
+import restudio.rebase.backend.BackendFeatures;
+import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.feature.ServerScheduleFeature;
+import restudio.rebase.platform.jvm.ServerScheduleEngine;
+import restudio.rebase.hosting.RemoteHost;
+import restudio.rebase.util.ssh.SSHManager;
+import java.util.function.Consumer;
+import redxax.oxy.remotely.servers.DesktopControllerOwners;
 import restudio.rebase.preset.OptionsPresetManager;
 import restudio.rebase.preset.ResourceListManager;
 import restudio.rebase.resource.InstanceResourceManager;
@@ -27,17 +44,21 @@ import restudio.rebase.resource.provider.*;
 
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.twin.ServerTwinManager;
-import restudio.rebase.update.UpdateAvailablePopup;
 import restudio.rebase.util.PlaytimeManager;
-import redxax.oxy.remotely.DesktopRemotelyPaths;
-import restudio.rebase.instance.loaders.FabricHandler;
-import restudio.rebase.instance.loaders.ForgeHandler;
-import restudio.rebase.instance.loaders.NeoForgeHandler;
-import restudio.rebase.instance.loaders.QuiltHandler;
 import restudio.rebase.instance.loaders.ModLoader;
-import restudio.rebase.instance.loaders.ModLoaderHandler;
 import restudio.rebase.instance.loaders.ModLoaderVersion;
 import restudio.rebase.minecraft.GameVersion;
+import restudio.rebase.launcher.ControllerClientLaunches;
+import restudio.rebase.launcher.ClientLoaderQuery;
+import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerCall;
+import restudio.rebase.controller.ControllerRequest;
+import restudio.rebase.util.UserDataPaths;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import restudio.rebase.backend.BackendFactory;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.impl.LocalBackend;
@@ -51,14 +72,15 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
-import restudio.rescreen.config.AppStoragePaths;
-
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -68,27 +90,40 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-public class RemotelyManager implements IRebaseManager {
+public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final InstanceManager instanceManager;
     private final RemotelyConfigManager configManager;
     private final BackupManager backupManager;
+    private final AccountManager accountManager;
     private final CacheManager cacheManager;
     private final JavaManager javaManager;
+    private final DesktopControllerSession controller;
+    private final DesktopControllerOwners controllerOwners = new DesktopControllerOwners();
+    private record SshOwner(SSHManager.ConnectionBinding binding, DesktopSshController controller) { }
+    private final Map<String, SshOwner> sshControllers = new HashMap<>();
+    private final Runnable controllerInstances = this::enrollLocalServers;
+    private volatile boolean controllerStarted;
+    private CompletableFuture<Void> controllerStartup;
+    private CompletableFuture<Void> controllerConnection;
+    private boolean servicesClosed;
+    private boolean servicesDraining;
+    private CompletableFuture<Void> drainingServices;
     private final OptionsPresetManager optionsPresetManager;
     private final PlaytimeManager playtimeManager;
     private final ResourceListManager resourceListManager;
     private final ResourceMetadataManager resourceMetadataManager;
     private final ResourceStateManager resourceStateManager;
     private final InstanceResourceManager instanceResourceManager;
-    private DesktopServerSettingsRegistry desktopServerSettingsRegistry;
 
     private final UpdateManager updateManager;
     private final ApplicationUpdateManager applicationUpdateManager;
     private final ServerTwinManager twinManager;
     private final List<IResourceProvider> resourceProviders;
-    private final Path versionsDir;
-    private final Map<ModLoader, ModLoaderHandler> modLoaderHandlers = new HashMap<>();
+    private final Map<String, CompletableFuture<List<ModLoaderVersion>>> loaderVersions = new HashMap<>();
+    private CompletableFuture<Void> catalog;
     private final Map<String, GameVersion> allGameVersions = BrowserSafeState.map();
+    private static final Duration CONTROLLER_START = Duration.ofMinutes(2);
+    private static final Duration CONTROLLER_DRAIN = Duration.ofSeconds(30);
     private static final String VERSION_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
     public RemotelyManager() {
@@ -100,152 +135,263 @@ public class RemotelyManager implements IRebaseManager {
     }
 
     public RemotelyManager(Path applicationDir, RemotelyConfigManager configManager) {
-        applicationDir = Objects.requireNonNull(applicationDir, "applicationDir");
-        this.configManager = Objects.requireNonNull(configManager, "configManager");
-        this.configManager.apply();
+        this(bootstrap(applicationDir, configManager));
+    }
+
+    public static RemotelyManager prepare(Path applicationDir, RemotelyConfigManager configManager) {
+        return new RemotelyManager(new Bootstrap(applicationDir, configManager, false));
+    }
+
+    private static Bootstrap bootstrap(Path applicationDir, RemotelyConfigManager configManager) {
+        Bootstrap bootstrap = new Bootstrap(applicationDir, configManager, true);
+        StartupTiming.mark("remotely.config.apply.begin");
+        bootstrap.configManager().apply();
+        StartupTiming.mark("remotely.config.apply.ready");
+        return bootstrap;
+    }
+
+    private record Bootstrap(Path applicationDir, RemotelyConfigManager configManager, boolean start) {
+        private Bootstrap {
+            Objects.requireNonNull(applicationDir, "applicationDir");
+            Objects.requireNonNull(configManager, "configManager");
+        }
+    }
+
+    private RemotelyManager(Bootstrap bootstrap) {
+        StartupTiming.mark("remotely.manager.begin");
+        Path applicationDir = bootstrap.applicationDir();
+        this.configManager = bootstrap.configManager();
 
         this.instanceManager = InstanceManager.getInstance();
-        this.backupManager = new BackupManager(applicationDir);
-        this.cacheManager = new CacheManager(applicationDir);
-        this.javaManager = new JavaManager(applicationDir, DesktopRemotelyPaths.legacyAppDir());
-        this.optionsPresetManager = new OptionsPresetManager(applicationDir);
-        this.playtimeManager = new PlaytimeManager(applicationDir);
-        this.resourceListManager = new ResourceListManager(applicationDir);
-        this.resourceMetadataManager = new ResourceMetadataManager(applicationDir);
-        this.resourceStateManager = new ResourceStateManager();
-        this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev");
-        this.twinManager = new ServerTwinManager(applicationDir);
+        this.accountManager = null;
+        StartupTiming.mark("remotely.backups.begin");
+        StartupTiming.mark("remotely.backups.ready");
+        try {
+            this.cacheManager = new CacheManager(applicationDir);
+            this.controller = session(applicationDir);
+            this.controller.serverOwners(controllerOwners);
+            this.javaManager = controller.java();
+            this.backupManager = new ControllerBackupManager(new BackupManager(applicationDir, false), new DesktopControllerBackups(controller, () -> instanceManager));
+            this.optionsPresetManager = new OptionsPresetManager(applicationDir);
+            this.playtimeManager = new PlaytimeManager(applicationDir);
+            this.resourceListManager = new ResourceListManager(applicationDir);
+            this.resourceMetadataManager = new ResourceMetadataManager(applicationDir);
+            this.resourceStateManager = new ResourceStateManager();
+            this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev");
+            this.twinManager = new ServerTwinManager(applicationDir);
 
 
-        this.resourceProviders = List.of(
-                new ModrinthProvider(),
-                new CurseForgeProvider(),
-                new HangarProvider(),
-                new SpigetProvider()
-        );
+            this.resourceProviders = List.of(
+                    new ModrinthProvider(),
+                    new CurseForgeProvider(),
+                    new HangarProvider(),
+                    new SpigetProvider()
+            );
 
-        this.instanceResourceManager = new InstanceResourceManager(resourceMetadataManager, cacheManager, resourceProviders, resourceStateManager, configManager);
-        this.updateManager = new UpdateManager(applicationDir);
-        this.versionsDir = DesktopRemotelyPaths.minecraftVersionsDir();
-        try { Files.createDirectories(this.versionsDir); } catch (IOException ignored) {}
-        modLoaderHandlers.put(ModLoader.FABRIC, new FabricHandler(applicationDir));
-        modLoaderHandlers.put(ModLoader.QUILT, new QuiltHandler(applicationDir));
-        modLoaderHandlers.put(ModLoader.FORGE, new ForgeHandler(applicationDir));
-        modLoaderHandlers.put(ModLoader.NEOFORGE, new NeoForgeHandler(applicationDir));
-        init();
+            this.instanceResourceManager = new InstanceResourceManager(resourceMetadataManager, cacheManager, resourceProviders, resourceStateManager, configManager);
+            this.updateManager = new UpdateManager(applicationDir);
+            DesktopContentPacks content = new DesktopContentPacks(controller, instanceManager, applicationDir);
+            instanceManager.installPackRuntime(new DesktopPackRuntime(controller, applicationDir, instanceManager, javaManager, resourceMetadataManager, resourceProviders, ignored -> content.packs()), isServerEnvironment());
+            init();
+            instanceManager.addChangeListener(controllerInstances);
+            if (bootstrap.start()) start();
+            StartupTiming.mark("remotely.manager.ready");
+        } catch (RuntimeException | Error failure) {
+            try {
+                closeServices();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    private static DesktopControllerSession session(Path applicationDir) {
+        try {
+            return new DesktopControllerSession("remotely", applicationDir, DesktopRemotelyPaths.legacyAppDir());
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    public void start() {
+        CompletableFuture<Void> connecting;
+        synchronized (this) {
+            requireServicesOpen();
+            if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+            if (controllerStartup == null) controllerStartup = startController();
+            connecting = controllerConnection;
+        }
+        long started = Profiler.start();
+        try { connecting.join(); }
+        finally { Profiler.end("remotely.controller.wait", started); }
+    }
+
+    private CompletableFuture<Void> startController() {
+        StartupTiming.mark("remotely.java-runtimes.begin");
+        CompletableFuture<Void> starting;
+        try {
+            long connecting = Profiler.start();
+            controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), Instant.now().plus(CONTROLLER_START))
+                    .thenApply(ignored -> (Void) null).whenComplete((ignored, failure) -> Profiler.end("controller.profile.enroll", connecting));
+            CompletableFuture<Void> inventory = controllerConnection.thenCompose(ignored -> {
+                synchronized (this) {
+                    requireServicesOpen();
+                    if (servicesDraining) return CompletableFuture.completedFuture(null);
+                    long detecting = Profiler.start();
+                    return javaManager.ensureRuntimes().whenComplete((result, failure) -> Profiler.end("controller.java.inventory", detecting));
+                }
+            });
+            CompletableFuture<Void> enrollment = controllerConnection.thenCompose(ignored -> {
+                synchronized (this) {
+                    requireServicesOpen();
+                    if (servicesDraining) return CompletableFuture.completedFuture(null);
+                    controllerStarted = true;
+                    long enrolling = Profiler.start();
+                    return controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, Instant.now().plus(CONTROLLER_START))
+                            .whenComplete((result, failure) -> Profiler.end("controller.servers.enroll", enrolling));
+                }
+            }).handle((ignored, failure) -> {
+                synchronized (this) {
+                    if (!servicesClosed && !servicesDraining && controllerStarted) backupManager.start();
+                }
+                if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
+                return (Void) null;
+            });
+            starting = CompletableFuture.allOf(enrollment, inventory);
+        } catch (RuntimeException failure) {
+            starting = CompletableFuture.failedFuture(failure);
+            controllerConnection = starting;
+        }
+        StartupTiming.mark("remotely.java-runtimes.requested");
+        return starting.whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
+    }
+
+    private void requireServicesOpen() {
+        if (servicesClosed) throw new IllegalStateException("Remotely Services Are Closed");
+    }
+
+    private synchronized void enrollLocalServers() {
+        if (servicesClosed || servicesDraining) return;
+        if (controllerStarted) controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, Instant.now().plus(CONTROLLER_START))
+                .whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
+        for (SshOwner owner : List.copyOf(sshControllers.values())) if (owner.binding().current() && owner.controller().ready()) {
+            owner.controller().enrollServers(Instant.now().plus(CONTROLLER_START))
+                    .whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
+        }
+    }
+
+    private static void controllerFailed(Throwable failure) {
+        ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyManager.class).warn("Could Not Start Controller Services", failure);
+    }
+
+    @Override
+    public void close() {
+        closeServices();
+    }
+
+    public CompletableFuture<Void> drain() {
+        CompletableFuture<Void> result;
+        CompletableFuture<Void> starting;
+        List<CompletableFuture<Void>> remotes = new ArrayList<>();
+        Instant deadline = Instant.now().plus(CONTROLLER_DRAIN);
+        synchronized (this) {
+            if (servicesClosed) return CompletableFuture.completedFuture(null);
+            if (drainingServices != null && !drainingServices.isCompletedExceptionally()) {
+                return drainingServices.copy().orTimeout(CONTROLLER_DRAIN.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            servicesDraining = true;
+            controllerStarted = false;
+            result = new CompletableFuture<>();
+            drainingServices = result;
+            starting = controllerConnection == null ? CompletableFuture.completedFuture(null) : controllerConnection;
+            sshControllers.values().forEach(owner -> remotes.add(owner.controller().drain()));
+        }
+        CompletableFuture<Throwable> settling = starting.<Throwable>handle((ignored, failure) -> null);
+        for (CompletableFuture<Void> remote : remotes) settling = settle(settling, () -> remote);
+        if (controller != null) settling = settle(settling, () -> controller.drain(deadline));
+        if (instanceManager != null) settling = settle(settling, () -> drainBackends(deadline));
+        if (instanceManager != null) settling = settle(settling, () -> instanceManager.quiescePacks(deadline));
+        if (backupManager != null) settling = settle(settling, () -> backupManager.quiesce(deadline));
+        settling.whenComplete((failure, unexpected) -> {
+            if (unexpected != null) result.completeExceptionally(unexpected);
+            else if (failure != null) result.completeExceptionally(failure);
+            else result.complete(null);
+        });
+        return result.copy().orTimeout(CONTROLLER_DRAIN.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private CompletableFuture<Void> drainBackends(Instant deadline) {
+        CompletableFuture<Throwable> settling = CompletableFuture.completedFuture(null);
+        for (Instance instance : instanceManager.getAllInstances()) {
+            settling = settle(settling, () -> {
+                ServerBackend backend = instance.currentBackend();
+                if (!(backend instanceof LocalBackend) && !(backend instanceof SshBackend)) return CompletableFuture.completedFuture(null);
+                CompletableFuture<Throwable> pending = CompletableFuture.completedFuture(null);
+                ServerScheduleFeature schedules = backend.getFeature(ServerScheduleFeature.class).orElse(null);
+                if (schedules instanceof ServerScheduleEngine engine) pending = settle(pending, () -> engine.quiesce(deadline));
+                if (backend instanceof LocalBackend local) pending = settle(pending, () -> local.quiesceController(deadline));
+                else if (backend instanceof SshBackend ssh) pending = settle(pending, () -> ssh.quiesceOriginalTrash(deadline));
+                return pending.thenAccept(failure -> {
+                    if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
+                });
+            });
+        }
+        return settling.thenAccept(failure -> {
+            if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
+        });
+    }
+
+    private static CompletableFuture<Throwable> settle(CompletableFuture<Throwable> previous, Supplier<CompletableFuture<?>> work) {
+        return previous.thenCompose(original -> {
+            CompletableFuture<?> pending;
+            try { pending = work.get(); }
+            catch (RuntimeException failure) { pending = CompletableFuture.failedFuture(failure); }
+            return pending.handle((ignored, failure) -> {
+                if (original == null) return failure;
+                if (failure == null || failure == original) return original;
+                CompletionException combined = new CompletionException(original);
+                combined.addSuppressed(failure);
+                return combined;
+            });
+        });
+    }
+
+    private void closeServices() {
+        drain().join();
+        synchronized (this) {
+            servicesClosed = true;
+            controllerStarted = false;
+        }
+        instanceManager.removeChangeListener(controllerInstances);
+        try {
+            backupManager.close();
+        } finally {
+            try {
+                if (accountManager != null) accountManager.shutdown();
+            } finally {
+                closeController();
+            }
+        }
+    }
+
+    private void closeController() {
+        if (controller == null) return;
+        synchronized (this) {
+            sshControllers.values().forEach(owner -> owner.controller().close());
+            sshControllers.clear();
+        }
+        controller.close();
     }
 
     private void init() {
-        javaManager.refreshRuntimes();
-        BackendFactory.register("LOCAL", (cfg, inst) -> new LocalBackend(cfg != null ? cfg : new BackendConfig("LOCAL", new HashMap<>()), inst));
-        BackendFactory.register("SSH", SshBackend::new);
+        BackendFactory.register("LOCAL", (cfg, inst) -> new LocalBackend(cfg != null ? cfg : new BackendConfig("LOCAL", new HashMap<>()), inst, controller.features(inst)));
+        BackendFactory.register("SSH", (cfg, inst) -> new SshBackend(cfg, inst, sshFeatures(cfg, inst)));
         BackendFactory.register("PTERO", PteroBackend::new);
         BackendFactory.register("CALAGOPUS", CalagopusBackend::new);
         BackendFactory.register("CRAFTY", CraftyBackend::new);
         BackendFactory.register("RESTUDIO", ReStudioBackend::new);
-        desktopServerSettingsRegistry = new DesktopServerSettingsRegistry(
-                ServerSettingsRegistry.getInstance(),
-                AppStoragePaths.config(configManager.getApplicationDir()).resolve("server-settings")
-        );
     }
-
-    private Async<JsonObject> loadRemoteManifest() {
-        Path manifestCachePath = cacheManager.getCacheDir().resolve("manifests").resolve("version_manifest_v2.json");
-        return JvmAsyncBridge.fromFuture(cacheManager.getOrFetchJson(VERSION_MANIFEST_URL, manifestCachePath, Duration.ofHours(24), JsonObject.class));
-    }
-
-    private void parseRemoteManifest(JsonObject manifest) {
-        JsonArray versionsArray = manifest.getAsJsonArray("versions");
-        for (JsonElement element : versionsArray) {
-            JsonObject versionObj = element.getAsJsonObject();
-            String id = versionObj.get("id").getAsString();
-            String type = versionObj.get("type").getAsString();
-            String url = versionObj.get("url").getAsString();
-            GameVersion remoteVanillaVersion = new GameVersion(id, type, id, ModLoader.VANILLA, null, versionsDir.resolve(id));
-            remoteVanillaVersion.setRemoteUrl(url);
-            if (versionObj.has("releaseTime")) {
-                remoteVanillaVersion.setReleaseTime(versionObj.get("releaseTime").getAsString());
-            }
-            allGameVersions.putIfAbsent(id, remoteVanillaVersion);
-        }
-    }
-
-    private void loadLocalVersions() {
-        try (Stream<Path> stream = Files.list(versionsDir)) {
-            stream.filter(Files::isDirectory).forEach(dir -> {
-                String versionId = dir.getFileName().toString();
-                Path jsonFile = dir.resolve(versionId + ".json");
-                if (Files.exists(jsonFile)) {
-                    try {
-                        String content = Files.readString(jsonFile);
-                        JsonObject versionData = JsonParser.parseString(content).getAsJsonObject();
-                        String id = versionData.get("id").getAsString();
-                        String type = versionData.get("type").getAsString();
-                        String inheritsFrom = versionData.has("inheritsFrom") ? versionData.get("inheritsFrom").getAsString() : id;
-
-                        ModLoader loader = ModLoader.VANILLA;
-                        String loaderVersion = null;
-                        if (id.startsWith("fabric-loader-")) {
-                            loader = ModLoader.FABRIC;
-                            String prefix = "fabric-loader-";
-                            String suffix = "-" + inheritsFrom;
-                            if (id.startsWith(prefix) && id.endsWith(suffix) && id.length() > prefix.length() + suffix.length()) {
-                                loaderVersion = id.substring(prefix.length(), id.length() - suffix.length());
-                            } else {
-                                String[] parts = id.split("-");
-                                if (parts.length >= 4) {
-                                    loaderVersion = String.join("-", Arrays.copyOfRange(parts, 2, parts.length - 1));
-                                }
-                            }
-                        } else if (id.startsWith("quilt-loader-")) {
-                            loader = ModLoader.QUILT;
-                            String prefix = "quilt-loader-";
-                            String suffix = "-" + inheritsFrom;
-                            if (id.startsWith(prefix) && id.endsWith(suffix) && id.length() > prefix.length() + suffix.length()) {
-                                loaderVersion = id.substring(prefix.length(), id.length() - suffix.length());
-                            }
-                        } else if (id.contains("-forge-")) {
-                            loader = ModLoader.FORGE;
-                            String[] parts = id.split("-forge-");
-                            if (parts.length > 1) {
-                                loaderVersion = parts[1];
-                            }
-                        } else if (id.startsWith("neoforge-") || id.contains("-neoforge-")) {
-                            loader = ModLoader.NEOFORGE;
-                            if (id.startsWith("neoforge-")) {
-                                loaderVersion = id.substring("neoforge-".length());
-                            } else {
-                                String[] parts = id.split("-neoforge-");
-                                if (parts.length > 1) {
-                                    loaderVersion = parts[1];
-                                }
-                            }
-                        }
-
-                        GameVersion localVersion = new GameVersion(id, type, inheritsFrom, loader, loaderVersion, dir);
-                        localVersion.setRemoteUrl(jsonFile.toUri().toString());
-
-                        if (versionData.has("releaseTime")) {
-                            localVersion.setReleaseTime(versionData.get("releaseTime").getAsString());
-                        } else {
-                            GameVersion parentVersion = allGameVersions.get(inheritsFrom);
-                            if (parentVersion != null) {
-                                localVersion.setReleaseTime(parentVersion.getReleaseTime());
-                            }
-                        }
-
-                        GameVersion existingVersion = allGameVersions.get(id);
-                        if (localVersion.getReleaseTime() == null && existingVersion != null) {
-                            localVersion.setReleaseTime(existingVersion.getReleaseTime());
-                        }
-
-                        allGameVersions.put(id, localVersion);
-                    } catch (Exception ignored) {}
-                }
-            });
-        } catch (IOException ignored) {}
-    }
-
 
     @Override
     public InstanceManager getInstanceManager() {
@@ -295,7 +441,7 @@ public class RemotelyManager implements IRebaseManager {
 
     @Override
     public AccountManager getAccountManager() {
-        return null;
+        return accountManager;
     }
 
     @Override
@@ -362,28 +508,74 @@ public class RemotelyManager implements IRebaseManager {
         return instanceManager.getInstancesDir();
     }
 
-    @Override
-    public List<GameVersion> getLocalBaseVersions() {
-        if (allGameVersions.isEmpty()) {
-            JsonObject manifest = loadRemoteManifest().join();
-            if (manifest != null) {
-                parseRemoteManifest(manifest);
-            }
-            loadLocalVersions();
-        }
-        return allGameVersions.values().stream().filter(v -> v.getModLoader() == ModLoader.VANILLA).collect(Collectors.toList());
+    public DesktopControllerSession controller() { return controller; }
+    public DesktopControllerOwners controllerOwners() { return controllerOwners; }
+    public synchronized DesktopSshController sshController(RemoteHost host, Consumer<ControllerEnrollment.Progress> progress) {
+        requireServicesOpen();
+        if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+        SshOwner current = sshControllers.get(host.hostId);
+        if (current != null && current.binding().current()) return current.controller();
+        if (current != null) current.controller().close();
+        SSHManager manager = Objects.requireNonNull(host.getExistingSshManager(), "Connect This SSH Host First");
+        SSHManager.ConnectionBinding binding = manager.captureConnection();
+        DesktopSshController created = new DesktopSshController(controller, host, instanceManager, (ControllerBackupManager) backupManager, progress);
+        if (!binding.current()) { created.close(); throw new IllegalStateException("The SSH Connection Changed"); }
+        sshControllers.put(host.hostId, new SshOwner(binding, created));
+        return created;
+    }
+    public synchronized DesktopSshController existingSshController(Instance instance) {
+        BackendConfig config = instance.getBackendConfig();
+        SshOwner current = config == null || config.credentials == null ? null : sshControllers.get(config.credentials.get("hostId"));
+        if (current == null || !current.binding().current() || !current.controller().ready()) throw new IllegalStateException("Connect This SSH Controller First");
+        return current.controller();
     }
 
-    @Override
-    public List<ModLoaderVersion> getModLoaderVersions(ModLoader loader, String mcVersion) {
-        if (loader == null || loader == ModLoader.VANILLA) {
-            return new ArrayList<>();
+    private synchronized BackendFeatures sshFeatures(BackendConfig config, Instance instance) {
+        if (config == null || config.credentials == null) return BackendFeatures.empty();
+        SshOwner current = sshControllers.get(config.credentials.get("hostId"));
+        if (current == null) return BackendFeatures.empty();
+        if (!current.binding().current()) throw new IllegalStateException("Reconnect The Registered SSH Controller Before Opening This Server");
+        return current.controller().features(instance);
+    }
+
+    private <T> ControllerCall<T> catalogCall(T input) {
+        ControllerBinding binding = controller.profile().binding();
+        return new ControllerCall<>(new ControllerRequest(binding.scope().requestNamespace(), UUID.randomUUID().toString()), binding,
+                controller.projection().feature(controller.profileId(), "client-launch").revision(), input);
+    }
+
+    @Override public List<GameVersion> getLocalBaseVersions() {
+        CompletableFuture<Void> loading;
+        synchronized (allGameVersions) {
+            if (catalog == null) {
+                catalog = JvmAsyncBridge.toFuture(new ControllerClientLaunches(controller.projection().transport()).catalog(catalogCall(null))).thenAccept(snapshot -> {
+                    Map<String, GameVersion> selected = new HashMap<>();
+                    for (var value : snapshot.versions()) {
+                        GameVersion version = new GameVersion(value.id(), value.type(), value.base(), ModLoader.valueOf(value.loader()), value.loaderVersion(),
+                                UserDataPaths.minecraftDir().resolve("versions").resolve(value.id()));
+                        version.setReleaseTime(value.releasedAt());
+                        selected.put(value.id(), version);
+                    }
+                    synchronized (allGameVersions) { allGameVersions.clear(); allGameVersions.putAll(selected); }
+                });
+                catalog.whenComplete((ignored, failure) -> { if (failure != null) synchronized (allGameVersions) { catalog = null; } });
+            }
+            loading = catalog;
         }
-        ModLoaderHandler handler = modLoaderHandlers.get(loader);
-        if (handler == null) {
-            log("No handler found for mod loader: " + loader);
-            return new ArrayList<>();
+        loading.join();
+        synchronized (allGameVersions) { return allGameVersions.values().stream().filter(value -> value.getModLoader() == ModLoader.VANILLA).toList(); }
+    }
+
+    @Override public List<ModLoaderVersion> getModLoaderVersions(ModLoader loader, String minecraft) {
+        if (loader == null || loader == ModLoader.VANILLA) return List.of();
+        String key = controller.profile().binding().revision() + ":" + loader + ":" + minecraft;
+        CompletableFuture<List<ModLoaderVersion>> loading;
+        synchronized (loaderVersions) {
+            loading = loaderVersions.computeIfAbsent(key, ignored -> JvmAsyncBridge.toFuture(new ControllerClientLaunches(controller.projection().transport())
+                    .loaders(catalogCall(new ClientLoaderQuery(loader.name(), minecraft)))).thenApply(snapshot -> snapshot.versions().stream()
+                            .map(value -> new ModLoaderVersion(loader, value.version(), null)).toList()));
         }
-        return handler.getAvailableVersions(mcVersion).join();
+        loading.whenComplete((ignored, failure) -> { if (failure != null) synchronized (loaderVersions) { loaderVersions.remove(key, loading); } });
+        return loading.join();
     }
 }

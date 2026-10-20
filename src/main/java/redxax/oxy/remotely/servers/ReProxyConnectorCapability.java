@@ -6,6 +6,7 @@ import restudio.rebase.reproxy.ReProxyModels.Ticket;
 import restudio.rescreen.platform.Async;
 
 import java.util.List;
+import java.time.Instant;
 
 public interface ReProxyConnectorCapability {
     record Availability(boolean available, String reason) {
@@ -32,6 +33,9 @@ public interface ReProxyConnectorCapability {
     interface Handle extends AutoCloseable {
         Async<Void> ready();
         void updateGrants(List<Endpoint> approved);
+        default Async<Void> closeAndSettle(Instant deadline) {
+            return Async.failed(new UnsupportedOperationException("Connector Retirement Is Unavailable"));
+        }
         @Override
         void close();
     }

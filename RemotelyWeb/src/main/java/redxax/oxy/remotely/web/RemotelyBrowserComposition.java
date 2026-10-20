@@ -3,6 +3,8 @@ package redxax.oxy.remotely.web;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import restudio.rebase.collaboration.ServerCollaborationClient;
 import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.OptionCatalogCache;
@@ -19,6 +21,7 @@ import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.metadata.catalog.ServerSettingsCatalogService;
 import redxax.oxy.remotely.web.platform.BrowserApplicationHost;
+import redxax.oxy.remotely.web.platform.BrowserAgentRuntime;
 import redxax.oxy.remotely.web.platform.BrowserClock;
 import redxax.oxy.remotely.web.platform.BrowserCatalogPublicationDecoder;
 import redxax.oxy.remotely.util.TaskIdentities;
@@ -35,6 +38,7 @@ import redxax.oxy.remotely.web.platform.BrowserReSyncClock;
 import redxax.oxy.remotely.web.platform.BrowserReSyncIdentityProvider;
 import redxax.oxy.remotely.web.platform.BrowserReSyncStorage;
 import redxax.oxy.remotely.web.platform.BrowserRemotelyServerApi;
+import redxax.oxy.remotely.web.platform.BrowserRewindTransport;
 import redxax.oxy.remotely.web.platform.BrowserRemotelyConfigStore;
 import redxax.oxy.remotely.web.platform.BrowserTaskScheduler;
 import restudio.rescreen.platform.browser.BrowserWebSocketTransport;
@@ -74,11 +78,24 @@ import java.util.List;
 import java.util.Objects;
 
 public final class RemotelyBrowserComposition {
+    private static volatile CloseState pendingClose;
+
     private RemotelyBrowserComposition() {
+    }
+
+    public static Async<Void> retryClose() {
+        CloseState pending = pendingClose;
+        return pending == null ? Async.completed(null) : pending.retry();
+    }
+
+    public static boolean recoveryPending() {
+        CloseState pending = pendingClose;
+        return pending != null && pending.recoveryPending();
     }
 
     public static Runtime start(String canvasId, BrowserLaunchSession.Metadata metadata) {
         Objects.requireNonNull(metadata, "metadata");
+        if (pendingClose != null) throw new IllegalStateException("Browser Cleanup Is Pending");
         CodeCompletionRegistry.installDefaults();
         UiConfigStore previousConfig = Config.configManager;
         ConfigSnapshot previousConfigValues = ConfigSnapshot.capture();
@@ -106,6 +123,7 @@ public final class RemotelyBrowserComposition {
         BrowserAdapters adapters = null;
         BrowserCommunityProvider communityProvider = null;
         BrowserRemotelyServerApi serverApi = null;
+        BrowserRewindTransport rewindTransport = null;
         BrowserDeveloperCapabilityAdapter developerAdapter = null;
         RemotelyClient client = null;
         BrowserReScreenClient screenClient = null;
@@ -114,6 +132,7 @@ public final class RemotelyBrowserComposition {
         BrowserNetworkManager networkManager = null;
         ServerSettingsRegistry.StorageSnapshot serverSettingsStorage = null;
         OptionCatalogCache previousOptionCatalogCache = null;
+        CloseState closeState = new CloseState();
         try {
             boolean desktopMode = !BrowserReScreenClient.compactTouchDevice();
             Config.setDesktopModeOverride(desktopMode);
@@ -141,9 +160,11 @@ public final class RemotelyBrowserComposition {
             }
             TaskSchedulers.configure(activeAdapters.scheduler());
             serverApi = new BrowserRemotelyServerApi(activeAdapters.http(), activeAdapters.clock(), activeAdapters.scheduler(), activeAdapters.webSocket(), metadata, host);
+            rewindTransport = BrowserRewindTransport.install(serverApi, config);
             Async.installExecutor(activeAdapters.scheduler()::execute, ignored -> { });
             if (communityProvider != null) communityProvider.getAccount().exceptionally(ignored -> null);
             if (!demo) developerAdapter = BrowserDeveloperCapabilityAdapter.install(serverApi);
+            BrowserCommunityProvider collaborationProvider = communityProvider;
             BrowserFileExplorerAdapters.install(host, activeAdapters.scheduler());
             TerminalWidget.installModelProvider(TerminalModelProvider.DEFAULT);
             if (developerAdapter != null) TerminalWidget.installSessionProvider(developerAdapter::terminal);
@@ -180,20 +201,63 @@ public final class RemotelyBrowserComposition {
                 .networkManagerFactory(() -> activeNetworkManager)
                 .scheduler(activeAdapters.scheduler())
                 .clock(activeAdapters.clock())
+                .agentServiceFactory(BrowserAgentRuntime::create)
+                .collaboration(value -> {
+                    if (collaborationProvider == null) return null;
+                    CollaborationComposition collaboration = new CollaborationComposition(
+                            new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+                                @Override
+                                public Async<String> request(String method, String path, String body) {
+                                    return collaborationProvider.collaborationRequest(method, path, body);
+                                }
+
+                                @Override
+                                public Async<String> requestDrain(String path, String body, String hostProof) {
+                                    return collaborationProvider.collaborationDrainRequest(path, body, hostProof);
+                                }
+                            }), activeAdapters.webSocket(),
+                            activeAdapters.clock(), activeAdapters.scheduler(),
+                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.authorityKey() : "",
+                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.metadata().subjectId() : "");
+                    closeState.collaboration(collaboration);
+                    collaboration.attach(value);
+                    Runnable changed = collaboration::accountChanged;
+                    BrowserLaunchSession.addAuthStateListener(changed);
+                    BrowserLaunchSession.addTicketListener(changed);
+                    BrowserLaunchSession.addSessionExpiryListener(changed);
+                    collaboration.onClose(() -> {
+                        BrowserLaunchSession.removeAuthStateListener(changed);
+                        BrowserLaunchSession.removeTicketListener(changed);
+                        BrowserLaunchSession.removeSessionExpiryListener(changed);
+                    });
+                    return collaboration;
+                })
                 .reSyncFlowClientFactory(flowFactory)
                 .reSyncFrameTransportFactory(transportFactory)
                 .reSyncIdentityProvider(identity)
-                .serverSettingsCatalogService(new ServerSettingsCatalogService(
-                    BrowserMetadataRepository.create(activeAdapters.http())))
+                .serverSettingsCatalogServiceFactory(registry -> new ServerSettingsCatalogService(
+                    BrowserMetadataRepository.create(activeAdapters.http()), registry))
                 .enable(RemotelyComposition.Capability.PRIMARY_SCREEN)
                 .rootScreenFactory(value -> new ServerManagerScreen(null, value))
                 .build();
-            serverSettingsStorage = composition.serverSettingsRegistryStorageSnapshot();
-            ServerSettingsRegistry settingsRegistry = ServerSettingsRegistry.getInstance();
-            BundledServerSettingsRegistry.loadInto(settingsRegistry, new BrowserSafeYamlServerSettingsMetadataParser());
             client = new RemotelyClient(composition);
+            closeState.client(client);
+            BundledServerSettingsRegistry.loadInto(composition.serverSettingsRegistry(), new BrowserSafeYamlServerSettingsMetadataParser());
+            if (developerAdapter != null) {
+                RemotelyClient activeClient = client;
+                developerAdapter.collaboration(value -> {
+                    if (activeClient.collaboration() == null) return null;
+                    if (value instanceof String id) {
+                        var access = activeClient.collaborationRuntime().guest(id);
+                        return access == null || access.authorization() == null ? null
+                                : activeClient.collaboration().guest(activeClient.collaborationRuntime().guests().get(access.authorization().sessionId()));
+                    }
+                    return activeClient.collaboration().guest(value);
+                });
+            }
             ReProxyManager.configure(serverApi.reProxy().client(), serverApi.reProxy().connector());
             client.initialize();
+            serverSettingsStorage = composition.serverSettingsRegistryStorageSnapshot();
             if (demo) host.notify("Reactor Demo", "Shared With Other Visitors. Resets When Everyone Is Idle", ReSyncNotificationLevel.INFO);
             browserRoot = host.getCurrentScreen();
             screenClient = new BrowserReScreenClient(canvasId, host::getCurrentScreen, desktopMode).diagnostics(diagnostics);
@@ -208,15 +272,15 @@ public final class RemotelyBrowserComposition {
                 previousScreenManager, previousApplicationDirectory, previousTextRenderer, previousRemotelyRenderer, previousClient,
                 previousMonoFont, previousOs, previousConfigValues, previousDeveloperCapabilities, previousTheme, previousTerminalWidget,
                 serverSettingsStorage, previousOptionCatalogCache,
-                new CloseState());
+                rewindTransport, closeState);
         } catch (Throwable failure) {
-            if (networkManager != null) networkManager.close();
             restoreRuntime(host, client, screenClient, communityProvider, adapters, serverApi, browserWorldMapProvider, developerAdapter,
                 config, previousConfig, previousApplicationHost, previousScheduler, previousAsync, previousApplicationDirectory,
                 previousTextRenderer, previousRemotelyRenderer, previousClient, previousMonoFont, previousOs,
                 previousCommunityProvider, previousWorldMapProvider, previousRecentNodes, previousFileExplorerProviders,
                 previousFileExplorerRuntime, previousScreenManager, browserRoot, previousConfigValues, previousDeveloperCapabilities,
-                previousTheme, previousTerminalWidget, serverSettingsStorage, previousOptionCatalogCache, false);
+                previousTheme, previousTerminalWidget, serverSettingsStorage, previousOptionCatalogCache,
+                rewindTransport, networkManager, closeState, false);
             if (failure instanceof RuntimeException exception) throw exception;
             if (failure instanceof Error error) throw error;
             throw new IllegalStateException("Remotely Browser Startup Failed", failure);
@@ -240,22 +304,24 @@ public final class RemotelyBrowserComposition {
                           ThemeManager.Snapshot previousTheme, TerminalWidget.Snapshot previousTerminalWidget,
                           ServerSettingsRegistry.StorageSnapshot serverSettingsStorage,
                           OptionCatalogCache previousOptionCatalogCache,
-                          CloseState closeState) implements AutoCloseable {
+                          BrowserRewindTransport rewindTransport, CloseState closeState) implements AutoCloseable {
         @Override
         public void close() {
-            if (!closeState.close()) {
-                return;
-            }
-            restoreRuntime(host, client, screenClient, communityProvider, adapters, serverApi, browserWorldMapProvider, developerAdapter,
+            drainedClose();
+        }
+
+        public Async<Void> drainedClose() {
+            return restoreRuntime(host, client, screenClient, communityProvider, adapters, serverApi, browserWorldMapProvider, developerAdapter,
                 config, previousConfig, previousApplicationHost, previousScheduler, previousAsync, previousApplicationDirectory,
                 previousTextRenderer, previousRemotelyRenderer, previousClient, previousMonoFont, previousOs,
                 previousCommunityProvider, previousWorldMapProvider, previousRecentNodes, previousFileExplorerProviders,
                 previousFileExplorerRuntime, previousScreenManager, root, previousConfigValues, previousDeveloperCapabilities,
-                previousTheme, previousTerminalWidget, serverSettingsStorage, previousOptionCatalogCache, true);
+                previousTheme, previousTerminalWidget, serverSettingsStorage, previousOptionCatalogCache,
+                rewindTransport, null, closeState, true);
         }
     }
 
-    private static void restoreRuntime(BrowserApplicationHost host, RemotelyClient client, BrowserReScreenClient screenClient,
+    private static Async<Void> restoreRuntime(BrowserApplicationHost host, RemotelyClient client, BrowserReScreenClient screenClient,
                                        BrowserCommunityProvider communityProvider, BrowserAdapters adapters,
                                        BrowserRemotelyServerApi serverApi,
                                        WorldMapProvider browserWorldMapProvider, BrowserDeveloperCapabilityAdapter developerAdapter,
@@ -274,119 +340,199 @@ public final class RemotelyBrowserComposition {
                                        ThemeManager.Snapshot previousTheme, TerminalWidget.Snapshot previousTerminalWidget,
                                        ServerSettingsRegistry.StorageSnapshot serverSettingsStorage,
                                        OptionCatalogCache previousOptionCatalogCache,
+                                       BrowserRewindTransport rewindTransport, BrowserNetworkManager networkManager, CloseState closeState,
                                        boolean clearSession) {
-        if (serverSettingsStorage != null) {
-            serverSettingsStorage.restore();
-        }
-        if (adapters != null) {
-            BrowserTaskScheduler.setDiagnostics(BrowserRuntimeDiagnostics.NONE);
-        }
-        if (serverApi != null) {
-            try {
-                serverApi.close();
-            } catch (Throwable ignored) {
+        return closeState.close(() -> {
+            if (rewindTransport != null) rewindTransport.close();
+            if (networkManager != null) networkManager.close();
+            if (serverSettingsStorage != null) {
+                serverSettingsStorage.restore();
             }
-        }
-        if (client != null) {
-            try {
-                client.shutdownAllTerminals();
-            } catch (Throwable ignored) {
+            if (adapters != null) {
+                BrowserTaskScheduler.setDiagnostics(BrowserRuntimeDiagnostics.NONE);
             }
-        }
-        OptionCatalogCache.restore(previousOptionCatalogCache);
-        if (host != null) {
-            try {
-                BrowserFileExplorerAdapters.close(host);
-            } catch (Throwable ignored) {
+            if (serverApi != null) {
+                try {
+                    serverApi.close();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (host != null) {
-            try {
-                host.close();
-            } catch (Throwable ignored) {
+            OptionCatalogCache.restore(previousOptionCatalogCache);
+            if (host != null) {
+                try {
+                    BrowserFileExplorerAdapters.close(host);
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (communityProvider != null) {
-            try {
-                communityProvider.close();
-            } catch (Throwable ignored) {
+            if (host != null) {
+                try {
+                    host.close();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (adapters != null) {
-            try {
-                adapters.http().cancelAll();
-                adapters.webSocket().closeAll();
-                adapters.scheduler().cancelAll();
-            } catch (Throwable ignored) {
+            if (communityProvider != null) {
+                try {
+                    communityProvider.close();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (screenClient == null && browserRoot != null && host != null && host.getCurrentScreen() == browserRoot) {
-            try {
-                browserRoot.close();
-            } catch (Throwable ignored) {
+            if (adapters != null) {
+                try {
+                    adapters.http().cancelAll();
+                    adapters.webSocket().closeAll();
+                    adapters.scheduler().cancelAll();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (screenClient != null) {
-            try {
-                screenClient.dispose();
-            } catch (Throwable ignored) {
+            if (screenClient == null && browserRoot != null && host != null && host.getCurrentScreen() == browserRoot) {
+                try {
+                    browserRoot.close();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        if (clearSession && BrowserLaunchSession.authenticated()) {
-            BrowserLaunchSession.clearLocalSession();
-        }
-        if (ReStudioCommunityProviders.current() == communityProvider) {
-            ReStudioCommunityProviders.install(previousCommunityProvider);
-        }
-        if (WorldMapProvider.current() == browserWorldMapProvider) {
-            WorldMapProvider.install(previousWorldMapProvider);
-        }
-        if (developerAdapter != null) {
-            BrowserDeveloperCapabilityAdapter.clearIfCurrent(developerAdapter);
-        }
-        DeveloperCapabilityProviders.restore(previousDeveloperCapabilities);
-        TerminalWidget.restore(previousTerminalWidget);
-        FileExplorerProviders.restore(previousFileExplorerProviders);
-        FileExplorerRuntime.restore(previousFileExplorerRuntime);
-        NodeDiscoveryPreferences.restore(previousRecentNodes);
-        ScreenManager.getInstance().restore(previousScreenManager);
-        if (ApplicationHostRegistry.current() == host) {
-            ApplicationHostRegistry.install(previousApplicationHost);
-        }
-        if (Config.configManager == config) {
-            if (previousConfig == null) {
-                Config.configManager = null;
-            } else {
-                Config.setConfigManager(previousConfig);
+            if (screenClient != null) {
+                try {
+                    screenClient.dispose();
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        Config.applicationDir = previousApplicationDirectory;
-        if (previousConfigValues != null) {
-            previousConfigValues.restore();
-        }
-        ThemeManager.restore(previousTheme);
-        if (TaskSchedulers.current() == (adapters == null ? null : adapters.scheduler())) {
-            TaskSchedulers.configure(previousScheduler);
-        }
-        Async.restore(previousAsync);
-        TextRenderer.restoreTextRendererAdapter(previousTextRenderer);
-        RemotelyClient.tr = previousRemotelyRenderer;
-        FontRegistry.MONO_FONT = previousMonoFont;
-        RemotelyClient.os = previousOs;
-        if (RemotelyClient.INSTANCE == client) {
-            RemotelyClient.INSTANCE = previousClient;
-        }
+            if (clearSession && BrowserLaunchSession.authenticated()) {
+                BrowserLaunchSession.clearLocalSession();
+            }
+            if (ReStudioCommunityProviders.current() == communityProvider) {
+                ReStudioCommunityProviders.install(previousCommunityProvider);
+            }
+            if (WorldMapProvider.current() == browserWorldMapProvider) {
+                WorldMapProvider.install(previousWorldMapProvider);
+            }
+            if (developerAdapter != null) {
+                BrowserDeveloperCapabilityAdapter.clearIfCurrent(developerAdapter);
+            }
+            DeveloperCapabilityProviders.restore(previousDeveloperCapabilities);
+            TerminalWidget.restore(previousTerminalWidget);
+            FileExplorerProviders.restore(previousFileExplorerProviders);
+            FileExplorerRuntime.restore(previousFileExplorerRuntime);
+            NodeDiscoveryPreferences.restore(previousRecentNodes);
+            ScreenManager.getInstance().restore(previousScreenManager);
+            ApplicationHostRegistry.Cleared clearedHost = client == null ? null : client.clearedHost();
+            if (clearedHost == null) clearedHost = ApplicationHostRegistry.clearIfCurrent(host);
+            if (clearedHost != null) clearedHost.restore(previousApplicationHost);
+            if (Config.configManager == config) {
+                if (previousConfig == null) {
+                    Config.configManager = null;
+                } else {
+                    Config.setConfigManager(previousConfig);
+                }
+            }
+            Config.applicationDir = previousApplicationDirectory;
+            if (previousConfigValues != null) {
+                previousConfigValues.restore();
+            }
+            ThemeManager.restore(previousTheme);
+            TaskSchedulers.Cleared clearedScheduler = client == null ? null : client.getComposition().clearedScheduler();
+            if (clearedScheduler == null) clearedScheduler = TaskSchedulers.clearIfCurrent(adapters == null ? null : adapters.scheduler());
+            if (clearedScheduler != null) clearedScheduler.restore(previousScheduler);
+            Async.restore(previousAsync);
+            TextRenderer.restoreTextRendererAdapter(previousTextRenderer);
+            RemotelyClient.tr = previousRemotelyRenderer;
+            FontRegistry.MONO_FONT = previousMonoFont;
+            RemotelyClient.os = previousOs;
+            RemotelyClient.Cleared clearedClient = client == null ? null : client.clearedOwner();
+            if (clearedClient == null) clearedClient = RemotelyClient.clearIfCurrent(client);
+            if (clearedClient != null) clearedClient.restore(previousClient);
+        });
     }
 
     public static final class CloseState {
         private boolean closed;
+        private boolean closing;
+        private Throwable failure;
+        private Async<Void> attempt;
+        private CollaborationComposition collaboration;
+        private RemotelyClient client;
+        private Runnable dispose;
 
-        private boolean close() {
-            if (closed) {
-                return false;
+        private synchronized void client(RemotelyClient owner) {
+            if (closed || closing || client != null && client != owner) throw new IllegalStateException("Browser Client Owner Changed");
+            client = Objects.requireNonNull(owner);
+        }
+
+        private synchronized void collaboration(CollaborationComposition owner) {
+            if (closed || closing || collaboration != null && collaboration != owner) {
+                throw new IllegalStateException("Browser Collaboration Owner Changed");
             }
-            closed = true;
-            return true;
+            collaboration = Objects.requireNonNull(owner);
+        }
+
+        public synchronized boolean closed() {
+            return closed;
+        }
+
+        public synchronized boolean recoveryPending() {
+            return !closed && failure != null;
+        }
+
+        private Async<Void> retry() {
+            Runnable cleanup;
+            synchronized (this) {
+                cleanup = dispose;
+            }
+            return cleanup == null ? Async.completed(null) : close(cleanup);
+        }
+
+        private Async<Void> close(Runnable cleanup) {
+            Async<Void> result;
+            CollaborationComposition owner;
+            RemotelyClient application;
+            synchronized (this) {
+                if (closed) return Async.completed(null);
+                if (closing) return attempt;
+                if (pendingClose != null && pendingClose != this) return Async.failed(new IllegalStateException("Browser Cleanup Is Pending"));
+                if (dispose == null) dispose = Objects.requireNonNull(cleanup);
+                pendingClose = this;
+                result = Async.pending();
+                attempt = result;
+                closing = true;
+                failure = null;
+                owner = collaboration;
+                application = client;
+            }
+            try {
+                Async<Void> drained = owner == null ? Async.completed(null) : owner.drainedClose();
+                if (application != null) drained = drained.thenCompose(ignored -> application.drainedClose());
+                drained.whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        failed(result, error);
+                        return;
+                    }
+                    try {
+                        dispose.run();
+                        synchronized (this) {
+                            closed = true;
+                            closing = false;
+                            failure = null;
+                            collaboration = null;
+                            client = null;
+                            dispose = null;
+                        }
+                        if (pendingClose == this) pendingClose = null;
+                        result.complete(null);
+                    } catch (Throwable disposalFailure) {
+                        failed(result, disposalFailure);
+                    }
+                });
+            } catch (Throwable error) {
+                failed(result, error);
+            }
+            return result;
+        }
+
+        private void failed(Async<Void> result, Throwable error) {
+            synchronized (this) {
+                failure = error;
+                closing = false;
+            }
+            result.fail(error);
         }
     }
 

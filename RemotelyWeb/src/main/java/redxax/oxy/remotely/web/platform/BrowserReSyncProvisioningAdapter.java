@@ -336,6 +336,8 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         if (owner != null && ApplicationHostRegistry.current() != owner) {
             return false;
         }
+        FlowManager manager = FlowManager.getInstance();
+        if (manager != null && manager.hasNetworkReSyncSession(fence.serverId())) return false;
         BrowserLaunchSession.Metadata session = BrowserLaunchSession.metadata();
         return fence.authenticated() == BrowserLaunchSession.authenticated()
             && Objects.equals(fence.authorityKey(), BrowserLaunchSession.authorityKey())
@@ -388,7 +390,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
             if (current instanceof BrowserApplicationHost host) {
                 host.setReSyncRelayReadiness(serverId, RemotelyServerApi.ReSyncReadinessReason.UNKNOWN);
             }
-            if (manager != null) {
+            if (manager != null && !manager.hasNetworkReSyncSession(serverId)) {
                 manager.disconnectServerConnection(serverId);
             }
         }

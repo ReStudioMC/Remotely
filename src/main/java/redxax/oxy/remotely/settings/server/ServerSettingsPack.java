@@ -13,6 +13,7 @@ public final class ServerSettingsPack {
     private final String description;
     private final int priority;
     private final List<String> applicableSoftwareIds;
+    private final transient List<Pattern> applicablePatterns;
     private final List<ServerSettingsDocument> documents;
 
     public ServerSettingsPack(String id, String name, String description, int priority, Collection<String> applicableSoftwareIds,
@@ -22,6 +23,7 @@ public final class ServerSettingsPack {
         this.description = required(description, "description");
         this.priority = priority;
         this.applicableSoftwareIds = normalizeApplicableIds(applicableSoftwareIds);
+        this.applicablePatterns = this.applicableSoftwareIds.stream().map(ServerSettingsPack::compileWildcard).toList();
         this.documents = documents == null ? List.of() : List.copyOf(documents);
         if (this.documents.isEmpty()) {
             throw new IllegalArgumentException("A settings pack needs at least one document: " + id);
@@ -66,7 +68,12 @@ public final class ServerSettingsPack {
         }
         LinkedHashSet<String> tokens = new LinkedHashSet<>();
         softwareTokens.forEach(token -> addTokenVariants(tokens, token));
-        return applicableSoftwareIds.stream().anyMatch(pattern -> tokens.stream().anyMatch(token -> wildcardMatches(pattern, token)));
+        for (Pattern pattern : applicablePatterns) {
+            for (String token : tokens) {
+                if (pattern.matcher(token).matches()) return true;
+            }
+        }
+        return false;
     }
 
     private static List<String> normalizeApplicableIds(Collection<String> ids) {
@@ -94,7 +101,7 @@ public final class ServerSettingsPack {
         tokens.add(normalized.replace(' ', '-'));
     }
 
-    private static boolean wildcardMatches(String pattern, String token) {
+    private static Pattern compileWildcard(String pattern) {
         StringBuilder regex = new StringBuilder("^");
         for (int index = 0; index < pattern.length(); index++) {
             char character = pattern.charAt(index);
@@ -106,7 +113,7 @@ public final class ServerSettingsPack {
                 regex.append(Pattern.quote(String.valueOf(character)));
             }
         }
-        return Pattern.compile(regex.append('$').toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(token).matches();
+        return Pattern.compile(regex.append('$').toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     private static String required(String value, String label) {

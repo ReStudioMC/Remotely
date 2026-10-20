@@ -35,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -71,6 +72,10 @@ public final class ReProxyManager {
     private static Async<Catalog> catalogRequest;
     private static final Map<String, ArrayDeque<ServerJob<?>>> serverJobs = new HashMap<>();
     private static final Map<String, PrepareState> prepareStates = new HashMap<>();
+    private static final Map<String, Async<Void>> retiring = new HashMap<>();
+    private static volatile Set<String> retiredServers = Set.of();
+    private static final Map<String, List<Async<?>>> originalWork = new HashMap<>();
+    private static final Map<String, Throwable> originalFailure = new HashMap<>();
     private static final Map<String, List<ServerWatch>> serverWatches = new HashMap<>();
     private static final int MAX_SERVER_JOBS = 16;
     private static final int MAX_PREPARES = 16;
@@ -268,6 +273,7 @@ public final class ReProxyManager {
         String reason = "";
         String startKey;
         boolean desired = true;
+        boolean retiring;
         boolean connecting;
         boolean settled = true;
         boolean activated;
@@ -462,6 +468,7 @@ public final class ReProxyManager {
             try {
                 requireRuntime();
                 if (target == null) throw new IllegalArgumentException("Choose A Server");
+                requireOriginal(target.key());
                 ArrayDeque<ServerJob<?>> queue = serverJobs.computeIfAbsent(target.key(), ignored -> new ArrayDeque<>());
                 if (queue.size() >= MAX_SERVER_JOBS) throw new IllegalStateException("This Server Has Too Many Changes Waiting");
                 ServerJob<T> job = new ServerJob<>(target, result, action, creation);
@@ -541,6 +548,7 @@ public final class ReProxyManager {
     }
 
     private static <T> Async<T> serverJobRequest(ServerJob<?> job, Async<T> source) {
+        trackOriginal(job.target.key(), source);
         return serverRequest(job.api, job.generation, source).thenApply(value -> { checkServerJob(job); return value; });
     }
 
@@ -1156,6 +1164,7 @@ public final class ReProxyManager {
             try {
                 requireRuntime();
                 if (connection == null || connection.binding() == null) throw new IllegalArgumentException("Choose A Saved Connection");
+                requireOriginal(connectionKey(connection));
                 Entry existing = byConnection(connection.id());
                 if (existing != null && existing.desired) { forward(existing.ready, result); return; }
                 String key = connectionKey(connection);
@@ -1209,6 +1218,7 @@ public final class ReProxyManager {
             try {
                 requireRuntime();
                 if (!localInstance(instance)) throw new IllegalArgumentException("Choose A Local Server");
+                requireOriginal(instanceKey(instance));
                 if (instance.port() < 1 || instance.port() > 65535) throw new IllegalArgumentException("Invalid Server Port");
                 String key = instanceKey(instance);
                 Entry existing = entries.get(key);
@@ -1269,6 +1279,7 @@ public final class ReProxyManager {
                 if (instance == null || connection == null || connection.binding() == null || !matches(instance, connection.binding())) {
                     throw new IllegalArgumentException("Connection Belongs To A Different Server Binding");
                 }
+                requireOriginal(instanceKey(instance));
                 Entry current = entries.get(instanceKey(instance));
                 if (current != null && current.connection != null && !current.connection.id().equals(connection.id())) {
                     throw new IllegalStateException("Stop ReProxy Before Selecting Another Connection");
@@ -1525,6 +1536,7 @@ public final class ReProxyManager {
         check(entry);
         entry.pollId = receipt.id();
         entry.poll = entry.api.settle(receipt, Duration.ofMinutes(2), Clock.system(), TaskSchedulers.current());
+        trackOriginal(entry.key, entry.poll.result());
         return entry.poll.result().thenApply(operation -> {
             if (!operation.succeeded()) throw new IllegalStateException(operation.error() == null ? "ReProxy Operation Failed" : operation.error().message());
             return operation;
@@ -1537,7 +1549,7 @@ public final class ReProxyManager {
     }
 
     private static void connect(Entry entry) {
-        if (!current(entry) || entry.connection == null || entry.connecting || entry.handle != null) return;
+        if (!current(entry) || entry.retiring || entry.connection == null || entry.connecting || entry.handle != null) return;
         entry.connecting = true;
         entry.phase = "CONNECTING";
         entry.reason = "";
@@ -1559,7 +1571,7 @@ public final class ReProxyManager {
                     @Override
                     public void closed() { event(entry, socketGeneration, () -> disconnected(entry, new IllegalStateException("Connector Disconnected"))); }
                 });
-                if (!current(entry) || socketGeneration != entry.socketGeneration) { handle.close(); return; }
+                if (!current(entry) || entry.retiring || socketGeneration != entry.socketGeneration) { trackOriginal(entry.key, handle.closeAndSettle(Instant.now().plus(SERVER_WAIT))); return; }
                 entry.handle = handle;
                 handle.ready().whenComplete((ignored, error) -> event(entry, socketGeneration, () -> {
                     if (error == null) {
@@ -1597,6 +1609,7 @@ public final class ReProxyManager {
         closeHandle(entry);
         entry.reason = message(error);
         entry.phase = "RECONNECTING";
+        if (entry.retiring) { publish(); return; }
         if (error instanceof ReProxyClient.Failure failure && failure.status() != 429 && failure.status() != 503) {
             fail(entry, error);
             return;
@@ -1865,8 +1878,8 @@ public final class ReProxyManager {
         ReProxyConnectorCapability.Handle handle = entry.handle;
         entry.handle = null;
         if (handle != null) {
-            try { handle.close(); }
-            catch (RuntimeException error) { entry.reason = message(error); }
+            try { trackOriginal(entry.key, handle.closeAndSettle(Instant.now().plus(SERVER_WAIT))); }
+            catch (RuntimeException error) { originalFailure.putIfAbsent(entry.key, error); entry.reason = message(error); }
         }
     }
 
@@ -1883,6 +1896,7 @@ public final class ReProxyManager {
     private static void check(Entry entry) { if (!current(entry)) throw new Async.Cancellation(); }
 
     private static <T> Async<T> owned(Entry entry, Async<T> request) {
+        trackOriginal(entry.key, request);
         Async<T> result = Async.pending();
         result.onCancel(request::cancel);
         request.whenComplete((value, error) -> work.execute(() -> {
@@ -1898,6 +1912,7 @@ public final class ReProxyManager {
     }
 
     private static <T> void observe(Entry entry, Async<T> request, Consumer<T> success, Consumer<Throwable> failure) {
+        trackOriginal(entry.key, request);
         entry.request = request;
         request.whenComplete((value, error) -> work.execute(() -> {
             if (!current(entry)) return;
@@ -1915,6 +1930,98 @@ public final class ReProxyManager {
         instance.putSetting(BINDING_KEY, connection.binding().id());
         if (connection.address() != null) instance.putSetting(SUFFIX_KEY, connection.address().suffixId());
         return instance.save();
+    }
+
+    public static boolean retired(String instanceId) { return retiredServers.contains("instance:" + instanceId); }
+
+    public static Async<Void> retireServer(Server instance, Instant deadline) {
+        Async<Void> result = Async.pending();
+        work.execute(() -> {
+            try {
+                String key = instanceKey(instance);
+                Async<Void> prior = retiring.get(key);
+                if (prior != null) { prior.whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); }); return; }
+                retiring.put(key, result);
+                TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> work.execute(() -> result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery"))), Duration.between(Instant.now(), deadline).isNegative() ? Duration.ZERO : Duration.between(Instant.now(), deadline));
+                result.whenComplete((ignored, failure) -> timeout.cancel());
+                retiredServers = Set.copyOf(retiring.keySet());
+                Entry entry = entries.get(key);
+                if (entry != null) {
+                    entry.retiring = true;
+                    if (entry.retry != null) entry.retry.cancel();
+                    entry.retry = null;
+                }
+                awaitRetirement(key, entry, deadline, result);
+            } catch (Throwable failure) { result.fail(failure); }
+        });
+        return result;
+    }
+
+    private static void awaitRetirement(String key, Entry entry, Instant deadline, Async<Void> result) {
+        if (result.isDone()) return;
+        if (!Instant.now().isBefore(deadline)) { result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery")); return; }
+        Throwable problem = originalFailure.get(key);
+        if (problem != null) { result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery", problem)); return; }
+        String targetKey = key.startsWith("instance:") ? "local:" + key.substring("instance:".length()) : key;
+        ArrayDeque<ServerJob<?>> jobs = serverJobs.get(targetKey);
+        if (jobs != null && !jobs.isEmpty()) {
+            List<Async<?>> admitted = new ArrayList<>();
+            for (ServerJob<?> job : jobs) admitted.add(job.result);
+            Async.allOf(admitted.toArray(Async[]::new)).whenComplete((ignored, failure) -> work.execute(() -> {
+                if (failure != null) result.fail(new IllegalStateException("Original Proxy Work Requires Recovery", failure));
+                else awaitRetirement(key, entry, deadline, result);
+            }));
+            return;
+        }
+        PrepareState preparing = prepareStates.get(targetKey);
+        if (preparing != null && preparing.mutation != null && preparing.mutation.receipt == null) {
+            result.fail(new IllegalStateException("Original Proxy Creation Requires Recovery"));
+            return;
+        }
+        List<Async<?>> admitted = List.copyOf(originalWork.getOrDefault(key, List.of()));
+        if (!admitted.isEmpty()) {
+            TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> work.execute(() -> result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery"))), Duration.between(Instant.now(), deadline));
+            Async.allOf(admitted.toArray(Async[]::new)).whenComplete((ignored, failure) -> work.execute(() -> {
+                timeout.cancel();
+                if (failure != null) result.fail(new IllegalStateException("Original Proxy Work Requires Recovery", failure));
+                else awaitRetirement(key, entry, deadline, result);
+            }));
+            return;
+        }
+        if (entry != null && entries.get(key) == entry) {
+            entry.desired = false;
+            entry.socketGeneration++;
+            entries.remove(key, entry);
+            if (entry.poll != null && !entry.poll.result().isDone()) {
+                result.fail(new IllegalStateException("Original Proxy Operation Requires Recovery"));
+                return;
+            }
+            closeHandle(entry);
+            publish();
+            awaitRetirement(key, null, deadline, result);
+            return;
+        }
+        result.complete(null);
+    }
+
+    private static void requireOriginal(String key) {
+        if (retiring.containsKey(originalKey(key))) throw new IllegalStateException("This Proxy Owner Is Transferring");
+    }
+
+    private static String originalKey(String key) { return key.startsWith("local:") ? "instance:" + key.substring("local:".length()) : key; }
+
+    private static void trackOriginal(String sourceKey, Async<?> operation) {
+        String key = originalKey(sourceKey);
+        List<Async<?>> pending = originalWork.computeIfAbsent(key, ignored -> new ArrayList<>());
+        pending.add(operation);
+        operation.whenComplete((ignored, failure) -> work.execute(() -> {
+            List<Async<?>> current = originalWork.get(key);
+            if (current != null) {
+                current.remove(operation);
+                if (current.isEmpty()) originalWork.remove(key);
+            }
+            if (failure != null) originalFailure.putIfAbsent(key, failure);
+        }));
     }
 
     private static void requireRuntime() {

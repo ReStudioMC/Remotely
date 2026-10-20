@@ -10,6 +10,10 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +35,8 @@ public final class DesktopServerSchedules implements AutoCloseable {
     private boolean queued;
     private boolean started;
     private volatile boolean closed;
+    private volatile boolean draining;
+    private CompletableFuture<Void> drain;
 
     public DesktopServerSchedules(InstanceManager instances) {
         this.instances = instances;
@@ -38,7 +44,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
 
     public void start() {
         synchronized (lock) {
-            if (started || closed) return;
+            if (started || closed || draining) return;
             started = true;
             instances.addChangeListener(changed);
         }
@@ -48,7 +54,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
     private void refresh() {
         List<Instance> snapshot = instances.getAllInstances().stream().filter(DesktopServerSchedules::supported).toList();
         synchronized (lock) {
-            if (closed) return;
+            if (closed || draining) return;
             pending = snapshot;
             revision++;
             if (queued) return;
@@ -58,7 +64,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
     }
 
     private void update() {
-        while (!closed) {
+        while (!closed && !draining) {
             List<Instance> snapshot;
             long stamp;
             synchronized (lock) {
@@ -71,7 +77,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
                 return true;
             });
             for (Instance instance : snapshot) {
-                if (closed) break;
+                if (closed || draining) break;
                 try {
                     Owner previous = active.get(instance.getInstanceId());
                     if (previous == null && !JvmPersistedServerScheduleFeature.hasSavedSchedules(instance)) continue;
@@ -110,6 +116,21 @@ public final class DesktopServerSchedules implements AutoCloseable {
         if (instance == null || instance.isTemporary() || !instance.isServer()) return false;
         BackendConfig backend = instance.getBackendConfig();
         return backend != null && ("LOCAL".equalsIgnoreCase(backend.type) || "SSH".equalsIgnoreCase(backend.type));
+    }
+
+    public CompletableFuture<Void> drain(Instant deadline) {
+        synchronized (lock) {
+            draining = true;
+            instances.removeChangeListener(changed);
+            if (drain == null) {
+                drain = new CompletableFuture<>();
+                CompletableFuture<Void> result = drain;
+                try { worker.execute(() -> result.complete(null)); }
+                catch (RuntimeException failure) { result.completeExceptionally(failure); }
+            }
+            long remaining = Math.max(1, Duration.between(Instant.now(), deadline).toMillis());
+            return drain.copy().orTimeout(remaining, TimeUnit.MILLISECONDS);
+        }
     }
 
     @Override

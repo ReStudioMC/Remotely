@@ -2,8 +2,6 @@ package redxax.oxy.remotely.network;
 
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 
-import redxax.oxy.remotely.util.TaskSchedulers;
-
 import redxax.oxy.remotely.util.AsyncTools;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
@@ -108,6 +106,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         this(applicationDirectory, new JvmWebSocketTransport(), new JvmTaskScheduler(), new JvmClock(), true);
     }
 
+    public DesktopNetworkManager(Path applicationDirectory, TaskScheduler scheduler) {
+        this(applicationDirectory, new JvmWebSocketTransport(), scheduler, new JvmClock(), false);
+    }
+
     public DesktopNetworkManager(Path applicationDirectory, WebSocketTransport webSocketTransport) {
         this(applicationDirectory, webSocketTransport, new JvmTaskScheduler(), new JvmClock(), true);
     }
@@ -156,9 +158,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
             @Override
             public Async<NetworkRuntimeMonitor.Endpoint> open(String networkId, NetworkRuntimePolicy policy) {
-                return Async.supplyAsync(() -> openRuntimeEndpoint(networkId, policy));
+                return AsyncTools.supply(runtimeScheduler, () -> openRuntimeEndpoint(networkId, policy));
             }
-        }, webSocketTransport, scheduler, clock);
+        }, webSocketTransport, runtimeScheduler, clock);
         this.incidentManager = new NetworkIncidentManager(dataDirectory);
         this.runtimeMonitor.addListener(this::observeRuntimeIncidents);
         this.runtimeMonitor.addEventListener(this::observeRuntimeEvent);
@@ -817,7 +819,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     public Async<NetworkJob> attachSafely(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, String initiator) {
         List<Instance> instanceSnapshot = instances == null ? List.of() : List.copyOf(instances);
         List<PortReservation> reservationSnapshot = externalReservations == null ? List.of() : List.copyOf(externalReservations);
-        return AsyncTools.supply(TaskSchedulers.current(), () -> ensureForwardingSecret(network, instanceSnapshot))
+        return AsyncTools.supply(runtimeScheduler, () -> ensureForwardingSecret(network, instanceSnapshot))
             .thenCompose(future -> future)
             .thenCompose(unused -> providerAllocationService.resolve(instance))
             .thenCompose(allocation -> attachSafelyResolved(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instanceSnapshot, reservationSnapshot, initiator, allocation));
@@ -844,7 +846,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     public Async<NetworkAttachPreparedPlan> prepareAttach(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations) {
         List<Instance> instanceSnapshot = instances == null ? List.of() : List.copyOf(instances);
         List<PortReservation> reservationSnapshot = externalReservations == null ? List.of() : List.copyOf(externalReservations);
-        return AsyncTools.supply(TaskSchedulers.current(), () -> ensureForwardingSecret(network, instanceSnapshot))
+        return AsyncTools.supply(runtimeScheduler, () -> ensureForwardingSecret(network, instanceSnapshot))
             .thenCompose(future -> future)
             .thenCompose(unused -> providerAllocationService.resolve(instance))
             .thenCompose(allocation -> prepareAttachResolved(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instanceSnapshot, reservationSnapshot, allocation));
@@ -1245,7 +1247,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private Async<Void> ensureRuntimePlugins(NetworkDefinition network, Map<String, Instance> instances) {
         if (!network.runtime().enabled()) return Async.completed(null);
-        return AsyncTools.run(TaskSchedulers.current(), () -> {
+        return AsyncTools.run(runtimeScheduler, () -> {
             ReSyncProvisioningService provisioning = new ReSyncProvisioningService();
             for (NetworkMember member : network.members()) {
                 if (!member.isManaged() || !member.isProxy() && !member.resyncEnabled()) continue;
@@ -3236,7 +3238,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             }
         }
         try {
-            return AsyncTools.supply(TaskSchedulers.current(), operation).thenCompose(future -> future).whenComplete((unused, throwable) -> releaseMutationLock(networkId));
+            return AsyncTools.supply(runtimeScheduler, operation).thenCompose(future -> future).whenComplete((unused, throwable) -> releaseMutationLock(networkId));
         } catch (RuntimeException exception) {
             releaseMutationLock(networkId);
             return Async.failed(exception);

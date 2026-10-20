@@ -5,7 +5,7 @@ import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncServerIdentity;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
-import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
@@ -32,14 +32,7 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
             notifyUnavailable(host, "ReSync Unavailable");
             return false;
         }
-        ReSyncWorldMapDataProvider provider = new ReSyncWorldMapDataProvider(manager, actualServerId);
-        WorldMapScreen screen = new WorldMapScreen(parentScreen, provider, worldName) {
-            @Override
-            public void close() {
-                provider.close();
-                super.close();
-            }
-        };
+        WorldMapScreen screen = PlayerManagementScreen.worldMap(parentScreen, server, worldName, manager, actualServerId);
         host.setScreen(screen);
         return true;
     }

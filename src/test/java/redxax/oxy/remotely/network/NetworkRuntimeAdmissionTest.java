@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClientTestHarness;
-import redxax.oxy.remotely.data.flow.ReSyncFrameCodec;
+import restudio.rebase.resync.ReSyncFrameCodec;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.DesktopTaskIdentities;

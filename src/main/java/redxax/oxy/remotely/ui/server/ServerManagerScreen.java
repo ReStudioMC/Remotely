@@ -18,6 +18,8 @@ import restudio.rebase.ui.widgets.StartCommandTerminal;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.HostedNetworkClient;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
@@ -33,6 +35,7 @@ import redxax.oxy.remotely.network.NetworkRuntimeNodeStatus;
 import redxax.oxy.remotely.network.NetworkRuntimeSnapshot;
 import redxax.oxy.remotely.ui.widgets.ReactorPlanWidget;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.restudio.api.ReStudioAdminClient;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.IDrawContext;
@@ -105,62 +108,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private long remoteHostFormGeneration;
     private final Object parent;
     private IconButton userButton;
+    private ReStudioAdminClient.State adminState = ReStudioAdminClient.State.NONE;
+    private String adminAccountKey = "";
+    private long adminStateGeneration;
+    private boolean allUsers;
     private boolean serverManagerContextMenuPressed;
-    private WorkspaceFileCatalog startFileIndex;
-    private ResourceStartSearch startResourceSearch;
-    private LogStartSearch startLogSearch;
-    private BackupStartSearch startBackupSearch;
-    private ServerStartActions startServerActions;
-    private final Map<String, StartBackupBinding> startBackups = new LinkedHashMap<>();
-    private List<StartEntry> startLogEntries = List.of();
-    private List<StartEntry> startBackupEntries = List.of();
-    private List<StartEntry> startActionEntries = List.of();
-    private String startLogStatus = "";
-    private String startBackupStatus = "";
-    private boolean startResourceLoading;
-    private boolean startLogLoading;
-    private boolean startBackupLoading;
-    private long startSpecialRevision;
-    private long startPublishedSpecial = -1;
-    private long startBoundSpecial = -1;
-    private final Map<String, StartMarketBinding> startMarkets = new LinkedHashMap<>();
-    private ResourceStartSearch.Target startGlobalMarket;
-    private List<StartEntry> startResourceEntries = List.of();
-    private String startResourceStatus = "";
-    private StartMenuWidget.Search startSearch = new StartMenuWidget.Search("", "", null, "", false);
-    private long startBoundResources = -1;
-    private long startResourceRevision;
-    private long startPublishedResources = -1;
-    private final Map<String, StartFileRows> startFileRows = new LinkedHashMap<>();
-    private Map<String, ServerModels.ClientServerView> startServers = Map.of();
-    private List<StartEntry> startCatalog = List.of();
-    private boolean startCatalogDirty = true;
-    private String startAuthority = "";
-    private String startScope = "";
     private String startHistoryAccount;
     private RemotelyConfigStore startHistoryConfig;
-    private final Map<String, StartFileBinding> startBindings = new LinkedHashMap<>();
-    private long startCatalogRevision;
-    private long startBoundCatalog = -1;
-    private long startPublishedCatalog = -1;
-    private long startPublishedIndex = -1;
-    private long startNavigationGeneration;
-    private Object startApi;
-    private boolean startSettingsListening;
-    private final Consumer<ServerSettingsSnapshot> startSettingsChanged = ignored -> ScreenManager.getInstance().execute(() -> {
-        if (this.reactiveRefreshEnabled) startCatalogDirty = true;
-    });
-
-    private record StartFileBinding(String backend, String path, Map<String, String> credentials, Object owner, ServerScreenHost.StorageFiles files, DeveloperCapabilityProvider.FileWatch watcher) {
-        private StartFileBinding {
-            credentials = Map.copyOf(credentials);
-        }
-    }
-
-    private record StartBackupBinding(StartFileBinding stamp, BackupStartSearch.Backend backend) {}
-    private record StartMarketStamp(StartFileBinding source, String version, String loader) {}
-    private record StartMarketBinding(StartMarketStamp stamp, ResourceStartSearch.Target target) {}
-    private record StartFileRows(StartFileBinding source, WorkspaceFileCatalog.Result result, String name, Identifier icon, List<StartEntry> entries) {}
+    private String startInventoryAuthority = "";
+    private Object startInventoryApi;
 
     private boolean networkOperationInFlight;
     private final Set<String> deletingServers = new HashSet<>();
@@ -208,6 +164,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private String restudioInstancesAccount = "";
     private final Map<String, ServerModels.ClientServerView> browserServers = new LinkedHashMap<>();
     private final ServerIconManager iconManager;
+    private final ServerScreenHost.InstanceRefresh instanceRefresh;
+    private boolean displayedOnce;
     private boolean initializedOnce;
     private int remoteHostSelectionToken;
     private static final long PTERO_STATE_POLL_MS = 30_000L;
@@ -217,6 +175,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private boolean noServersOverlayVisible;
     private IconMessage localNoServersIcon;
     private IconMessage reactorsNoServersIcon;
+    private IconMessage collaborationNoServersIcon;
     private IconMessage pteroNoServersIcon;
     private IconButton reactorInfo;
     private IconButton pteroInfo;
@@ -233,6 +192,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private final Runnable networkChangeListener = this::queueServerRefresh;
     private final Runnable runtimeChangeListener = this::queueServerRefresh;
     private final Runnable authStateListener = this::refreshForAuthStateChange;
+    private List<ServerModels.ClientServerView> collaborationViews = List.of();
+    private final Consumer<Snapshot> collaborationListener = this::collaborationChanged;
+    private boolean collaborationListening;
     private boolean serverRefreshQueued;
     private long contextMenuRequestGeneration;
     private long restudioFetchGeneration;
@@ -246,6 +208,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private ServerScreenHost.AccountIdentity networkViewsAccount;
     private List<ServerModels.ClientServerView> currentServerViews = List.of();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> pendingServerViews = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> directInventory = new IdentityHashMap<>();
+    private static final int SERVER_ICON_BATCH = 12;
+    private static final long SERVER_ICON_BUDGET_NANOS = 2_000_000L;
+    private final Map<TabsManager.Tab, ServerLoad> serverLoads = new IdentityHashMap<>();
+    private long serverLoadTicket;
+    private boolean serverLoadsSuspended;
     private final Set<String> pendingNetworkMembershipInstances = new HashSet<>();
     private boolean instanceChangeListenerRegistered;
     private boolean authStateListenerRegistered;
@@ -258,8 +226,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         super();
         this.parent = parent;
         this.remotelyClient = remotelyClient;
+        setStartCatalog(remotelyClient.getComposition().startCatalog());
         ServerScreenHost host = remotelyClient.getHost().serverScreenHost(remotelyClient);
         this.cachedServerHost = host;
+        this.instanceRefresh = host.instanceRefresh();
         this.iconManager = new ServerIconManager(host.iconProvider());
         this.preserveStateOnDisplay = true;
     }
@@ -299,6 +269,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if ("RESTUDIO_MARKER".equals(data)) {
             return "restudio";
         }
+        if ("RECOLLAB_MARKER".equals(data)) return "recollab";
         return data == null ? "local" : "";
     }
 
@@ -339,10 +310,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
     public void init() {
         super.init();
         reactiveRefreshEnabled = true;
-        if (!startSettingsListening) {
-            ServerSettingsRegistry.getInstance().addListener(startSettingsChanged);
-            startSettingsListening = true;
+        serverLoadsSuspended = false;
+        if (!collaborationListening && remotelyClient.collaborationRuntime() != null) {
+            collaborationListening = true;
+            remotelyClient.collaborationRuntime().addListener(collaborationListener);
         }
+        startSources().attach(this);
         if (!authStateListenerRegistered) {
             serverHost().addAuthStateListener(authStateListener);
             authStateListenerRegistered = true;
@@ -371,7 +344,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         registerInstanceChangeListener();
         registerNetworkChangeListener();
         registerRuntimeChangeListener();
-        reloadInstancesSmartly();
+        instanceRefresh.prepare();
+        refreshInventoryViews();
         loadIcons();
         createPopups();
 
@@ -396,7 +370,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         userButton = new IconButton.Builder()
             .imagePath(account.avatarAsset())
-            .label(account.displayName())
+            .label(accountLabel(account))
             .onClick(this::onAccountButtonClick)
             .size(18, 18)
             .autoWidthOnTextChange(true)
@@ -426,6 +400,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             .autoWidthOnTextChange(true)
             .build();
 
+        remotelyClient.getComposition().assistant(remotelyClient);
+
         setupDesktopTaskbar(taskbarHeight);
         var headerBuilder = header();
         ServerScreenHost.EnvironmentNotice notice = serverHost().environmentNotice();
@@ -438,6 +414,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (!Config.desktopMode && serverHost().supports(ServerScreenHost.Action.HOST_SETTINGS)) headerBuilder.addLeft(settingsButton);
         if (serverHost().supports(ServerScreenHost.Action.SIGN_IN) || serverHost().supports(ServerScreenHost.Action.SIGN_OUT)) headerBuilder.addLeft(userButton);
         headerBuilder.build();
+        refreshAdminState();
         if (Config.desktopMode) addDesktopControls();
         refreshAccountAvatar();
 
@@ -461,6 +438,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             .onPlusButtonClicked(() -> runManagerAction(ServerScreenHost.Action.REMOTE_HOST,
                     () -> serverHost().openRemoteHost(this)))
             .onTabSelected(this::onHostTabSelected)
+            .onTabClosed(this::cancelServerLoad)
             .onTabContextMenu(this::onHostTabContextMenu);
         layoutDesktopTabs(tabsBuilder);
         tabsBuilder.build();
@@ -485,6 +463,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         localNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Welcome To Remotely!\nI Guess We're Locally Now...\nClick Create To Start!\n\n\n Quick Tips:\nMiddle Click To Close Tabs\nSign In To Report Bugs & Give Feedback\nThere's A Very Powerfull Desktop Mode In The Settings!", "remotely.png");
         reactorsNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64,
             "Reactor By ReStudio\nHigh-End & Affordable\nHosting For Everyone.\nOrder And Control Your\nServer Right Here & Now!", "Reactor.png");
+        collaborationNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Shared Servers\nServers Shared With You Appear Here", "ReCollab.png");
         pteroNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Panel Host\nLoading Servers...\nOpen Your Panel If No Servers Appear.", "server.png");
         reactorInfo = new IconButton.Builder().size(300, 18).label(authenticated() ? "Learn More Here" : "Sign In").imagePath("external").autoWidthOnTextChange(true).onClick(this::openReactorAccessAction).build();
         reactorInfo.setX(width / 2 - (reactorInfo.getWidth() / 2));
@@ -495,6 +474,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         noServersOverlay.addWidget(localNoServersIcon);
         noServersOverlay.addWidget(reactorsNoServersIcon);
+        noServersOverlay.addWidget(collaborationNoServersIcon);
         noServersOverlay.addWidget(pteroNoServersIcon);
         noServersOverlay.addWidget(reactorInfo);
         noServersOverlay.addWidget(pteroInfo);
@@ -554,7 +534,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void showUserMenu() {
         ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this);
-        builder.addHeaderButton("person.png", () -> CollaborationScreen.open(this, "", ""), "Friends And Teams");
+        if (serverHost().impersonating()) {
+            builder.addIconItem("Stop Impersonating", "person.png", this::stopImpersonating, "Return To Your Account");
+        } else if (adminState.admin()) {
+            builder.addIconItem("Impersonate User", "person.png", () -> ScreenManager.getInstance().setScreen(new AdminUsersScreen(this, serverHost())), "");
+            builder.addIconItem(allUsers ? "Show My Servers" : "All Users' Servers", "twoPersons.png", this::toggleAllUsers, "Ctrl+Alt+A");
+        }
+        builder.addHeaderButton("ReCollab.png", () -> CollaborationScreen.open(this, "", ""), "ReCollab");
         if (serverHost().supports(ServerScreenHost.Action.INBOX)) {
             builder.addHeaderButton(new ReStudioInboxButton(() -> serverHost().openInbox(this)));
         }
@@ -581,7 +567,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void onAccountButtonClick() {
-        if (authenticated()) {
+        if (authenticated() || serverHost().impersonating()) {
             showUserMenu();
             return;
         }
@@ -592,7 +578,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         boolean isReactors = "RESTUDIO_MARKER".equals(tabData);
         boolean isPtero = tabData instanceof ServerScreenHost.HostView host && host.panel();
         updateReactorAccessAction();
-        if (localNoServersIcon != null) localNoServersIcon.setVisible(!isReactors && !isPtero);
+        boolean isCollaboration = "RECOLLAB_MARKER".equals(tabData);
+        if (localNoServersIcon != null) localNoServersIcon.setVisible(!isReactors && !isPtero && !isCollaboration);
+        if (collaborationNoServersIcon != null) collaborationNoServersIcon.setVisible(isCollaboration);
         if (reactorsNoServersIcon != null) reactorsNoServersIcon.setVisible(isReactors);
         if (reactorInfo != null) reactorInfo.setVisible(isReactors);
         if (pteroNoServersIcon != null) pteroNoServersIcon.setVisible(isPtero);
@@ -633,11 +621,54 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         ServerScreenHost.AccountIdentity account = serverHost().accountIdentity();
-        userButton.setMessage(account.displayName());
+        userButton.setMessage(accountLabel(account));
         userButton.setOnClick(this::onAccountButtonClick);
         userButton.setIcon(account.avatarAsset());
         refreshAccountAvatar();
         updateReactorAccessAction();
+        refreshAdminState();
+    }
+
+    private String accountLabel(ServerScreenHost.AccountIdentity account) {
+        return serverHost().impersonating() ? "Impersonating " + account.displayName()
+                : account.displayName() + (allUsers ? " · All Users" : "");
+    }
+
+    private void refreshAdminState() {
+        String account = accountKey(serverHost().accountIdentity());
+        if (account.equals(adminAccountKey)) return;
+        adminAccountKey = account;
+        adminState = ReStudioAdminClient.State.NONE;
+        allUsers = false;
+        long stamp = ++adminStateGeneration;
+        ReStudioAdminClient admin = serverHost().adminClient();
+        if (admin == null || account.isBlank() || serverHost().impersonating()) return;
+        admin.state().whenComplete((state, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (stamp != adminStateGeneration || !account.equals(accountKey(serverHost().accountIdentity()))) return;
+            if (failure == null) adminState = state;
+        }));
+    }
+
+    private void toggleAllUsers() {
+        if (!adminState.admin() || serverHost().impersonating() || !authenticated()) return;
+        allUsers = !allUsers;
+        restudioFetchGeneration++;
+        restudioFetchInFlight = false;
+        clearRestudioModels();
+        refreshReStudioTabs();
+        refreshAccountButton();
+        fetchReStudioServers();
+        new Notification(allUsers ? "All Users' Servers" : "My Servers", "Server Visibility Updated", Notification.Type.INFO);
+    }
+
+    private void stopImpersonating() {
+        ServerScreenHost host = serverHost();
+        host.endImpersonation().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (host != serverHost()) return;
+            if (failure != null) new Notification("Account Switch", rootMessage(failure), Notification.Type.WARN);
+            refreshAccountButton();
+            fetchReStudioServers();
+        }));
     }
 
     private void refreshAccountAvatar() {
@@ -655,7 +686,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             ServerScreenHost.AccountIdentity current = host.accountIdentity();
             if (failure == null && userButton != null && compatibleAccountHydration(account, current)) {
-                userButton.setMessage(current.displayName());
+                userButton.setMessage(accountLabel(current));
                 userButton.setOnClick(this::onAccountButtonClick);
                 if (avatar != null) userButton.setGeneratedIcon(avatar);
             }
@@ -679,7 +710,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void refreshForAuthStateChange() {
-        resetStartSearch();
+        cancelServerLoads();
+        directInventory.keySet().removeIf(tab -> "RESTUDIO_MARKER".equals(tab.getData()));
+        startSources().changed();
         if (!reactiveRefreshEnabled) {
             return;
         }
@@ -717,7 +750,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
 
     private void reloadInstancesSmartly() {
-        serverHost().reloadInstances();
+        instanceRefresh.reload();
+        refreshInventoryViews();
+    }
+
+    private void refreshInventoryViews() {
         iconManager.clearAllRemoteTracking();
         refreshNetworkViews(this::loadServersForAllTabs);
         loadServersForAllTabs();
@@ -793,12 +830,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void populateHostTabs() {
         if (reactorOnlyServerManager()) {
             maybeAddReStudioTab();
+            addCollaborationTab();
             restoreBrowserHostTab();
             TabsManager.Tab activeTab = tabs().getActiveTab();
             if (activeTab != null) {
                 setActiveContainer(activeTab.getContainer());
             }
-            loadServersForCurrentTab();
+            loadServersForAllTabs();
             return;
         }
         tabs().addTab("Local", activeContainer).setData(null);
@@ -826,10 +864,43 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
             }
             maybeAddReStudioTab();
+            addCollaborationTab();
             int savedIndex = remotelyClient.getSavedTabIndex();
             tabs().setActiveTab(Math.min(savedIndex, tabs().getTabs().size() - 1));
-            loadServersForCurrentTab();
+            loadServersForAllTabs();
         }));
+    }
+
+    private void addCollaborationTab() {
+        if (remotelyClient.collaboration() == null || tabs().getTabs().stream().anyMatch(tab -> "RECOLLAB_MARKER".equals(tab.getData()))) return;
+        DesktopBounds.Bounds bounds = desktopBounds().content();
+        Container container = createContainer("desktop_recollab", bounds.x(), bounds.y(), bounds.width(), bounds.height());
+        DesktopLayout layout = new DesktopLayout();
+        layout.setOnReorder(() -> saveServerOrder(container, null));
+        container.layout(layout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
+        tabs().addTab("ReCollab", container).setData("RECOLLAB_MARKER");
+        updatePositions();
+    }
+
+    private void refreshCollaborationTab() {
+        if (tabsManager == null) return;
+        tabs().getTabs().stream().filter(tab -> "RECOLLAB_MARKER".equals(tab.getData())).findFirst().ifPresent(this::loadServersForTab);
+    }
+
+    private List<ServerModels.ClientServerView> sharedServers() {
+        CollaborationComposition collaboration = remotelyClient.collaboration();
+        if (collaboration == null || !authenticated()) return List.of();
+        List<ServerModels.ClientServerView> known = new ArrayList<>(restudioInstances);
+        for (TabsManager.Tab tab : tabs().getTabs()) {
+            if (!"RECOLLAB_MARKER".equals(tab.getData())) known.addAll(directInventory.getOrDefault(tab, List.of()));
+        }
+        Set<String> direct = new HashSet<>();
+        for (ServerModels.ClientServerView server : known) {
+            if (CollaborationComposition.isGuest(server)) continue;
+            direct.add(serverId(server));
+            if (server.uuid != null && !server.uuid.isBlank()) direct.add(server.uuid);
+        }
+        return collaboration.views().stream().filter(server -> !direct.contains(serverId(server)) && !direct.contains(collaboration.sourceId(server))).toList();
     }
 
     private void maybeAddReStudioTab() {
@@ -918,9 +989,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (container == null) {
                 continue;
             }
-            container.setPosition(contentBounds.x(), contentBounds.y());
-            container.setSize(contentBounds.width(), contentBounds.height());
-            container.updateWidgetPositions();
+            container.bounds(contentBounds.x(), contentBounds.y(), contentBounds.width(), contentBounds.height());
         }
     }
 
@@ -932,6 +1001,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         for (TabsManager.Tab tab : tabs().getTabs()) {
             loadServersForTab(tab);
         }
+    }
+
+    private void collaborationChanged(Snapshot snapshot) {
+        ScreenManager.getInstance().execute(() -> {
+            if (!reactiveRefreshEnabled || remotelyClient.collaboration() == null) return;
+            List<ServerModels.ClientServerView> current = remotelyClient.collaboration().views();
+            if (current.equals(collaborationViews)) return;
+            collaborationViews = current;
+            refreshCollaborationTab();
+        });
     }
 
     private void queueServerRefresh() {
@@ -952,7 +1031,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void queueStartSourceRefresh() {
         ScreenManager.getInstance().execute(() -> {
             if (!reactiveRefreshEnabled) return;
-            startCatalogDirty = true;
+            startSources().changed();
             queueServerRefresh();
         });
     }
@@ -1044,7 +1123,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void loadServersForTab(TabsManager.Tab tab) {
-        if (!isActiveScreen()) {
+        if (!isActiveScreen() || serverLoadsSuspended) {
             return;
         }
         contextMenuRequestGeneration++;
@@ -1053,12 +1132,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
 
-        Container targetContainer = tab.getContainer();
-        if (targetContainer == null) {
+        cancelServerLoad(tab);
+        if (!isCurrentTab(tab) || tab.getContainer() == null) {
             return;
         }
 
-        List<ServerModels.ClientServerView> instances;
         Object tabData = tab.getData();
 
         if ("RESTUDIO_MARKER".equals(tabData) && !reactorOnlyServerManager() && !hasCurrentRestudioAccount()) {
@@ -1074,34 +1152,52 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
         }
 
-        List<ServerModels.ClientServerView> fetched = pendingServerViews.remove(tab);
-        if ("RESTUDIO_MARKER".equals(tabData)) {
-            instances = new ArrayList<>(restudioInstances);
-        } else if (fetched != null) {
-            instances = new ArrayList<>(fetched);
-        } else if (tabData instanceof ServerScreenHost.HostView host) {
-            long generation = callbackGeneration;
-            serverHost().hostServers(host).whenComplete((servers, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (isCurrentCallback(generation) && isCurrentTab(tab) && failure == null) renderServerViews(tab, servers);
-            }));
-            return;
-        } else {
-            long generation = callbackGeneration;
-            serverHost().localServers().whenComplete((servers, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (isCurrentCallback(generation) && isCurrentTab(tab) && failure == null) renderServerViews(tab, servers);
-            }));
-            return;
+        ServerLoad load = new ServerLoad(tab, ++serverLoadTicket);
+        serverLoads.put(tab, load);
+        try {
+            if ("RECOLLAB_MARKER".equals(tabData)) {
+                load.prepare(sharedServers());
+            } else if ("RESTUDIO_MARKER".equals(tabData)) {
+                load.prepare(new ArrayList<>(restudioInstances));
+            } else {
+                load.request = tabData instanceof ServerScreenHost.HostView host
+                        ? load.host.hostServers(host) : load.host.localServers();
+                load.request.whenComplete((servers, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (!load.current() || failure != null) {
+                        load.stop();
+                        return;
+                    }
+                    try {
+                        load.prepare(servers);
+                    } catch (RuntimeException | Error error) {
+                        load.stop();
+                        throw error;
+                    }
+                }));
+            }
+        } catch (RuntimeException | Error error) {
+            load.stop();
+            throw error;
         }
+    }
 
+    private void renderServerViews(ServerLoad load) {
+        if (!load.current()) return;
+        TabsManager.Tab tab = load.tab;
+        Container targetContainer = load.container;
+        Object tabData = load.data;
+        List<ServerModels.ClientServerView> instances = new ArrayList<>(load.servers);
+
+        RemotelyConfigStore config = remotelyClient.getComposition().configManager();
         if ("RESTUDIO_MARKER".equals(tabData)) {
-            RemotelyConfigStore config = remotelyClient.getComposition().configManager();
-            List<String> hiddenRestudio = config == null ? List.of() : config.getHiddenRestudioServers();
-            instances.removeIf(inst -> isHiddenRestudioServer(hiddenRestudio, inst));
+            List<String> hidden = config == null ? List.of() : config.getHiddenRestudioServers();
+            instances.removeIf(server -> isHiddenRestudioServer(hidden, server));
         }
-
         if (tab == tabs().getActiveTab()) {
             currentServerViews = List.copyOf(instances);
-            startCatalogDirty = true;
+            startInventoryAuthority = startSources().authority();
+            startInventoryApi = remotelyClient.getApiClient();
+            startSources().changed();
         }
 
         String context = "local";
@@ -1109,9 +1205,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             context = "remote." + host.name();
         } else if ("RESTUDIO_MARKER".equals(tabData)) {
             context = "remote.restudio";
+        } else if ("RECOLLAB_MARKER".equals(tabData)) {
+            context = "remote.recollab";
         }
 
-        RemotelyConfigStore config = remotelyClient.getComposition().configManager();
         List<String> order = config == null ? List.of() : config.getInstanceOrder(context);
 
         Map<String, Integer> orderMap = new HashMap<>();
@@ -1189,7 +1286,17 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 toKeep.add(existing);
                 existingWidgets.remove(getWidgetKey(server));
             } else {
-                DesktopIconWidget<ServerModels.ClientServerView> widget = createServerWidget(server, false);
+                DesktopIconWidget<ServerModels.ClientServerView> widget = load.prepared.remove(getWidgetKey(server));
+                if (widget == null) {
+                    widget = createServerWidget(server, false);
+                    load.created.add(widget);
+                } else {
+                    widget.setItem(server);
+                    widget.setMessage(serverDisplayLabel(server));
+                    widget.setHint(serverDisplayHint(server));
+                    widget.accentType = getDesktopIconAccent(server, false);
+                    refreshServerIcon(widget);
+                }
                 toKeep.add(widget);
             }
         }
@@ -1199,28 +1306,188 @@ public class ServerManagerScreen extends DesktopShellScreen {
         boolean isPteroTab = tabData instanceof ServerScreenHost.HostView host && host.panel();
         if (!isPteroTab && createButton == null) {
             createButton = createServerWidget(null, true);
+            if ("RECOLLAB_MARKER".equals(tabData)) {
+                createButton.setMessage("Manage");
+                createButton.setGeneratedIcon(Identifier.icon("ReCollab.png"));
+            }
+            load.created.add(createButton);
         }
         if (!isPteroTab) {
             toKeep.add(createButton);
         }
 
         String gridContext = "remotely:" + browserHostKey(tabData);
-        if ("RESTUDIO_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
+        if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
         if (tab == tabs().getActiveTab()) {
             updateNoServersOverlayVisibility(instances.isEmpty());
-            if (!(tabData instanceof ServerScreenHost.HostView) && !"RESTUDIO_MARKER".equals(tabData)) {
+            if (tabData == null) {
                 pollPersistentLocalServerStates(instances, true);
             }
         }
     }
 
-    private void renderServerViews(TabsManager.Tab tab, List<ServerModels.ClientServerView> servers) {
-        if (!isCurrentTab(tab)) return;
-        pendingServerViews.put(tab, servers == null ? List.of() : List.copyOf(servers));
-        loadServersForTab(tab);
+    private void cancelServerLoad(TabsManager.Tab tab) {
+        serverLoadTicket++;
+        ServerLoad load = serverLoads.remove(tab);
+        pendingServerViews.remove(tab);
+        if (load != null) load.cancel();
+    }
+
+    private void cancelServerLoads() {
+        serverLoadTicket++;
+        List<ServerLoad> loads = new ArrayList<>(serverLoads.values());
+        serverLoads.clear();
+        pendingServerViews.clear();
+        loads.forEach(ServerLoad::cancel);
+    }
+
+    private final class ServerLoad implements Runnable {
+        private final TabsManager.Tab tab;
+        private final Container container;
+        private final Object data;
+        private final ServerScreenHost host = serverHost();
+        private final ServerScreenHost.AccountIdentity account = host.accountIdentity();
+        private final String session = host.authenticationSession();
+        private final long generation = callbackGeneration;
+        private final long restudioRequest = restudioFetchGeneration;
+        private final long ticket;
+        private final List<DesktopIconWidget<ServerModels.ClientServerView>> created = new ArrayList<>();
+        private Map<String, DesktopIconWidget<ServerModels.ClientServerView>> prepared = new HashMap<>();
+        private List<ServerModels.ClientServerView> servers = List.of();
+        private List<ServerModels.ClientServerView> missing = List.of();
+        private Async<List<ServerModels.ClientServerView>> request;
+        private int index;
+        private boolean cancelled;
+        private boolean cleanupQueued;
+
+        private ServerLoad(TabsManager.Tab tab, long ticket) {
+            this.tab = tab;
+            this.container = tab.getContainer();
+            this.data = tab.getData();
+            this.ticket = ticket;
+        }
+
+        private boolean current() {
+            ServerLoad latest = serverLoads.get(tab);
+            if (cancelled || latest == null || latest.ticket != ticket || serverLoadsSuspended
+                    || !isCurrentCallback(generation) || host != serverHost() || !isCurrentTab(tab)
+                    || tab.getContainer() != container || tab.getData() != data
+                    || !Objects.equals(session, host.authenticationSession())
+                    || "RESTUDIO_MARKER".equals(data) && restudioRequest != restudioFetchGeneration) return false;
+            ServerScreenHost.AccountIdentity current = host.accountIdentity();
+            return account.authenticated() == current.authenticated()
+                    && (!account.authenticated() || compatibleAccountHydration(account, current));
+        }
+
+        private void prepare(List<ServerModels.ClientServerView> servers) {
+            if (!current()) {
+                stop();
+                return;
+            }
+            this.servers = servers == null ? List.of() : List.copyOf(servers);
+            if (!"RECOLLAB_MARKER".equals(data)) {
+                directInventory.put(tab, this.servers);
+                refreshCollaborationTab();
+            }
+            pendingServerViews.put(tab, this.servers);
+            Set<String> keys = new HashSet<>();
+            for (AnimatedWidget widget : container.getWidgets()) {
+                if (widget instanceof DesktopGroupWidget<?> group) {
+                    for (DesktopIconWidget<?> member : group.getMembers()) {
+                        if (member.getItem() instanceof ServerModels.ClientServerView server) keys.add(getWidgetKey(server));
+                    }
+                } else if (widget instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof ServerModels.ClientServerView server) {
+                    keys.add(getWidgetKey(server));
+                }
+            }
+            missing = new ArrayList<>();
+            for (ServerModels.ClientServerView server : this.servers) {
+                if (keys.add(getWidgetKey(server))) missing.add(server);
+            }
+            ScreenManager.getInstance().execute(missing.isEmpty() ? this::publish : this);
+        }
+
+        @Override
+        public void run() {
+            if (!current()) {
+                stop();
+                return;
+            }
+            try {
+                long deadline = System.nanoTime() + SERVER_ICON_BUDGET_NANOS;
+                int count = 0;
+                while (index < missing.size() && count < SERVER_ICON_BATCH && (count == 0 || System.nanoTime() < deadline)) {
+                    ServerModels.ClientServerView server = missing.get(index++);
+                    DesktopIconWidget<ServerModels.ClientServerView> widget = createServerWidget(server, false);
+                    created.add(widget);
+                    prepared.put(getWidgetKey(server), widget);
+                    count++;
+                }
+                ScreenManager.getInstance().execute(index < missing.size() ? this : this::publish);
+            } catch (RuntimeException | Error error) {
+                stop();
+                throw error;
+            }
+        }
+
+        private void publish() {
+            if (!current()) {
+                stop();
+                return;
+            }
+            try {
+                renderServerViews(this);
+            } finally {
+                try {
+                    Set<DesktopIconWidget<?>> attached = Collections.newSetFromMap(new IdentityHashMap<>());
+                    for (AnimatedWidget widget : container.getWidgets()) {
+                        if (widget instanceof DesktopGroupWidget<?> group) attached.addAll(group.getMembers());
+                        else if (widget instanceof DesktopIconWidget<?> icon) attached.add(icon);
+                    }
+                    created.removeIf(attached::contains);
+                } finally {
+                    stop();
+                }
+            }
+        }
+
+        private void stop() {
+            if (serverLoads.get(tab) == this) cancelServerLoad(tab);
+            else cancel();
+        }
+
+        private void cancel() {
+            if (!cancelled) {
+                cancelled = true;
+                Async<List<ServerModels.ClientServerView>> pending = request;
+                request = null;
+                servers = List.of();
+                missing = List.of();
+                prepared = Map.of();
+                if (pending != null) pending.cancel();
+            }
+            if (!cleanupQueued && !created.isEmpty()) {
+                cleanupQueued = true;
+                ScreenManager.getInstance().execute(this::cleanup);
+            }
+        }
+
+        private void cleanup() {
+            long deadline = System.nanoTime() + SERVER_ICON_BUDGET_NANOS;
+            int count = 0;
+            try {
+                while (!created.isEmpty() && count < SERVER_ICON_BATCH && (count == 0 || System.nanoTime() < deadline)) {
+                    created.removeLast().cleanup();
+                    count++;
+                }
+            } finally {
+                if (created.isEmpty()) cleanupQueued = false;
+                else ScreenManager.getInstance().execute(this::cleanup);
+            }
+        }
     }
 
     private List<AnimatedWidget> collapseServerGroups(List<AnimatedWidget> widgets, List<ServerModels.ClientServerView> instances, String context,
@@ -1304,6 +1571,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (tab != null && tab.getData() instanceof ServerScreenHost.HostView host) {
             return "remote." + host.name();
         }
+        if (tab != null && "RECOLLAB_MARKER".equals(tab.getData())) return "remote.recollab";
         return tab != null && "RESTUDIO_MARKER".equals(tab.getData()) ? "remote.restudio" : "local";
     }
 
@@ -1353,6 +1621,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             context = "remote." + host.name();
         } else if (tabs().getActiveTab() != null && "RESTUDIO_MARKER".equals(tabs().getActiveTab().getData())) {
             context = "remote.restudio";
+        } else if (tabs().getActiveTab() != null && "RECOLLAB_MARKER".equals(tabs().getActiveTab().getData())) {
+            context = "remote.recollab";
         }
 
         serverHost().saveServerOrder(context, newOrderIds);
@@ -1412,7 +1682,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             Identifier resolved = icon == null ? serverIcon : icon;
             if (!Objects.equals(widget.getIconId(), resolved)) {
                 widget.setGeneratedIcon(resolved);
-                startCatalogDirty = true;
+                startSources().changed();
             }
         };
         iconManager.loadIconIdAsync(target, loaded);
@@ -1485,9 +1755,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void onHostTabSelected(TabsManager.Tab tab) {
-        startCatalogDirty = true;
-        startNavigationGeneration++;
+        startSources().changed();
         currentServerViews = List.of();
+        startInventoryAuthority = "";
+        startInventoryApi = null;
         contextMenuRequestGeneration++;
         int selectionToken = ++remoteHostSelectionToken;
         remotelyClient.saveTabIndex(tabs().getActiveTabIndex());
@@ -1545,12 +1816,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         String requestAccount = accountKey(serverHost().accountIdentity());
-        if (restudioFetchInFlight && requestAccount.equals(restudioFetchAccount)) {
+        boolean requestAllUsers = allUsers;
+        String requestScope = requestAccount + ":all=" + requestAllUsers;
+        if (restudioFetchInFlight && requestScope.equals(restudioFetchAccount)) {
             return;
         }
         long requestGeneration = ++restudioFetchGeneration;
         restudioFetchInFlight = true;
-        restudioFetchAccount = requestAccount;
+        restudioFetchAccount = requestScope;
         if (!requestAccount.equals(restudioInstancesAccount)) {
             clearRestudioModels();
             refreshReStudioTabs();
@@ -1563,13 +1836,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
             restudioTab.getWidget().setAccent(ThemeManager.getAccent("calm"));
         }
         long generation = callbackGeneration;
-        serverHost().restudioServers().whenComplete((servers, e) -> ScreenManager.getInstance().execute(() -> {
+        serverHost().restudioServers(requestAllUsers).whenComplete((servers, e) -> ScreenManager.getInstance().execute(() -> {
             if (requestGeneration == restudioFetchGeneration) {
                 restudioFetchInFlight = false;
                 restudioFetchAccount = "";
             }
             boolean currentRequest = isCurrentCallback(generation) && requestGeneration == restudioFetchGeneration
-                    && authenticated() && requestAccount.equals(accountKey(serverHost().accountIdentity()));
+                    && authenticated() && requestAccount.equals(accountKey(serverHost().accountIdentity())) && requestAllUsers == allUsers;
             currentRequest = currentRequest && restudioTab != null && tabs().getTabs().contains(restudioTab)
                     && "RESTUDIO_MARKER".equals(restudioTab.getData());
             if (!currentRequest) {
@@ -1588,7 +1861,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             restudioInstances.clear();
             restudioInstances.addAll(servers == null ? List.of() : servers);
             restudioServerViews.clear();
-            if (servers != null) servers.forEach(server -> restudioServerViews.put(serverName(server), server));
+            if (servers != null) servers.forEach(server -> restudioServerViews.put(serverId(server), server));
             restudioInstancesAccount = requestAccount;
             remotelyClient.cacheReStudioServerViews(restudioServerViews);
 
@@ -1625,6 +1898,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void onDesktopIconClick(DesktopIconWidget<ServerModels.ClientServerView> widget, int button) {
         if (button == 0) {
             if (widget.getItem() == null) {
+                if ("RECOLLAB_MARKER".equals(tabs().getActiveTab().getData())) {
+                    CollaborationScreen.open(this, "", "");
+                    return;
+                }
                 boolean isPteroTab = tabs().getActiveTab().getData() instanceof ServerScreenHost.HostView host && host.panel();
                 if (isPteroTab) {
                     new Notification("Panel Managed", "Create Servers In Your Panel", Notification.Type.WARN);
@@ -2375,68 +2652,40 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverHost().openGlobalFileExplorer(this);
     }
 
+    private StartSources startSources() {
+        return remotelyClient.getComposition().startSources(remotelyClient);
+    }
+
+    StartSources.Inventory startInventory() {
+        Object tab = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
+        return new StartSources.Inventory(startInventoryAuthority, startInventoryApi, browserHostKey(tab), tab instanceof ServerScreenHost.HostView host ? host : null, currentServerViews);
+    }
+
     @Override
     protected void refreshStartEntries() {
         setStartTerminalProvider(StartCommandTerminal::new);
         setStartCategories(EnumSet.of(StartEntry.Category.SETTINGS, StartEntry.Category.FILES, StartEntry.Category.ACTIONS,
                 StartEntry.Category.SERVERS, StartEntry.Category.RESOURCES, StartEntry.Category.THEMES, StartEntry.Category.LOGS,
                 StartEntry.Category.BACKUPS, StartEntry.Category.UPDATES, StartEntry.Category.CALCULATOR));
-        String authority = currentStartAuthority();
-        Object api = remotelyClient.getApiClient();
-        if (!authority.equals(startAuthority) || api != startApi) {
-            resetStartSearch();
-            startAuthority = authority;
-            startApi = api;
-        }
         bindStartHistory();
-        if (startCatalogDirty) {
-            List<StartEntry> entries = new ArrayList<>(ServerStartEntries.global(this, serverHost()));
-            Map<String, ServerModels.ClientServerView> servers = new LinkedHashMap<>();
-            String context = browserHostKey(tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData());
-            for (ServerModels.ClientServerView server : getCurrentServers()) {
-                String key = context + ":" + serverHost().serverOrderKey(server);
-                if (servers.putIfAbsent(key, server) != null) continue;
-                String name = serverName(server);
-                entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
-                        startServerIcon(server), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name));
-                entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
-                        Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(startServerIcon(server)));
-                entries.addAll(ServerStartEntries.server(this, serverHost(), server, "server:" + key).stream()
-                        .map(entry -> entry.withScope(key, name).withBadge(startServerIcon(server))).toList());
-                entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
-                        Identifier.icon("explorer.png"), () -> {
-                            ServerModels.ClientServerView current = startServers.get(key);
-                            if (current != null) serverHost().openFileExplorer(this, current);
-                        }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(startServerIcon(server)));
-            }
-            addStartAction(entries, "files", "File Explorer", "Browse Files", ServerScreenHost.Action.FILE_EXPLORER, this::openFileExplorer);
-            addStartAction(entries, "terminal", "Terminal", "Open Terminal", ServerScreenHost.Action.GLOBAL_TERMINAL, () -> serverHost().openGlobalTerminal(this));
-            addStartAction(entries, "create", "Create Server", "Create, Install Or Import A Server", ServerScreenHost.Action.CREATE_SERVER, this::showCreateChoice);
-            addStartAction(entries, "host", "Connect Host", "Connect A Remote Server Host", ServerScreenHost.Action.REMOTE_HOST, () -> serverHost().openRemoteHost(this));
-            entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
-                    Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
-            startServers = Map.copyOf(servers);
-            boolean changedSource = startBindings.entrySet().stream().anyMatch(entry -> {
-                ServerModels.ClientServerView current = servers.get(entry.getKey());
-                if (current == null) return true;
-                return !currentStartSource(current, entry.getValue());
-            });
-            if (changedSource) {
-                startNavigationGeneration++;
-                startBindings.entrySet().removeIf(entry -> !currentStartSource(servers.get(entry.getKey()), entry.getValue()));
-            }
-            startCatalog = List.copyOf(entries);
-            startCatalogRevision++;
-            startCatalogDirty = false;
-            if (!servers.containsKey(startScope)) startScope = "";
-            setStartScopes(servers.entrySet().stream().map(entry -> new StartMenuWidget.Scope(entry.getKey(), serverName(entry.getValue()), startServerIcon(entry.getValue()))).toList(),
-                    startScope, this::selectStartScope);
-        }
-        bindStartFiles();
-        bindStartResources();
-        bindStartSearches();
-        publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+        startSources().attach(this);
     }
+
+    void startEntries(List<StartEntry> values) {
+        List<StartEntry> entries = new ArrayList<>(values);
+        addStartAction(entries, "files", "File Explorer", "Browse Files", ServerScreenHost.Action.FILE_EXPLORER, this::openFileExplorer);
+        addStartAction(entries, "terminal", "Terminal", "Open Terminal", ServerScreenHost.Action.GLOBAL_TERMINAL, () -> serverHost().openGlobalTerminal(this));
+        addStartAction(entries, "create", "Create Server", "Create, Install Or Import A Server", ServerScreenHost.Action.CREATE_SERVER, this::showCreateChoice);
+        addStartAction(entries, "host", "Connect Host", "Connect A Remote Server Host", ServerScreenHost.Action.REMOTE_HOST, () -> serverHost().openRemoteHost(this));
+        setStartEntries(entries);
+    }
+
+    void startScopes(List<StartMenuWidget.Scope> values, String selected, Consumer<String> listener) { setStartScopes(values, selected, listener); }
+    void startStatus(String value) { setStartStatus(value); }
+    void startLoading(boolean value) { setStartSearching(value); }
+    void startProviders(List<String> values) { setStartResourceProviders(values); }
+    void startRefresh(StartEntry.Category category, Runnable action) { setStartSearchRefresh(category, action); }
+    void startResourceRefresh(Runnable action) { setStartResourceRefresh(action); }
 
     private void addStartAction(List<StartEntry> entries, String id, String title, String detail, ServerScreenHost.Action action, Runnable run) {
         String icon = switch (id) {
@@ -2448,16 +2697,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
         };
         if (serverHost().supports(action)) entries.add(new StartEntry("action:" + id, title, detail, StartEntry.Category.ACTIONS,
                 Identifier.icon(icon), run, List.of(title, detail)));
-    }
-
-    private void openStartServer(String key) {
-        ServerModels.ClientServerView server = startServers.get(key);
-        if (server != null) openServerScreen(server);
-    }
-
-    private Identifier startServerIcon(ServerModels.ClientServerView server) {
-        Identifier icon = iconManager.getQuickIconId(iconTarget(server));
-        return icon == null || icon.equals(Identifier.icon("server.png")) ? Identifier.icon("reverse.png") : icon;
     }
 
     private void bindStartHistory() {
@@ -2482,423 +2721,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 config.save();
             }
         };
-    }
-
-    private void selectStartScope(String scope) {
-        if (scope.equals(startScope) || !scope.isBlank() && !startServers.containsKey(scope)) return;
-        startScope = scope;
-        if (startFileIndex != null && !scope.isBlank()) startFileIndex.prioritize(scope);
-        if (startFileIndex != null) updateStartStatus(startFileIndex.snapshot());
-    }
-
-    private void bindStartFiles() {
-        if (startFileIndex != null && startBoundCatalog == startCatalogRevision) return;
-        startBoundCatalog = startCatalogRevision;
-        List<WorkspaceFileCatalog.Scope> scopes = new ArrayList<>();
-        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
-            String scope = entry.getKey();
-            ServerModels.ClientServerView server = entry.getValue();
-            StartFileBinding binding = startBindings.get(scope);
-            if (binding == null || !currentStartSource(server, binding)) {
-                ServerScreenHost.ServerIdentity identity = serverHost().identity(server);
-                Object source = serverHost().iconTarget(server);
-                ServerScreenHost.StorageFiles files = serverHost().storageFiles(source);
-                DeveloperCapabilityProvider developer = DeveloperCapabilityProviders.resolve(source, files.provider());
-                binding = new StartFileBinding(identity.backendType(), identity.path(), serverHost().configurationTarget(source).backendCredentials(),
-                        serverHost().fileSourceOwner(source), files, developer.fileWatch());
-                startBindings.put(scope, binding);
-            }
-            ServerScreenHost.StorageFiles files = binding.files();
-            scopes.add(new WorkspaceFileCatalog.Scope(scope, files.provider(), files.root(), binding.watcher()));
-        }
-        if (startFileIndex == null) {
-            WorkspaceFileCatalog index = new WorkspaceFileCatalog(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
-            startFileIndex = index;
-            index.onChanged(snapshot -> {
-                if (startFileIndex == index && reactiveRefreshEnabled) publishStartEntries(snapshot);
-            });
-        }
-        startFileIndex.setScopes(scopes);
-        if (!startScope.isBlank()) startFileIndex.prioritize(startScope);
-        startFileIndex.start();
-    }
-
-    private void bindStartResources() {
-        if (startResourceSearch != null && startBoundResources == startCatalogRevision) return;
-        startBoundResources = startCatalogRevision;
-        if (startResourceSearch == null) {
-            ResourceStartSearch search = new ResourceStartSearch(this, remotelyClient.getComposition().scheduler(), action -> ScreenManager.getInstance().execute(action));
-            startResourceSearch = search;
-            setStartResourceRefresh(search::refresh);
-            setStartSearchRefresh(StartEntry.Category.UPDATES, search::refresh);
-            search.onLoading(value -> {
-                if (startResourceSearch == search && reactiveRefreshEnabled && startAuthority.equals(currentStartAuthority())
-                        && startApi == remotelyClient.getApiClient()) {
-                    startResourceLoading = value;
-                    updateStartLoading();
-                }
-            });
-            search.onEntries(entries -> {
-                if (startResourceSearch != search || !reactiveRefreshEnabled || !startAuthority.equals(currentStartAuthority())
-                        || startApi != remotelyClient.getApiClient()) return;
-                if (startResourceEntries.equals(entries)) return;
-                startResourceEntries = List.copyOf(entries);
-                startResourceRevision++;
-                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
-            });
-            search.onStatus(status -> {
-                if (startResourceSearch != search || !reactiveRefreshEnabled || !startAuthority.equals(currentStartAuthority())
-                        || startApi != remotelyClient.getApiClient()) return;
-                startResourceStatus = status;
-                if (resourceStartSearch()) setStartStatus(status);
-            });
-            search.onProviders(this::setStartResourceProviders);
-            setStartSearchListener(this::searchStart);
-        }
-        if (startGlobalMarket == null) {
-            ResourceMarketplaceProvider marketplace = serverHost().resourceSearchMarketplace(null);
-            ResourceBrowserContext context = marketplace == null ? null : serverHost().resourceSearchContext(null, marketplace);
-            if (context != null) startGlobalMarket = new ResourceStartSearch.Target("", "Online Resources", Identifier.icon("resources.png"),
-                    startAuthority, marketplace, context);
-        }
-        startMarkets.entrySet().removeIf(entry -> {
-            ServerModels.ClientServerView server = startServers.get(entry.getKey());
-            StartMarketStamp stamp = entry.getValue().stamp();
-            if (currentStartSource(server, stamp.source()) && startBindings.get(entry.getKey()) == stamp.source()
-                    && Objects.equals(server.version, stamp.version()) && Objects.equals(server.loader, stamp.loader())) return false;
-            entry.getValue().target().context().invalidate();
-            return true;
-        });
-        List<ResourceStartSearch.Target> targets = new ArrayList<>();
-        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
-            String id = entry.getKey();
-            ServerModels.ClientServerView server = entry.getValue();
-            StartFileBinding source = startBindings.get(id);
-            if (!currentStartSource(server, source)) continue;
-            StartMarketBinding binding = startMarkets.get(id);
-            String name = serverName(server);
-            Identifier icon = startServerIcon(server);
-            if (binding == null) {
-                Object target = iconTarget(server);
-                ResourceMarketplaceProvider marketplace = serverHost().resourceSearchMarketplace(target);
-                ResourceBrowserContext context = marketplace == null ? null : serverHost().resourceSearchContext(target, marketplace);
-                if (context == null) continue;
-                StartMarketStamp stamp = new StartMarketStamp(source, server.version, server.loader);
-                binding = new StartMarketBinding(stamp, new ResourceStartSearch.Target(id, name, icon, stamp, marketplace, context));
-                startMarkets.put(id, binding);
-            } else if (!binding.target().label().equals(name) || !Objects.equals(binding.target().icon(), icon)) {
-                ResourceStartSearch.Target current = binding.target();
-                binding = new StartMarketBinding(binding.stamp(), new ResourceStartSearch.Target(id, name, icon, binding.stamp(), current.marketplace(), current.context()));
-                startMarkets.put(id, binding);
-            }
-            targets.add(binding.target());
-        }
-        startResourceSearch.setTargets(startGlobalMarket, targets);
-    }
-
-    private void bindStartSearches() {
-        if (startBoundSpecial == startCatalogRevision) return;
-        startBoundSpecial = startCatalogRevision;
-        if (startLogSearch == null) {
-            LogStartSearch search = new LogStartSearch(this, FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
-            startLogSearch = search;
-            setStartSearchRefresh(StartEntry.Category.LOGS, search::refresh);
-            search.onEntries(entries -> {
-                if (startLogSearch != search || !currentStartSearch() || startLogEntries.equals(entries)) return;
-                startLogEntries = List.copyOf(entries);
-                startSpecialRevision++;
-                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
-            });
-            search.onStatus(status -> {
-                if (startLogSearch != search || !currentStartSearch()) return;
-                startLogStatus = status;
-                if (startSearch.active() && startSearch.category() == StartEntry.Category.LOGS) setStartStatus(status);
-            });
-            search.onLoading(value -> {
-                if (startLogSearch != search || !currentStartSearch()) return;
-                startLogLoading = value;
-                updateStartLoading();
-            });
-        }
-        if (startBackupSearch == null) {
-            BackupStartSearch search = new BackupStartSearch(this, remotelyClient.getComposition().scheduler(), action -> ScreenManager.getInstance().execute(action));
-            startBackupSearch = search;
-            setStartSearchRefresh(StartEntry.Category.BACKUPS, search::refresh);
-            search.onEntries(entries -> {
-                if (startBackupSearch != search || !currentStartSearch() || startBackupEntries.equals(entries)) return;
-                startBackupEntries = List.copyOf(entries);
-                startSpecialRevision++;
-                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
-            });
-            search.onStatus(status -> {
-                if (startBackupSearch != search || !currentStartSearch()) return;
-                startBackupStatus = status;
-                if (startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS) setStartStatus(status);
-            });
-            search.onLoading(value -> {
-                if (startBackupSearch != search || !currentStartSearch()) return;
-                startBackupLoading = value;
-                updateStartLoading();
-            });
-        }
-        if (startServerActions == null) {
-            ServerStartActions search = new ServerStartActions(this, remotelyClient, action -> ScreenManager.getInstance().execute(action));
-            startServerActions = search;
-            search.onEntries(entries -> {
-                if (startServerActions != search || !currentStartSearch() || startActionEntries.equals(entries)) return;
-                startActionEntries = List.copyOf(entries);
-                startSpecialRevision++;
-                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
-            });
-        }
-        startBackups.entrySet().removeIf(entry -> startBindings.get(entry.getKey()) != entry.getValue().stamp());
-        List<LogStartSearch.Source> logs = new ArrayList<>();
-        List<BackupStartSearch.Source> backups = new ArrayList<>();
-        List<ServerStartActions.Source> actions = new ArrayList<>();
-        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
-            String id = entry.getKey();
-            ServerModels.ClientServerView server = entry.getValue();
-            StartFileBinding source = startBindings.get(id);
-            if (!currentStartSource(server, source)) continue;
-            String name = serverName(server);
-            Identifier icon = startServerIcon(server);
-            ServerScreenHost.StorageFiles files = source.files();
-            logs.add(new LogStartSearch.Source(id, name, icon, source, files.provider(), files.root(),
-                    (path, line) -> openStartLog(id, source, path, line), source.watcher()));
-            StartBackupBinding backup = startBackups.get(id);
-            if (backup == null) {
-                backup = new StartBackupBinding(source, serverHost().startBackups(this, serverHost().iconTarget(server)));
-                startBackups.put(id, backup);
-            }
-            backups.add(new BackupStartSearch.Source(id, name, icon, source, backup.backend()));
-            actions.add(new ServerStartActions.Source(id, name, icon, source, serverHost().iconTarget(server)));
-        }
-        startLogSearch.setSources(logs);
-        startBackupSearch.setSources(backups);
-        startServerActions.setSources(actions);
-        searchStart(startSearch);
-    }
-
-    private void openStartLog(String scope, StartFileBinding binding, RemotePath path, int line) {
-        ServerModels.ClientServerView server = startServers.get(scope);
-        if (!currentStartSearch() || server == null || startBindings.get(scope) != binding || !currentStartSource(server, binding)) return;
-        ServerScreenHost.StorageFiles files = binding.files();
-        String authority = startAuthority;
-        long generation = ++startNavigationGeneration;
-        FileExplorerProviders.canOpenEditor(files.provider(), path).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
-            ServerModels.ClientServerView current = startServers.get(scope);
-            if (!currentStartSearch() || generation != startNavigationGeneration || startBindings.get(scope) != binding
-                    || !authority.equals(startAuthority) || !currentStartSource(current, binding)) return;
-            if (failure != null) {
-                new Notification("Log Open Failed", rootMessage(failure), Notification.Type.ERROR);
-                return;
-            }
-            Object context = serverHost().iconTarget(current);
-            if (Boolean.TRUE.equals(accepted) && FileExplorerProviders.openEditor(this, context, files.provider(), files.root(), path, files.root(), line)) return;
-            serverHost().application().setScreen(new FileExplorerScreen(this, context, path.parent(), files.root(), false, files.provider()));
-        }));
-    }
-
-    private boolean currentStartSearch() {
-        return reactiveRefreshEnabled && startAuthority.equals(currentStartAuthority()) && startApi == remotelyClient.getApiClient();
-    }
-
-    private boolean resourceStartSearch() {
-        return startSearch.active() && (startSearch.category() == StartEntry.Category.RESOURCES || startSearch.category() == StartEntry.Category.UPDATES);
-    }
-
-    private void updateStartLoading() {
-        boolean loading = resourceStartSearch() && startResourceLoading
-                || startSearch.active() && startSearch.category() == StartEntry.Category.LOGS && startLogLoading
-                || startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS && startBackupLoading;
-        setStartSearching(loading);
-    }
-
-    private void searchStart(StartMenuWidget.Search query) {
-        startSearch = query;
-        if (startFileIndex != null) startFileIndex.prioritize(query.scopeIds());
-        if (startResourceSearch != null) startResourceSearch.search(query);
-        if (startLogSearch != null) startLogSearch.search(query);
-        if (startBackupSearch != null) startBackupSearch.search(query);
-        if (startServerActions != null) startServerActions.search(query);
-        updateStartLoading();
-        if (startFileIndex != null) updateStartStatus(startFileIndex.snapshot());
-    }
-
-    private void publishStartEntries(WorkspaceFileCatalog.Snapshot snapshot) {
-        if (!startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()) return;
-        long revision = snapshot == null ? -1 : snapshot.revision();
-        long resourcesRevision = startResourceRevision;
-        if (startPublishedCatalog == startCatalogRevision && startPublishedIndex == revision && startPublishedResources == resourcesRevision && startPublishedSpecial == startSpecialRevision) return;
-        startPublishedCatalog = startCatalogRevision;
-        startPublishedIndex = revision;
-        startPublishedResources = resourcesRevision;
-        startPublishedSpecial = startSpecialRevision;
-        List<StartEntry> entries = new ArrayList<>(startCatalog);
-        if (snapshot != null) {
-            for (WorkspaceFileCatalog.Result result : snapshot.scopes()) {
-                String scope = result.scope().id();
-                ServerModels.ClientServerView server = startServers.get(scope);
-                StartFileBinding binding = startBindings.get(scope);
-                if (server == null || !currentStartSource(server, binding) || result.scope().provider() != binding.files().provider()
-                        || !result.scope().root().equals(binding.files().root())) continue;
-                String name = serverName(server);
-                Identifier icon = startServerIcon(server);
-                StartFileRows rows = startFileRows.get(scope);
-                if (rows == null || rows.source() != binding || rows.result() != result || !rows.name().equals(name) || !Objects.equals(rows.icon(), icon)) {
-                    List<StartEntry> files = new ArrayList<>();
-                    for (WorkspaceFileIndex.Entry entry : result.files().entries()) {
-                        files.add(new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), name + " / " + entry.relativePath(),
-                                StartEntry.Category.FILES, Identifier.icon(entry.directory() ? "folder.png" : "file.png"),
-                                () -> openStartFile(scope, entry), List.of(entry.relativePath())).withScope(scope, name).withBadge(icon));
-                    }
-                    rows = new StartFileRows(binding, result, name, icon, List.copyOf(files));
-                    startFileRows.put(scope, rows);
-                }
-                entries.addAll(rows.entries());
-            }
-        }
-        entries.addAll(startResourceEntries);
-        entries.addAll(startLogEntries);
-        entries.addAll(startBackupEntries);
-        entries.addAll(startActionEntries);
-        if (snapshot != null) startFileRows.keySet().retainAll(snapshot.scopes().stream().map(result -> result.scope().id()).collect(Collectors.toSet()));
-        if (snapshot != null) updateStartStatus(snapshot);
-        setStartEntries(entries);
-    }
-
-    private void updateStartStatus(WorkspaceFileCatalog.Snapshot snapshot) {
-        if (resourceStartSearch()) {
-            setStartStatus(startResourceStatus);
-            return;
-        }
-        if (startSearch.active() && startSearch.category() == StartEntry.Category.LOGS) {
-            setStartStatus(startLogStatus);
-            return;
-        }
-        if (startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS) {
-            setStartStatus(startBackupStatus);
-            return;
-        }
-        if (startSearch.active() && startSearch.category() == StartEntry.Category.CALCULATOR) {
-            setStartStatus("");
-            return;
-        }
-        if (startSearch.scopeIds().size() == 1) {
-            WorkspaceFileCatalog.Result selected = snapshot.scopes().stream().filter(result -> result.scope().id().equals(startSearch.scopeId())).findFirst().orElse(null);
-            if (selected != null && !selected.files().detail().isBlank()) {
-                setStartStatus(selected.files().detail());
-                return;
-            }
-        }
-        List<WorkspaceFileCatalog.Result> selected = startSearch.scopeIds().isEmpty() ? snapshot.scopes()
-                : snapshot.scopes().stream().filter(result -> startSearch.scopeIds().contains(result.scope().id())).toList();
-        int count = selected.stream().mapToInt(result -> result.files().entries().size()).sum();
-        String detail = selected.stream().map(result -> result.files().detail()).filter(value -> !value.isBlank()).distinct().collect(Collectors.joining(". "));
-        setStartStatus(detail.isBlank() ? count + " Files And Folders Across " + selected.size() + " Servers" : detail);
-    }
-
-    private void openStartFile(String scope, WorkspaceFileIndex.Entry entry) {
-        ServerModels.ClientServerView server = startServers.get(scope);
-        StartFileBinding binding = startBindings.get(scope);
-        if (server == null || !currentStartSource(server, binding)
-                || !startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()) return;
-        ServerScreenHost.StorageFiles files = binding.files();
-        String authority = startAuthority;
-        long generation = ++startNavigationGeneration;
-        if (entry.directory()) {
-            serverHost().application().setScreen(new FileExplorerScreen(this, serverHost().iconTarget(server), entry.path(), files.root(), false, files.provider()));
-            return;
-        }
-        FileExplorerProviders.canOpenEditor(files.provider(), entry.path()).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
-            ServerModels.ClientServerView current = startServers.get(scope);
-            if (!reactiveRefreshEnabled || generation != startNavigationGeneration || startBindings.get(scope) != binding
-                    || !authority.equals(currentStartAuthority()) || remotelyClient.getApiClient() != startApi || current == null
-                    || !currentStartSource(current, binding)) return;
-            if (failure != null) {
-                new Notification("File Open Failed", rootMessage(failure), Notification.Type.ERROR);
-                return;
-            }
-            Object context = serverHost().iconTarget(server);
-            if (Boolean.TRUE.equals(accepted) && FileExplorerProviders.openEditor(this, context, files.provider(), files.root(), entry.path(), files.root())) return;
-            serverHost().application().setScreen(new FileExplorerScreen(this, context, entry.path().parent(), files.root(), false, files.provider()));
-        }));
-    }
-
-    private void resetStartSearch() {
-        dropStartFiles();
-        startCatalog = List.of();
-        startServers = Map.of();
-        startCatalogDirty = true;
-        startAuthority = "";
-        startScope = "";
-        startApi = null;
-        startCatalogRevision++;
-        startPublishedCatalog = -1;
-        startPublishedIndex = -1;
-        setStartEntries(List.of());
-        setStartScopes(List.of(), "", null);
-        setStartStatus("");
-    }
-
-    private String currentStartAuthority() {
-        return accountKey(serverHost().accountIdentity()) + ":" + serverHost().authenticationSession() + ":" + callbackGeneration;
-    }
-
-    private boolean currentStartSource(ServerModels.ClientServerView server, StartFileBinding binding) {
-        if (server == null || binding == null) return false;
-        ServerScreenHost.ServerIdentity identity = serverHost().identity(server);
-        Object source = serverHost().iconTarget(server);
-        return binding.backend().equals(identity.backendType()) && binding.path().equals(identity.path())
-                && binding.credentials().equals(serverHost().configurationTarget(source).backendCredentials())
-                && binding.owner() == serverHost().fileSourceOwner(source);
-    }
-
-    private void dropStartFiles() {
-        startNavigationGeneration++;
-        if (startResourceSearch != null) startResourceSearch.close();
-        if (startLogSearch != null) startLogSearch.close();
-        if (startBackupSearch != null) startBackupSearch.close();
-        if (startServerActions != null) startServerActions.close();
-        startLogSearch = null;
-        startBackupSearch = null;
-        startServerActions = null;
-        startBackups.clear();
-        startLogEntries = List.of();
-        startBackupEntries = List.of();
-        startActionEntries = List.of();
-        startLogStatus = "";
-        startBackupStatus = "";
-        startResourceLoading = false;
-        startLogLoading = false;
-        startBackupLoading = false;
-        startBoundSpecial = -1;
-        startPublishedSpecial = -1;
-        startSpecialRevision++;
-        startResourceSearch = null;
-        startMarkets.values().forEach(binding -> binding.target().context().invalidate());
-        startMarkets.clear();
-        if (startGlobalMarket != null) startGlobalMarket.context().invalidate();
-        startGlobalMarket = null;
-        startResourceEntries = List.of();
-        startResourceStatus = "";
-        startSearch = new StartMenuWidget.Search("", "", null, "", false);
-        setStartSearchListener(null);
-        setStartResourceRefresh(null);
-        setStartSearchRefresh(StartEntry.Category.UPDATES, null);
-        setStartSearchRefresh(StartEntry.Category.LOGS, null);
-        setStartSearchRefresh(StartEntry.Category.BACKUPS, null);
-        setStartSearching(false);
-        setStartResourceProviders(List.of());
-        startResourceRevision++;
-        startFileRows.clear();
-        startBoundResources = -1;
-        startPublishedResources = -1;
-        if (startFileIndex != null) startFileIndex.close();
-        startFileIndex = null;
-        startBindings.clear();
-        startBoundCatalog = -1;
-        startPublishedIndex = -1;
     }
 
     public void openWorldScreen(ServerModels.ClientServerView instance) {
@@ -2930,6 +2752,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void showCreateChoice() {
+        if (tabs().getActiveTab() != null && "RECOLLAB_MARKER".equals(tabs().getActiveTab().getData())) return;
         updateManagerActionControls();
         createChoicePopup.setX((width - createChoicePopup.getWidth()) / 2);
         createChoicePopup.setY((height - createChoicePopup.getHeight()) / 2);
@@ -3014,8 +2837,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         ServerScreenHost.ActionAvailability availability = serverHost().managerAction(action, target);
-        control.setActive(availability.available());
-        control.setHint(availability.available() ? availableHint : availability.reason());
+        boolean available = availability.available() && (!"RECOLLAB_MARKER".equals(target) || action == ServerScreenHost.Action.REMOTE_HOST);
+        control.setActive(available);
+        control.setHint(available ? availableHint : "RECOLLAB_MARKER".equals(target) ? "Create Servers From Local Or Reactors" : availability.reason());
     }
 
     private void runManagerAction(ServerScreenHost.Action action, Runnable operation) {
@@ -3605,6 +3429,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostPopup.clearTitleActions();
             remoteHostPopup.addTitleAction(editing ? "Save" : "Test & Add", this::onConfirmRemoteHost, PopupWidget.TitleActionRole.PRIMARY);
             if (editing) {
+                remoteHostPopup.addTitleAction("Controller", () -> openHostController(remoteHostEditTab), PopupWidget.TitleActionRole.SECONDARY);
                 remoteHostPopup.addTitleAction("Delete", this::onDeleteRemoteHost, PopupWidget.TitleActionRole.DESTRUCTIVE);
             } else {
                 remoteHostPopup.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
@@ -3617,6 +3442,28 @@ public class ServerManagerScreen extends DesktopShellScreen {
         updateRemoteHostAdvancedVisibility();
         remoteHostPopup.centerOnOwner();
         remoteHostPopup.show();
+    }
+
+    private void openHostController(TabsManager.Tab tab) {
+        if (tab == null || !(tab.getData() instanceof ServerScreenHost.HostView host) || host.panel() || !"SSH".equalsIgnoreCase(host.type())) {
+            new Notification("Controller Unavailable", "Choose An SSH Host", Notification.Type.WARN);
+            return;
+        }
+        remoteHostPopup.hide();
+        PopupWidget[] popup = new PopupWidget[1];
+        PopupWidget.Builder builder = new PopupWidget.Builder("SSH Controller").width(360).setResizable(false);
+        for (String action : List.of("connect-controller", "install-controller")) {
+            builder.addTitleAction(action.equals("connect-controller") ? "Connect Controller" : "Install Controller", () -> {
+                popup[0].hide();
+                serverHost().hostAction(host, action).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (failure != null) new Notification("Controller Setup Failed", rootMessage(failure), Notification.Type.ERROR);
+                    else new Notification("Controller Ready", "Background Services Are Connected", Notification.Type.SUCCESS);
+                }));
+            }, PopupWidget.TitleActionRole.PRIMARY);
+        }
+        popup[0] = builder.build();
+        addDrawableChild(popup[0]);
+        popup[0].show();
     }
 
     private void onConfirmRemoteHost() {
@@ -3755,10 +3602,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void openServerScreen(ServerModels.ClientServerView info) {
+        if (CollaborationComposition.isGuest(info)) {
+            if (remotelyClient.collaboration() != null) remotelyClient.collaboration().open(this, info, remotelyClient);
+            return;
+        }
         if (restudioServerViews.containsValue(info)) {
             serverHost().recordRecentRestudioServer(serverId(info), serverId(info), serverName(info));
         }
-        serverHost().mergeServerScreen(this, info, false);
+        if (!serverHost().mergeServerScreen(this, info, false)) {
+            new Notification("Server Unavailable", "This Server Could Not Be Opened", Notification.Type.ERROR);
+        }
     }
 
     private void openRecentRestudioItem(RemotelyRecentItem item) {
@@ -3802,12 +3655,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void removed() {
-        resetStartSearch();
-        if (startSettingsListening) {
-            ServerSettingsRegistry.getInstance().removeListener(startSettingsChanged);
-            startSettingsListening = false;
-        }
+        startSources().detach(this);
         reactiveRefreshEnabled = false;
+        serverLoadsSuspended = true;
+        cancelServerLoads();
+        if (collaborationListening) {
+            if (remotelyClient.collaborationRuntime() != null) remotelyClient.collaborationRuntime().removeListener(collaborationListener);
+            collaborationListening = false;
+        }
         serverRefreshQueued = false;
         contextMenuRequestGeneration++;
         restudioFetchGeneration++;
@@ -3837,24 +3692,36 @@ public class ServerManagerScreen extends DesktopShellScreen {
         super.removed();
     }
 
-    private long lastReloadTime = 0;
-
     @Override
     public void onSuspended() {
-        startNavigationGeneration++;
+        startSources().detach(this);
+        serverLoadsSuspended = true;
+        cancelServerLoads();
+        startSources().changed();
         super.onSuspended();
     }
 
     @Override
     public void onDisplayed() {
+        serverLoadsSuspended = false;
         super.onDisplayed();
         if (Config.desktopMode) addDesktopControls();
         playSound(Sound.SERVERMANAGER);
         applyDesktopContentBounds();
-        if (System.currentTimeMillis() - lastReloadTime > 5000) {
-            reloadInstancesSmartly();
-            lastReloadTime = System.currentTimeMillis();
-        }
+        refreshDisplayedInventory();
+    }
+
+    @Override
+    public void onResumed() {
+        startSources().attach(this);
+        serverLoadsSuspended = false;
+        super.onResumed();
+        refreshDisplayedInventory();
+    }
+
+    private void refreshDisplayedInventory() {
+        if (displayedOnce && instanceRefresh.refresh()) refreshInventoryViews();
+        displayedOnce = true;
         ensureCurrentRestudioInventory();
         loadServersForCurrentTab();
     }
@@ -3876,6 +3743,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             reactorInfo.setY(reactorsNoServersIcon.getY() + reactorsNoServersIcon.getContentHeight() + 5);
             localNoServersIcon.setX(width / 2 - (localNoServersIcon.getWidth() / 2));
             localNoServersIcon.setY(height / 4);
+            collaborationNoServersIcon.setX(width / 2 - (collaborationNoServersIcon.getWidth() / 2));
+            collaborationNoServersIcon.setY(height / 4);
             pteroNoServersIcon.setX(width / 2 - (pteroNoServersIcon.getWidth() / 2));
             pteroNoServersIcon.setY(height / 4);
             pteroInfo.setX(width / 2 - (pteroInfo.getWidth() / 2));
@@ -3886,10 +3755,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
     @Override
     public void tick() {
         super.tick();
-        if (isDesktopStartOpen() && (startCatalogDirty || !startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient())) refreshStartEntries();
+        if (reactiveRefreshEnabled && !remotelyClient.getComposition().searchClosed()) startSources().refresh();
         if (networkRefreshRequired && isActiveScreen()) refreshNetworks();
         Object data = tabs().getActiveTab() != null ? tabs().getActiveTab().getData() : null;
-        if (!(data instanceof ServerScreenHost.HostView) && !"RESTUDIO_MARKER".equals(data)) {
+        if (data == null) {
             pollPersistentLocalServerStates(getCurrentServers(), false);
         } else if (data instanceof ServerScreenHost.HostView host && host.panel()) {
             pollPteroServerStates(host, false);
@@ -3916,6 +3785,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public boolean keyPressed(ReKeyEvent event) {
+        if (event.key() == ReKey.A && event.modifiers().control() && event.modifiers().alt() && adminState.admin() && !serverHost().impersonating()) {
+            toggleAllUsers();
+            return true;
+        }
         if (reactorPlanSelectionVisible && event.key() == ReKey.ESCAPE) {
             hideReactorPlanSelection();
             return true;

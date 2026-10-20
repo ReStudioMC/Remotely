@@ -1,5 +1,16 @@
 package redxax.oxy.remotely.ui.server;
 
+import restudio.rebase.minecraft.PlayerRead;
+import restudio.rebase.minecraft.PlayerReadWire;
+
+import restudio.rebase.backend.player.PlayerHistory;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerCommand;
+import restudio.rebase.backend.player.PlayerActionResult;
+import restudio.rebase.backend.player.PlayerPolicies;
+import restudio.rebase.backend.player.PlayerCustomActions;
+import restudio.rebase.backend.player.PlayerDetails;
+
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.FlowManager;
@@ -12,6 +23,8 @@ import redxax.oxy.remotely.data.player.management.PlayerOperationResult;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.data.player.source.IPlayerSource;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
+import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
+import redxax.oxy.remotely.data.playerdata.sources.RconPlayerDataSource;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -26,6 +39,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 
 public interface ServerUiCapabilityProvider {
     enum Capability {
@@ -188,6 +203,56 @@ public interface ServerUiCapabilityProvider {
         return Async.failed(new UnsupportedOperationException("Server Console Is Unavailable"));
     }
 
+    default Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) {
+        return Async.completed(PlayerRead.Result.unavailable(request, "Player Data Is Unavailable"));
+    }
+
+    default int playerTimeoutMillis(Object server) { return 5000; }
+
+    default Async<PlayerSnapshot> playerSnapshot(Object server) {
+        return Async.completed(PlayerSnapshot.unavailable(serverId(server), "Player State Is Unavailable"));
+    }
+
+    default Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
+        return Async.completed(PlayerHistory.unavailable(serverId(server), "Player History Is Unavailable"));
+    }
+
+    default Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) {
+        return Async.completed(PlayerActionResult.unavailable(command.operationId(), "Player Action Is Unavailable"));
+    }
+
+    default boolean residentPlayers(Object server) {
+        return false;
+    }
+
+    default boolean playerIpPoliciesAvailable(Object server) {
+        return false;
+    }
+
+    default Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) {
+        return Async.failed(new UnsupportedOperationException("Player Policies Are Unavailable"));
+    }
+
+    default Async<PlayerPolicies.IpSnapshot> playerIpPolicies(Object server, PlayerPolicies.Query query) {
+        return Async.failed(new UnsupportedOperationException("Player IP Policies Are Unavailable"));
+    }
+
+    default Async<PlayerCustomActions.Catalog> playerCustomActions(Object server) {
+        return Async.failed(new UnsupportedOperationException("Player Custom Actions Are Unavailable"));
+    }
+
+    default Async<PlayerActionResult> playerCustomCommand(Object server, PlayerCustomActions.Execute request) {
+        return Async.completed(PlayerActionResult.unavailable(request.operationId(), "Player Custom Action Is Unavailable"));
+    }
+
+    default Async<PlayerActionResult> playerStoppedCommand(Object server, PlayerCommand command) {
+        return Async.completed(PlayerActionResult.unavailable(command.operationId(), "Saved Player Action Is Unavailable"));
+    }
+
+    default Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
+        return Async.failed(new UnsupportedOperationException("Player Details Are Unavailable"));
+    }
+
     default Async<List<RemotelyServerApi.Player>> players(ServerModels.ClientServerView server) {
         return Async.failed(new UnsupportedOperationException("Player Management Is Unavailable"));
     }
@@ -248,7 +313,7 @@ public interface ServerUiCapabilityProvider {
         return List.of();
     }
 
-    default Optional<PlayerHistory> playerHistory(Object server, Object api, TerminalWidget terminal,
+    default Optional<HistorySources> playerHistory(Object server, Object api, TerminalWidget terminal,
                                                   Function<String, UUID> uuidResolver) {
         return Optional.empty();
     }
@@ -260,6 +325,55 @@ public interface ServerUiCapabilityProvider {
 
     default List<PlayerDataSource> playerDataSources(Object server, Object api) {
         return List.of();
+    }
+
+    default List<PlayerDataSource> playerDataSources(Object server, Object api, Supplier<PlayerSnapshot> current) {
+        List<PlayerDataSource> sources = new ArrayList<>(playerDataSources(server, api));
+        sources.add(new PlayerDataSource() {
+            @Override public String getId() { return "controller-saved"; }
+            @Override public int getPriority() { return 20; }
+            @Override public boolean isOnlineOnly() { return false; }
+            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name) { return fetch(playerId, name, () -> true); }
+            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name, BooleanSupplier valid) {
+                PlayerSnapshot captured = current.get();
+                if (captured == null || !valid.getAsBoolean()) return Async.completed(null);
+                PlayerSnapshot.Stamp expected = captured.stamp();
+                PlayerDetails.Request request = new PlayerDetails.Request(playerId, name, PlayerDetails.Mode.SAVED, expected);
+                return playerDetails(server, request).thenApply(result -> {
+                    PlayerSnapshot latest = current.get();
+                    if (!valid.getAsBoolean() || latest == null || !samePlayerOwner(latest.stamp(), expected)) return null;
+                    if (result == null || !playerId.equals(result.playerId()) || !samePlayerOwner(result.stamp(), expected) || !result.available()) return null;
+                    return new PlayerDataSnapshot(playerId, result.data(), result.source(), getPriority());
+                });
+            }
+        });
+        RconPlayerDataSource source = new RconPlayerDataSource(request -> {
+            if (!currentPlayerRead(current.get(), request.expected())) return Async.completed(PlayerRead.Result.unavailable(request, "Player State Is Unavailable"));
+            return playerRead(server, request).thenApply(result -> PlayerReadWire.checked(request, result));
+        });
+        sources.add(new PlayerDataSource() {
+            @Override public String getId() { return source.getId(); }
+            @Override public int getPriority() { return source.getPriority(); }
+            @Override public boolean isOnlineOnly() { return source.isOnlineOnly(); }
+            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name) { return fetch(playerId, name, () -> true); }
+            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name, BooleanSupplier valid) {
+                PlayerSnapshot captured = current.get();
+                if (captured == null || !captured.fresh(System.currentTimeMillis()) || !valid.getAsBoolean()) return Async.completed(null);
+                PlayerSnapshot.Stamp expected = captured.stamp();
+                BooleanSupplier admitted = () -> valid.getAsBoolean() && currentPlayerRead(current.get(), expected);
+                return source.fetch(playerId, name, expected, admitted).thenApply(result -> admitted.getAsBoolean() ? result : null);
+            }
+        });
+        return List.copyOf(sources);
+    }
+
+    private static boolean currentPlayerRead(PlayerSnapshot snapshot, PlayerSnapshot.Stamp expected) {
+        return snapshot != null && expected != null && snapshot.fresh(System.currentTimeMillis()) && snapshot.owner().equals(expected.owner())
+                && snapshot.epoch().equals(expected.epoch()) && snapshot.generation().equals(expected.generation());
+    }
+
+    private static boolean samePlayerOwner(PlayerSnapshot.Stamp actual, PlayerSnapshot.Stamp expected) {
+        return actual.owner().equals(expected.owner()) && actual.epoch().equals(expected.epoch()) && actual.generation().equals(expected.generation());
     }
 
     default Async<String> readPlayerActions(Object server) {
@@ -288,7 +402,7 @@ public interface ServerUiCapabilityProvider {
                 : Async.failed(new UnsupportedOperationException("Server Capability Inventory Is Unavailable"));
     }
 
-    record PlayerHistory(IPlayerHistoryProvider provider, IPlayerHistoryCollector collector) {
+    record HistorySources(IPlayerHistoryProvider provider, IPlayerHistoryCollector collector) {
     }
 
     interface ContentPlayerSource extends IPlayerSource {
@@ -433,6 +547,27 @@ public interface ServerUiCapabilityProvider {
         @Override
         public Async<ServerModels.WebsocketData> consoleSession(ServerModels.ClientServerView server) {
             return requiredApi().getServerWebsocket(requiredId(server));
+        }
+
+        @Override
+        public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) {
+            return requiredApi().readPlayer(serverId(server), request);
+        }
+
+        @Override
+        public Async<PlayerSnapshot> playerSnapshot(Object server) {
+            String id = serverId(server);
+            return requiredApi().getPlayerSnapshot(id);
+        }
+
+        @Override
+        public Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
+            return requiredApi().getPlayerHistory(serverId(server), query);
+        }
+
+        @Override
+        public Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) {
+            return requiredApi().executePlayerCommand(serverId(server), command);
         }
 
         @Override

@@ -29,7 +29,7 @@ public final class CollaborationSettingsController {
     }
 
     private List<Setting> createSettings() {
-        Setting.Builder builder = new Setting.Builder("Collaboration");
+        Setting.Builder builder = new Setting.Builder("ReCollab");
         builder.addOption(ConfigOption.<Boolean>builder("Custom Color")
             .description("Use your chosen color for cursors, activity, and messages. Turn this off to use your avatar color.")
             .bind(config::getCollaborationColorOverrideEnabled, config::setCollaborationColorOverrideEnabled)

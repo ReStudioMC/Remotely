@@ -5,7 +5,7 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.util.AsyncTools;
 
 import restudio.rebase.api.unified.InstanceApi;
-import restudio.rebase.backend.ExecutionProvider;
+import restudio.rebase.backend.ExecutionStatus;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.localcontrol.LifecycleManager;
@@ -417,7 +417,7 @@ public class NetworkLifecycleJobManager {
         return network.members().stream().filter(candidate -> candidate.nodeId().equals(nodeId)).findFirst().orElse(null);
     }
 
-    private Async<ExecutionProvider.ExecutionStatus> await(Instance instance, boolean ready, long deadline, String operationId) {
+    private Async<ExecutionStatus> await(Instance instance, boolean ready, long deadline, String operationId) {
         return status(instance).thenCompose(observed -> {
             boolean complete = ready ? observed.ready() : stopped(observed.state());
             boolean failedStart = ready && (observed.state() == InstanceState.CRASHED || observed.state() == InstanceState.STOPPED);
@@ -454,7 +454,7 @@ public class NetworkLifecycleJobManager {
         });
     }
 
-    private Async<ExecutionProvider.ExecutionStatus> status(Instance instance) {
+    private Async<ExecutionStatus> status(Instance instance) {
         return JvmAsyncBridge.fromFuture(InstanceApi.of(instance).console().getStatus());
     }
 

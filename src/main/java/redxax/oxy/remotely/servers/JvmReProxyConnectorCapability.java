@@ -9,10 +9,14 @@ import restudio.rebase.reproxy.ReProxyModels.RuntimeLimits;
 import restudio.rebase.reproxy.ReProxyModels.Ticket;
 import restudio.reproxy.connector.ReProxyConnector;
 import restudio.rescreen.platform.Async;
+import restudio.rebase.util.Executors;
 
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -129,6 +133,17 @@ public final class JvmReProxyConnectorCapability implements ReProxyConnectorCapa
                     throw new IllegalArgumentException("Endpoint Target Is Outside This Server Binding");
                 }
             }
+        }
+
+        @Override
+        public Async<Void> closeAndSettle(Instant deadline) {
+            ReProxyConnector original = connector;
+            if (original == null) return Async.failed(new IllegalStateException("The Original Connector Is Unavailable"));
+            return JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
+                try { original.closeAndSettle(deadline); }
+                catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new CompletionException(failure); }
+                catch (Exception failure) { throw new CompletionException(failure); }
+            }, Executors.IO));
         }
 
         @Override

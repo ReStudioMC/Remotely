@@ -45,11 +45,12 @@ import java.util.function.Supplier;
 import static restudio.rescreen.util.SoundUtils.playSound;
 
 public class ServerSubuserSettingsController {
-    private static final String SUBUSERS_TAB = "Subusers";
+    private static final String ACCESS_TAB = "ReCollab";
     private static final long LOAD_TIMEOUT_MS = 30000L;
 
     private final Supplier<Screen> popupOwner;
     private final SubuserSettingsProvider subuserFeature;
+    private final Supplier<String> resourceId;
     private final List<ServerModels.Subuser> subuserCache = new ArrayList<>();
     private final Map<String, ServerModels.PermissionCategory> permissionCategoryCache = new LinkedHashMap<>();
     private volatile boolean dataLoaded;
@@ -61,6 +62,10 @@ public class ServerSubuserSettingsController {
     private volatile boolean closed;
     private Setting setting;
     private AccessDashboard dashboard;
+    private ReStudioCommunityProvider dashboardProvider;
+    private String dashboardResource = "";
+    private String dashboardAccount = "";
+    private boolean dashboardAuthenticated;
     private PopupWidget popup;
     private long popupStamp;
     private PersonPicker people;
@@ -77,8 +82,14 @@ public class ServerSubuserSettingsController {
     }
 
     public ServerSubuserSettingsController(ReScreen parentScreen, SubuserSettingsProvider subuserFeature, Supplier<Screen> popupOwner) {
+        this(parentScreen, subuserFeature, popupOwner, null);
+    }
+
+    public ServerSubuserSettingsController(ReScreen parentScreen, SubuserSettingsProvider subuserFeature, Supplier<Screen> popupOwner,
+                                           Supplier<String> resourceId) {
         this.popupOwner = popupOwner;
         this.subuserFeature = subuserFeature == null ? SubuserSettingsProvider.unavailable("Subuser Feature Is Unavailable") : subuserFeature;
+        this.resourceId = resourceId == null ? this.subuserFeature::collaborationResourceId : resourceId;
     }
 
     public void cleanup() {
@@ -93,27 +104,41 @@ public class ServerSubuserSettingsController {
     }
 
     public List<Setting> getSettings() {
-        if (!subuserFeature.collaborationResourceId().isBlank()) {
-            if (dashboard == null && !closed) dashboard = new AccessDashboard(popupOwner, "SERVER", subuserFeature.collaborationResourceId(), ReStudioCommunityProviders.current(),
+        if (closed) return List.of();
+        String resource = safe(resourceId.get());
+        ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+        String account = safe(provider.userId());
+        if (dashboard != null && (!resource.equals(dashboardResource) || provider != dashboardProvider
+                || !account.equals(dashboardAccount) || provider.isAuthenticated() != dashboardAuthenticated)) {
+            dashboard.cleanup();
+            dashboard = null;
+        }
+        if (!resource.isBlank()) {
+            if (dashboard == null) {
+                dashboardResource = resource;
+                dashboardProvider = provider;
+                dashboardAccount = account;
+                dashboardAuthenticated = provider.isAuthenticated();
+                dashboard = new AccessDashboard(popupOwner, "SERVER", resource, provider,
                     () -> subuserFeature.getSystemPermissions().thenApply(this::normalizeCategories));
+            }
             return dashboard == null ? List.of() : List.of(dashboard.setting());
         }
-        if (closed) return setting == null ? List.of() : List.of(setting);
         if (setting != null) {
             if (subuserFeature.available()) ensureDataLoaded();
             return List.of(setting);
         }
         if (subuserFeature.available()) ensureDataLoaded();
 
-        Setting.Builder builder = new Setting.Builder("Server Subusers");
+        Setting.Builder builder = new Setting.Builder("Server Access");
         addSubuserButton = new IconButton.Builder().imagePath("add.png").hint("Add Subuser").size(18, 18).accentType(null)
                 .onClick(() -> showCreatePopup(permissionCategoryCache)).active(dataLoaded).build();
-        reloadButton = new IconButton.Builder().imagePath("reload.png").hint("Refresh Subusers").size(18, 18).accentType(null).onClick(this::loadData).build();
-        builder.addRow("overview", "", new MountableButtonWidget.Builder("Subusers").iconPath("twoPersons.png")
+        reloadButton = new IconButton.Builder().imagePath("reload.png").hint("Refresh Access").size(18, 18).accentType(null).onClick(this::loadData).build();
+        builder.addRow("overview", "", new MountableButtonWidget.Builder("Server Access").iconPath("twoPersons.png")
                 .description("Share Server Features And Edit Their Permissions").addWidget(addSubuserButton).addWidget(reloadButton).build());
         setting = builder.build();
         addRow = setting.getRows().getFirst();
-        stateRow = new PopupRow.Builder("", new AnimatedButton.Builder().label("Loading Subusers").active(false).build()).build();
+        stateRow = new PopupRow.Builder("", new AnimatedButton.Builder().label("Loading Access").active(false).build()).build();
         retryRow = new PopupRow.Builder("", new AnimatedButton.Builder().label("Retry Load")
                 .accentType(ThemeManager.getDefaultAccent()).onClick(this::loadData).build()).build();
         unavailableRow = new PopupRow.Builder("", new AnimatedButton.Builder().label("Subuser Feature Unavailable")
@@ -134,13 +159,13 @@ public class ServerSubuserSettingsController {
         List<PopupRow> rows = new ArrayList<>();
         rows.add(addRow);
         if (!dataLoaded) {
-            ((AnimatedButton) stateRow.getWidgets().getFirst()).setMessage(loadingData ? "Loading Subusers" : safe(loadError).isBlank() ? "Subusers Unavailable" : "Load Failed");
+            ((AnimatedButton) stateRow.getWidgets().getFirst()).setMessage(loadingData ? "Loading Access" : safe(loadError).isBlank() ? "Access Unavailable" : "Load Failed");
             rows.add(stateRow);
             if (!safe(loadError).isBlank()) rows.add(retryRow);
         } else if (subuserCache.isEmpty()) {
             subuserRows.values().forEach(row -> row.getWidgets().forEach(WidgetCleanup::cleanup));
             subuserRows.clear();
-            ((AnimatedButton) stateRow.getWidgets().getFirst()).setMessage("No Subusers Found");
+            ((AnimatedButton) stateRow.getWidgets().getFirst()).setMessage("No People With Access");
             rows.add(stateRow);
         } else {
             List<ServerModels.Subuser> subusers = new ArrayList<>(subuserCache);
@@ -484,7 +509,7 @@ public class ServerSubuserSettingsController {
     private void refreshSubusers() {
         if (closed) return;
         refreshRows();
-        if (popupOwner.get() instanceof SettingsScreen settings) settings.refreshTab(SUBUSERS_TAB);
+        if (popupOwner.get() instanceof SettingsScreen settings) settings.refreshTab(ACCESS_TAB);
     }
 
     private Map<String, ServerModels.PermissionCategory> normalizeCategories(ServerModels.SystemPermissions permissions) {

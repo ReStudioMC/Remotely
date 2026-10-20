@@ -130,6 +130,9 @@ public interface ApplicationHost {
         updateServerActivityMetrics(instance, onlinePlayers, maxPlayers, cpuPercent, memoryUsedMb, memoryMaxMb);
     }
 
+    default void detachClient(RemotelyClient client) {
+    }
+
     default void shutdownDesktopIntegrations() {
     }
 

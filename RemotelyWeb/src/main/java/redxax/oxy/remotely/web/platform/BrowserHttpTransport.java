@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 public final class BrowserHttpTransport implements HttpTransport {
     private static final char[] BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
@@ -33,6 +34,12 @@ public final class BrowserHttpTransport implements HttpTransport {
     private static int nextRequestId = 1;
     private final Set<Integer> ownedRequests = new HashSet<>();
     private final HttpEndpointPolicy endpointPolicy;
+
+    public interface StreamConsumer extends HttpResponse.ChunkConsumer {
+        Async<Void> start(int statusCode, String contentLength);
+        Async<Void> chunk(byte[] bytes);
+        @Override default void accept(byte[] bytes) { throw new UnsupportedOperationException("Use The Asynchronous Stream Consumer"); }
+    }
 
     public BrowserHttpTransport() {
         this(new BrowserHttpPolicy());
@@ -49,6 +56,17 @@ public final class BrowserHttpTransport implements HttpTransport {
 
     <T> Async<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler,
                                          BiConsumer<Long, Long> uploadProgress) {
+        return sendAsync(request, bodyHandler, uploadProgress, false, () -> true);
+    }
+
+    Async<HttpResponse<String>> sendWithoutRedirect(HttpRequest request, BooleanSupplier current) {
+        if (current == null) return Async.failed(new IllegalArgumentException("Browser Request Authority Is Required"));
+        return sendAsync(request, HttpResponse.BodyHandlers.ofString(), null, true, current);
+    }
+
+    private <T> Async<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler,
+                                               BiConsumer<Long, Long> uploadProgress, boolean noRedirect,
+                                               BooleanSupplier current) {
         Async<HttpResponse<T>> future = Async.pending();
         if (request == null || bodyHandler == null) {
             future.fail(new IllegalArgumentException("HTTP request and body handler are required"));
@@ -82,6 +100,7 @@ public final class BrowserHttpTransport implements HttpTransport {
             future.fail(failure);
             return future;
         }
+        String wireHeaders = headersJson(request.uri(), request.headers().map());
         Async<String> body = encodeBody(serializedBody);
         future.onCancel(body::cancel);
         body.whenComplete((encoded, failure) -> {
@@ -96,10 +115,10 @@ public final class BrowserHttpTransport implements HttpTransport {
             long timeout = request.timeout().map(Duration::toMillis).orElse(30_000L);
             try {
                 if (uploadProgress == null) {
-                    fetchBrowser(requestId, request.uri().toString(), request.method(), headersJson(request.uri(), request.headers().map()),
-                            encoded, timeout, callback(requestId));
+                    fetchBrowser(requestId, request.uri().toString(), request.method(), wireHeaders,
+                            encoded, timeout, noRedirect, current::getAsBoolean, callback(requestId));
                 } else {
-                    fetchBrowserUpload(requestId, request.uri().toString(), request.method(), headersJson(request.uri(), request.headers().map()),
+                    fetchBrowserUpload(requestId, request.uri().toString(), request.method(), wireHeaders,
                             encoded, timeout, callback(requestId));
                 }
             } catch (Throwable requestFailure) {
@@ -199,18 +218,33 @@ public final class BrowserHttpTransport implements HttpTransport {
         if (pending == null) return;
         pending.statusCode = statusCode;
         pending.headers = responseHeaders(contentLength, location, contentType, retryAfter, rateLimitReset, rateLimitResetAfter);
+        try {
+            Async<Void> admitted = pending.consumer instanceof StreamConsumer consumer ? consumer.start(statusCode, contentLength) : Async.completed(null);
+            admitted.whenComplete((ignored, failure) -> streamAcknowledged(requestId, pending, failure));
+        } catch (Throwable failure) { streamAcknowledged(requestId, pending, failure); }
     }
 
     public static void streamChunk(int requestId, String body) {
         StreamingPending pending = STREAMING.get(requestId);
         if (pending == null) return;
         try {
-            pending.consumer.accept(decodeBase64(body));
-        } catch (Exception exception) {
+            byte[] bytes = decodeBase64(body);
+            Async<Void> admitted;
+            if (pending.consumer instanceof StreamConsumer consumer) admitted = consumer.chunk(bytes);
+            else { pending.consumer.accept(bytes); admitted = Async.completed(null); }
+            admitted.whenComplete((ignored, failure) -> streamAcknowledged(requestId, pending, failure));
+        } catch (Throwable failure) { streamAcknowledged(requestId, pending, failure); }
+    }
+
+    private static void streamAcknowledged(int requestId, StreamingPending pending, Throwable failure) {
+        if (STREAMING.get(requestId) != pending) return;
+        if (failure == null) acknowledgeStream(requestId, true, "");
+        else {
+            acknowledgeStream(requestId, false, failure.getMessage() == null ? "Browser Stream Failed" : failure.getMessage());
             STREAMING.remove(requestId);
             pending.owner.ownedRequests.remove(requestId);
             abort(requestId);
-            pending.future.fail(exception);
+            pending.future.fail(failure);
         }
     }
 
@@ -354,6 +388,12 @@ public final class BrowserHttpTransport implements HttpTransport {
     private String headersJson(URI uri, Map<String, List<String>> headers) {
         StringBuilder json = new StringBuilder("{");
         boolean first = true;
+        String token = BrowserLaunchSession.impersonationToken();
+        if (endpointPolicy.permitsCredentials(uri) && uri.getPath().startsWith("/api/") && !uri.getPath().startsWith("/api/auth/")
+                && !token.isBlank() && !containsHeader(headers, "Authorization")) {
+            json.append("\"Authorization\":\"Bearer ").append(escapeJson(token)).append('"');
+            first = false;
+        }
         for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
             if (isBrowserForbiddenHeader(entry.getKey())) {
                 continue;
@@ -692,19 +732,20 @@ public final class BrowserHttpTransport implements HttpTransport {
     private static native void fetchBrowserUpload(int requestId, String url, String method, String headersJson, String body, long timeout,
                                                   BrowserCallback callback);
 
-    @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "callback"}, script = """
+    @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "noRedirect", "permitted", "callback"}, script = """
             var controllers = window.__remotelyFetchControllers || (window.__remotelyFetchControllers = {});
             var key = String(requestId);
             var target = new URL(url, window.location.href);
             var backendValue = window.__remotelyBackendOrigin || 'https://restudiomc.net';
             var backend = '';
             try { backend = new URL(backendValue, window.location.href).origin; } catch (error) { backend = ''; }
-            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit'};
+            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit', redirect: noRedirect ? 'error' : 'follow'};
             var controller = typeof AbortController === 'undefined' ? null : new AbortController();
             if (controller) {
                 options.signal = controller.signal;
                 controllers[key] = controller;
             }
+            if (noRedirect && !controller) throw new Error('Browser Drain Transport Is Unavailable');
             var timer = 0;
             if (timeout > 0) timer = window.setTimeout(function() {
                 if (controller) {
@@ -748,9 +789,38 @@ public final class BrowserHttpTransport implements HttpTransport {
                     window.setTimeout(next, 0);
                 });
             }
-            decodeBody().then(function() { return fetch(target.toString(), options); }).then(function(response) {
-                return response.arrayBuffer().then(function(buffer) {
-                    var bytes = new Uint8Array(buffer);
+            function readBody(response) {
+                if (!noRedirect) return response.arrayBuffer().then(function(buffer) { return new Uint8Array(buffer); });
+                if (!response.body) return Promise.resolve(new Uint8Array(0));
+                if (typeof response.body.getReader !== 'function') throw new Error('Browser Drain Transport Is Unavailable');
+                var reader = response.body.getReader();
+                var parts = [];
+                var length = 0;
+                function next() {
+                    return reader.read().then(function(part) {
+                        if (part.done) {
+                            var bytes = new Uint8Array(length);
+                            var offset = 0;
+                            parts.forEach(function(value) { bytes.set(value, offset); offset += value.length; });
+                            return bytes;
+                        }
+                        length += part.value.length;
+                        if (length > 65536) {
+                            reader.cancel().catch(function() {});
+                            controller.abort();
+                            throw new Error('Browser Drain Response Is Too Large');
+                        }
+                        parts.push(part.value);
+                        return next();
+                    });
+                }
+                return next();
+            }
+            decodeBody().then(function() {
+                if (!permitted()) throw new Error('Browser Request Authority Changed');
+                return fetch(target.toString(), options);
+            }).then(function(response) {
+                return readBody(response).then(function(bytes) {
                     var raw = '';
                     var chunk = 32768;
                     for (var index = 0; index < bytes.length; index += chunk) raw += String.fromCharCode.apply(null, bytes.subarray(index, Math.min(index + chunk, bytes.length)));
@@ -759,11 +829,11 @@ public final class BrowserHttpTransport implements HttpTransport {
                 });
             }).catch(function(error) {
                 finish();
-                callback({type: 'fail', message: String(error && (error.message || error))});
+                callback({type: 'fail', message: noRedirect ? 'Collaboration Drain Request Failed' : String(error && (error.message || error))});
             });
             """)
     private static native void fetchBrowser(int requestId, String url, String method, String headersJson, String body, long timeout,
-                                            BrowserCallback callback);
+                                            boolean noRedirect, BrowserPermit permitted, BrowserCallback callback);
 
     @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "callback"}, script = """
             var controllers = window.__remotelyFetchControllers || (window.__remotelyFetchControllers = {});
@@ -790,6 +860,24 @@ public final class BrowserHttpTransport implements HttpTransport {
                 for (var index = 0; index < bytes.length; index += chunk) raw += String.fromCharCode.apply(null, bytes.subarray(index, Math.min(index + chunk, bytes.length)));
                 return btoa(raw);
             }
+            function deliver(event) {
+                return new Promise(function(resolve,reject) {
+                    if (!controller || controller.signal.aborted) { reject(new Error('Browser Stream Cancelled')); return; }
+                    var aborting=function() { controller.remotelyResume=null; reject(new Error('Browser Stream Cancelled')); };
+                    controller.signal.addEventListener('abort',aborting,{once:true});
+                    controller.remotelyResume=function(ok,message) {
+                        controller.signal.removeEventListener('abort',aborting);
+                        controller.remotelyResume=null;
+                        if (ok) resolve(); else reject(new Error(message || 'Browser Stream Failed'));
+                    };
+                    callback(event);
+                });
+            }
+            function chunks(bytes,offset) {
+                if (offset>=bytes.length) return Promise.resolve();
+                return deliver({type:'stream-chunk',body:encode(bytes.subarray(offset,Math.min(bytes.length,offset+65536)))})
+                    .then(function() { return chunks(bytes,offset+65536); });
+            }
             function finish() {
                 if (timer) window.clearTimeout(timer);
                 if (controllers[key] === controller) delete controllers[key];
@@ -804,19 +892,20 @@ public final class BrowserHttpTransport implements HttpTransport {
                 callback({type: 'fail', message: 'Browser request timed out'});
             }, Number(timeout));
             Promise.resolve().then(function() { return fetch(target.toString(), options); }).then(function(response) {
-                callback({type: 'stream-start', status: response.status, contentLength: response.headers.get('content-length') || '', location: response.headers.get('location') || '', contentType: response.headers.get('content-type') || '', retryAfter: response.headers.get('retry-after') || '', rateLimitReset: response.headers.get('ratelimit-reset') || response.headers.get('x-ratelimit-reset') || response.headers.get('x-rate-limit-reset') || '', rateLimitResetAfter: response.headers.get('x-ratelimit-reset-after') || response.headers.get('x-rate-limit-reset-after') || ''});
+                return deliver({type: 'stream-start', status: response.status, contentLength: response.headers.get('content-length') || '', location: response.headers.get('location') || '', contentType: response.headers.get('content-type') || '', retryAfter: response.headers.get('retry-after') || '', rateLimitReset: response.headers.get('ratelimit-reset') || response.headers.get('x-ratelimit-reset') || response.headers.get('x-rate-limit-reset') || '', rateLimitResetAfter: response.headers.get('x-ratelimit-reset-after') || response.headers.get('x-rate-limit-reset-after') || ''}).then(function() {
                 var reader = response.body && response.body.getReader ? response.body.getReader() : null;
-                if (!reader) return response.arrayBuffer().then(function(buffer) {
-                    callback({type: 'stream-chunk', body: encode(new Uint8Array(buffer))});
-                });
+                if (!reader) {
+                    if (response.headers.get('content-length')==='0') return null;
+                    throw new Error('Browser Streaming Download Is Unavailable');
+                }
                 function pump() {
                     return reader.read().then(function(part) {
                         if (part.done) return null;
-                        callback({type: 'stream-chunk', body: encode(part.value)});
-                        return pump();
+                        return chunks(part.value,0).then(pump);
                     });
                 }
                 return pump();
+                });
             }).then(function() {
                 finish();
             }).catch(function(error) {
@@ -828,10 +917,18 @@ public final class BrowserHttpTransport implements HttpTransport {
     private static native void fetchStreaming(int requestId, String url, String method, String headersJson, String body, long timeout,
                                                BrowserCallback callback);
 
+    @JSBody(params = {"requestId", "ok", "message"}, script = "const owners=window.__remotelyFetchControllers; const owner=owners && owners[String(requestId)]; if (owner && owner.remotelyResume) owner.remotelyResume(ok,message);")
+    private static native void acknowledgeStream(int requestId, boolean ok, String message);
+
     @JSBody(params = {"requestId"}, script = "var controllers = window.__remotelyFetchControllers; if (controllers) { var key = String(requestId); var controller = controllers[key]; if (controller) controller.abort(); delete controllers[key]; }")
     private static native void abort(int requestId);
 
     private record Pending<T>(BrowserHttpTransport owner, Async<HttpResponse<T>> future, HttpResponse.BodyHandler<T> bodyHandler) {
+    }
+
+    @JSFunctor
+    private interface BrowserPermit extends JSObject {
+        boolean allowed();
     }
 
     @JSFunctor

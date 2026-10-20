@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.config;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
@@ -46,6 +47,10 @@ public final class DesktopSettingsScreenFactory {
             if (settingsScreen[0] != null) settingsScreen[0].refreshTab("Servers");
         });
         SettingsScreenRuntime runtime = new SettingsScreenRuntime() {
+            public AgentService agents() {
+                return client == null ? null : client.getComposition().agents(client);
+            }
+
             public void opened() {
                 DiscordRpcBridge.setGlobalSettingsActive();
             }

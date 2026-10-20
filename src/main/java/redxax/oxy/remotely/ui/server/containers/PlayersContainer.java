@@ -9,6 +9,7 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.rescreen.SelectableContainer;
 import restudio.rescreen.ui.rescreen.ReScreen;
@@ -24,7 +25,7 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class PlayersContainer extends SelectableContainer {
+public class PlayersContainer extends SelectableContainer implements WidgetCleanup {
     private ReScreen host;
     private TerminalWidget terminalWidget;
     private PlayerManagerController controller;
@@ -76,8 +77,14 @@ public class PlayersContainer extends SelectableContainer {
     }
 
     public void setInstance(Object newInstance) {
+        if (controller != null) controller.releaseUiBinding(this);
         controller = PlayerManagerController.getOrCreate(newInstance, capabilities);
         controller.setUiBindings(this, terminalWidget);
+    }
+
+    @Override
+    public void cleanup() {
+        if (controller != null) controller.releaseUiBinding(this);
     }
 
     public void setTerminalWidget(TerminalWidget terminalWidget) {

@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.web.platform;
 
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.data.flow.ReSyncIdentityProvider;
 import redxax.oxy.remotely.util.NameUuid;
 

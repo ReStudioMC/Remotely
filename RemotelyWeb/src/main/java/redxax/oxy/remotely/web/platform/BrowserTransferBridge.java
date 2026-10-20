@@ -3,6 +3,9 @@ package redxax.oxy.remotely.web.platform;
 import restudio.rebase.backend.TransferSink;
 import restudio.rebase.backend.TransferSource;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.HostActionHandler.Download;
+import restudio.rescreen.platform.HostActionHandler.DownloadDelivery;
+import java.util.Arrays;
 import restudio.rescreen.platform.browser.BrowserFile;
 import restudio.rescreen.platform.browser.BrowserHostActionHandler;
 
@@ -53,24 +56,16 @@ public final class BrowserTransferBridge {
 
     public static TransferSink downloadSink(BrowserHostActionHandler host, String name, String contentType) {
         Objects.requireNonNull(host, "host");
-        int downloadId = host.beginChunkedDownload(name, contentType);
-        if (downloadId < 0) {
-            throw new IllegalStateException("Browser Download Is Unavailable");
-        }
-        return new ChunkedDownloadSink(host, downloadId, name);
+        return new ChunkedDownloadSink(host.beginDownload(name, contentType), name);
+    }
+
+    public static Async<Void> reserve(TransferSink sink, long bytes) {
+        return sink instanceof ChunkedDownloadSink download ? download.reserve(bytes) : Async.completed(null);
     }
 
     public static Async<Void> abort(TransferSink sink) {
-        if (sink instanceof ChunkedDownloadSink chunked) {
-            return chunked.abort();
-        }
+        if (sink instanceof ChunkedDownloadSink download) return download.abort();
         return sink == null ? Async.completed(null) : sink.close();
-    }
-
-    public static void cancelDownload(BrowserHostActionHandler host, int downloadId) {
-        if (host != null && downloadId >= 0) {
-            host.cancelChunkedDownload(downloadId);
-        }
     }
 
     static void release(TransferSource source) {
@@ -169,59 +164,51 @@ public final class BrowserTransferBridge {
     }
 
     private static final class ChunkedDownloadSink implements TransferSink {
-        private final BrowserHostActionHandler host;
-        private final int downloadId;
+        private final Async<Download> preparing;
         private final String name;
+        private Async<Void> writes = Async.completed(null);
+        private Async<Void> closing;
+        private boolean reserved;
         private boolean terminated;
 
-        private ChunkedDownloadSink(BrowserHostActionHandler host, int downloadId, String name) {
-            this.host = host;
-            this.downloadId = downloadId;
+        private ChunkedDownloadSink(Async<Download> preparing, String name) {
+            this.preparing = Objects.requireNonNull(preparing);
             this.name = name == null || name.isBlank() ? "download" : name.strip();
         }
+        @Override public String name() { return name; }
 
-        @Override
-        public String name() {
-            return name;
+        private synchronized Async<Void> reserve(long bytes) {
+            if (reserved || terminated) return Async.failed(new IllegalStateException("Browser Download Reservation Changed"));
+            reserved = true;
+            writes = preparing.thenCompose(download -> download.reserve(bytes));
+            return writes;
         }
-
-        @Override
-        public synchronized Async<Void> write(TransferSource.Chunk chunk) {
-            if (terminated) return Async.failed(new IllegalStateException("Browser Download Is Closed"));
-            if (chunk == null) return Async.failed(new NullPointerException("chunk"));
-            try {
-                if (!host.appendChunk(downloadId, chunk.bytes())) {
-                    return Async.failed(new IllegalStateException("Browser Download Is Closed"));
-                }
-                return Async.completed(null);
-            } catch (Throwable failure) {
-                return Async.failed(failure);
+        @Override public synchronized Async<Void> write(TransferSource.Chunk chunk) {
+            if (!reserved || terminated) return Async.failed(new IllegalStateException("Browser Download Is Not Reserved Or Has Closed"));
+            byte[] bytes = Objects.requireNonNull(chunk).bytes();
+            for (int offset = 0; offset < bytes.length; offset += 65536) {
+                byte[] part = Arrays.copyOfRange(bytes, offset, Math.min(bytes.length, offset + 65536));
+                writes = writes.thenCompose(ignored -> preparing.thenCompose(download -> download.append(part)));
             }
+            return writes;
         }
-
-        @Override
-        public synchronized Async<Void> close() {
-            if (terminated) return Async.completed(null);
+        @Override public synchronized Async<Void> close() {
+            if (closing != null) return closing;
+            if (terminated) return Async.failed(new IllegalStateException("Browser Download Was Cancelled"));
             terminated = true;
-            try {
-                if (!host.finishChunkedDownload(downloadId)) {
-                    return Async.failed(new IllegalStateException("Browser Download Failed"));
+            closing = writes.thenCompose(ignored -> preparing.thenCompose(download -> download.finish().thenRun(() -> {
+                if (download.delivery() == DownloadDelivery.AVAILABLE && !download.showPrepared()) {
+                    throw new IllegalStateException("The Prepared Download Could Not Be Shown");
                 }
-                return Async.completed(null);
-            } catch (Throwable failure) {
-                return Async.failed(failure);
-            }
+            })));
+            return closing;
         }
-
         private synchronized Async<Void> abort() {
-            if (terminated) return Async.completed(null);
             terminated = true;
-            try {
-                host.cancelChunkedDownload(downloadId);
-                return Async.completed(null);
-            } catch (Throwable failure) {
-                return Async.failed(failure);
-            }
+            return preparing.thenCompose(download -> {
+                if (closing != null && closing.isDone() && closing.failure() == null) return download.discard();
+                return download.cancel();
+            });
         }
     }
 }

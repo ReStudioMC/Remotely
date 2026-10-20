@@ -13,6 +13,7 @@ import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.IconMessage;
+import restudio.rescreen.util.Identifier;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -96,6 +97,11 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private final IconMessage operationMessage;
     private final IconMessage reconnectingMessage;
     private final AnimatedButton consoleFallbackButton;
+    private final IconMessage accessMessage;
+    private final AnimatedButton accessButton;
+    private ServerTerminalPlatform.Access access;
+    private ServerTerminalPlatform.Access shownAccess;
+    private boolean accessButtonVisible;
     private final Map<String, RemotelyServerApi.Player> players = new HashMap<>();
     protected String cacheId;
     private boolean disposed;
@@ -138,16 +144,25 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         setSendExitOnShutdown(false);
         this.stoppedMessage = new IconMessage(0, 0, 64, 64, "Ready When You Are", "zz.png");
         this.connectingMessage = new IconMessage(0, 0, 64, 64, "Connecting...", "reverse.png");
+        this.connectingMessage.setIcon(Identifier.animatedIcon("loadingGreen"));
         this.operationMessage = new IconMessage(0, 0, 64, 64, "Working...", "remotely.png");
         this.reconnectingMessage = new IconMessage(0, 0, 64, 64, "Connection Lost\nReconnecting...", "reverse.png");
         this.consoleFallbackButton = new AnimatedButton(0, 0, 150, 18, "Use WebSocket Console");
         this.consoleFallbackButton.setAction(this::useConsoleFallback);
+        this.accessMessage = new IconMessage(0, 0, 64, 64, "", "server.png");
+        this.accessButton = new AnimatedButton(0, 0, 150, 18, "Connect");
+        this.accessButton.setAction(() -> {
+            ServerTerminalPlatform.Access current = platform.access();
+            if (current != null && current.request() != null) current.request().run();
+        });
         addOutputListener(this::onTerminalOutput);
         setOnConnectionLost(this::handleConnectionLost);
         platform.configure(this);
         platform.attach(this);
-        loadRetainedOutput();
-        loadPlayers();
+        if (platform.followsServerState()) {
+            loadRetainedOutput();
+            loadPlayers();
+        }
     }
 
     public ServerTerminal(int x, int y, int width, int height, TerminalSessionProvider provider) {
@@ -222,7 +237,8 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void start() {
-        if (!isRunningState() || !platform.canAttachTerminal(this)) {
+        if (platform.access() != null) return;
+        if ((platform.followsServerState() && !isRunningState()) || !platform.canAttachTerminal(this)) {
             if (!platform.replacesStatusPolling()) refreshStatus();
             return;
         }
@@ -270,10 +286,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     public void tick() {
         super.tick();
         consoleFallbackButton.tick();
+        accessButton.tick();
         if (disposed) return;
         long now = System.currentTimeMillis();
         platform.tick(this, now);
-        if (!platform.replacesStatusPolling() && now - lastStatusPoll >= STATUS_POLL_MS) {
+        access = platform.access();
+        if (access == null && !platform.replacesStatusPolling() && now - lastStatusPoll >= STATUS_POLL_MS) {
             lastStatusPoll = now;
             refreshStatus();
         }
@@ -293,6 +311,27 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        access = platform.access();
+        accessButtonVisible = access != null && access.request() != null && access.action() != null && !access.action().isBlank();
+        if (access != null) {
+            consoleFallbackVisible = false;
+            if (shownAccess != access) {
+                shownAccess = access;
+                accessMessage.setMessage(access.message());
+                accessMessage.setIcon(access.icon());
+                if (access.action() != null) accessButton.setMessage(access.action());
+            }
+            int contentHeight = accessMessage.getContentHeight();
+            int groupHeight = contentHeight + (accessButtonVisible ? accessButton.getHeight() + 12 : 0);
+            int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
+            accessMessage.setPosition(getX() + (getWidth() - accessMessage.getWidth()) / 2, top);
+            accessMessage.render(context, mouseX, mouseY, Config.deltaTime);
+            if (accessButtonVisible) {
+                accessButton.setPosition(getX() + (getWidth() - accessButton.getWidth()) / 2, top + contentHeight + 12);
+                accessButton.render(context, mouseX, mouseY, Config.deltaTime);
+            }
+            return;
+        }
         consoleFallbackVisible = !disposed && !isTerminalReady() && platform.canUseConsoleFallback(this);
         consoleFallbackY = getY() + getHeight() - consoleFallbackButton.getHeight() - 8;
         drawTerminalContent(context, mouseX, mouseY);
@@ -300,6 +339,10 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void drawTerminalContent(IDrawContext context, int mouseX, int mouseY) {
+        if (!platform.followsServerState()) {
+            super.drawContent(context, mouseX, mouseY);
+            return;
+        }
         if (shouldShowOperationOverlay()) {
             renderCentered(operationMessage, context, mouseX, mouseY);
             return;
@@ -336,12 +379,15 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
+        if (accessButtonVisible && accessButton.mouseClicked(event)) return true;
+        if (platform.access() != null) return false;
         if (consoleFallbackVisible && platform.canUseConsoleFallback(this) && consoleFallbackButton.mouseClicked(event)) return true;
         return super.mouseClicked(event);
     }
 
     @Override
     public void notifyStartRequested() {
+        if (!platform.followsServerState()) return;
         retainedOutputGeneration++;
         desiredPower = DesiredPower.RUNNING;
         lastStartRequested = System.currentTimeMillis();
@@ -363,6 +409,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void notifyStopRequested() {
+        if (!platform.followsServerState()) return;
         discardPendingInput();
         retainedOutputGeneration++;
         desiredPower = DesiredPower.STOPPED;
@@ -389,6 +436,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void onTerminalOutput(String message) {
+        if (!platform.followsServerState()) return;
         if (message == null || !message.contains("Server is offline.")) return;
         if (desiredPower == DesiredPower.STOPPED || explicitDisconnect) {
             forceStoppedView = true;
@@ -534,6 +582,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     void acceptPlatformState(String value) {
+        if (!platform.followsServerState()) return;
         if (value == null || value.isBlank()) return;
         String normalized = value.trim().toLowerCase(Locale.ROOT);
         state = normalized;

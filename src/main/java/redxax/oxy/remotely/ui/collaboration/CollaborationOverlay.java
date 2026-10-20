@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.ui.collaboration;
 
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.ui.widgets.AnimatedWidget;

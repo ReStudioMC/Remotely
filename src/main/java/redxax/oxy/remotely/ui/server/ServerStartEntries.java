@@ -2,7 +2,6 @@ package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.restudio.api.models.ServerModels;
-import restudio.rebase.util.VersionUtil;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsPack;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
@@ -41,12 +40,13 @@ final class ServerStartEntries {
             new Section("Development", "developer testing debugging"));
     private static final List<Section> SERVER = List.of(
             new Section("General", "name version software loader location modpack updates resources memory cpu disk"),
-            new Section("Features", "keep running auto restart restart delay restart attempts auto start reproxy enable msmp enable backend api enable standard provider global priority files priority console priority players priority player data interval eula management resync telemetry"),
+            new Section("Features", "keep running auto restart restart delay restart attempts auto start reproxy player data interval"),
             new Section("Java", "jvm java runtime memory ram xmx xms arguments garbage collector executable"),
             new Section("Discord", "discord presence privacy rpc"),
             new Section("Backups", "backup restore retention compression archive"),
             new Section("Schedules", "schedule timer cron backup restart tasks"),
             new Section("Player Actions", "player commands actions moderation kick ban whitelist operator"),
+            new Section("Live Settings", "game rules gamerules difficulty weather time whitelist players resync"),
             new Section("Extra Files", "configuration config files yaml json properties settings"),
             new Section("Storage Breakdown", "storage disk usage space folder size"));
 
@@ -66,9 +66,8 @@ final class ServerStartEntries {
 
     private static final Map<String, List<String>> SERVER_OPTIONS = Map.ofEntries(
             Map.entry("General", List.of("Server Name", "Op Me", "Whitelist")),
-            Map.entry("Features", List.of("Keep Running", "Auto Restart", "Restart Delay", "Restart Attempts", "Auto Start ReProxy", "Enable MSMP", "Enable Backend API", "Enable Standard Provider", "Global Priority", "Files Priority", "Console Priority", "Players Priority", "Player Data Interval")),
-            Map.entry("Java", List.of("Remote Java Runtime", "Manual Remote Java Path", "Java Runtime", "Memory (MB)", "Additional JVM Arguments")),
-            Map.entry("Management", List.of("Enable Management API", "Management Host", "Management Port", "Secret (40 chars)", "Enable TLS (SSL)", "Keystore Path", "Keystore Password")));
+            Map.entry("Features", List.of("Keep Running", "Auto Restart", "Restart Delay", "Restart Attempts", "Auto Start ReProxy", "Player Data Interval")),
+            Map.entry("Java", List.of("Remote Java Runtime", "Manual Remote Java Path", "Java Runtime", "Memory (MB)", "Additional JVM Arguments")));
 
     private ServerStartEntries() {
     }
@@ -111,18 +110,10 @@ final class ServerStartEntries {
         if ("RESTUDIO".equalsIgnoreCase(host.identity(server).backendType())) {
             entries.add(section(screen, host, server, key, name, new Section("Software Settings", "startup environment update install executable")));
             entries.add(section(screen, host, server, key, name, new Section("Network", "ports addresses domain subdomain allocations")));
-            entries.add(section(screen, host, server, key, name, new Section("Subusers", "sharing team users access permissions collaboration")));
+            entries.add(section(screen, host, server, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
         }
         if (host.supportsReProxy(source)) entries.add(section(screen, host, server, key, name, new Section("ReProxy", "domain ports addresses tunnel forwarding")));
-        ServerConfigurationTarget target = host.configurationTarget(source);
-        if (VersionUtil.isMSMPCompatible(target.version())) {
-            entries.add(section(screen, host, server, key, name, new Section("Management", "management server enabled address rcon password port")));
-            if (Boolean.parseBoolean(target.properties().get("management-server-enabled"))) {
-                entries.add(section(screen, host, server, key, name, new Section("Live Settings", "game rules gamerules difficulty weather time whitelist players")));
-            }
-        }
         SERVER_OPTIONS.forEach((tab, labels) -> {
-            if (tab.equals("Management") && !VersionUtil.isMSMPCompatible(target.version())) return;
             for (String label : labels) {
                 boolean local = "LOCAL".equalsIgnoreCase(host.identity(server).backendType());
                 if (tab.equals("Java") && ((label.contains("Remote") && local) || (label.equals("Java Runtime") && !local))) continue;

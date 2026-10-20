@@ -16,6 +16,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import restudio.rescreen.util.Notification;
 
 public final class ServerStartActions implements AutoCloseable {
     public record Source(String id, String label, Identifier icon, Object stamp, Object target) {
@@ -77,7 +79,7 @@ public final class ServerStartActions implements AutoCloseable {
 
     private static final List<LifecycleButtonWidget.Operation> OPERATIONS = List.of(LifecycleButtonWidget.Operation.START,
             LifecycleButtonWidget.Operation.STOP, LifecycleButtonWidget.Operation.RESTART);
-    private final ReScreen parent;
+    private final Supplier<ReScreen> parent;
     private final RemotelyClient client;
     private final ServerScreenHost host;
     private final Consumer<Runnable> publish;
@@ -89,6 +91,11 @@ public final class ServerStartActions implements AutoCloseable {
     private boolean closed;
 
     public ServerStartActions(ReScreen parent, RemotelyClient client, Consumer<Runnable> publish) {
+        this(() -> parent, client, publish);
+        Objects.requireNonNull(parent);
+    }
+
+    public ServerStartActions(Supplier<ReScreen> parent, RemotelyClient client, Consumer<Runnable> publish) {
         this.parent = Objects.requireNonNull(parent);
         this.client = Objects.requireNonNull(client);
         this.host = client.getHost().serverScreenHost(client);
@@ -158,11 +165,17 @@ public final class ServerStartActions implements AutoCloseable {
         if (closed || bindings.get(binding.source.id()) != binding) return;
         binding.admit();
         if (!supports(operation, binding.state) || !binding.availability.available()) return;
-        ServerDetailsScreen owner = owner(binding.source.target());
-        owner.requestLifecycle(binding.source.target(), operation, parent, () -> !closed && bindings.get(binding.source.id()) == binding);
+        ReScreen current = parent.get();
+        if (current == null || !ScreenManager.getInstance().isScreenActive(current)) {
+            new Notification("Server Action Unavailable", "Open A Supported Screen First", Notification.Type.WARN);
+            return;
+        }
+        ServerDetailsScreen owner = owner(binding.source.target(), current);
+        owner.requestLifecycle(binding.source.target(), operation, current,
+                () -> !closed && bindings.get(binding.source.id()) == binding && parent.get() == current);
     }
 
-    private ServerDetailsScreen owner(Object target) {
+    private ServerDetailsScreen owner(Object target, ReScreen current) {
         if (backgroundOwner != null && backgroundOwner.lifecyclePending(target)) return backgroundOwner;
         ScreenManager screens = ScreenManager.getInstance();
         if (screens.getCurrentScreen() instanceof ServerDetailsScreen details && details.servesLifecycle(client)) return details;
@@ -172,7 +185,7 @@ public final class ServerStartActions implements AutoCloseable {
                 if (!window.isClosing() && window.getScreen() instanceof ServerDetailsScreen details && details.servesLifecycle(client)) return details;
             }
         }
-        if (backgroundOwner == null) backgroundOwner = ServerDetailsScreen.lifecycleOwner(parent, client);
+        if (backgroundOwner == null) backgroundOwner = ServerDetailsScreen.lifecycleOwner(current, client);
         return backgroundOwner;
     }
 

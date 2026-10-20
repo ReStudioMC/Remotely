@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Identifier;
 import restudio.rebase.restudio.api.models.ServerModels;
 
@@ -88,6 +89,37 @@ public interface ServerIconProvider {
         return LogicalServerIconProvider.INSTANCE;
     }
 
+    static Identifier sharedIcon(Object server) {
+        if (!(server instanceof ServerModels.ClientServerView view) || !"COLLABORATION".equals(view.backendType) || view.environment == null
+                || view.identifier == null || view.identifier.isBlank()) return null;
+        String source = view.environment.get("collaboration.icon");
+        if (source == null || source.isBlank() || !source.startsWith("data:image/png;base64,") || source.length() > 350000) return null;
+        return SharedIcons.resolve(view.identifier, source);
+    }
+
+    static void releaseSharedIcon(ServerModels.ClientServerView server) { SharedIcons.remove(server.identifier); }
+
+    final class SharedIcons {
+        private record Image(String source, Object owner, Identifier image) { }
+        private static final Map<String, Image> IMAGES = BrowserSafeState.map();
+
+        private SharedIcons() { }
+
+        private static synchronized void remove(String server) { if (server != null) IMAGES.remove(server); }
+
+        private static synchronized Identifier resolve(String server, String source) {
+            var owner = ScreenManager.getInstance().imageAssets();
+            Image resident = IMAGES.get(server);
+            if (resident != null && resident.owner() == owner && resident.source().equals(source)) return resident.image();
+            Identifier image = owner.registerRemoteImage(source);
+            if (image != null) {
+                if (IMAGES.size() >= 128 && !IMAGES.containsKey(server)) IMAGES.remove(IMAGES.keySet().iterator().next());
+                IMAGES.put(server, new Image(source, owner, image));
+            }
+            return image;
+        }
+    }
+
     final class LogicalServerIconProvider implements ServerIconProvider {
         private static final Set<String> SOFTWARE_ICONS = Set.of("vanilla", "fabric", "forge", "neoforge", "paper", "purpur", "quilt", "spigot", "bukkit", "leaf", "velocity", "waterfall");
         private static final LogicalServerIconProvider INSTANCE = new LogicalServerIconProvider();
@@ -104,6 +136,8 @@ public interface ServerIconProvider {
 
         @Override
         public Identifier getQuickIconId(Object server) {
+            Identifier shared = sharedIcon(server);
+            if (shared != null) return shared;
             Identifier custom = customIconIds.get(serverKey(server));
             if (custom != null) {
                 return custom;
@@ -112,7 +146,7 @@ public interface ServerIconProvider {
                 return defaultIcon(logical.software(), logical.loader());
             }
             if (server instanceof ServerModels.ClientServerView view) {
-                return defaultIcon(view.loader, view.loader);
+                return defaultIcon(view.software, view.loader);
             }
             return defaultIcon("", "");
         }

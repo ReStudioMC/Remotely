@@ -1,0 +1,994 @@
+package redxax.oxy.remotely.ui.server;
+
+import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
+import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
+import restudio.rebase.backend.DeveloperCapabilityProvider;
+import restudio.rebase.backend.DeveloperCapabilityProviders;
+import restudio.rebase.backend.FileExplorerProviders;
+import restudio.rebase.backend.RemotePath;
+import restudio.rebase.developer.search.BackupStartSearch;
+import restudio.rebase.developer.search.LogStartSearch;
+import restudio.rebase.developer.search.WorkspaceFileCatalog;
+import restudio.rebase.developer.search.WorkspaceFileIndex;
+import restudio.rebase.resource.marketplace.ResourceBrowserContext;
+import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
+import restudio.rebase.resource.marketplace.ResourceStartSearch;
+import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.desktop.StartCatalog;
+import restudio.rescreen.ui.desktop.StartEntry;
+import restudio.rescreen.ui.desktop.StartMenuWidget;
+import restudio.rescreen.ui.rescreen.ReScreen;
+import restudio.rescreen.util.Identifier;
+import restudio.rescreen.util.Notification;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+public final class StartSources implements AutoCloseable {
+    public record Inventory(String authority, Object api, String context, ServerScreenHost.HostView remote, List<ServerModels.ClientServerView> servers) {
+        public Inventory {
+            authority = Objects.requireNonNull(authority);
+            context = Objects.requireNonNull(context);
+            servers = List.copyOf(servers);
+        }
+    }
+
+    private final RemotelyClient remotelyClient;
+    private final StartCatalog catalog;
+    private ServerScreenHost host;
+    private ServerIconManager icons;
+    private boolean started;
+    private ServerManagerScreen manager;
+    private volatile ReScreen context;
+    private Inventory inventory;
+    private Async<Inventory> inventoryRequest;
+    private long inventoryGeneration;
+    private long inventoryRevision;
+    private long lifetimeGeneration;
+    private long presentationGeneration;
+    private boolean inventoryDirty = true;
+    private boolean refreshQueued;
+    private boolean reloadQueued;
+    private boolean refreshing;
+    private StartMenuWidget.Search pendingQuery;
+    private volatile boolean closed;
+    private List<StartEntry> published = List.of();
+    private List<StartMenuWidget.Scope> scopes = List.of();
+    private List<String> providers = List.of();
+    private final Map<StartEntry.Category, Runnable> refreshers = new LinkedHashMap<>();
+    private Runnable resourceRefresh;
+    private String status = "";
+    private boolean loading;
+    private final Runnable inventoryChanged = () -> changed(true);
+    private final Runnable authorityChanged = () -> changed(true);
+    private final Consumer<ServerSettingsSnapshot> settingsChanged = ignored -> changed(false);
+    private WorkspaceFileCatalog startFileIndex;
+    private ResourceStartSearch startResourceSearch;
+    private LogStartSearch startLogSearch;
+    private BackupStartSearch startBackupSearch;
+    private ServerStartActions startServerActions;
+    private final Map<String, StartBackupBinding> startBackups = new LinkedHashMap<>();
+    private List<StartEntry> startLogEntries = List.of();
+    private List<StartEntry> startBackupEntries = List.of();
+    private List<StartEntry> startActionEntries = List.of();
+    private String startLogStatus = "";
+    private String startBackupStatus = "";
+    private boolean startResourceLoading;
+    private boolean startLogLoading;
+    private boolean startBackupLoading;
+    private long startSpecialRevision;
+    private long startPublishedSpecial = -1;
+    private long startBoundSpecial = -1;
+    private final Map<String, StartMarketBinding> startMarkets = new LinkedHashMap<>();
+    private ResourceStartSearch.Target startGlobalMarket;
+    private List<StartEntry> startResourceEntries = List.of();
+    private String startResourceStatus = "";
+    private StartMenuWidget.Search startSearch = new StartMenuWidget.Search("", "", null, "", false);
+    private long startBoundResources = -1;
+    private long startResourceRevision;
+    private long startPublishedResources = -1;
+    private final Map<String, StartFileRows> startFileRows = new LinkedHashMap<>();
+    private Map<String, ServerModels.ClientServerView> startServers = Map.of();
+    private List<StartEntry> startCatalog = List.of();
+    private boolean startCatalogDirty = true;
+    private String startAuthority = "";
+    private String startScope = "";
+    private final Map<String, StartFileBinding> startBindings = new LinkedHashMap<>();
+    private long startCatalogRevision;
+    private long startBoundCatalog = -1;
+    private long startPublishedCatalog = -1;
+    private long startPublishedIndex = -1;
+    private long startNavigationGeneration;
+    private Object startApi;
+    private record StartFileBinding(String backend, String path, Map<String, String> credentials, Object owner, ServerScreenHost.StorageFiles files, DeveloperCapabilityProvider.FileWatch watcher) {
+        private StartFileBinding {
+            credentials = Map.copyOf(credentials);
+        }
+    }
+
+    private record StartBackupBinding(StartFileBinding stamp, BackupStartSearch.Backend backend) {}
+    private record StartMarketStamp(StartFileBinding source, String version, String loader) {}
+    private record StartMarketBinding(StartMarketStamp stamp, ResourceStartSearch.Target target) {}
+    private record StartFileRows(StartFileBinding source, WorkspaceFileCatalog.Result result, String name, String serverId, Identifier icon, List<StartEntry> entries) {}
+
+
+    public StartSources(RemotelyClient client, StartCatalog catalog) {
+        remotelyClient = Objects.requireNonNull(client);
+        this.catalog = Objects.requireNonNull(catalog);
+        catalog.onSearch(this::query);
+    }
+
+    private void start() {
+        if (started || closed) return;
+        host = remotelyClient.getHost().serverScreenHost(remotelyClient);
+        icons = new ServerIconManager(host.iconProvider());
+        started = true;
+        host.addAuthStateListener(authorityChanged);
+        host.addInstanceChangeListener(inventoryChanged);
+        host.addNetworkChangeListener(inventoryChanged);
+        host.addRuntimeChangeListener(inventoryChanged);
+        ServerSettingsRegistry.getInstance().addListener(settingsChanged);
+    }
+
+    public String authority() {
+        if (closed) return "";
+        start();
+        ServerScreenHost.AccountIdentity account = host.accountIdentity();
+        String user = account == null || !account.authenticated() ? "" : !account.subjectId().isBlank() ? "subject:" + account.subjectId() : "name:" + account.displayName();
+        return user + ":" + host.authenticationSession();
+    }
+
+    public void attach(ServerManagerScreen view) {
+        if (closed) return;
+        if (manager != view) {
+            manager = Objects.requireNonNull(view);
+            startPublishedCatalog = -1;
+            startCatalogDirty = true;
+        }
+        context(view);
+        refresh();
+        project();
+    }
+
+    public void detach(ServerManagerScreen view) {
+        if (manager != view) return;
+        manager = null;
+        if (context == view) context(null);
+        catalog.publish(published);
+    }
+
+    public void context(ReScreen view) {
+        if (closed || context == view) return;
+        start();
+        context = view;
+        presentationGeneration++;
+        if (view != null && startResourceSearch != null) startResourceSearch.presentationChanged();
+        startNavigationGeneration++;
+        startBoundSpecial = -1;
+        startBackups.clear();
+        if (inventory != null && currentStartSearch()) bindStartSearches();
+    }
+
+    public void changed() {
+        changed(false);
+    }
+
+    private void changed(boolean reload) {
+        synchronized (this) {
+            if (closed) return;
+            reloadQueued |= reload;
+            if (refreshQueued) return;
+            refreshQueued = true;
+        }
+        ScreenManager.getInstance().execute(() -> {
+            boolean reread;
+            synchronized (this) {
+                refreshQueued = false;
+                reread = reloadQueued;
+                reloadQueued = false;
+            }
+            if (closed) return;
+            inventoryDirty |= reread;
+            if (reread) inventoryRevision++;
+            startCatalogDirty = true;
+            refresh();
+        });
+    }
+
+    public void refresh() {
+        if (closed || refreshing) return;
+        refreshing = true;
+        try {
+            refreshState();
+            StartMenuWidget.Search next = pendingQuery;
+            pendingQuery = null;
+            if (next != null && currentStartSearch()) searchStart(next);
+        } finally {
+            refreshing = false;
+        }
+        if (pendingQuery != null) ScreenManager.getInstance().execute(this::refresh);
+    }
+
+    private void refreshState() {
+        start();
+        String authority = authority();
+        Object api = remotelyClient.getApiClient();
+        if (!startAuthority.equals(authority) || startApi != api) {
+            resetStartSearch();
+            startAuthority = authority;
+            startApi = api;
+            inventory = null;
+            inventoryDirty = true;
+        }
+        if (!startCatalogDirty && !inventoryDirty && inventory != null) return;
+        Inventory contribution = manager == null ? null : manager.startInventory();
+        if (contribution != null) {
+            boolean ready = contribution.authority().equals(authority) && contribution.api() == api;
+            boolean changedContext = inventory == null || !inventory.context().equals(contribution.context()) || !Objects.equals(inventory.remote(), contribution.remote());
+            if (changedContext || ready && !inventory.servers().equals(contribution.servers())) {
+                retireInventory();
+                inventory = ready ? contribution : new Inventory(authority, api, contribution.context(), contribution.remote(), List.of());
+                inventoryDirty = !ready;
+                startCatalogDirty = true;
+            }
+        }
+        if (inventoryDirty || inventory == null) loadInventory();
+        if (inventory != null) rebuild();
+    }
+
+    private void loadInventory() {
+        if (inventoryRequest != null || closed) return;
+        Inventory previous = inventory;
+        String location = previous == null ? host.serverManagerMode() == ServerScreenHost.ServerManagerMode.REACTOR_ONLY ? "restudio" : "local" : previous.context();
+        ServerScreenHost.HostView remote = previous == null ? null : previous.remote();
+        String authority = startAuthority;
+        Object api = startApi;
+        long generation = ++inventoryGeneration;
+        long revision = inventoryRevision;
+        Async<Inventory> request;
+        try {
+            if (remote != null) {
+                request = host.remoteHosts().thenCompose(hosts -> {
+                    if (closed || generation != inventoryGeneration || !authority.equals(authority()) || api != remotelyClient.getApiClient()) return Async.failed(new Async.Cancellation());
+                    ServerScreenHost.HostView current = hosts == null ? null : hosts.stream().filter(value -> value.id().equals(remote.id())).findFirst().orElse(null);
+                    if (current == null) return Async.failed(new MissingLocation());
+                    return host.hostServers(current).thenApply(servers -> new Inventory(authority, api, location, current, servers == null ? List.of() : servers));
+                });
+            } else {
+                request = (location.equals("restudio") ? host.restudioServers() : host.localServers())
+                        .thenApply(servers -> new Inventory(authority, api, location, null, servers == null ? List.of() : servers));
+            }
+            Objects.requireNonNull(request);
+        } catch (RuntimeException failure) {
+            inventoryDirty = false;
+            setStartStatus("Server Search Could Not Refresh");
+            return;
+        }
+        inventoryRequest = request;
+        request.whenComplete((loaded, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || inventoryRequest != request || generation != inventoryGeneration || !authority.equals(authority()) || api != remotelyClient.getApiClient()) return;
+            inventoryRequest = null;
+            inventoryDirty = inventoryRevision != revision;
+            if (failure != null) {
+                if (missingLocation(failure)) {
+                    inventory = new Inventory(authority, api, location, remote, List.of());
+                    startCatalogDirty = true;
+                    rebuild();
+                }
+                setStartStatus("Server Search Could Not Refresh");
+                return;
+            }
+            inventory = loaded;
+            startCatalogDirty = true;
+            rebuild();
+            if (inventoryDirty) refresh();
+        }));
+    }
+
+    private static final class MissingLocation extends IllegalStateException {
+        private MissingLocation() {
+            super("The Selected Host Was Removed");
+        }
+    }
+
+    private boolean missingLocation(Throwable failure) {
+        Throwable current = failure;
+        while (current != null) {
+            if (current instanceof MissingLocation) return true;
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private void retireInventory() {
+        inventoryGeneration++;
+        Async<Inventory> request = inventoryRequest;
+        inventoryRequest = null;
+        if (request != null) request.cancel();
+    }
+
+    public void query(StartMenuWidget.Search request) {
+        if (closed) return;
+        pendingQuery = Objects.requireNonNull(request);
+        startSearch = request;
+        refresh();
+    }
+
+    private ReScreen presentation() {
+        ReScreen current = context;
+        return current != null && ScreenManager.getInstance().isScreenActive(current) ? current : null;
+    }
+
+    private boolean currentParent(ReScreen parent) {
+        return parent != null && parent == presentation();
+    }
+
+    private ReScreen actionParent() {
+        ReScreen current = presentation();
+        if (current == null) new Notification("Action Unavailable", "Open A Supported Screen First", Notification.Type.WARN);
+        return current;
+    }
+
+    private BackupStartSearch.Backend backupBackend(ServerModels.ClientServerView server) {
+        ReScreen parent = presentation();
+        return parent == null ? BackupStartSearch.Backend.unavailable("Open A Supported Screen To Browse Backups")
+                : host.startBackups(parent, host.iconTarget(server));
+    }
+
+    private List<StartEntry> dynamicEntries(Function<ReScreen, List<StartEntry>> factory) {
+        List<StartEntry> entries = factory.apply(null);
+        List<StartEntry> result = new ArrayList<>(entries.size());
+        long generation = lifetimeGeneration;
+        for (StartEntry entry : entries) {
+            Runnable action = () -> runEntry(factory, entry.id(), null, generation);
+            List<StartEntry.Action> actions = entry.actions().stream().map(control -> new StartEntry.Action(control.id(), control.label(), control.icon(),
+                    () -> runEntry(factory, entry.id(), control.id(), generation), control.enabled(), control.closeMenu())).toList();
+            result.add(new StartEntry(entry.id(), entry.title(), entry.detail(), entry.category(), entry.icon(), action, entry.searchTerms(),
+                    entry.scopeId(), entry.scopeLabel(), entry.badge(), actions, entry.selection()));
+        }
+        return List.copyOf(result);
+    }
+
+    private void runEntry(Function<ReScreen, List<StartEntry>> factory, String id, String action, long generation) {
+        ReScreen parent = actionParent();
+        if (parent == null || generation != lifetimeGeneration || !currentStartSearch()) return;
+        for (StartEntry entry : factory.apply(parent)) {
+            if (!entry.id().equals(id)) continue;
+            if (action == null) entry.action().run();
+            else entry.actions().stream().filter(control -> control.id().equals(action) && control.enabled()).findFirst().ifPresent(control -> control.action().run());
+            return;
+        }
+        new Notification("Action Unavailable", "The Selected Item Changed", Notification.Type.WARN);
+    }
+
+    private void openStartServer(String key) {
+        ReScreen parent = actionParent();
+        ServerModels.ClientServerView server = startServers.get(key);
+        if (parent == null || server == null || !currentStartSearch()) return;
+        if (CollaborationComposition.isGuest(server)) {
+            if (remotelyClient.collaboration() != null) remotelyClient.collaboration().open(parent, server, remotelyClient);
+        } else {
+            if (inventory.context().equals("restudio")) host.recordRecentRestudioServer(host.detailsTarget(server).id(), host.detailsTarget(server).id(), serverName(server));
+            host.mergeServerScreen(parent, server, false);
+        }
+    }
+
+    private StartEntry.Selection startServerSelection(ServerModels.ClientServerView server, String scope) {
+        String id = host.detailsTarget(server).id();
+        if (id.isBlank()) return null;
+        ServerScreenHost.ServerIdentity identity = host.identity(server);
+        Map<String, String> facts = new LinkedHashMap<>();
+        facts.put("serverId", id);
+        facts.put("source", scope);
+        facts.put("backend", identity.backendType());
+        if (identity.path() != null && !identity.path().isBlank()) {
+            RemotePath root = RemotePath.of(identity.path());
+            facts.put("root", root.value());
+            if (declaredRoot(identity.backendType(), root)) facts.put("rootId", "server");
+        }
+        return new StartEntry.Selection("server", id, facts);
+    }
+
+    private static boolean declaredRoot(String backend, RemotePath root) {
+        return ("LOCAL".equalsIgnoreCase(backend) || "SSH".equalsIgnoreCase(backend)) && root.isAbsolute() && !root.isRoot();
+    }
+
+    private static StartEntry.Selection fileSelection(String serverId, StartFileBinding binding, String scope, WorkspaceFileIndex.Entry entry) {
+        if (serverId.isBlank()) return null;
+        RemotePath root = binding.files().root();
+        Map<String, String> facts = new LinkedHashMap<>();
+        facts.put("serverId", serverId);
+        facts.put("path", entry.path().value());
+        facts.put("root", root.value());
+        facts.put("relativePath", entry.relativePath());
+        facts.put("backend", binding.backend());
+        facts.put("source", scope);
+        if (declaredRoot(binding.backend(), root)) facts.put("rootId", "server");
+        return new StartEntry.Selection(entry.directory() ? "folder" : "file", entry.path().value(), facts);
+    }
+
+    private Identifier startServerIcon(ServerModels.ClientServerView server) {
+        Identifier icon = icons.getQuickIconId(host.iconTarget(server));
+        return icon == null || icon.equals(Identifier.icon("server.png")) ? Identifier.icon("reverse.png") : icon;
+    }
+
+    private String serverName(ServerModels.ClientServerView server) {
+        return host.identity(server).name();
+    }
+
+    private String rootMessage(Throwable failure) {
+        Throwable current = failure;
+        while (current.getCause() != null) current = current.getCause();
+        return current.getMessage() == null || current.getMessage().isBlank() ? "Request Failed" : current.getMessage();
+    }
+
+    private void setStartEntries(List<StartEntry> entries) {
+        published = List.copyOf(entries);
+        if (manager != null) manager.startEntries(published);
+        else catalog.publish(published);
+    }
+
+    private void setStartScopes(List<StartMenuWidget.Scope> values, String selected, Consumer<String> listener) {
+        scopes = List.copyOf(values);
+        if (manager != null) manager.startScopes(scopes, selected, listener);
+    }
+
+    private void setStartStatus(String value) {
+        status = value;
+        if (manager != null) manager.startStatus(value);
+    }
+
+    private void setStartSearching(boolean value) {
+        loading = value;
+        if (manager != null) manager.startLoading(value);
+    }
+
+    private void setStartResourceProviders(List<String> values) {
+        providers = List.copyOf(values);
+        if (manager != null) manager.startProviders(providers);
+    }
+
+    private void setStartSearchRefresh(StartEntry.Category category, Runnable action) {
+        if (action == null) refreshers.remove(category);
+        else refreshers.put(category, action);
+        if (manager != null) manager.startRefresh(category, action);
+    }
+
+    private void setStartResourceRefresh(Runnable action) {
+        resourceRefresh = action;
+        if (manager != null) manager.startResourceRefresh(action);
+    }
+
+    private void project() {
+        if (manager == null) return;
+        manager.startEntries(published);
+        manager.startScopes(scopes, startScope, this::selectStartScope);
+        manager.startStatus(status);
+        manager.startLoading(loading);
+        manager.startProviders(providers);
+        manager.startResourceRefresh(resourceRefresh);
+        refreshers.forEach(manager::startRefresh);
+    }
+
+    @Override
+    public void close() {
+        if (closed) return;
+        closed = true;
+        if (started) {
+            host.removeAuthStateListener(authorityChanged);
+            host.removeInstanceChangeListener(inventoryChanged);
+            host.removeNetworkChangeListener(inventoryChanged);
+            host.removeRuntimeChangeListener(inventoryChanged);
+            ServerSettingsRegistry.getInstance().removeListener(settingsChanged);
+        }
+        manager = null;
+        context = null;
+        inventory = null;
+        resetStartSearch();
+        catalog.onSearch(null);
+        catalog.publish(List.of());
+    }
+    private void rebuild() {
+        if (startCatalogDirty) {
+            List<StartEntry> entries = new ArrayList<>(dynamicEntries(parent -> ServerStartEntries.global(parent, host)));
+
+            Map<String, ServerModels.ClientServerView> servers = new LinkedHashMap<>();
+            for (ServerModels.ClientServerView server : inventory.servers()) {
+                servers.putIfAbsent(inventory.context() + ":" + host.serverOrderKey(server), server);
+            }
+            startServers = Map.copyOf(servers);
+            String context = inventory.context();
+            for (ServerModels.ClientServerView server : servers.values()) {
+                String key = context + ":" + host.serverOrderKey(server);
+                String name = serverName(server);
+                entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
+                        startServerIcon(server), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name)
+                        .withSelection(startServerSelection(server, key)));
+                entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
+                        Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(startServerIcon(server)));
+                entries.addAll(dynamicEntries(parent -> {
+                    ServerModels.ClientServerView current = startServers.get(key);
+                    return current == null ? List.of() : ServerStartEntries.server(parent, host, current, "server:" + key);
+                }).stream().map(entry -> entry.withScope(key, name).withBadge(startServerIcon(server))).toList());
+                entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
+                        Identifier.icon("explorer.png"), () -> {
+                            ServerModels.ClientServerView current = startServers.get(key);
+                            ReScreen parent = actionParent();
+                            if (current != null && parent != null) host.openFileExplorer(parent, current);
+                        }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(startServerIcon(server)));
+            }
+            entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
+                    Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
+            startServers = Map.copyOf(servers);
+            boolean changedSource = startBindings.entrySet().stream().anyMatch(entry -> {
+                ServerModels.ClientServerView current = servers.get(entry.getKey());
+                if (current == null) return true;
+                return !currentStartSource(current, entry.getValue());
+            });
+            if (changedSource) {
+                startNavigationGeneration++;
+                startBindings.entrySet().removeIf(entry -> !currentStartSource(servers.get(entry.getKey()), entry.getValue()));
+            }
+            startCatalog = List.copyOf(entries);
+            startCatalogRevision++;
+            startCatalogDirty = false;
+            if (!servers.containsKey(startScope)) startScope = "";
+            setStartScopes(servers.entrySet().stream().map(entry -> new StartMenuWidget.Scope(entry.getKey(), serverName(entry.getValue()), startServerIcon(entry.getValue()))).toList(),
+                    startScope, this::selectStartScope);
+        }
+        bindStartFiles();
+        bindStartResources();
+        bindStartSearches();
+        publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+    }
+
+    private void selectStartScope(String scope) {
+        if (scope.equals(startScope) || !scope.isBlank() && !startServers.containsKey(scope)) return;
+        startScope = scope;
+        if (startFileIndex != null && !scope.isBlank()) startFileIndex.prioritize(scope);
+        if (startFileIndex != null) updateStartStatus(startFileIndex.snapshot());
+    }
+
+    private void bindStartFiles() {
+        if (startFileIndex != null && startBoundCatalog == startCatalogRevision) return;
+        startBoundCatalog = startCatalogRevision;
+        List<WorkspaceFileCatalog.Scope> scopes = new ArrayList<>();
+        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
+            String scope = entry.getKey();
+            ServerModels.ClientServerView server = entry.getValue();
+            StartFileBinding binding = startBindings.get(scope);
+            if (binding == null || !currentStartSource(server, binding)) {
+                ServerScreenHost.ServerIdentity identity = host.identity(server);
+                Object source = host.iconTarget(server);
+                ServerScreenHost.StorageFiles files = host.storageFiles(source);
+                DeveloperCapabilityProvider developer = DeveloperCapabilityProviders.resolve(source, files.provider());
+                binding = new StartFileBinding(identity.backendType(), identity.path(), host.configurationTarget(source).backendCredentials(),
+                        host.fileSourceOwner(source), files, developer.fileWatch());
+                startBindings.put(scope, binding);
+            }
+            ServerScreenHost.StorageFiles files = binding.files();
+            scopes.add(new WorkspaceFileCatalog.Scope(scope, files.provider(), files.root(), binding.watcher()));
+        }
+        if (startFileIndex == null) {
+            WorkspaceFileCatalog index = new WorkspaceFileCatalog(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
+            startFileIndex = index;
+            index.onChanged(snapshot -> {
+                if (startFileIndex == index && !closed) publishStartEntries(snapshot);
+            });
+        }
+        startFileIndex.setScopes(scopes);
+        if (!startScope.isBlank()) startFileIndex.prioritize(startScope);
+        startFileIndex.start();
+    }
+
+    private void bindStartResources() {
+        if (startResourceSearch != null && startBoundResources == startCatalogRevision) return;
+        startBoundResources = startCatalogRevision;
+        if (startResourceSearch == null) {
+            ResourceStartSearch search = new ResourceStartSearch(this::presentation, remotelyClient.getComposition().scheduler(), action -> ScreenManager.getInstance().execute(action));
+            startResourceSearch = search;
+            setStartResourceRefresh(search::refresh);
+            setStartSearchRefresh(StartEntry.Category.UPDATES, search::refresh);
+            search.onLoading(value -> {
+                if (startResourceSearch == search && !closed && startAuthority.equals(currentStartAuthority())
+                        && startApi == remotelyClient.getApiClient()) {
+                    startResourceLoading = value;
+                    updateStartLoading();
+                }
+            });
+            search.onEntries(entries -> {
+                if (startResourceSearch != search || closed || !startAuthority.equals(currentStartAuthority())
+                        || startApi != remotelyClient.getApiClient()) return;
+                if (startResourceEntries.equals(entries)) return;
+                startResourceEntries = List.copyOf(entries);
+                startResourceRevision++;
+                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+            });
+            search.onStatus(status -> {
+                if (startResourceSearch != search || closed || !startAuthority.equals(currentStartAuthority())
+                        || startApi != remotelyClient.getApiClient()) return;
+                startResourceStatus = status;
+                if (resourceStartSearch()) setStartStatus(status);
+            });
+            search.onProviders(this::setStartResourceProviders);
+        }
+        if (startGlobalMarket == null) {
+            ResourceMarketplaceProvider marketplace = host.resourceSearchMarketplace(null);
+            ResourceBrowserContext context = marketplace == null ? null : host.resourceSearchContext(null, marketplace);
+            if (context != null) startGlobalMarket = new ResourceStartSearch.Target("", "Online Resources", Identifier.icon("resources.png"),
+                    startAuthority, marketplace, context);
+        }
+        startMarkets.entrySet().removeIf(entry -> {
+            ServerModels.ClientServerView server = startServers.get(entry.getKey());
+            StartMarketStamp stamp = entry.getValue().stamp();
+            if (currentStartSource(server, stamp.source()) && startBindings.get(entry.getKey()) == stamp.source()
+                    && Objects.equals(server.version, stamp.version()) && Objects.equals(server.loader, stamp.loader())) return false;
+            entry.getValue().target().context().invalidate();
+            return true;
+        });
+        List<ResourceStartSearch.Target> targets = new ArrayList<>();
+        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
+            String id = entry.getKey();
+            ServerModels.ClientServerView server = entry.getValue();
+            StartFileBinding source = startBindings.get(id);
+            if (!currentStartSource(server, source)) continue;
+            StartMarketBinding binding = startMarkets.get(id);
+            String name = serverName(server);
+            Identifier icon = startServerIcon(server);
+            if (binding == null) {
+                Object target = host.iconTarget(server);
+                ResourceMarketplaceProvider marketplace = host.resourceSearchMarketplace(target);
+                ResourceBrowserContext context = marketplace == null ? null : host.resourceSearchContext(target, marketplace);
+                if (context == null) continue;
+                StartMarketStamp stamp = new StartMarketStamp(source, server.version, server.loader);
+                binding = new StartMarketBinding(stamp, new ResourceStartSearch.Target(id, name, icon, stamp, marketplace, context, host.detailsTarget(server).id()));
+                startMarkets.put(id, binding);
+            } else if (!binding.target().label().equals(name) || !Objects.equals(binding.target().icon(), icon)
+                    || !binding.target().serverId().equals(host.detailsTarget(server).id())) {
+                ResourceStartSearch.Target current = binding.target();
+                binding = new StartMarketBinding(binding.stamp(), new ResourceStartSearch.Target(id, name, icon, binding.stamp(), current.marketplace(), current.context(), host.detailsTarget(server).id()));
+                startMarkets.put(id, binding);
+            }
+            targets.add(binding.target());
+        }
+        startResourceSearch.setTargets(startGlobalMarket, targets);
+    }
+
+    private void bindStartSearches() {
+        if (startBoundSpecial == startCatalogRevision) return;
+        startBoundSpecial = startCatalogRevision;
+        if (startLogSearch == null) {
+            LogStartSearch search = new LogStartSearch(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
+            startLogSearch = search;
+            setStartSearchRefresh(StartEntry.Category.LOGS, search::refresh);
+            search.onEntries(entries -> {
+                if (startLogSearch != search || !currentStartSearch() || startLogEntries.equals(entries)) return;
+                startLogEntries = List.copyOf(entries);
+                startSpecialRevision++;
+                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+            });
+            search.onStatus(status -> {
+                if (startLogSearch != search || !currentStartSearch()) return;
+                startLogStatus = status;
+                if (startSearch.active() && startSearch.category() == StartEntry.Category.LOGS) setStartStatus(status);
+            });
+            search.onLoading(value -> {
+                if (startLogSearch != search || !currentStartSearch()) return;
+                startLogLoading = value;
+                updateStartLoading();
+            });
+        }
+        if (startBackupSearch == null) {
+            BackupStartSearch search = new BackupStartSearch(remotelyClient.getComposition().scheduler(), action -> ScreenManager.getInstance().execute(action));
+            startBackupSearch = search;
+            setStartSearchRefresh(StartEntry.Category.BACKUPS, search::refresh);
+            search.onEntries(entries -> {
+                if (startBackupSearch != search || !currentStartSearch() || startBackupEntries.equals(entries)) return;
+                startBackupEntries = List.copyOf(entries);
+                startSpecialRevision++;
+                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+            });
+            search.onStatus(status -> {
+                if (startBackupSearch != search || !currentStartSearch()) return;
+                startBackupStatus = status;
+                if (startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS) setStartStatus(status);
+            });
+            search.onLoading(value -> {
+                if (startBackupSearch != search || !currentStartSearch()) return;
+                startBackupLoading = value;
+                updateStartLoading();
+            });
+        }
+        if (startServerActions == null) {
+            ServerStartActions search = new ServerStartActions(this::presentation, remotelyClient, action -> ScreenManager.getInstance().execute(action));
+            startServerActions = search;
+            search.onEntries(entries -> {
+                if (startServerActions != search || !currentStartSearch() || startActionEntries.equals(entries)) return;
+                startActionEntries = List.copyOf(entries);
+                startSpecialRevision++;
+                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+            });
+        }
+        startBackups.entrySet().removeIf(entry -> startBindings.get(entry.getKey()) != entry.getValue().stamp());
+        List<LogStartSearch.Source> logs = new ArrayList<>();
+        List<BackupStartSearch.Source> backups = new ArrayList<>();
+        List<ServerStartActions.Source> actions = new ArrayList<>();
+        for (Map.Entry<String, ServerModels.ClientServerView> entry : startServers.entrySet()) {
+            String id = entry.getKey();
+            ServerModels.ClientServerView server = entry.getValue();
+            StartFileBinding source = startBindings.get(id);
+            if (!currentStartSource(server, source)) continue;
+            String name = serverName(server);
+            Identifier icon = startServerIcon(server);
+            ServerScreenHost.StorageFiles files = source.files();
+            logs.add(new LogStartSearch.Source(id, name, icon, source, files.provider(), files.root(),
+                    (path, line) -> openStartLog(id, source, path, line), source.watcher()));
+            StartBackupBinding backup = startBackups.get(id);
+            if (backup == null) {
+                backup = new StartBackupBinding(source, backupBackend(server));
+                startBackups.put(id, backup);
+            }
+            backups.add(new BackupStartSearch.Source(id, name, icon, source, backup.backend(), presentationGeneration));
+            actions.add(new ServerStartActions.Source(id, name, icon, source, host.iconTarget(server)));
+        }
+        startLogSearch.setSources(logs);
+        startBackupSearch.setSources(backups);
+        startServerActions.setSources(actions);
+        searchStart(startSearch);
+    }
+
+    private void openStartLog(String scope, StartFileBinding binding, RemotePath path, int line) {
+        ReScreen parent = actionParent();
+        if (parent == null) return;
+        ServerModels.ClientServerView server = startServers.get(scope);
+        if (!currentStartSearch() || server == null || startBindings.get(scope) != binding || !currentStartSource(server, binding)) return;
+        ServerScreenHost.StorageFiles files = binding.files();
+        String authority = startAuthority;
+        long generation = ++startNavigationGeneration;
+        FileExplorerProviders.canOpenEditor(files.provider(), path).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
+            ServerModels.ClientServerView current = startServers.get(scope);
+            if (!currentStartSearch() || !currentParent(parent) || generation != startNavigationGeneration || startBindings.get(scope) != binding
+                    || !authority.equals(startAuthority) || !currentStartSource(current, binding)) return;
+            if (failure != null) {
+                new Notification("Log Open Failed", rootMessage(failure), Notification.Type.ERROR);
+                return;
+            }
+            Object context = host.iconTarget(current);
+            FileExplorerProviders.EditorOpen opened = Boolean.TRUE.equals(accepted)
+                    ? FileExplorerProviders.openEditor(parent, context, files.provider(), files.root(), path, files.root(), line)
+                    : FileExplorerProviders.EditorOpen.REJECTED;
+            if (opened.opened()) return;
+            if (opened.failed()) {
+                new Notification("Log Open Failed", rootMessage(opened.failure()), Notification.Type.ERROR);
+                return;
+            }
+            host.application().setScreen(new FileExplorerScreen(parent, context, path.parent(), files.root(), false, files.provider()));
+        }));
+    }
+
+    private boolean currentStartSearch() {
+        return !closed && startAuthority.equals(currentStartAuthority()) && startApi == remotelyClient.getApiClient();
+    }
+
+    private boolean resourceStartSearch() {
+        return startSearch.active() && (startSearch.category() == StartEntry.Category.RESOURCES || startSearch.category() == StartEntry.Category.UPDATES);
+    }
+
+    private void updateStartLoading() {
+        boolean loading = resourceStartSearch() && startResourceLoading
+                || startSearch.active() && startSearch.category() == StartEntry.Category.LOGS && startLogLoading
+                || startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS && startBackupLoading;
+        setStartSearching(loading);
+    }
+
+    private void searchStart(StartMenuWidget.Search query) {
+        startSearch = query;
+        if (startFileIndex != null) startFileIndex.prioritize(query.fileScopeIds() == null ? query.scopeIds() : query.fileScopeIds());
+        if (startResourceSearch != null) startResourceSearch.search(query);
+        if (startLogSearch != null) startLogSearch.search(query);
+        if (startBackupSearch != null) startBackupSearch.search(query);
+        if (startServerActions != null) startServerActions.search(query);
+        updateStartLoading();
+        if (startFileIndex != null) updateStartStatus(startFileIndex.snapshot());
+    }
+
+    private void publishStartEntries(WorkspaceFileCatalog.Snapshot snapshot) {
+        if (!startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()) return;
+        long revision = snapshot == null ? -1 : snapshot.revision();
+        long resourcesRevision = startResourceRevision;
+        if (startPublishedCatalog == startCatalogRevision && startPublishedIndex == revision && startPublishedResources == resourcesRevision && startPublishedSpecial == startSpecialRevision) return;
+        startPublishedCatalog = startCatalogRevision;
+        startPublishedIndex = revision;
+        startPublishedResources = resourcesRevision;
+        startPublishedSpecial = startSpecialRevision;
+        List<StartEntry> entries = new ArrayList<>(startCatalog);
+        if (snapshot != null) {
+            for (WorkspaceFileCatalog.Result result : snapshot.scopes()) {
+                String scope = result.scope().id();
+                ServerModels.ClientServerView server = startServers.get(scope);
+                StartFileBinding binding = startBindings.get(scope);
+                if (server == null || !currentStartSource(server, binding) || result.scope().provider() != binding.files().provider()
+                        || !result.scope().root().equals(binding.files().root())) continue;
+                String name = serverName(server);
+                String serverId = host.detailsTarget(server).id();
+                Identifier icon = startServerIcon(server);
+                StartFileRows rows = startFileRows.get(scope);
+                if (rows == null || rows.source() != binding || rows.result() != result || !rows.name().equals(name) || !rows.serverId().equals(serverId) || !Objects.equals(rows.icon(), icon)) {
+                    List<StartEntry> files = new ArrayList<>();
+                    for (WorkspaceFileIndex.Entry entry : result.files().entries()) {
+                        files.add(new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), name + " / " + entry.relativePath(),
+                                StartEntry.Category.FILES, Identifier.icon(entry.directory() ? "folder.png" : "file.png"),
+                                () -> openStartFile(scope, entry), List.of(entry.relativePath())).withScope(scope, name).withBadge(icon)
+                                .withSelection(fileSelection(serverId, binding, scope, entry)));
+                    }
+                    rows = new StartFileRows(binding, result, name, serverId, icon, List.copyOf(files));
+                    startFileRows.put(scope, rows);
+                }
+                entries.addAll(rows.entries());
+            }
+        }
+        entries.addAll(startResourceEntries);
+        entries.addAll(startLogEntries);
+        entries.addAll(startBackupEntries);
+        entries.addAll(startActionEntries);
+        if (snapshot != null) startFileRows.keySet().retainAll(snapshot.scopes().stream().map(result -> result.scope().id()).collect(Collectors.toSet()));
+        if (snapshot != null) updateStartStatus(snapshot);
+        setStartEntries(entries);
+    }
+
+    private void updateStartStatus(WorkspaceFileCatalog.Snapshot snapshot) {
+        if (resourceStartSearch()) {
+            setStartStatus(startResourceStatus);
+            return;
+        }
+        if (startSearch.active() && startSearch.category() == StartEntry.Category.LOGS) {
+            setStartStatus(startLogStatus);
+            return;
+        }
+        if (startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS) {
+            setStartStatus(startBackupStatus);
+            return;
+        }
+        if (startSearch.active() && startSearch.category() == StartEntry.Category.CALCULATOR) {
+            setStartStatus("");
+            return;
+        }
+        if (startSearch.scopeIds().size() == 1) {
+            WorkspaceFileCatalog.Result selected = snapshot.scopes().stream().filter(result -> result.scope().id().equals(startSearch.scopeId())).findFirst().orElse(null);
+            if (selected != null && !selected.files().detail().isBlank()) {
+                setStartStatus(selected.files().detail());
+                return;
+            }
+        }
+        List<WorkspaceFileCatalog.Result> selected = startSearch.scopeIds().isEmpty() ? snapshot.scopes()
+                : snapshot.scopes().stream().filter(result -> startSearch.scopeIds().contains(result.scope().id())).toList();
+        int count = selected.stream().mapToInt(result -> result.files().entries().size()).sum();
+        String detail = selected.stream().map(result -> result.files().detail()).filter(value -> !value.isBlank()).distinct().collect(Collectors.joining(". "));
+        setStartStatus(detail.isBlank() ? count + " Files And Folders Across " + selected.size() + " Servers" : detail);
+    }
+
+    private void openStartFile(String scope, WorkspaceFileIndex.Entry entry) {
+        ReScreen parent = actionParent();
+        if (parent == null) return;
+        ServerModels.ClientServerView server = startServers.get(scope);
+        StartFileBinding binding = startBindings.get(scope);
+        if (server == null || !currentStartSource(server, binding)
+                || !startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()) return;
+        ServerScreenHost.StorageFiles files = binding.files();
+        String authority = startAuthority;
+        long generation = ++startNavigationGeneration;
+        if (entry.directory()) {
+            host.application().setScreen(new FileExplorerScreen(parent, host.iconTarget(server), entry.path(), files.root(), false, files.provider()));
+            return;
+        }
+        FileExplorerProviders.canOpenEditor(files.provider(), entry.path()).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
+            ServerModels.ClientServerView current = startServers.get(scope);
+            if (closed || !currentParent(parent) || generation != startNavigationGeneration || startBindings.get(scope) != binding
+                    || !authority.equals(currentStartAuthority()) || remotelyClient.getApiClient() != startApi || current == null
+                    || !currentStartSource(current, binding)) return;
+            if (failure != null) {
+                new Notification("File Open Failed", rootMessage(failure), Notification.Type.ERROR);
+                return;
+            }
+            Object context = host.iconTarget(server);
+            FileExplorerProviders.EditorOpen opened = Boolean.TRUE.equals(accepted)
+                    ? FileExplorerProviders.openEditor(parent, context, files.provider(), files.root(), entry.path(), files.root())
+                    : FileExplorerProviders.EditorOpen.REJECTED;
+            if (opened.opened()) return;
+            if (opened.failed()) {
+                new Notification("File Open Failed", rootMessage(opened.failure()), Notification.Type.ERROR);
+                return;
+            }
+            host.application().setScreen(new FileExplorerScreen(parent, context, entry.path().parent(), files.root(), false, files.provider()));
+        }));
+    }
+
+    private void resetStartSearch() {
+        lifetimeGeneration++;
+        retireInventory();
+        dropStartFiles();
+        startCatalog = List.of();
+        startServers = Map.of();
+        startCatalogDirty = true;
+        startAuthority = "";
+        startScope = "";
+        startApi = null;
+        startCatalogRevision++;
+        startPublishedCatalog = -1;
+        startPublishedIndex = -1;
+        setStartEntries(List.of());
+        setStartScopes(List.of(), "", null);
+        setStartStatus("");
+    }
+
+    private String currentStartAuthority() {
+        return authority();
+    }
+
+    private boolean currentStartSource(ServerModels.ClientServerView server, StartFileBinding binding) {
+        if (server == null || binding == null) return false;
+        ServerScreenHost.ServerIdentity identity = host.identity(server);
+        Object source = host.iconTarget(server);
+        return binding.backend().equals(identity.backendType()) && binding.path().equals(identity.path())
+                && binding.credentials().equals(host.configurationTarget(source).backendCredentials())
+                && binding.owner() == host.fileSourceOwner(source);
+    }
+
+    private void dropStartFiles() {
+        startNavigationGeneration++;
+        if (startResourceSearch != null) startResourceSearch.close();
+        if (startLogSearch != null) startLogSearch.close();
+        if (startBackupSearch != null) startBackupSearch.close();
+        if (startServerActions != null) startServerActions.close();
+        startLogSearch = null;
+        startBackupSearch = null;
+        startServerActions = null;
+        startBackups.clear();
+        startLogEntries = List.of();
+        startBackupEntries = List.of();
+        startActionEntries = List.of();
+        startLogStatus = "";
+        startBackupStatus = "";
+        startResourceLoading = false;
+        startLogLoading = false;
+        startBackupLoading = false;
+        startBoundSpecial = -1;
+        startPublishedSpecial = -1;
+        startSpecialRevision++;
+        startResourceSearch = null;
+        startMarkets.values().forEach(binding -> binding.target().context().invalidate());
+        startMarkets.clear();
+        if (startGlobalMarket != null) startGlobalMarket.context().invalidate();
+        startGlobalMarket = null;
+        startResourceEntries = List.of();
+        startResourceStatus = "";
+        startSearch = new StartMenuWidget.Search("", "", null, "", false);
+        setStartResourceRefresh(null);
+        setStartSearchRefresh(StartEntry.Category.UPDATES, null);
+        setStartSearchRefresh(StartEntry.Category.LOGS, null);
+        setStartSearchRefresh(StartEntry.Category.BACKUPS, null);
+        setStartSearching(false);
+        setStartResourceProviders(List.of());
+        startResourceRevision++;
+        startFileRows.clear();
+        startBoundResources = -1;
+        startPublishedResources = -1;
+        if (startFileIndex != null) startFileIndex.close();
+        startFileIndex = null;
+        startBindings.clear();
+        startBoundCatalog = -1;
+        startPublishedIndex = -1;
+    }
+
+}

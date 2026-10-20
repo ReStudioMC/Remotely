@@ -42,8 +42,11 @@ public final class ServerSettingsCatalogService {
     private boolean closed;
 
     public ServerSettingsCatalogService(MetadataRepository metadata) {
-        this(metadata, new ResolvedCatalogRepository(), new HostedServerSettingsProvider(ServerSettingsRegistry.getInstance()),
-            Clock.system());
+        this(metadata, ServerSettingsRegistry.getInstance());
+    }
+
+    public ServerSettingsCatalogService(MetadataRepository metadata, ServerSettingsRegistry registry) {
+        this(metadata, new ResolvedCatalogRepository(), new HostedServerSettingsProvider(registry), Clock.system());
     }
 
     ServerSettingsCatalogService(MetadataRepository metadata, ResolvedCatalogRepository resolved,

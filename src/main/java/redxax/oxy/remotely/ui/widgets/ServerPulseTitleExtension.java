@@ -1,4 +1,5 @@
 package redxax.oxy.remotely.ui.widgets;
+import restudio.rebase.backend.ResourceUsage;
 import java.time.Duration;
 import java.util.Deque;
 
@@ -73,13 +74,12 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private record RecentNetworkLifecycle(boolean joined, long occurredAt) {
     }
 
-    private record PlayerSubscription(PlayerManagerController controller, Consumer<PlayerManagerController.PlayerSnapshot> listener) {
+    private record PlayerSubscription(PlayerManagerController controller, Consumer<PlayerManagerController.PlayerListSnapshot> listener, long generation) {
     }
 
     private static final long REFRESH_INTERVAL_MS = 5_000L;
     private static final long DISCOVERY_INTERVAL_MS = 30_000L;
     private static final long PLAYER_STABILITY_MS = 750L;
-    private static final long PLAYER_INITIALIZATION_MS = 5_000L;
     private static final long NETWORK_TRANSFER_GRACE_MS = 5_000L;
     private static final long AUTHORITATIVE_EVENT_WINDOW_MS = 30_000L;
     private static final long EVENT_DURATION_MS = 4_200L;
@@ -96,7 +96,6 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private final Map<String, Map<UUID, UnifiedPlayer>> knownPlayers = new HashMap<>();
     private final Map<String, Map<UUID, UnifiedPlayer>> observedPlayers = new HashMap<>();
     private final Map<String, Long> observedPlayersSince = new HashMap<>();
-    private final Map<String, Long> playerSubscriptionStartedAt = new HashMap<>();
     private final Map<UUID, Identifier> playerFaces = BrowserSafeState.map();
     private final Map<UUID, Long> playerFaceRetryAt = BrowserSafeState.map();
     private final Set<UUID> requestedPlayerFaces = BrowserSafeState.set();
@@ -110,6 +109,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private final Map<String, MountableButtonWidget> rows = new LinkedHashMap<>();
     private final MountableButtonWidget emptyRow = new MountableButtonWidget.Builder("No Running Servers").description("Statuses update automatically").build();
     private volatile List<ServerSnapshot> snapshots = List.of();
+    private long playerSubscriptionGeneration;
     private volatile long nextRefreshAt;
     private volatile long nextDiscoveryAt;
     private DesktopNetworkManager networkManager;
@@ -346,7 +346,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private Async<ServerSnapshot> collectSnapshot(Instance instance) {
-        ResourceUsageFeature.ResourceUsage empty = emptyUsage();
+        ResourceUsage empty = emptyUsage();
         return AsyncTools.withTimeout(resourceUsage(instance), TaskSchedulers.current(), Duration.ofSeconds(4)).exceptionally(ignored -> empty).thenApply(usage -> {
             List<UnifiedPlayer> players = snapshots.stream().filter(snapshot -> snapshot.instance().getInstanceId().equals(instance.getInstanceId()))
                     .findFirst().map(ServerSnapshot::players).orElseGet(List::of);
@@ -354,14 +354,14 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         });
     }
 
-    private Async<ResourceUsageFeature.ResourceUsage> resourceUsage(Instance instance) {
+    private Async<ResourceUsage> resourceUsage(Instance instance) {
         ServerBackend backend = instance.getBackend();
         if (backend == null) return Async.completed(emptyUsage());
         return backend.getFeature(ResourceUsageFeature.class).map(ResourceUsageFeature::getResourcesAsync).orElseGet(() -> Async.completed(emptyUsage()));
     }
 
-    private ResourceUsageFeature.ResourceUsage emptyUsage() {
-        return new ResourceUsageFeature.ResourceUsage(0, 0, 0, 0, 0, 0, 0);
+    private ResourceUsage emptyUsage() {
+        return new ResourceUsage(0, 0, 0, 0, 0, 0, 0);
     }
 
     private void applySnapshots(List<ServerSnapshot> updated) {
@@ -379,39 +379,63 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         Set<String> runningIds = running.stream().map(Instance::getInstanceId).collect(Collectors.toSet());
         List<String> removed = subscriptions.keySet().stream().filter(id -> !runningIds.contains(id)).toList();
         for (String id : removed) {
+            String scope = playerScope(id);
             PlayerSubscription subscription = subscriptions.remove(id);
             subscription.controller().removePlayerListener(subscription.listener());
+            pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
             knownPlayers.remove(id);
             observedPlayers.remove(id);
             observedPlayersSince.remove(id);
-            playerSubscriptionStartedAt.remove(id);
             initializedPlayers.remove(id);
         }
         for (Instance instance : running) {
-            PlayerSubscription subscription = subscriptions.computeIfAbsent(instance.getInstanceId(), ignored -> {
+            String id = instance.getInstanceId();
+            PlayerSubscription subscription = subscriptions.get(id);
+            if (subscription == null) {
                 PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
-                Consumer<PlayerManagerController.PlayerSnapshot> listener = snapshot -> applyPlayers(instance, snapshot);
-                playerSubscriptionStartedAt.put(instance.getInstanceId(), System.currentTimeMillis());
+                long generation = ++playerSubscriptionGeneration;
+                Consumer<PlayerManagerController.PlayerListSnapshot> listener = snapshot -> {
+                    PlayerSubscription current = subscriptions.get(id);
+                    if (current != null && current.generation() == generation) applyPlayers(instance, snapshot);
+                };
+                subscription = new PlayerSubscription(controller, listener, generation);
+                subscriptions.put(id, subscription);
                 controller.addPlayerListener(listener);
-                return new PlayerSubscription(controller, listener);
-            });
+            }
             subscription.controller().refreshPlayerSnapshots();
         }
     }
 
-    private void applyPlayers(Instance instance, PlayerManagerController.PlayerSnapshot snapshot) {
+    private void applyPlayers(Instance instance, PlayerManagerController.PlayerListSnapshot snapshot) {
         String id = instance.getInstanceId();
+        if (!snapshot.presenceKnown()) {
+            observedPlayers.remove(id);
+            observedPlayersSince.remove(id);
+            initializedPlayers.remove(id);
+            String scope = playerScope(id);
+            pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
+            return;
+        }
         Map<UUID, UnifiedPlayer> current = new LinkedHashMap<>();
         for (UnifiedPlayer player : snapshot.players()) {
-            if (player != null && player.isOnline() && player.getUuid() != null) {
+            if (player != null && player.getUuid() != null && snapshot.onlinePlayers().contains(player.getUuid())) {
                 current.put(player.getUuid(), player);
             }
         }
-        if (snapshot.baseline()) {
-            observedPlayers.put(id, current);
-            observedPlayersSince.put(id, System.currentTimeMillis());
+        if (snapshot.baseline() || !initializedPlayers.contains(id)) {
+            observedPlayers.remove(id);
+            observedPlayersSince.remove(id);
             knownPlayers.put(id, current);
             initializedPlayers.add(id);
+            String scope = playerScope(id);
+            pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
+            updateSnapshotPlayers(id, current);
+            return;
+        }
+        if (knownPlayers.getOrDefault(id, Map.of()).keySet().equals(current.keySet())) {
+            observedPlayers.remove(id);
+            observedPlayersSince.remove(id);
+            knownPlayers.put(id, current);
             updateSnapshotPlayers(id, current);
             return;
         }
@@ -425,21 +449,12 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         Set<String> settledScopes = new HashSet<>();
         for (Map.Entry<String, Map<UUID, UnifiedPlayer>> entry : new ArrayList<>(observedPlayers.entrySet())) {
             String id = entry.getKey();
-            Map<UUID, UnifiedPlayer> current = entry.getValue();
             long observedSince = observedPlayersSince.getOrDefault(id, now);
             if (now - observedSince < PLAYER_STABILITY_MS) continue;
-            if (!initializedPlayers.contains(id)) {
-                long subscribedAt = playerSubscriptionStartedAt.getOrDefault(id, now);
-                if (current.isEmpty() && now - subscribedAt < PLAYER_INITIALIZATION_MS) continue;
-                initializedPlayers.add(id);
-                knownPlayers.put(id, current);
-                updateSnapshotPlayers(id, current);
-                continue;
-            }
             String scope = playerScope(id);
             if (!settledScopes.add(scope)) continue;
             Set<String> scopeIds = playerScopeIds(scope);
-            long scopeObservedSince = scopeIds.stream().mapToLong(scopeId -> observedPlayersSince.getOrDefault(scopeId, now)).max().orElse(now);
+            long scopeObservedSince = scopeIds.stream().filter(observedPlayers::containsKey).mapToLong(scopeId -> observedPlayersSince.getOrDefault(scopeId, now)).max().orElse(now);
             if (now - scopeObservedSince < PLAYER_STABILITY_MS) continue;
             Map<UUID, UnifiedPlayer> previous = scopedPlayers(scopeIds, knownPlayers);
             Map<UUID, UnifiedPlayer> observed = scopedPlayers(scopeIds, observedPlayers);
@@ -448,6 +463,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
                 Map<UUID, UnifiedPlayer> scopePlayers = observedPlayers.get(scopeId);
                 if (scopePlayers == null || !initializedPlayers.contains(scopeId)) continue;
                 knownPlayers.put(scopeId, scopePlayers);
+                observedPlayers.remove(scopeId);
+                observedPlayersSince.remove(scopeId);
                 updateSnapshotPlayers(scopeId, scopePlayers);
             }
         }
@@ -474,7 +491,6 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private Map<UUID, UnifiedPlayer> scopedPlayers(Set<String> scopeIds, Map<String, Map<UUID, UnifiedPlayer>> source) {
         Map<UUID, UnifiedPlayer> players = new LinkedHashMap<>();
         for (String scopeId : scopeIds) {
-            if (!initializedPlayers.contains(scopeId)) continue;
             players.putAll(source.getOrDefault(scopeId, knownPlayers.getOrDefault(scopeId, Map.of())));
         }
         return players;

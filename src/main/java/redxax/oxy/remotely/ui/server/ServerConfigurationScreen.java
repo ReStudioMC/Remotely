@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.ui.server;
 
+import com.google.gson.JsonObject;
+
 import redxax.oxy.remotely.util.BrowserSafeState;
 
 import restudio.rescreen.logging.LogSource;
@@ -12,6 +14,7 @@ import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerSubdomainSettingsController;
+import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.platform.ExternalOpenResult;
@@ -45,6 +48,7 @@ import java.util.*;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.ui.settings.controllers.ProviderSettingsController;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
+import restudio.rebase.rewind.RewindFeatures;
 import redxax.oxy.remotely.util.AsyncTools;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -55,7 +59,10 @@ import static restudio.rescreen.util.SoundUtils.playSound;
 public class ServerConfigurationScreen extends ReScreen {
     static final String STORAGE_TAB = "Storage Breakdown";
 
+    private ServerScreenHost suppliedHost;
+
     ServerScreenHost screenHost() {
+        if (suppliedHost != null) return suppliedHost;
         return remotelyClient == null ? ServerScreenHost.of(null) : remotelyClient.getHost().serverScreenHost(remotelyClient);
     }
 
@@ -79,6 +86,7 @@ public class ServerConfigurationScreen extends ReScreen {
     private String initialSetting;
     private String storageDiskMiB;
     private StorageBreakdownController storageBreakdownController;
+    private List<Setting> rewindSettings;
     private ResourcePoolModels.DraftOptions poolOptions = new ResourcePoolModels.DraftOptions(List.of());
     private PoolOwner poolOwner;
     private Setting poolConfigurationSetting;
@@ -120,7 +128,6 @@ public class ServerConfigurationScreen extends ReScreen {
     private boolean editInFlight;
     private PopupWidget updatePopup;
     private PopupWidget checkoutPopup;
-    private String checkoutAccount = "";
     private boolean checkoutDismissed;
     private Object localCreatedInstance;
 
@@ -186,11 +193,31 @@ public class ServerConfigurationScreen extends ReScreen {
                                           boolean isReStudioCreation, String preselectedPlanName, Object preset,
                                           Consumer<T> creationInitializer, Consumer<T> creationCallback,
                                           ResourcePoolController.Creation poolCreation, HostedModpackSelection modpackSelection) {
+        this(parent, instance, remoteHostContext, remotelyClient, isReStudioCreation, preselectedPlanName, preset,
+                creationInitializer, creationCallback, poolCreation, modpackSelection, null);
+    }
+
+    public ServerConfigurationScreen(Screen parent, Object instance, RemotelyClient client, ServerScreenHost host) {
+        this(parent, instance, null, client, false, null, null, null, null, null, null, host);
+    }
+
+    public static ServerConfigurationScreen shared(Screen parent, Object instance, RemotelyClient client, ServerScreenHost host, String tab) {
+        ServerConfigurationScreen screen = new ServerConfigurationScreen(parent, instance, client, host);
+        screen.initialTab = tab;
+        return screen;
+    }
+
+    private <T> ServerConfigurationScreen(Screen parent, T instance, Object remoteHostContext, RemotelyClient remotelyClient,
+                                          boolean isReStudioCreation, String preselectedPlanName, Object preset,
+                                          Consumer<T> creationInitializer, Consumer<T> creationCallback,
+                                          ResourcePoolController.Creation poolCreation, HostedModpackSelection modpackSelection,
+                                          ServerScreenHost suppliedHost) {
         super();
+        this.suppliedHost = suppliedHost;
         this.parent = parent;
         this.isEditMode = instance != null;
         this.remotelyClient = remotelyClient;
-        ServerScreenHost host = remotelyClient == null ? ServerScreenHost.of(null) : remotelyClient.getHost().serverScreenHost(remotelyClient);
+        ServerScreenHost host = screenHost();
         this.originalInstance = instance == null ? null : host.configurationTarget(instance);
         this.remoteHostContext = host.hostView(remoteHostContext);
         this.isReStudioCreation = isReStudioCreation;
@@ -526,6 +553,9 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>(configurationUi.settings());
         if (isEditMode) settingsByTab.put(STORAGE_TAB, this::storageSettings);
+        if (isEditMode && RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id()).capability().available()) {
+            settingsByTab.put("Rewind", this::rewindSettings);
+        }
         List<Runnable> cleanupActions = new ArrayList<>();
         cleanupActions.add(() -> screenClosed = true);
         cleanupActions.add(() -> { if (storageBreakdownController != null) storageBreakdownController.close(); });
@@ -621,6 +651,28 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         settingsHandoff = true;
         screenHost().application().setScreen(settingsScreen);
+    }
+
+    private List<Setting> rewindSettings() {
+        if (screenClosed || !RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id()).capability().available()) return List.of();
+        if (rewindSettings == null) {
+            MountableButtonWidget open = new MountableButtonWidget.Builder("Open Rewind")
+                    .iconPath("Rewind.png")
+                    .description("Saved File History And Restore")
+                    .onClick(this::openRewind).build();
+            rewindSettings = List.of(new Setting.Builder("Rewind").addRow("", open).build());
+        }
+        return rewindSettings;
+    }
+
+    private void openRewind() {
+        if (screenClosed) return;
+        var feature = RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id());
+        if (!feature.capability().available()) return;
+        Screen owner = settingsOwner();
+        if (!owner.isNavigationEnabled()) owner.enableNavigation(parent);
+        ScreenManager.getInstance().navigate(owner, new ServerRewindScreen(owner, remotelyClient, originalInstance.id(),
+                feature));
     }
 
     private List<Setting> storageSettings() {
@@ -835,13 +887,13 @@ public class ServerConfigurationScreen extends ReScreen {
         DiscordRpcBridge.reloadSettings();
     }
 
+    private ServerModels.CheckoutContext checkoutContext() {
+        return new ServerModels.CheckoutContext(screenHost().hostedNetworkAccount(), screenHost().accountIdentity().subjectId(),
+                screenHost().authenticationSession());
+    }
+
     private void createReStudioServer() {
         if (configurationUi == null || creationInFlight) return;
-        if (checkoutPopup != null && checkoutAccount.equals(screenHost().accountIdentity().subjectId())) {
-            checkoutDismissed = false;
-            checkoutPopup.show();
-            return;
-        }
         String planName = configurationUi.planName().get();
         if (planName == null) {
             new Notification("Error", "Please select a plan.", Notification.Type.ERROR);
@@ -859,37 +911,69 @@ public class ServerConfigurationScreen extends ReScreen {
         String subdomain = configurationUi.subdomain().get();
 
         creationInFlight = true;
-        checkoutAccount = screenHost().accountIdentity().subjectId();
-        String account = checkoutAccount;
+        ServerModels.CheckoutContext account = checkoutContext();
+        checkoutDismissed = true;
+        if (checkoutPopup != null) checkoutPopup.hide();
         screenHost().createHostedCheckout(tempInstance.name(), planName, remoteVariables, fileConfigs, subdomain,
-                configurationUi.customPlan().get()).whenComplete((checkout, failure) -> ScreenManager.getInstance().execute(() -> {
-            creationInFlight = false;
-            if (screenClosed || !account.equals(screenHost().accountIdentity().subjectId())) return;
-            if (failure != null || checkout == null || checkout.url == null || checkout.url.isBlank()) {
-                new Notification("Checkout Needs Attention", failure == null ? "Checkout Link Unavailable" : ResourcePoolController.message(failure), Notification.Type.ERROR);
-                return;
-            }
+                configurationUi.customPlan().get()).whenComplete((checkout, failure) ->
+                ScreenManager.getInstance().execute(() -> finishCheckout(account, checkout, failure)));
+    }
+
+    private void finishCheckout(ServerModels.CheckoutContext account, ServerModels.CheckoutResponse checkout, Throwable failure) {
+        creationInFlight = false;
+        if (screenClosed || !account.equals(checkoutContext()) || checkout != null && !checkout.current()) return;
+        ServerModels.CheckoutChange change = ServerModels.CheckoutChange.find(failure);
+        if (change != null) {
             Screen owner = settingsOwner();
-            checkoutDismissed = false;
-            PopupWidget[] surface = new PopupWidget[1];
-            PopupWidget.Builder builder = new PopupWidget.Builder("Secure Checkout").size(Math.min(440, Math.max(1, owner.width - 24)),
-                    Math.min(240, Math.max(1, owner.height - 40))).setMinSize(1, 1).setResizable(false)
-                    .onClose(() -> checkoutDismissed = true);
-            builder.addMarkdown("", "Complete Payment In Your Browser, Then Return To Check Server Activation And Review Status.");
-            Runnable open = ExternalLinkActions.add(builder, checkout.url,
-                    () -> !screenClosed && !checkoutDismissed && account.equals(screenHost().accountIdentity().subjectId())
-                            && surface[0] != null && surface[0].isVisible(), screenHost()::openExternal, "Open Secure Checkout", result -> {
-                        if (result != ExternalOpenResult.OPENED) return;
-                        settingsCleanup.run();
-                        close();
-                    });
+            PopupWidget.Builder builder = new PopupWidget.Builder("Change Saved Purchase").width(400).setResizable(false);
+            builder.addMarkdown("", "Abandon The Saved Unpaid Purchase And Continue With Your Changed Details. A Purchase Already Submitted For Payment Will Be Kept.");
+            builder.addTitleAction("Abandon And Change", () -> {
+                if (screenClosed || creationInFlight || !account.equals(checkoutContext())) return;
+                checkoutPopup.hide();
+                creationInFlight = true;
+                change.confirm().whenComplete((value, error) -> ScreenManager.getInstance().execute(() -> finishCheckout(account, value, error)));
+            }, PopupWidget.TitleActionRole.PRIMARY);
+            builder.addTitleAction("Keep Saved Purchase", () -> checkoutPopup.hide(), PopupWidget.TitleActionRole.SECONDARY);
             checkoutPopup = builder.build();
-            surface[0] = checkoutPopup;
             owner.addDrawableChild(checkoutPopup);
             checkoutPopup.centerOnOwner();
             checkoutPopup.show();
-            open.run();
-        }));
+            return;
+        }
+        if (failure != null || checkout == null) {
+            new Notification("Checkout Needs Attention", failure == null ? "Checkout Link Unavailable" : ResourcePoolController.message(failure), Notification.Type.ERROR);
+            return;
+        }
+        if (checkout.url == null || checkout.url.isBlank()) {
+            new Notification("Checkout Status", checkout.message(), Notification.Type.INFO);
+            return;
+        }
+        checkoutDismissed = false;
+        Screen owner = settingsOwner();
+        PopupWidget[] surface = new PopupWidget[1];
+        PopupWidget.Builder builder = new PopupWidget.Builder("Secure Checkout").size(Math.min(440, Math.max(1, owner.width - 24)),
+                Math.min(240, Math.max(1, owner.height - 40))).setMinSize(1, 1).setResizable(false)
+                .onClose(() -> checkoutDismissed = true);
+        if (checkout.restored()) {
+            JsonObject prepared = checkout.prepared();
+            String savedName = prepared == null || !prepared.has("serverName") ? "Your Server" : prepared.get("serverName").getAsString();
+            String savedPlan = prepared == null || !prepared.has("plan") ? "Your Plan" : prepared.get("plan").getAsString();
+            builder.addMarkdown("", "Saved Checkout For " + savedName + " With " + savedPlan + ". Review This Original Purchase Before Continuing.");
+        }
+        builder.addMarkdown("", "Complete Payment In Your Browser, Then Return To Check Server Activation And Review Status. If The Link Is Unavailable, Close This Window And Continue Again To Refresh Checkout.");
+        Runnable open = ExternalLinkActions.add(builder, checkout.url,
+                () -> !screenClosed && !checkoutDismissed && checkout.current() && account.equals(checkoutContext())
+                        && surface[0] != null && surface[0] == checkoutPopup && surface[0].isVisible(), screenHost()::openExternal, "Open Secure Checkout", result -> {
+                    if (result != ExternalOpenResult.OPENED) return;
+                    settingsCleanup.run();
+                    close();
+                });
+        checkoutPopup = builder.build();
+        surface[0] = checkoutPopup;
+        owner.addDrawableChild(checkoutPopup);
+        checkoutPopup.centerOnOwner();
+        checkoutPopup.show();
+        if (!checkout.restored()) open.run();
     }
 
     private void createPoolServer() {

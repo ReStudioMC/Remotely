@@ -1,5 +1,14 @@
 package redxax.oxy.remotely.web.platform;
 
+import restudio.rebase.minecraft.PlayerRead;
+import restudio.rebase.minecraft.PlayerReadWire;
+
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerHistory;
+import restudio.rebase.backend.player.PlayerCommand;
+import restudio.rebase.backend.player.PlayerActionResult;
+import restudio.rebase.backend.player.PlayerWire;
+
 import redxax.oxy.remotely.network.HostedNetworkClient;
 
 import com.google.gson.JsonArray;
@@ -7,6 +16,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import org.teavm.jso.JSBody;
+import org.teavm.jso.JSFunctor;
+import org.teavm.jso.JSObject;
 import redxax.oxy.remotely.RemotelyCapabilityException;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.ResourceTogglePendingException;
@@ -122,6 +134,28 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     private final Map<String, Async<ReactorDemoPreview>> demoPreviews = new LinkedHashMap<>();
     private String demoAuthority = "";
     private final String apiBaseUrl;
+    private final ServerModels.CheckoutDraft checkout;
+    private final ServerModels.CheckoutMarkers checkoutMarkers = new ServerModels.CheckoutMarkers() {
+        @Override
+        public Async<String> read(String scope) {
+            try {
+                String persisted = readCheckoutMarker("restudio:checkout:markers:v1:" + scope);
+                if (persisted == null) return Async.failed(new IllegalStateException("Checkout Recovery Storage Is Unavailable. Enable Browser Storage And Retry."));
+                JsonElement value = BrowserJson.object(persisted).get("value");
+                return Async.completed(value == null || value.isJsonNull() ? null : value.getAsString());
+            } catch (RuntimeException failure) { return Async.failed(failure); }
+        }
+
+        @Override
+        public Async<Void> write(String scope, String expected, String replacement) {
+            Async<Void> result = Async.pending();
+            writeCheckoutMarker("restudio:checkout:markers:v1:" + scope, expected, replacement, saved -> {
+                if (saved) result.complete(null);
+                else result.fail(new IllegalStateException("Checkout Recovery Is Busy Or Unavailable. Retry In A Supported Browser With Storage Enabled."));
+            });
+            return result;
+        }
+    };
     private final ServerScheduleCapabilityClient scheduleClient;
     private final ResourcePoolClient resourcePools;
     private final Map<String, Consumer<DeveloperCapabilityProvider.JobProgress>> developerProgress = new LinkedHashMap<>();
@@ -166,6 +200,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         this.sessionSource = Objects.requireNonNull(sessionSource, "sessionSource");
         this.transport = Objects.requireNonNull(transport, "transport");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.checkout = new ServerModels.CheckoutDraft(clock);
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.webSocket = Objects.requireNonNull(webSocket, "webSocket");
         this.host = host;
@@ -275,8 +310,16 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     @Override
     public Async<List<ServerModels.ClientServerView>> getServers() {
-        return getList("/servers", BrowserRemotelyServerApi::serverView).thenApply(value -> value == null ? List.of()
+        return getServers(false);
+    }
+
+    public Async<List<ServerModels.ClientServerView>> getServers(boolean allUsers) {
+        return getList(allUsers ? "/servers?allUsers=true" : "/servers", BrowserRemotelyServerApi::serverView).thenApply(value -> value == null ? List.of()
                 : value.stream().filter(Objects::nonNull).map(ServerView::toModel).toList());
+    }
+
+    Async<String> adminRequest(String method, String path, String body) {
+        return apiRequest(method, path, body);
     }
 
     @Override
@@ -373,6 +416,11 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     void addInstanceChangeListener(Object owner, Consumer<ManagerSnapshot> listener) {
         addManagerListener(managerInstanceListeners, owner, listener);
+    }
+
+    List<ServerModels.ClientServerView> cachedServers() {
+        ManagerSnapshot current = managerSnapshot;
+        return current == null ? List.of() : current.instances();
     }
 
     void removeInstanceChangeListener(Object owner, Consumer<ManagerSnapshot> listener) {
@@ -771,6 +819,37 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     @Override
     public Async<Void> sendServerCommand(String serverId, String command) {
         return job("/servers/" + path(serverId) + "/console/command", Map.of("command", command == null ? "" : command));
+    }
+
+    @Override
+    public Async<PlayerRead.Result> readPlayer(String serverId, PlayerRead.Request request) {
+        if (sessionSource.get().demo()) return Async.completed(PlayerRead.Result.unavailable(request, "Player Data Is Unavailable In Reactor Demo"));
+        return request("POST", "/servers/" + path(serverId) + "/players/data", PlayerReadWire.json(request).toString())
+                .thenApply(body -> PlayerReadWire.checked(request, PlayerReadWire.result(body)));
+    }
+
+    @Override
+    public Async<PlayerSnapshot> getPlayerSnapshot(String serverId) {
+        if (sessionSource.get().demo()) return demoPreview(serverId).thenApply(preview -> {
+            long now = clock.millis();
+            List<PlayerSnapshot.Player> players = preview.players().stream().map(player -> new PlayerSnapshot.Player(player.uuid(), player.name(),
+                    player.online() ? PlayerSnapshot.Presence.ONLINE : PlayerSnapshot.Presence.OFFLINE, player.operator(), player.ping(), null, null, null)).toList();
+            return new PlayerSnapshot(serverId, "demo", "0", "0", now, now + 10000, new PlayerSnapshot.Availability(PlayerSnapshot.Status.AVAILABLE, ""),
+                    true, players, PlayerHistory.Coverage.unknown(), Set.of());
+        });
+        return get("/servers/" + path(serverId) + "/players/snapshot", PlayerWire::snapshot);
+    }
+
+    @Override
+    public Async<PlayerHistory> getPlayerHistory(String serverId, PlayerHistory.Query request) {
+        String player = request.playerId() == null ? "" : request.playerId().toString();
+        return get("/servers/" + path(serverId) + "/players/history?playerId=" + player + "&since=" + request.since() + "&until=" + request.until()
+                + "&limit=" + request.limit() + "&cursor=" + query(request.cursor()), PlayerWire::history);
+    }
+
+    @Override
+    public Async<PlayerActionResult> executePlayerCommand(String serverId, PlayerCommand command) {
+        return post("/servers/" + path(serverId) + "/players/action", PlayerWire.json(command), PlayerWire::result);
     }
 
     @Override
@@ -1339,12 +1418,77 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         } catch (RuntimeException exception) {
             return Async.failed(exception);
         }
-        return apiRequest("POST", "/remotely-web/billing/checkout", json(body)).thenApply(response -> {
-            JsonObject value = BrowserJson.object(response);
+        ServerModels.CheckoutContext context = checkoutContext();
+        String endpoint = BrowserLaunchSession.apiBaseUrl();
+        JsonObject payload = jsonElement(body).getAsJsonObject();
+        return checkout.submit(ServerModels.CheckoutDraft.selection(payload), () -> Async.completed(payload), context,
+                this::checkoutContext, checkoutMarkers,
+                (method, requestId, prepared, current) -> checkoutDraftRequest(endpoint, method, requestId, prepared, current, true),
+                (prepared, current) -> checkoutRequest(endpoint, prepared, current, true));
+    }
+
+    @JSBody(params = "key", script = "try { return JSON.stringify({value: window.localStorage.getItem(key)}); } catch (error) { return null; }")
+    private static native String readCheckoutMarker(String key);
+
+    @JSFunctor
+    private interface CheckoutMarkerWritten extends JSObject {
+        void complete(boolean saved);
+    }
+
+    @JSBody(params = {"key", "expected", "replacement", "callback"}, script = """
+            try {
+                if (!window.navigator.locks || !window.navigator.locks.request) { callback(false); return; }
+                window.navigator.locks.request(key, {mode: 'exclusive', ifAvailable: true}, function(lock) {
+                    if (!lock) return false;
+                    var storage = window.localStorage;
+                    if (storage.getItem(key) !== expected) return false;
+                    storage.setItem(key, replacement);
+                    return storage.getItem(key) === replacement;
+                }).then(function(saved) { callback(saved === true); }, function() { callback(false); });
+            } catch (error) { callback(false); }
+            """)
+    private static native void writeCheckoutMarker(String key, String expected, String replacement, CheckoutMarkerWritten callback);
+
+    private ServerModels.CheckoutContext checkoutContext() {
+        BrowserLaunchSession.Metadata session = sessionSource.get();
+        return closed || !BrowserLaunchSession.authenticated() || session.subjectId().isBlank() ? null
+                : new ServerModels.CheckoutContext(BrowserLaunchSession.apiBaseUrl(), session.subjectId(), BrowserLaunchSession.authorityKey());
+    }
+
+    private Async<JsonObject> checkoutDraftRequest(String endpoint, String method, UUID requestId, String body, BooleanSupplier current, boolean retry) {
+        if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(endpoint + "/remotely-web/billing/checkout/drafts/" + requestId + ("POST".equals(method) ? "/abandon" : "")))
+                .header("Accept", "application/json").header("Cache-Control", "no-store").timeout(Duration.ofSeconds(20));
+        if (body != null) builder.header("Content-Type", "application/json");
+        builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+            if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            if (response.statusCode() == 401 && retry) return renewAndRetry(() -> checkoutDraftRequest(endpoint, method, requestId, body, current, false));
+            if (response.statusCode() == 401) return sessionExpired(new IllegalStateException("Browser Session Expired"));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) return Async.failed(capabilityFailure(response.statusCode(), response.body()));
+            return Async.completed(BrowserJson.object(response.body()));
+        });
+    }
+
+    private Async<ServerModels.CheckoutResponse> checkoutRequest(String endpoint, String body, BooleanSupplier current, boolean retry) {
+        if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+        HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint + "/remotely-web/billing/checkout"))
+                .header("Accept", "application/json").header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(20)).POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        return send(request, HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+            if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            if (response.statusCode() == 401 && retry) {
+                return renewAndRetry(() -> checkoutRequest(endpoint, body, current, false));
+            }
+            if (response.statusCode() == 401) return sessionExpired(new IllegalStateException("Browser Session Expired"));
+            if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                return Async.failed(capabilityFailure(response.statusCode(), response.body()));
+            }
+            JsonObject value = BrowserJson.object(response.body());
             ServerModels.CheckoutResponse result = new ServerModels.CheckoutResponse();
             result.url = BrowserJson.string(value, "url");
             result.intentId = BrowserJson.string(value, "intentId");
-            return result;
+            return Async.completed(result);
         });
     }
 
@@ -1619,7 +1763,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 .build();
         Async<HttpResponse<String>> upload = transport instanceof BrowserHttpTransport browser
                 ? browser.sendAsync(request, HttpResponse.BodyHandlers.ofString(), progress)
-                : transport.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                : send(request, HttpResponse.BodyHandlers.ofString());
         return upload.thenCompose(response -> {
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
                 return renewAndRetry(() -> writeHostedUpload(serverId, uploadId, offset, bytes, progress, false));
@@ -1642,7 +1786,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 .timeout(Duration.ofSeconds(60))
                 .POST(HttpRequest.BodyPublishers.ofByteArray(content == null ? new byte[0] : content))
                 .build();
-        return transport.sendAsync(request, HttpResponse.BodyHandlers.discarding()).thenCompose(response -> {
+        return send(request, HttpResponse.BodyHandlers.discarding()).thenCompose(response -> {
             if (response.statusCode() >= 200 && response.statusCode() < 300) return Async.completed(null);
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
                 return renewAndRetry(() -> uploadFileData(serverId, directory, filename, content, false, idempotencyKey));
@@ -1702,7 +1846,10 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 256L * 1024 * 1024);
         Async<HttpResponse<Void>> stream;
         try {
-            stream = transport.sendStreaming(request, lifecycle::accept);
+            stream = transport.sendStreaming(request, new BrowserHttpTransport.StreamConsumer() {
+                @Override public Async<Void> start(int statusCode, String length) { return lifecycle.start(statusCode, length); }
+                @Override public Async<Void> chunk(byte[] bytes) { return lifecycle.acceptAsync(bytes); }
+            });
         } catch (Throwable failure) {
             lifecycle.fail(failure);
             return result;
@@ -3853,7 +4000,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 .timeout(Duration.ofSeconds(20))
                 .method("GET", HttpRequest.BodyPublishers.noBody())
                 .build();
-        return transport.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        return send(request, HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
             if (response.statusCode() == 400 || response.statusCode() == 404) return Async.completed(null);
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
                 return renewAndRetry(() -> getOptionalOnce(endpoint, decoder, false));
@@ -3895,7 +4042,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 .build();
         Async<HttpResponse<String>> upload = transport instanceof BrowserHttpTransport browser
                 ? browser.sendAsync(request, HttpResponse.BodyHandlers.ofString(), progress)
-                : transport.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                : send(request, HttpResponse.BodyHandlers.ofString());
         return upload.thenCompose(response -> {
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
                 return renewAndRetry(() -> putUploadChunkOnce(binding, uploadId, offset, bytes, progress, false, idempotencyKey));
@@ -3996,6 +4143,27 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     private Async<Void> delete(String endpoint) {
         return request("DELETE", endpoint, null).thenApply(ignored -> null);
+    }
+
+    String rewindEnvironment() {
+        return baseUrl;
+    }
+
+    Async<String> rewindRequest(String method, String endpoint, String body, BooleanSupplier authority) {
+        String operationId = body == null ? null : nullableString(BrowserJson.object(body), "operation_id");
+        return requestOnce(method, endpoint, body, "GET".equals(method), operationId, Duration.ofSeconds(20), authority).thenApply(value -> {
+            if (endpoint.endsWith("/restore") || endpoint.endsWith("/recover")) invalidateBrowserReadCache();
+            return value;
+        });
+    }
+
+    private static IllegalStateException rewindFailure(int status, String body) {
+        JsonObject error = parseCapabilityBody(body);
+        JsonObject detail = capabilityError(error);
+        String reason = first(error, "message", "reason", "detail");
+        if (reason == null || reason.isBlank()) reason = first(detail, "message", "reason", "detail");
+        return reason == null || reason.isBlank() ? capabilityFailure(status, body)
+                : new RemotelyCapabilityException(status, capabilityCode(error, detail), reason);
     }
 
     private Async<String> request(String method, String endpoint, String body) {
@@ -4215,6 +4383,14 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     private Async<String> requestOnce(String method, String endpoint, String body, boolean retry, String idempotencyKey,
                                       Duration timeout) {
+        return requestOnce(method, endpoint, body, retry, idempotencyKey, timeout, () -> true);
+    }
+
+    private Async<String> requestOnce(String method, String endpoint, String body, boolean retry, String idempotencyKey,
+                                      Duration timeout, BooleanSupplier authority) {
+        synchronized (browserReadLock) {
+            if (closed || !authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
+        }
         if (endpoint.startsWith("/developer/") && !developerAvailable()) return developerUnavailable();
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + endpoint))
                 .header("Accept", acceptsPlainText(endpoint) ? "text/plain;charset=UTF-8" : "application/json")
@@ -4225,21 +4401,28 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         }
         if (idempotencyKey != null) builder.header("Idempotency-Key", idempotencyKey);
         builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
-        return transport.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+            if (!authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return Async.completed(response.body() == null ? "" : response.body());
             }
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
-                return renewAndRetry(() -> requestOnce(method, endpoint, body, false, idempotencyKey, timeout));
+                return renewAndRetry(() -> requestOnce(method, endpoint, body, false, idempotencyKey, timeout, authority));
             }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 if (response.statusCode() == 401) {
-                    return sessionExpired(new IllegalStateException("Browser Session Expired"));
+                    return sessionExpired(rewindEndpoint(endpoint) ? rewindFailure(response.statusCode(), response.body())
+                            : new IllegalStateException("Browser Session Expired"));
                 }
-                return Async.failed(capabilityFailure(response.statusCode(), response.body()));
+                return Async.failed(rewindEndpoint(endpoint) ? rewindFailure(response.statusCode(), response.body())
+                        : capabilityFailure(response.statusCode(), response.body()));
             }
             return Async.completed(response.body() == null ? "" : response.body());
         });
+    }
+
+    private static boolean rewindEndpoint(String endpoint) {
+        return endpoint.startsWith("/servers/") && (endpoint.endsWith("/rewind") || endpoint.contains("/rewind/"));
     }
 
     private static boolean acceptsPlainText(String endpoint) {
@@ -4283,7 +4466,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 .timeout(Duration.ofSeconds(20));
         if (body != null) builder.header("Content-Type", "application/json");
         builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
-        return transport.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
             if (response.statusCode() >= 200 && response.statusCode() < 300) return Async.completed(response.body() == null ? "" : response.body());
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
                 return renewAndRetry(() -> demoRequestOnce(method, endpoint, body, false));
@@ -4301,7 +4484,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
             builder.header("Content-Type", "application/json");
         }
         builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
-        return transport.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return Async.completed(response.body() == null ? "" : response.body());
             }
@@ -4331,7 +4514,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         if ("POST".equals(method)) builder.header("Content-Type", "application/json");
         if (idempotencyKey != null) builder.header("Idempotency-Key", idempotencyKey);
         builder.method(method, "POST".equals(method) ? HttpRequest.BodyPublishers.ofString("{}") : HttpRequest.BodyPublishers.noBody());
-        return transport.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return Async.completed(response.body() == null ? "" : response.body());
             }
@@ -4350,6 +4533,8 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     private <T> Async<T> renewAndRetry(Supplier<Async<T>> retry) {
         String ticket = BrowserLaunchSession.ticket();
+        String subject = BrowserLaunchSession.metadata().subjectId();
+        String impersonation = BrowserLaunchSession.impersonationToken();
         return BrowserLaunchSession.renewAsync()
                 .exceptionallyCompose(failure -> {
                     if (renewalWasSuperseded(failure) || BrowserLaunchSession.authenticated()
@@ -4358,7 +4543,19 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                     }
                     return BrowserLaunchSession.isAuthenticationFailure(failure) ? sessionExpired(failure) : Async.failed(failure);
                 })
-                .thenCompose(ignored -> retry.get());
+                .thenCompose(ignored -> subject.equals(BrowserLaunchSession.metadata().subjectId())
+                        && impersonation.equals(BrowserLaunchSession.impersonationToken()) ? retry.get() : Async.failed(new Async.Cancellation()));
+    }
+
+    private <T> Async<HttpResponse<T>> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+        String authority = BrowserLaunchSession.authorityKey();
+        String impersonation = BrowserLaunchSession.impersonationToken();
+        return transport.sendAsync(request, handler).thenApply(response -> {
+            if (!authority.equals(BrowserLaunchSession.authorityKey()) || !impersonation.equals(BrowserLaunchSession.impersonationToken())) {
+                throw new Async.Cancellation();
+            }
+            return response;
+        });
     }
 
     private <T> Async<T> sessionExpired(Throwable failure) {
@@ -4743,6 +4940,23 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
             if (request != null) request.cancel();
         }
 
+        Async<Void> start(int statusCode, String length) {
+            try {
+                if (statusCode < 200 || statusCode >= 300) return Async.failed(new IllegalStateException("Browser File Download Failed With Status " + statusCode));
+                if (length == null || !length.matches("0|[1-9][0-9]{0,18}")) return Async.failed(new IllegalStateException("File Download Size Is Unavailable"));
+                long bytes = Long.parseLong(length);
+                if (bytes > maxBytes) return Async.failed(new IllegalArgumentException("File Download Exceeds Limit"));
+                return BrowserTransferBridge.reserve(sink, bytes);
+            } catch (Throwable failure) { return Async.failed(failure); }
+        }
+
+        Async<Void> acceptAsync(byte[] value) {
+            try {
+                accept(value);
+                synchronized (this) { return writes; }
+            } catch (Throwable failure) { return Async.failed(failure); }
+        }
+
         void accept(byte[] value) throws Exception {
             Async<Void> next;
             synchronized (this) {
@@ -4843,13 +5057,13 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 try {
                     closed = sink.close();
                 } catch (Throwable closeFailure) {
-                    if (!result.isDone()) result.fail(closeFailure);
+                    terminateSink(queued, closeFailure, false);
                     return;
                 }
                 closed.whenComplete((ignoredClose, closeFailure) -> {
                     if (result.isDone()) return;
                     if (closeFailure == null) result.complete(null);
-                    else result.fail(closeFailure);
+                    else terminateSink(queued, closeFailure, false);
                 });
             });
         }

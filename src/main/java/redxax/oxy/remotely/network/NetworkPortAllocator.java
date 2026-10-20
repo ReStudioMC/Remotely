@@ -89,20 +89,11 @@ public class NetworkPortAllocator {
                 addPropertyPort(reservations, hostScope, instance, properties, "rcon.port", "RCON");
             }
         }
-        addSettingPort(reservations, hostScope, instance, "management-server-port", "Management");
-        addPropertyPort(reservations, hostScope, instance, properties, "management-server-port", "Management");
         return reservations;
     }
 
     private void addPropertyPort(List<PortReservation> reservations, String hostScope, Instance instance, Properties properties, String key, String label) {
         int port = parsePort(properties.getProperty(key));
-        if (port > 0) {
-            reservations.add(new PortReservation(hostScope, port, "instance", instance.getInstanceId(), instance.getName() + " / " + label));
-        }
-    }
-
-    private void addSettingPort(List<PortReservation> reservations, String hostScope, Instance instance, String key, String label) {
-        int port = parsePort(instance.getSettings().getProperty(key));
         if (port > 0) {
             reservations.add(new PortReservation(hostScope, port, "instance", instance.getInstanceId(), instance.getName() + " / " + label));
         }

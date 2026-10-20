@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.config;
 
+import redxax.oxy.remotely.agent.ui.AgentSetupScreen;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.CollaborationSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.PackContentSettingsController;
@@ -80,6 +81,7 @@ public final class SettingsScreenFactory {
         settingsByTab.put("Pack Content", packContent::getSettings);
         settingsByTab.put("Java", java::getSettings);
         settingsByTab.put("LSP", lsp::getSettings);
+        if (runtime.assistantVisible()) settingsByTab.put("Regen", () -> AgentSetupScreen.preferences(parent, runtime::agents));
         settingsByTab.put("Minecraft Assets", minecraftAssets::getSettings);
         settingsByTab.put("File Explorer", explorer::getSettings);
         settingsByTab.put("Backups", backups::getSettings);

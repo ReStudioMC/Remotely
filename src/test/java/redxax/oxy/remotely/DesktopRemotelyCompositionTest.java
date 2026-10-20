@@ -7,19 +7,32 @@ import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.ui.core.Screen;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DesktopRemotelyCompositionTest {
     @Test
     void installsTypedDesktopSettingsStorage() {
-        ServerSettingsRegistry registry = ServerSettingsRegistry.getInstance();
-        registry.close();
+        ServerSettingsRegistry previous = ServerSettingsRegistry.getInstance();
         RemotelyComposition composition = DesktopRemotelyComposition.create(new TestHost()).build();
-
-        assertEquals(RemotelyComposition.Environment.DESKTOP, composition.environment());
-        assertTrue(registry.packs().stream().anyMatch(pack -> pack.id().equals("minecraft-server-properties")));
-        registry.close();
+        ServerSettingsRegistry registry = composition.serverSettingsRegistry();
+        try {
+            assertEquals(RemotelyComposition.Environment.DESKTOP, composition.environment());
+            assertSame(previous, ServerSettingsRegistry.getInstance());
+            composition.prepare();
+            assertTrue(registry.packs().stream().anyMatch(pack -> pack.id().equals("minecraft-server-properties")));
+            assertSame(previous, ServerSettingsRegistry.getInstance());
+            composition.install();
+            assertSame(registry, ServerSettingsRegistry.getInstance());
+        } finally {
+            try {
+                composition.closeResources();
+            } finally {
+                composition.closeScheduler();
+            }
+        }
+        assertSame(previous, ServerSettingsRegistry.getInstance());
     }
 
     @Test

@@ -15,12 +15,13 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 public final class ServerSettingsRegistry implements AutoCloseable {
-    private static final ServerSettingsRegistry INSTANCE = new ServerSettingsRegistry(ServerSettingsRegistryStorage.unavailable());
+    private static volatile ServerSettingsRegistry INSTANCE = new ServerSettingsRegistry(ServerSettingsRegistryStorage.unavailable());
 
     private final Map<String, ProviderRegistration> providers = new LinkedHashMap<>();
     private final List<Consumer<ServerSettingsSnapshot>> listeners = BrowserSafeState.list();
     private volatile ServerSettingsSnapshot currentSnapshot = new ServerSettingsSnapshot(List.of());
-    private ServerSettingsRegistryStorage storage;
+    private volatile ServerSettingsRegistryStorage storage;
+    private StorageSnapshot selection;
     private Object hostedOwner;
 
     public ServerSettingsRegistry() {
@@ -39,45 +40,75 @@ public final class ServerSettingsRegistry implements AutoCloseable {
         return new ServerSettingsRegistry(ServerSettingsRegistryStorage.unavailable());
     }
 
+    public StorageSnapshot installPrepared(ServerSettingsRegistry prepared, ServerSettingsRegistryStorage preparedStorage) {
+        Objects.requireNonNull(prepared, "prepared");
+        Objects.requireNonNull(preparedStorage, "preparedStorage");
+        synchronized (ServerSettingsRegistry.class) {
+            if (INSTANCE != this) throw new IllegalStateException("Settings Registry Owner Changed");
+            if (prepared == this || prepared.selection != null) throw new IllegalStateException("Settings Registry Is Already Installed");
+            if (prepared.storage != preparedStorage) throw new IllegalStateException("Settings Registry Storage Is Not Prepared");
+            StorageSnapshot prior = selection != null && !selection.restored ? selection : null;
+            StorageSnapshot snapshot = new StorageSnapshot(prepared, null, preparedStorage, this, prior);
+            if (prior != null) prior.nextSelection = snapshot;
+            prepared.selection = snapshot;
+            INSTANCE = prepared;
+            return snapshot;
+        }
+    }
+
     public StorageSnapshot installStorageWithSnapshot(ServerSettingsRegistryStorage storage) {
         Objects.requireNonNull(storage, "storage");
-        synchronized (this) {
+        synchronized (ServerSettingsRegistry.class) {
             ServerSettingsRegistryStorage previous = this.storage;
             this.storage = storage;
-            return new StorageSnapshot(this, previous, storage);
+            return new StorageSnapshot(this, previous, storage, null, null);
         }
     }
 
     public void restoreStorage(StorageSnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        ServerSettingsRegistryStorage installed;
-        synchronized (this) {
-            if (snapshot.registry != this || snapshot.restored) {
-                return;
-            }
-            if (storage != snapshot.installed) {
+        synchronized (ServerSettingsRegistry.class) {
+            if (snapshot.registry != this || snapshot.closed || snapshot.closing) return;
+            if (!snapshot.restored) {
+                if (snapshot.previousRegistry != null) {
+                    if (INSTANCE == this && selection == snapshot && storage == snapshot.installed) {
+                        INSTANCE = snapshot.previousRegistry;
+                    }
+                    if (snapshot.nextSelection != null) {
+                        snapshot.nextSelection.previousRegistry = snapshot.previousRegistry;
+                        snapshot.nextSelection.previousSelection = snapshot.previousSelection;
+                    }
+                    if (snapshot.previousSelection != null) snapshot.previousSelection.nextSelection = snapshot.nextSelection;
+                    snapshot.nextSelection = null;
+                    snapshot.previousSelection = null;
+                    if (storage == snapshot.installed) storage = ServerSettingsRegistryStorage.unavailable();
+                } else if (storage == snapshot.installed) {
+                    storage = snapshot.previous;
+                }
                 snapshot.restored = true;
+            }
+            if (snapshot.installed == snapshot.previous) {
+                snapshot.closed = true;
                 return;
             }
-            installed = storage;
-            storage = snapshot.previous;
-            snapshot.restored = true;
+            snapshot.closing = true;
         }
-        if (installed != snapshot.previous) {
-            installed.close();
+        try {
+            snapshot.installed.close();
+            synchronized (ServerSettingsRegistry.class) { snapshot.closed = true; }
+        } finally {
+            synchronized (ServerSettingsRegistry.class) { snapshot.closing = false; }
         }
     }
 
     public void installStorage(ServerSettingsRegistryStorage storage) {
         Objects.requireNonNull(storage, "storage");
         ServerSettingsRegistryStorage previous;
-        synchronized (this) {
+        synchronized (ServerSettingsRegistry.class) {
             previous = this.storage;
             this.storage = storage;
         }
-        if (previous != storage) {
-            previous.close();
-        }
+        if (previous != storage) previous.close();
     }
 
     public void register(String providerId, int priority, Collection<ServerSettingsPack> packs) {
@@ -255,16 +286,21 @@ public final class ServerSettingsRegistry implements AutoCloseable {
 
     @Override
     public void close() {
+        StorageSnapshot selected;
+        synchronized (ServerSettingsRegistry.class) { selected = selection; }
+        if (selected != null) selected.restore();
         ServerSettingsRegistryStorage previous;
-        synchronized (this) {
+        synchronized (ServerSettingsRegistry.class) {
             previous = storage;
             storage = ServerSettingsRegistryStorage.unavailable();
+        }
+        previous.close();
+        synchronized (this) {
             providers.clear();
             hostedOwner = null;
             currentSnapshot = new ServerSettingsSnapshot(List.of());
             listeners.clear();
         }
-        previous.close();
     }
 
     private void registerLoaded(String sourceKey, ServerSettingsMetadata metadata, ProviderSource source) {
@@ -281,7 +317,7 @@ public final class ServerSettingsRegistry implements AutoCloseable {
         ));
     }
 
-    private synchronized ServerSettingsRegistryStorage storage() {
+    private ServerSettingsRegistryStorage storage() {
         return storage;
     }
 
@@ -394,13 +430,21 @@ public final class ServerSettingsRegistry implements AutoCloseable {
         private final ServerSettingsRegistry registry;
         private final ServerSettingsRegistryStorage previous;
         private final ServerSettingsRegistryStorage installed;
+        private ServerSettingsRegistry previousRegistry;
+        private StorageSnapshot previousSelection;
+        private StorageSnapshot nextSelection;
         private boolean restored;
+        private boolean closing;
+        private boolean closed;
 
         private StorageSnapshot(ServerSettingsRegistry registry, ServerSettingsRegistryStorage previous,
-                                ServerSettingsRegistryStorage installed) {
+                                ServerSettingsRegistryStorage installed, ServerSettingsRegistry previousRegistry,
+                                StorageSnapshot previousSelection) {
             this.registry = registry;
             this.previous = previous;
             this.installed = installed;
+            this.previousRegistry = previousRegistry;
+            this.previousSelection = previousSelection;
         }
 
         public void restore() {

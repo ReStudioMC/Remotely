@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.config.GlobalSettingsProviders;
 import redxax.oxy.remotely.config.SettingsScreenRuntime;
 import redxax.oxy.remotely.ui.settings.controllers.CollaborationSettingsProvider;
@@ -310,6 +311,18 @@ final class BrowserGlobalSettingsProviders {
     }
 
     private static final class BrowserSettingsRuntime implements SettingsScreenRuntime {
+        @Override
+        public boolean assistantVisible() {
+            RemotelyClient client = RemotelyClient.INSTANCE;
+            return client != null && client.getComposition().assistantVisible();
+        }
+
+        @Override
+        public AgentService agents() {
+            RemotelyClient client = RemotelyClient.INSTANCE;
+            return client == null ? null : client.getComposition().agents(client);
+        }
+
         private final ReScreen parent;
         private SettingsScreen screen;
         private String initialSubjectScope = "anonymous";

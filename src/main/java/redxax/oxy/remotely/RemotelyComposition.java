@@ -1,6 +1,12 @@
 package redxax.oxy.remotely;
 
+import redxax.oxy.remotely.agent.AgentService;
+import redxax.oxy.remotely.agent.ui.AgentAssistant;
+import redxax.oxy.remotely.agent.ui.AgentEmbeds;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
+import redxax.oxy.remotely.ui.server.StartSources;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
 
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClientFactory;
@@ -23,6 +29,8 @@ import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.rescreen.ReScreen;
+import restudio.rescreen.ui.desktop.StartCatalog;
 
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -82,6 +90,8 @@ public final class RemotelyComposition {
         }
     }
 
+    private final StartCatalog startCatalog = new StartCatalog();
+    private StartSources startSources;
     private final RemotelyApplication application;
     private final Environment environment;
     private final ApplicationHost host;
@@ -107,11 +117,29 @@ public final class RemotelyComposition {
     private final Supplier<NodeRegistry> nodeRegistryFactory;
     private final Function<RemotelyClient, Screen> rootScreenFactory;
     private final Supplier<RemotelyServerApi> apiClientFactory;
+    private final Consumer<RemotelyClient> preparationHook;
     private final Consumer<RemotelyClient> initializationHook;
-    private final ServerSettingsRegistry.StorageSnapshot serverSettingsRegistryStorageSnapshot;
-    private final ServerSettingsCatalogService serverSettingsCatalogService;
+    private final Consumer<RemotelyClient> cleanupHook;
+    private boolean platformCleaned;
+    private final Function<ServerSettingsRegistry, ServerSettingsRegistryStorage> serverSettingsRegistryStorageFactory;
+    private volatile ServerSettingsRegistry.StorageSnapshot serverSettingsRegistryStorageSnapshot;
+    private final ServerSettingsRegistry preparedSettings = ServerSettingsRegistry.empty();
+    private ServerSettingsRegistryStorage preparedStorage;
+    private RemotelyConfigStore preparedConfig;
+    private boolean prepared;
+    private boolean installed;
+    private final Function<ServerSettingsRegistry, ServerSettingsCatalogService> serverSettingsCatalogServiceFactory;
+    private volatile ServerSettingsCatalogService serverSettingsCatalogService;
+    private volatile TaskSchedulers.Cleared clearedScheduler;
+    private volatile TaskScheduler previousScheduler;
     private final KeyValueStore storageBreakdownStore;
     private final int storageBreakdownMaxChars;
+    private final Function<RemotelyClient, CollaborationComposition> collaborationFactory;
+    private final Function<RemotelyClient, AgentService> agentServiceFactory;
+    private final Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory;
+    private AgentService agentService;
+    private AgentAssistant assistant;
+    private boolean agentsClosed;
 
     private RemotelyComposition(Builder builder) {
         application = builder.application;
@@ -132,6 +160,43 @@ public final class RemotelyComposition {
         reSyncFlowClientFactory = builder.reSyncFlowClientFactory;
         scheduler = builder.scheduler;
         clock = builder.clock;
+        reSyncFrameTransportFactory = builder.reSyncFrameTransportFactory;
+        reSyncIdentityProvider = builder.reSyncIdentityProvider;
+        instanceManagerFactory = builder.instanceManagerFactory;
+        terminalSessionManagerFactory = builder.terminalSessionManagerFactory;
+        nodeRegistryFactory = builder.nodeRegistryFactory;
+        rootScreenFactory = builder.rootScreenFactory;
+        apiClientFactory = builder.apiClientFactory;
+        preparationHook = builder.preparationHook;
+        initializationHook = builder.initializationHook;
+        cleanupHook = builder.cleanupHook;
+        serverSettingsRegistryStorageFactory = builder.serverSettingsRegistryStorageFactory;
+        serverSettingsCatalogServiceFactory = builder.serverSettingsCatalogServiceFactory;
+        serverSettingsCatalogService = builder.serverSettingsCatalogService;
+        storageBreakdownStore = builder.storageBreakdownStore;
+        storageBreakdownMaxChars = builder.storageBreakdownMaxChars;
+        collaborationFactory = builder.collaborationFactory;
+        agentServiceFactory = builder.agentServiceFactory;
+        agentEmbedsFactory = builder.agentEmbedsFactory;
+    }
+
+    public void prepare() {
+        if (prepared) return;
+        preparedConfig = configManagerFactory == null ? configManager : configManagerFactory.get();
+        preparedStorage = Objects.requireNonNull(serverSettingsRegistryStorageFactory.apply(preparedSettings), "serverSettingsRegistryStorage");
+        preparedSettings.installStorage(preparedStorage);
+        if (serverSettingsCatalogService == null && serverSettingsCatalogServiceFactory != null) {
+            serverSettingsCatalogService = Objects.requireNonNull(serverSettingsCatalogServiceFactory.apply(preparedSettings), "serverSettingsCatalogService");
+        }
+        prepared = true;
+    }
+
+    public void install() {
+        if (installed) return;
+        if (!prepared) throw new IllegalStateException("Composition Is Not Prepared");
+        serverSettingsRegistryStorageSnapshot = ServerSettingsRegistry.getInstance().installPrepared(preparedSettings, preparedStorage);
+        installed = true;
+        previousScheduler = TaskSchedulers.current();
         TaskSchedulers.configure(scheduler);
         FileExplorerProviders.installScheduler(this, scheduler);
         if (environment == Environment.DESKTOP) {
@@ -141,25 +206,47 @@ public final class RemotelyComposition {
                 return icons.getIconId(instance);
             });
         }
-        reSyncFrameTransportFactory = builder.reSyncFrameTransportFactory;
-        reSyncIdentityProvider = builder.reSyncIdentityProvider;
-        instanceManagerFactory = builder.instanceManagerFactory;
-        terminalSessionManagerFactory = builder.terminalSessionManagerFactory;
-        nodeRegistryFactory = builder.nodeRegistryFactory;
-        rootScreenFactory = builder.rootScreenFactory;
-        apiClientFactory = builder.apiClientFactory;
-        initializationHook = builder.initializationHook;
-        serverSettingsCatalogService = builder.serverSettingsCatalogService;
-        storageBreakdownStore = builder.storageBreakdownStore;
-        storageBreakdownMaxChars = builder.storageBreakdownMaxChars;
-        ServerSettingsRegistry registry = ServerSettingsRegistry.getInstance();
-        ServerSettingsRegistryStorage storage = builder.serverSettingsRegistryStorageFactory.apply(registry);
-        if (environment == Environment.BROWSER) {
-            serverSettingsRegistryStorageSnapshot = registry.installStorageWithSnapshot(storage);
-        } else {
-            registry.installStorage(storage);
-            serverSettingsRegistryStorageSnapshot = null;
+    }
+
+    public void closeResources() {
+        RuntimeException failure = null;
+        failure = closeResource(failure, this::closeAgents);
+        if (serverSettingsCatalogService != null) failure = closeResource(failure, serverSettingsCatalogService::close);
+        failure = closeResource(failure, serverIconProvider::close);
+        ServerSettingsRegistry.StorageSnapshot snapshot = serverSettingsRegistryStorageSnapshot;
+        if (snapshot != null) failure = closeResource(failure, snapshot::restore);
+        failure = closeResource(failure, preparedSettings::close);
+        if (installed) {
+            FileExplorerProviders.clearServerIconResolver(serverIconProvider);
+            FileExplorerProviders.clearScheduler(this);
+            if (clearedScheduler == null) {
+                clearedScheduler = TaskSchedulers.clearIfCurrent(scheduler);
+                if (clearedScheduler != null) clearedScheduler.restore(previousScheduler);
+            }
         }
+        if (failure != null) throw failure;
+        prepared = false;
+        preparedStorage = null;
+        preparedConfig = null;
+    }
+
+    public void closeScheduler() {
+        if (!(scheduler instanceof AutoCloseable closeable)) return;
+        try {
+            closeable.close();
+        } catch (Exception failure) {
+            throw new IllegalStateException("Could Not Close Session Scheduler", failure);
+        }
+    }
+
+    private static RuntimeException closeResource(RuntimeException failure, Runnable close) {
+        try {
+            close.run();
+        } catch (Throwable error) {
+            if (failure == null) failure = new IllegalStateException("Could Not Close Composition Resources");
+            failure.addSuppressed(error);
+        }
+        return failure;
     }
 
     public static Builder browser(ApplicationHost host) {
@@ -185,6 +272,10 @@ public final class RemotelyComposition {
         return environment;
     }
 
+    public boolean assistantVisible() {
+        return environment != Environment.BROWSER;
+    }
+
     public ApplicationHost host() {
         return host;
     }
@@ -202,7 +293,7 @@ public final class RemotelyComposition {
     }
 
     public RemotelyConfigStore configManager() {
-        return configManagerFactory == null ? configManager : configManagerFactory.get();
+        return prepared ? preparedConfig : configManagerFactory == null ? configManager : configManagerFactory.get();
     }
 
     public RemotelyServerApi apiClient() {
@@ -244,6 +335,10 @@ public final class RemotelyComposition {
         return scheduler;
     }
 
+    public TaskSchedulers.Cleared clearedScheduler() {
+        return clearedScheduler;
+    }
+
     public Clock clock() {
         return clock;
     }
@@ -268,10 +363,20 @@ public final class RemotelyComposition {
         return apiClientFactory == null ? null : apiClientFactory.get();
     }
 
+    public void preparePlatform(RemotelyClient client) {
+        if (preparationHook != null) preparationHook.accept(client);
+    }
+
     public void initializePlatform(RemotelyClient client) {
         if (initializationHook != null) {
             initializationHook.accept(client);
         }
+    }
+
+    public void cleanupPlatform(RemotelyClient client) {
+        if (platformCleaned) return;
+        if (cleanupHook != null) cleanupHook.accept(client);
+        platformCleaned = true;
     }
 
     public Screen createRootScreen(RemotelyClient client) {
@@ -280,6 +385,10 @@ public final class RemotelyComposition {
 
     public NodeRegistry createNodeRegistry() {
         return nodeRegistryFactory == null ? null : nodeRegistryFactory.get();
+    }
+
+    public ServerSettingsRegistry serverSettingsRegistry() {
+        return preparedSettings;
     }
 
     public ServerSettingsRegistry.StorageSnapshot serverSettingsRegistryStorageSnapshot() {
@@ -296,6 +405,80 @@ public final class RemotelyComposition {
 
     public int storageBreakdownMaxChars() {
         return storageBreakdownMaxChars;
+    }
+
+    public synchronized AgentService agents(RemotelyClient client) {
+        if (agentsClosed || agentServiceFactory == null) return null;
+        if (agentService == null) agentService = Objects.requireNonNull(agentServiceFactory.apply(client), "agentService");
+        return agentService;
+    }
+
+    public StartCatalog startCatalog() { return startCatalog; }
+
+    public synchronized boolean searchClosed() { return agentsClosed; }
+
+    public synchronized StartSources startSources(RemotelyClient client) {
+        if (agentsClosed) throw new IllegalStateException("Workspace Search Is Closed");
+        if (startSources == null) startSources = new StartSources(client, startCatalog);
+        return startSources;
+    }
+
+    private void searchContext(RemotelyClient client, ReScreen screen) {
+        StartSources current;
+        synchronized (this) {
+            if (agentsClosed) return;
+            current = startSources;
+        }
+        if (current == null && screen != null) current = startSources(client);
+        if (current != null) current.context(screen);
+    }
+
+    private void refreshSearch() {
+        StartSources current;
+        synchronized (this) { current = agentsClosed ? null : startSources; }
+        if (current != null) current.refresh();
+    }
+
+    public synchronized AgentAssistant assistant(RemotelyClient client) {
+        if (agentsClosed) throw new IllegalStateException("Agents Are Closed");
+        if (assistant == null) {
+            ServerScreenHost screens = host.serverScreenHost(client);
+            assistant = new AgentAssistant(() -> agents(client), configManager(), target -> screens.detailsTarget(target).id(), startCatalog, screen -> searchContext(client, screen), this::refreshSearch)
+                    .visible(assistantVisible()).embeds(agentEmbedsFactory.apply(client));
+        }
+        return assistant;
+    }
+
+    public void closeAgents() {
+        AgentService previous;
+        AgentAssistant previousAssistant;
+        StartSources previousSources;
+        synchronized (this) {
+            agentsClosed = true;
+            previous = agentService;
+            previousAssistant = assistant;
+            previousSources = startSources;
+            startSources = null;
+            assistant = null;
+        }
+        try {
+            if (previousAssistant != null) previousAssistant.close();
+        } finally {
+            try {
+                if (previous != null) previous.close();
+            } finally {
+                if (previousSources != null) previousSources.close();
+            }
+        }
+        if (previous != null) {
+            synchronized (this) {
+                if (agentService == previous) agentService = null;
+            }
+        }
+    }
+
+    public CollaborationComposition createCollaboration(RemotelyClient client) {
+        return collaborationFactory == null ? null : collaborationFactory.apply(client);
     }
 
     public static final class Builder {
@@ -324,14 +507,30 @@ public final class RemotelyComposition {
         private Supplier<NodeRegistry> nodeRegistryFactory;
         private Function<RemotelyClient, Screen> rootScreenFactory;
         private Supplier<RemotelyServerApi> apiClientFactory;
+        private Consumer<RemotelyClient> preparationHook;
         private Consumer<RemotelyClient> initializationHook;
+        private Consumer<RemotelyClient> cleanupHook;
         private Function<ServerSettingsRegistry, ServerSettingsRegistryStorage> serverSettingsRegistryStorageFactory;
+        private Function<ServerSettingsRegistry, ServerSettingsCatalogService> serverSettingsCatalogServiceFactory;
         private ServerSettingsCatalogService serverSettingsCatalogService;
         private KeyValueStore storageBreakdownStore;
         private int storageBreakdownMaxChars = 1_500_000;
+        private Function<RemotelyClient, CollaborationComposition> collaborationFactory;
+        private Function<RemotelyClient, AgentService> agentServiceFactory;
+        private Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory = client -> AgentEmbeds.CARDS;
 
         private Builder(ApplicationHost host) {
             this.host = Objects.requireNonNull(host, "host");
+        }
+
+        public Builder agentEmbedsFactory(Function<RemotelyClient, AgentEmbeds> factory) {
+            agentEmbedsFactory = Objects.requireNonNull(factory, "agentEmbedsFactory");
+            return this;
+        }
+
+        public Builder collaboration(Function<RemotelyClient, CollaborationComposition> factory) {
+            collaborationFactory = Objects.requireNonNull(factory, "collaborationFactory");
+            return this;
         }
 
         public Builder application(RemotelyApplication application) {
@@ -398,6 +597,13 @@ public final class RemotelyComposition {
 
         public Builder serverSettingsCatalogService(ServerSettingsCatalogService serverSettingsCatalogService) {
             this.serverSettingsCatalogService = serverSettingsCatalogService;
+            serverSettingsCatalogServiceFactory = null;
+            return this;
+        }
+
+        public Builder serverSettingsCatalogServiceFactory(Function<ServerSettingsRegistry, ServerSettingsCatalogService> factory) {
+            serverSettingsCatalogServiceFactory = Objects.requireNonNull(factory, "serverSettingsCatalogServiceFactory");
+            serverSettingsCatalogService = null;
             return this;
         }
 
@@ -409,6 +615,11 @@ public final class RemotelyComposition {
         public Builder storageBreakdownStore(KeyValueStore store, int maxChars) {
             storageBreakdownStore = store;
             storageBreakdownMaxChars = Math.max(1, maxChars);
+            return this;
+        }
+
+        public Builder agentServiceFactory(Function<RemotelyClient, AgentService> factory) {
+            agentServiceFactory = Objects.requireNonNull(factory, "agentServiceFactory");
             return this;
         }
 
@@ -472,8 +683,18 @@ public final class RemotelyComposition {
             return this;
         }
 
+        public Builder preparationHook(Consumer<RemotelyClient> preparationHook) {
+            this.preparationHook = preparationHook;
+            return this;
+        }
+
         public Builder initializationHook(Consumer<RemotelyClient> initializationHook) {
             this.initializationHook = initializationHook;
+            return this;
+        }
+
+        public Builder cleanupHook(Consumer<RemotelyClient> cleanupHook) {
+            this.cleanupHook = cleanupHook;
             return this;
         }
 
@@ -483,13 +704,22 @@ public final class RemotelyComposition {
         }
 
         public RemotelyComposition build() {
-            if (serverSettingsRegistryStorageFactory == null) {
-                throw new IllegalStateException("Server settings registry storage must be configured");
-            }
             if (environment == Environment.BROWSER && apiClient != null && serverUiCapabilityProvider == ServerUiCapabilityProvider.unavailable()) {
                 serverUiCapabilityProvider = ServerUiCapabilityProvider.api(apiClient);
             }
-            return new RemotelyComposition(this);
+            RemotelyComposition composition = new RemotelyComposition(this);
+            try {
+                if (serverSettingsRegistryStorageFactory == null) {
+                    throw new IllegalStateException("Server settings registry storage must be configured");
+                }
+                return composition;
+            } catch (RuntimeException | Error failure) {
+                try { composition.closeResources(); }
+                catch (Throwable cleanup) { failure.addSuppressed(cleanup); }
+                try { composition.closeScheduler(); }
+                catch (Throwable cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
         }
     }
 }

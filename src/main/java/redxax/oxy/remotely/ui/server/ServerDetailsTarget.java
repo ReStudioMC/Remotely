@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.ui.widgets.TerminalWidget;
 
 import java.util.function.BiConsumer;
@@ -9,6 +10,7 @@ public interface ServerDetailsTarget {
     String id();
     String name();
 
+    default ControllerUiAccess controllerAccess() { return null; }
     default String path() { return ""; }
     default String backendType() { return ""; }
     default ServerScreenHost.ServerState state() { return ServerScreenHost.ServerState.UNKNOWN; }

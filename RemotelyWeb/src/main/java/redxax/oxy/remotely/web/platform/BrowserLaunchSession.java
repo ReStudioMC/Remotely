@@ -23,6 +23,15 @@ public final class BrowserLaunchSession {
     private static int nextRequestId = 1;
     private static long requestGeneration = 1;
     private static Metadata activeSession;
+    private static String impersonationToken = "";
+
+    public static String impersonationToken() {
+        return impersonationToken;
+    }
+
+    public static void impersonationToken(String token) {
+        impersonationToken = token == null ? "" : token;
+    }
     private static long authorityGeneration;
     private static String authorityKey = "";
     private static DemoLease demoLease;
@@ -87,7 +96,7 @@ public final class BrowserLaunchSession {
         int requestId = nextId();
         registerCallback(requestId, callback);
         PRIMARY_CALLBACKS.put(requestId, callback);
-        requestLaunch(requestId, forceLogin);
+        requestLaunch(requestId, forceLogin, impersonationToken);
     }
 
     public static void complete(int requestId, String grantId, String ticket, String audience, String scopes, String assignedNode, String expiresAt) {
@@ -137,7 +146,7 @@ public final class BrowserLaunchSession {
             String resolvedSessionLabel = resolveAccountValue(sessionLabel, previous.sessionLabel(), accountChanged);
             installSession(new Metadata(grantId, ticket, audience, Set.copyOf(scopeSet), assignedNode, expiresAt,
                     resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel));
-            persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
+            if (impersonationToken.isBlank()) persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
             removeCallback(requestId);
             scheduleRenewal(expiresAt);
             if (!ticket.equals(previousTicket)) {
@@ -162,6 +171,14 @@ public final class BrowserLaunchSession {
 
     public static void unauthenticated(int requestId) {
         if (!isCurrentRequest(requestId)) {
+            return;
+        }
+        if (!impersonationToken.isBlank()) {
+            impersonationToken = "";
+            installSession(null);
+            notifyTicketChanged();
+            notifyAuthStateChanged();
+            requestLaunch(requestId, false, "");
             return;
         }
         boolean renewal = PRIMARY_RESULTS.containsKey(requestId) && activeSession != null;
@@ -517,7 +534,7 @@ public final class BrowserLaunchSession {
                 if (activeSession != null) scheduleRenewalRetry();
             }
         });
-        requestLaunch(requestId, false);
+        requestLaunch(requestId, false, impersonationToken);
         return result;
     }
 
@@ -556,12 +573,12 @@ public final class BrowserLaunchSession {
         String resolvedAvatarUrl = resolveAccountValue(avatarUrl, previous.avatarUrl(), accountChanged);
         String resolvedSessionLabel = resolveAccountValue(sessionLabel, previous.sessionLabel(), accountChanged);
         if (activeSession == null) {
-            persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
+            if (impersonationToken.isBlank()) persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
             return;
         }
         installSession(new Metadata(previous.grantId(), previous.ticket(), previous.audience(), previous.scopes(), previous.assignedNode(), previous.expiresAt(),
                 resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel));
-        persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
+        if (impersonationToken.isBlank()) persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
         if (accountChanged) {
             notifyAuthStateChanged();
         }
@@ -578,12 +595,12 @@ public final class BrowserLaunchSession {
         String resolvedSessionLabel = sessionLabel == null ? "" : sessionLabel;
         boolean accountChanged = !resolvedSubjectId.equals(previous.subjectId());
         if (activeSession == null) {
-            persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
+            if (impersonationToken.isBlank()) persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
             return;
         }
         installSession(new Metadata(previous.grantId(), previous.ticket(), previous.audience(), previous.scopes(), previous.assignedNode(), previous.expiresAt(),
                 resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel));
-        persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
+        if (impersonationToken.isBlank()) persistAccountMetadata(resolvedSubjectId, resolvedUsername, resolvedDisplayName, resolvedEmail, resolvedAvatarUrl, resolvedSessionLabel);
         if (accountChanged) {
             notifyAuthStateChanged();
         }
@@ -716,7 +733,7 @@ public final class BrowserLaunchSession {
                 scheduleInteractiveLoginPoll(1500);
             }
         });
-        requestLaunch(requestId, false);
+        requestLaunch(requestId, false, impersonationToken);
     }
 
     private static void finishInteractiveLogin(Callback callback, boolean success, String message) {
@@ -1010,7 +1027,7 @@ public final class BrowserLaunchSession {
         }
     }
 
-    @JSBody(params = {"requestId", "forceLogin"}, script = """
+    @JSBody(params = {"requestId", "forceLogin", "impersonationToken"}, script = """
             function responseMessage(body, response, operation) {
                 const text = String(body || '').trim();
                 const contentType = String(response.headers.get('content-type') || '').toLowerCase();
@@ -1175,7 +1192,9 @@ public final class BrowserLaunchSession {
             function requestLaunch(retriedAfterRefresh) {
                 const launchUrl = new URL('/api/remotely-web/launch', backend);
                 if (forceLogin) launchUrl.searchParams.set('force_login', 'true');
-                return fetch(launchUrl.toString(), {method: 'POST', credentials: 'include', cache: 'no-store', headers: {'Accept': 'application/json'}}).then(function(response) {
+                const sessionHeaders = {'Accept': 'application/json'};
+                if (impersonationToken) sessionHeaders['Authorization'] = 'Bearer ' + impersonationToken;
+                return fetch(launchUrl.toString(), {method: 'POST', credentials: 'include', cache: 'no-store', headers: sessionHeaders}).then(function(response) {
                     return response.text().then(function(body) {
                         if (!response.ok) {
                             if (response.status === 401) return refreshAndRetry(retriedAfterRefresh);
@@ -1189,7 +1208,7 @@ public final class BrowserLaunchSession {
                             fail('Launch response was not valid JSON');
                             return null;
                         }
-                        return fetch(new URL('/api/remotely-web/browser/session', backend).toString(), {method: 'POST', credentials: 'include', cache: 'no-store', headers: {'Accept': 'application/json'}}).then(function(sessionResponse) {
+                        return fetch(new URL('/api/remotely-web/browser/session', backend).toString(), {method: 'POST', credentials: 'include', cache: 'no-store', headers: sessionHeaders}).then(function(sessionResponse) {
                             return sessionResponse.text().then(function(sessionBody) {
                                 if (!sessionResponse.ok) {
                                     if (sessionResponse.status === 401) return refreshAndRetry(retriedAfterRefresh);
@@ -1215,7 +1234,7 @@ public final class BrowserLaunchSession {
             }
             requestLaunch(false);
             """)
-    private static native void requestLaunch(int requestId, boolean forceLogin);
+    private static native void requestLaunch(int requestId, boolean forceLogin, String impersonationToken);
 
     @JSBody(script = """
             if (window.__remotelyDemoActivity) return;
@@ -1278,7 +1297,7 @@ public final class BrowserLaunchSession {
             """)
     private static native void requestDemoOperation(int operationId, String method, String body);
 
-    @JSBody(script = "if (typeof window.__remotelyBackendOrigin === 'string' && window.__remotelyBackendOrigin) return window.__remotelyBackendOrigin; const current = new URL(window.location.href); const isLocal = function(host) { return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'; }; const config = window.__REMOTELY_WEB_CONFIG__ && typeof window.__REMOTELY_WEB_CONFIG__.backendOrigin === 'string' ? window.__REMOTELY_WEB_CONFIG__.backendOrigin.trim() : ''; const meta = document.querySelector('meta[name=\"remotely-backend-origin\"]'); const configured = config || (meta && typeof meta.content === 'string' ? meta.content.trim() : '') || current.searchParams.get('backendOrigin') || ''; const explicit = configured.length > 0; let target; try { target = new URL(explicit ? configured : 'https://restudiomc.net', current.href); } catch (error) { return ''; } if (target.username || target.password || target.search || target.hash || target.pathname !== '/') return ''; if (target.protocol !== 'https:' && !(target.protocol === 'http:' && isLocal(target.hostname))) return ''; window.__remotelyBackendOrigin = target.origin; return target.origin;")
+    @JSBody(script = "if (typeof window.__remotelyBackendOrigin === 'string' && window.__remotelyBackendOrigin) return window.__remotelyBackendOrigin; const current = new URL(window.location.href); const isLocal = function(host) { return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'; }; const config = window.__REMOTELY_WEB_CONFIG__ && typeof window.__REMOTELY_WEB_CONFIG__.backendOrigin === 'string' ? window.__REMOTELY_WEB_CONFIG__.backendOrigin.trim() : ''; const meta = document.querySelector('meta[name=\"remotely-backend-origin\"]'); const configured = config || (meta && typeof meta.content === 'string' ? meta.content.trim() : '') || current.searchParams.get('backendOrigin') || ''; const explicit = configured.length > 0; let target; try { target = new URL(explicit ? configured : 'https://restudiomc.net', current.href); } catch (error) { return ''; } if (target.username || target.password || target.search || target.hash || target.pathname !== '/') return ''; if (target.protocol !== 'https:' && !(target.protocol === 'http:' && isLocal(target.hostname))) return ''; if (current.searchParams.has('backendOrigin') && (current.searchParams.getAll('backendOrigin').length !== 1 || current.searchParams.get('backendOrigin') !== target.origin)) { current.searchParams.set('backendOrigin', target.origin); try { window.history.replaceState(window.history.state, '', current.href); } catch (ignored) {} } window.__remotelyBackendOrigin = target.origin; return target.origin;")
     public static native String backendOrigin();
 
     @JSBody(script = "const current = new URL(window.location.href); const mode = current.searchParams.get('preview'); return mode === 'unauthenticated';")

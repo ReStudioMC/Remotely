@@ -10,6 +10,7 @@ import redxax.oxy.remotely.config.RemotelyViewStateStore;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.rewind.RewindOperations;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.settings.SettingsCapabilityProvider;
 import restudio.rebase.settings.controllers.MinecraftAssetsSettingsProvider;
@@ -23,11 +24,13 @@ import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, RemotelyViewStateStore, SettingsCapabilityProvider,
-        DeveloperCapabilityProvider.Settings, MinecraftAssetsSettingsProvider.Settings {
+        DeveloperCapabilityProvider.Settings, MinecraftAssetsSettingsProvider.Settings, RewindOperations.Scope {
+    private final RewindOperations.Registry rewindOperations = new RewindOperations.Registry();
     private static final String PREFIX = "remotely.config.";
     private static final String LEGACY_RECENT_ITEMS_KEY = PREFIX + RemotelyConfigStore.RECENT_RESTUDIO_ITEMS_KEY;
     private static final String UNOWNED_RECENT_ITEMS_KEY = LEGACY_RECENT_ITEMS_KEY + ".unowned";
@@ -192,6 +195,52 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
         }
         erase(recentItems ? recentStorageKey() : scopedStorageKey(key));
         if (recentItems || accountScoped(key)) erase(PREFIX + key);
+    }
+
+    @Override
+    public void commit(String key, String expectedValue, String replacement) {
+        Objects.requireNonNull(key, "Configuration Key Is Required");
+        boolean recentItems = RemotelyConfigStore.RECENT_RESTUDIO_ITEMS_KEY.equals(key);
+        if (recentItems && !hasAuthenticatedAccount()) {
+            throw new IllegalStateException("Sign In Before Saving Recent Items");
+        }
+        String storageKey = recentItems ? recentStorageKey() : scopedStorageKey(key);
+        if ((recentItems || accountScoped(key)) && storage.read(PREFIX + key) != null) {
+            throw new IllegalStateException("Load Configuration Before Saving");
+        }
+        if (!Objects.equals(storage.read(storageKey), expectedValue)) {
+            throw new IllegalStateException("Configuration Changed Before Saving");
+        }
+        if (replacement == null) erase(storageKey);
+        else write(storageKey, replacement);
+        if (!Objects.equals(storage.read(storageKey), replacement)) {
+            throw new IllegalStateException("Browser Configuration Was Not Committed");
+        }
+    }
+
+    @Override
+    public RewindOperations.Registry rewindOperations() {
+        return rewindOperations;
+    }
+
+    String rewindStorageKey(String key) {
+        if (key == null || !key.startsWith("rewind.pending.v1.")) throw new IllegalArgumentException("Rewind Storage Key Is Invalid");
+        return PREFIX + key;
+    }
+
+    String readRewind(String key) {
+        try {
+            String value = storage.read(rewindStorageKey(key));
+            return value == null ? "" : value;
+        } catch (Throwable failure) {
+            throw new IllegalStateException("Rewind Operation Storage Cannot Be Read. Allow Browser Storage And Retry", failure);
+        }
+    }
+
+    void writeRewind(String key, String value) {
+        String storageKey = rewindStorageKey(key);
+        boolean saved = value.isEmpty() ? storage.erase(storageKey) : storage.write(storageKey, value);
+        if (!saved) throw new IllegalStateException("Rewind Operation Could Not Be Saved. Allow Browser Storage And Retry");
     }
 
     public void save() {

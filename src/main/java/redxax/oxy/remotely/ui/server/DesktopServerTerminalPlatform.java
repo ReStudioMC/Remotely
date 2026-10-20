@@ -408,17 +408,37 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                         ScreenManager.getInstance().execute(() -> attachRunningLocalServer(terminal, operationId));
                         return;
                     }
-                    boolean cleanCrash = "CRASHED".equals(state)
-                            && (status.lastError == null || status.lastError.isBlank());
-                    if (("STOPPED".equals(state) || cleanCrash) && !hasManagedProcess(status)) {
+                    if (("STOPPED".equals(state) || "CRASHED".equals(state)) && !hasManagedProcess(status)) {
                         launchLocalServerProcess(terminal, operationId);
                         return;
                     }
                     if (!waitForLocalStartGate()) return;
                 }
+                finishLocalStartGate(terminal, operationId, "Timed Out Preparing Server Start");
+            } catch (RuntimeException failure) {
+                finishLocalStartGate(terminal, operationId, failure.getMessage());
             } finally {
                 localStartGateOperationId.compareAndSet(operationId, "");
             }
+        });
+    }
+
+    private void finishLocalStartGate(ServerTerminal terminal, String operationId, String message) {
+        LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
+        ScreenManager.getInstance().execute(() -> {
+            if (!isStartOperationCurrent(operationId)) return;
+            lastStartRequested = 0;
+            if (status != null && status.ok && status.knownSession && (hasManagedProcess(status)
+                    || "STARTING".equalsIgnoreCase(status.state) || "RUNNING".equalsIgnoreCase(status.state))) {
+                applyLocalStatus(terminal, status);
+                return;
+            }
+            String detail = message == null || message.isBlank() ? "Could Not Prepare Server Start" : message;
+            LifecycleManager.fail(instance, operationId, InstanceState.CRASHED, detail);
+            terminal.acceptPlatformState("crashed");
+            terminal.platformSetDesiredRunning(false);
+            terminal.platformStopAndShowStopped();
+            notifyFailure(terminal, "Server Start Failed", detail);
         });
     }
 

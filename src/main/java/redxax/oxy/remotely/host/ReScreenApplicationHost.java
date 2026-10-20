@@ -1,7 +1,5 @@
 package redxax.oxy.remotely.host;
 
-import redxax.oxy.remotely.RemotelyInit;
-
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
@@ -44,8 +42,8 @@ import java.util.function.Consumer;
 public class ReScreenApplicationHost implements ApplicationHost {
     private final ScreenManager sm = ScreenManager.getInstance();
     private volatile MinecraftGameAssets gameAssets;
-    private RemotelyClient serverScreenClient;
-    private DesktopServerHost serverScreenHost;
+    private volatile RemotelyClient serverScreenClient;
+    private volatile DesktopServerHost serverScreenHost;
 
     @Override
     public void setScreen(Screen screen) {
@@ -217,14 +215,21 @@ public class ReScreenApplicationHost implements ApplicationHost {
         ExecutorServiceManager.shutdownSharedExecutors();
     }
 
+    public void prepare(RemotelyClient client) {
+        if (client == null || serverScreenClient == client && serverScreenHost != null) return;
+        if (serverScreenHost != null) throw new IllegalStateException("Server Host Already Has A Client");
+        DesktopServerHost prepared = new DesktopServerHost(client);
+        serverScreenHost = prepared;
+        serverScreenClient = client;
+    }
+
     @Override
     public ServerScreenHost serverScreenHost(RemotelyClient client) {
         if (client == null) return ServerScreenHost.of(this);
-        if (serverScreenHost == null || serverScreenClient != client) {
-            serverScreenClient = client;
-            serverScreenHost = new DesktopServerHost(client);
-        }
-        return serverScreenHost;
+        prepare(client);
+        DesktopServerHost prepared = serverScreenHost;
+        prepared.install();
+        return prepared;
     }
 
     @Override
@@ -336,10 +341,15 @@ public class ReScreenApplicationHost implements ApplicationHost {
     }
 
     @Override
+    public void detachClient(RemotelyClient client) {
+        DesktopServerHost current = serverScreenHost;
+        if (serverScreenClient == client && current != null) current.detachUi();
+    }
+
+    @Override
     public void shutdownDesktopIntegrations() {
-        if (serverScreenHost != null) serverScreenHost.closePluginForwarding();
-        RemotelyInit.closeReProxy();
-        DiscordRpcBridge.shutdown();
+        DesktopServerHost current = serverScreenHost;
+        if (current != null) current.close();
     }
 
     @Override

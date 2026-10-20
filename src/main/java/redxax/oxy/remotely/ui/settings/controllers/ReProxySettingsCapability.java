@@ -70,6 +70,16 @@ public interface ReProxySettingsCapability {
         return Async.failed(new UnsupportedOperationException(connectionAvailability(connection).reason()));
     }
 
+    default Async<Void> reconcileConnection(Connection connection) {
+        connectionChanged(connection);
+        return "ENABLED".equals(connection.desiredState()) && connectionAvailability(connection).available()
+                ? attachConnection(connection) : Async.completed(null);
+    }
+
+    default Async<Void> detachConnection(Connection connection) {
+        return Async.completed(null);
+    }
+
     default void connectionChanged(Connection connection) {
     }
 

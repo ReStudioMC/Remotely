@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class BrowserSafeYaml {
+    private static final int MAX_DEPTH = 64;
     private static final Pattern INTEGER = Pattern.compile("[-+]?\\d+");
     private static final Pattern DECIMAL = Pattern.compile("[-+]?(?:\\d+\\.\\d*|\\d*\\.\\d+)(?:[eE][-+]?\\d+)?");
     private static final Pattern EXPONENT = Pattern.compile("[-+]?\\d+[eE][-+]?\\d+");
@@ -28,7 +29,7 @@ public final class BrowserSafeYaml {
         }
         if (lines.isEmpty()) return null;
         Parser parser = new Parser(lines);
-        Object value = parser.block(lines.getFirst().indent());
+        Object value = parser.block(lines.getFirst().indent(), 0);
         if (parser.index < lines.size()) throw parser.error("Unexpected content", lines.get(parser.index));
         return value;
     }
@@ -96,11 +97,12 @@ public final class BrowserSafeYaml {
         return -1;
     }
 
-    private static Object scalar(String raw) {
+    private static Object scalar(String raw, int depth) {
+        requireDepth(depth);
         String value = raw.trim();
         if (value.isEmpty()) return "";
-        if (value.startsWith("[") && value.endsWith("]")) return flowList(value.substring(1, value.length() - 1));
-        if (value.startsWith("{") && value.endsWith("}")) return flowMap(value.substring(1, value.length() - 1));
+        if (value.startsWith("[") && value.endsWith("]")) return flowList(value.substring(1, value.length() - 1), depth);
+        if (value.startsWith("{") && value.endsWith("}")) return flowMap(value.substring(1, value.length() - 1), depth);
         if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) return value.substring(1, value.length() - 1).replace("''", "'");
         if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) return doubleQuoted(value.substring(1, value.length() - 1));
         if (value.equals("~") || value.equalsIgnoreCase("null")) return null;
@@ -151,20 +153,20 @@ public final class BrowserSafeYaml {
         return result.toString();
     }
 
-    private static List<Object> flowList(String content) {
+    private static List<Object> flowList(String content, int depth) {
         if (content.isBlank()) return new ArrayList<>();
         List<Object> result = new ArrayList<>();
-        for (String item : split(content)) result.add(scalar(item));
+        for (String item : split(content)) result.add(scalar(item, depth + 1));
         return result;
     }
 
-    private static Map<String, Object> flowMap(String content) {
+    private static Map<String, Object> flowMap(String content, int depth) {
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         if (content.isBlank()) return result;
         for (String item : split(content)) {
             int separator = separator(item, ':');
             if (separator < 0) throw new IllegalArgumentException("Expected a YAML map entry");
-            put(result, String.valueOf(scalar(item.substring(0, separator))), scalar(item.substring(separator + 1)));
+            put(result, String.valueOf(scalar(item.substring(0, separator), depth + 1)), scalar(item.substring(separator + 1), depth + 1));
         }
         return result;
     }
@@ -189,6 +191,10 @@ public final class BrowserSafeYaml {
         map.put(key, value);
     }
 
+    private static void requireDepth(int depth) {
+        if (depth > MAX_DEPTH) throw new IllegalArgumentException("YAML nesting exceeds its limit");
+    }
+
     private record Line(int indent, String content, int number) {
     }
 
@@ -200,17 +206,18 @@ public final class BrowserSafeYaml {
             this.lines = lines;
         }
 
-        private Object block(int indent) {
+        private Object block(int indent, int depth) {
+            requireDepth(depth);
             if (index >= lines.size()) return null;
             Line line = lines.get(index);
             if (line.content().startsWith("[") || line.content().startsWith("{")) {
                 index++;
-                return scalar(line.content());
+                return scalar(line.content(), depth);
             }
-            return line.content().equals("-") || line.content().startsWith("- ") ? sequence(indent) : mapping(indent);
+            return line.content().equals("-") || line.content().startsWith("- ") ? sequence(indent, depth) : mapping(indent, depth);
         }
 
-        private List<Object> sequence(int indent) {
+        private List<Object> sequence(int indent, int depth) {
             List<Object> values = new ArrayList<>();
             while (index < lines.size()) {
                 Line line = lines.get(index);
@@ -219,50 +226,50 @@ public final class BrowserSafeYaml {
                 String item = line.content().length() == 1 ? "" : line.content().substring(2).trim();
                 index++;
                 if (item.isEmpty()) {
-                    values.add(child(indent, line));
+                    values.add(child(indent, line, depth + 1));
                     continue;
                 }
                 int separator = separator(item, ':');
                 if (separator < 0) {
-                    values.add(scalar(item));
+                    values.add(scalar(item, depth + 1));
                     continue;
                 }
                 LinkedHashMap<String, Object> map = new LinkedHashMap<>();
-                String key = String.valueOf(scalar(item.substring(0, separator)));
+                String key = String.valueOf(scalar(item.substring(0, separator), depth + 2));
                 String rawValue = item.substring(separator + 1).trim();
-                put(map, key, rawValue.isEmpty() ? child(indent, line) : scalar(rawValue));
+                put(map, key, rawValue.isEmpty() ? child(indent, line, depth + 2) : scalar(rawValue, depth + 2));
                 while (index < lines.size() && lines.get(index).indent() > indent) {
                     Line nested = lines.get(index);
                     if (nested.content().equals("-") || nested.content().startsWith("- ")) throw error("Unexpected YAML list item", nested);
-                    entry(map, nested.indent());
+                    entry(map, nested.indent(), depth + 1);
                 }
                 values.add(map);
             }
             return values;
         }
 
-        private Map<String, Object> mapping(int indent) {
+        private Map<String, Object> mapping(int indent, int depth) {
             LinkedHashMap<String, Object> values = new LinkedHashMap<>();
-            while (index < lines.size() && lines.get(index).indent() == indent && !lines.get(index).content().startsWith("- ")) entry(values, indent);
+            while (index < lines.size() && lines.get(index).indent() == indent && !lines.get(index).content().startsWith("- ")) entry(values, indent, depth);
             return values;
         }
 
-        private void entry(Map<String, Object> values, int indent) {
+        private void entry(Map<String, Object> values, int indent, int depth) {
             Line line = lines.get(index);
             if (line.indent() != indent) throw error("Unexpected YAML indentation", line);
             int separator = separator(line.content(), ':');
             if (separator < 0) throw error("Expected a YAML map entry", line);
-            String key = String.valueOf(scalar(line.content().substring(0, separator)));
+            String key = String.valueOf(scalar(line.content().substring(0, separator), depth + 1));
             String rawValue = line.content().substring(separator + 1).trim();
             index++;
-            put(values, key, rawValue.isEmpty() ? child(indent, line) : scalar(rawValue));
+            put(values, key, rawValue.isEmpty() ? child(indent, line, depth + 1) : scalar(rawValue, depth + 1));
         }
 
-        private Object child(int indent, Line parent) {
+        private Object child(int indent, Line parent, int depth) {
             if (index >= lines.size() || lines.get(index).indent() <= indent) return null;
             int childIndent = lines.get(index).indent();
             if (childIndent <= parent.indent()) throw error("Expected indented YAML content", lines.get(index));
-            return block(childIndent);
+            return block(childIndent, depth);
         }
 
         private IllegalArgumentException error(String message, Line line) {

@@ -3,6 +3,7 @@ package redxax.oxy.remotely.web.platform;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
+import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import org.teavm.jso.JSBody;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.RemotePath;
@@ -15,6 +16,7 @@ import restudio.rebase.resource.ResourceIdentifier;
 import restudio.rebase.resource.ResourceIndexEntries;
 import restudio.rebase.resource.ResourceIndexRequests;
 import restudio.rebase.resource.ResourceType;
+import restudio.rebase.resource.ResourceUpdatePolicy;
 import restudio.rebase.resource.WorldArchiveInstaller;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
@@ -67,6 +69,7 @@ final class HostedResourceContext implements ResourceBrowserContext {
     private final RemotelyConfigStore configStore;
     private final Consumer<ModpackSelection> modpackSelection;
     private final ResourceIndexOrchestrator resourceIndex = new ResourceIndexOrchestrator();
+    private ResourceContainerProvider dependencyProvider;
     private final ResourceIdentifier identifier;
     private boolean maintainingIndex;
     private Async<Void> indexMaintenance;
@@ -536,11 +539,12 @@ final class HostedResourceContext implements ResourceBrowserContext {
         if (!hasInstance()) return new ResourceIndexLoad(dataCache, dataCache.resourceIndexGeneration,
                 Async.completed(new ResourceIndexOrchestrator.Result(List.of(), Map.of())));
         String preferred = preferredProvider();
+        ResourceUpdatePolicy policy = ResourceUpdatePolicy.from(configStore);
         String stamp = preferred + ":" + (configStore == null || configStore.isResourceAutoIdentification())
-                + ":" + (configStore == null || configStore.isResourceProviderFallback());
+                + ":" + (configStore == null || configStore.isResourceProviderFallback()) + ":" + policy.includePrereleases();
         boolean preferenceChanged = !Objects.equals(dataCache.preferredProvider, stamp);
         if (preferenceChanged) force = true;
-        if ((!force || maintainingIndex) && dataCache.canonicalResourceRequest != null && isDataCurrent(fence)) {
+        if (!preferenceChanged && (!force || maintainingIndex) && dataCache.canonicalResourceRequest != null && isDataCurrent(fence)) {
             if (!dataCache.canonicalResourceRequest.isDone() || dataCache.canonicalResourceResult == null) {
                 return new ResourceIndexLoad(dataCache, dataCache.resourceIndexGeneration, view(dataCache.canonicalResourceRequest));
             }
@@ -603,7 +607,8 @@ final class HostedResourceContext implements ResourceBrowserContext {
     }
 
     private boolean isInventoryCurrent(OperationFence fence, ResourceDataCache cache, long generation) {
-        return cache == dataCache && cache.resourceIndexGeneration == generation && isCurrent(fence);
+        return cache == dataCache && cache.resourceIndexGeneration == generation && isCurrent(fence)
+                && fence.updatePolicy().includePrereleases() == (configStore != null && configStore.isResourceIncludePrereleases());
     }
 
     static ResourceIndexOrchestrator.Result completePhysicalIndex(ResourceIndexOrchestrator.Result result) {
@@ -887,6 +892,7 @@ final class HostedResourceContext implements ResourceBrowserContext {
 
     private Async<ResourceIndexOrchestrator.MetadataResolution> resolveMetadata(
             Map<String, ResourceIndexMatch> matches, Map<String, String> lookupFailures) {
+        ResourceUpdatePolicy policy = ResourceUpdatePolicy.from(configStore);
         Map<String, ResourceIndexMatch> projects = new LinkedHashMap<>();
         Map<String, List<String>> projectKeys = new LinkedHashMap<>();
         if (matches != null) {
@@ -907,6 +913,7 @@ final class HostedResourceContext implements ResourceBrowserContext {
             ResourceIndexMatch match = entry.getValue();
             sequence = sequence.thenCompose(ignored -> resolveProject(match)
                     .thenApply(result -> {
+                        if (!policy.equals(ResourceUpdatePolicy.from(configStore))) throw new Async.Cancellation();
                         ResourceMarketplaceProvider.Details detail = result.details().value();
                         List<ResourceMarketplaceProvider.Version> available = result.versions().value();
                         ResourceMarketplaceProvider.Card card = detail == null ? null : detail.card();
@@ -914,11 +921,14 @@ final class HostedResourceContext implements ResourceBrowserContext {
                                 ? match.version().projectType : card.type();
                         ResourceType type = ResourceType.getTypeFromString(typeValue);
                         ResourceMarketplaceProvider.Version latest = available == null ? null : available.stream()
-                                .filter(candidate -> matchesServer(candidate, type)).max(Comparator.comparing(HostedResourceContext::publishedAt))
+                                .filter(candidate -> matchesServer(candidate, type) && policy.allows(candidate.channel()))
+                                .max(Comparator.comparing(HostedResourceContext::publishedAt))
                                 .orElse(null);
                         for (String key : projectKeys.getOrDefault(projectKey, List.of())) {
                             ResourceIndexMatch exact = matches.get(key);
+                            Instant installedAt = IsoTimes.parse(exact.version().datePublished);
                             OnlineResourceVersion update = latest == null || Objects.equals(latest.id(), exact.version().id)
+                                    || installedAt != null && !publishedAt(latest).isAfter(installedAt)
                                     ? null : latestVersion(latest, exact.version());
                             ResourceIndexOrchestrator.ResolvedMetadata metadata = new ResourceIndexOrchestrator.ResolvedMetadata(
                                     exact.provider(), exact.version().projectId, exact.version().id, exact.version().versionNumber,
@@ -1000,6 +1010,8 @@ final class HostedResourceContext implements ResourceBrowserContext {
         result.id = latest.id();
         result.projectId = matched.projectId;
         result.versionNumber = latest.number();
+        result.versionType = latest.channel();
+        result.datePublished = latest.publishedAt();
         return result;
     }
 
@@ -1515,6 +1527,37 @@ final class HostedResourceContext implements ResourceBrowserContext {
                 unavailable, unavailable, unavailable, unavailable);
     }
 
+    @Override
+    public ResourceContainerProvider dependencyProvider() {
+        if (dependencyProvider == null && remoteHost instanceof BrowserServerScreenHost host) {
+            dependencyProvider = new HostedResourceContainerProvider(host, server, marketplace, this);
+        }
+        return dependencyProvider;
+    }
+
+    @Override
+    public Async<OnlineResourceVersion> actionVersion(ResourceMarketplaceProvider.Card resource, ResourceType type) {
+        return marketplace.source(resource.provider()).getLatestCompatibleVersionAsync(resource.id(), providerLoaderTokens(type),
+                versionId() == null || versionId().isBlank() ? List.of() : List.of(versionId()), type).thenApply(value -> value.orElseThrow(
+                () -> new IllegalStateException("No Compatible Resource Version Is Available")));
+    }
+
+    Async<Void> installDependency(ResourceContainerItem resource, OnlineResourceVersion version) {
+        OperationFence fence = captureFence();
+        ResourceMarketplaceProvider.Card card = new ResourceMarketplaceProvider.Card(resource.getProviderName(), version.projectId, null,
+                resource.getType().getModrinthProjectType(), resource.getName(), "", List.of(), 0, 0, null, null, false, false);
+        OnlineResourceVersion.VersionFile file = version.files == null ? null : version.files.stream().filter(Objects::nonNull)
+                .filter(value -> value.primary).findFirst().or(() -> version.files.stream().filter(Objects::nonNull).findFirst()).orElse(null);
+        if (file == null || file.filename == null || file.filename.isBlank()) return Async.failed(new IllegalStateException("Resource Download Is Unavailable"));
+        return withCapabilities(() -> resourceDirectoriesAsync(fence)
+                .thenCompose(ignored -> marketplace.source(card.provider()).getDirectFileURLAsync(version, file))
+                .thenCompose(url -> {
+                    if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
+                    if (url == null || url.isBlank()) return Async.failed(new IllegalStateException("Resource Download Is Unavailable"));
+                    return pullFile(url, resourceDirectory(card), file.filename);
+                })).thenRun(this::invalidateFileCache);
+    }
+
     private Async<Void> install(ResourceMarketplaceProvider.Card resource, ResourceMarketplaceProvider.Version selected,
                                 ResourceMarketplaceProvider.VersionFile selectedFile, Runnable refreshed, OperationFence fence) {
         if (creationModpack(resource)) {
@@ -1649,7 +1692,10 @@ final class HostedResourceContext implements ResourceBrowserContext {
         return withCapabilities(() -> ensureInventory(fence).thenCompose(ignored -> {
             List<ResourceIndexOrchestrator.ResolvedEntry> files = canonicalResources(resource);
             if (files.isEmpty()) return Async.failed(new IllegalStateException("Installed Resource Is Unavailable"));
-            return latestVersion(resource, selected, fence).thenCompose(target -> resolveDownload(resource, target, selectedFile)
+            if (selected == null && !hasUpdate(resource)) {
+                return Async.failed(new IllegalStateException("No Compatible Resource Update Is Available"));
+            }
+            return updateVersion(resource, selected, fence).thenCompose(target -> resolveDownload(resource, target, selectedFile)
                     .thenCompose(download -> pullFile(download.url(), directory(files.getFirst()), download.filename())
                             .thenCompose(done -> removeObsoleteFiles(files, download.filename()))));
         }).thenCompose(ignored -> refreshCanonicalInventory(fence)).thenApply(ignored -> {
@@ -1711,6 +1757,19 @@ final class HostedResourceContext implements ResourceBrowserContext {
         return versions(resource, fence).thenCompose(available -> available == null || available.isEmpty()
                 ? Async.failed(new IllegalStateException("No Compatible Resource Version Is Available"))
                 : Async.completed(available.stream().max(Comparator.comparing(HostedResourceContext::publishedAt)).orElse(available.getFirst())));
+    }
+
+    private Async<ResourceMarketplaceProvider.Version> updateVersion(ResourceMarketplaceProvider.Card resource,
+                                                                     ResourceMarketplaceProvider.Version selected,
+                                                                     OperationFence fence) {
+        if (selected != null) return Async.completed(selected);
+        ResourceUpdatePolicy policy = ResourceUpdatePolicy.from(configStore);
+        return versions(resource, fence).thenCompose(available -> {
+            if (!policy.equals(ResourceUpdatePolicy.from(configStore))) return staleOperation();
+            return available.stream().filter(candidate -> policy.allows(candidate.channel()))
+                    .max(Comparator.comparing(HostedResourceContext::publishedAt)).map(Async::completed)
+                    .orElseGet(() -> Async.failed(new IllegalStateException("No Compatible Resource Update Is Available")));
+        });
     }
 
     private Async<Void> removeObsoleteFiles(List<ResourceIndexOrchestrator.ResolvedEntry> files, String filename) {
@@ -2289,7 +2348,7 @@ final class HostedResourceContext implements ResourceBrowserContext {
         return new OperationFence(lifecycleGeneration, host, host == null ? 0L : host.resourceGeneration(),
                 host == null ? 0L : host.resourceAuthGeneration(), BrowserLaunchSession.authenticated(), subjectId,
                 BrowserLaunchSession.ticket(),
-                ScreenManager.getInstance().getCurrentScreen());
+                ScreenManager.getInstance().getCurrentScreen(), ResourceUpdatePolicy.from(configStore));
     }
 
     private boolean isCurrent(OperationFence fence) {
@@ -2660,6 +2719,7 @@ final class HostedResourceContext implements ResourceBrowserContext {
     }
 
     private record OperationFence(long lifecycleGeneration, BrowserServerScreenHost host, long hostGeneration,
-                                  long authGeneration, boolean authenticated, String subjectId, String ticket, Screen screen) {
+                                  long authGeneration, boolean authenticated, String subjectId, String ticket, Screen screen,
+                                  ResourceUpdatePolicy updatePolicy) {
     }
 }

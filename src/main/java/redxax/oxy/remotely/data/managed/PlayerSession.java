@@ -9,6 +9,15 @@ import java.util.UUID;
 public class PlayerSession {
     @SerializedName("uuid")
     public UUID uuid;
+    public String id;
+    public String source;
+    public long firstObservedAt;
+    public long lastObservedAt;
+    public boolean exactJoin = true;
+    public boolean exactEnd = true;
+    public boolean open;
+    public String endReason;
+
     @SerializedName("name")
     public String name;
     @SerializedName("ip")

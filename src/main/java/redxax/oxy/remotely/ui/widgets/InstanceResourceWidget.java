@@ -43,6 +43,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     private final ReScreen parentScreen;
     private volatile boolean iconLoading = false;
     private String iconSource;
+    private boolean iconAttempted;
     private long iconGeneration;
 
     public InstanceResourceWidget(ReScreen parentScreen, ResourceContainerProvider provider, ResourceContainerItem resource, Runnable refreshCallback) {
@@ -158,9 +159,12 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
             toggleRequest = null;
         }
         cleanedUp = false;
-        iconGeneration++;
-        iconLoading = false;
-        iconSource = null;
+        if (resource != this.resource) {
+            iconGeneration++;
+            iconLoading = false;
+            iconSource = null;
+            iconAttempted = false;
+        }
         forwardGeneration++;
         forwardBusy = false;
         forwardWaitingHint = "";
@@ -181,11 +185,11 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     private void ensureImage() {
         if (cleanedUp || iconLoading) return;
         String source = resource.getIconUrl();
-        boolean remote = source != null && !source.isBlank();
-        if (remote ? source.equals(iconSource) : resource.getIconId() != null) return;
-        if (!remote && (resource.getProjectId() == null || resource.getProviderName() == null)) return;
+        if (iconAttempted && Objects.equals(source, iconSource)) return;
+        if ((source == null || source.isBlank()) && resource.getIconId() != null) return;
         iconLoading = true;
         iconSource = source;
+        iconAttempted = true;
         ResourceContainerItem pending = resource;
         long generation = ++iconGeneration;
         provider.resolveIcon(pending, icon -> ScreenManager.getInstance().execute(() -> {

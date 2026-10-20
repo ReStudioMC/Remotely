@@ -2,7 +2,7 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Identifier;

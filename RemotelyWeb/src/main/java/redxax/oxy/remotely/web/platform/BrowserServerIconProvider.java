@@ -35,6 +35,8 @@ final class BrowserServerIconProvider implements ServerIconProvider {
 
     @Override
     public Identifier getQuickIconId(Object server) {
+        Identifier shared = ServerIconProvider.sharedIcon(server);
+        if (shared != null) return shared;
         String id = serverId(server);
         BrowserRemotelyConfigStore store = config.get();
         BrowserRemotelyConfigStore.IconSelection selection = store == null ? null : store.getServerIcon(id);

@@ -33,6 +33,7 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
     private final DesktopServerSettingsMetadataParser parser = new DesktopServerSettingsMetadataParser();
     private final ServerSettingsMetadataFileReader fileReader = new ServerSettingsMetadataFileReader(parser);
     private final Map<String, ServerSettingsMetadata> loadedExternal = new LinkedHashMap<>();
+    private boolean closed;
     private volatile Path externalDirectory;
     private volatile Consumer<WatchServiceManager.FileChangeEvent> externalWatcher;
 
@@ -66,7 +67,10 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
         watchExternalDirectory(Path.of(directory), debounceMillis);
     }
 
-    public void watchExternalDirectory(Path directory, long debounceMillis) {
+    public synchronized void watchExternalDirectory(Path directory, long debounceMillis) {
+        if (closed) {
+            throw new IllegalStateException("Server settings storage is closed");
+        }
         if (debounceMillis < 0) {
             throw new IllegalArgumentException("Debounce duration cannot be negative");
         }
@@ -88,7 +92,10 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
     }
 
     @Override
-    public void reloadExternalDirectory() {
+    public synchronized void reloadExternalDirectory() {
+        if (closed) {
+            return;
+        }
         Path directory = externalDirectory;
         if (directory == null) {
             return;
@@ -120,7 +127,10 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
         }
     }
 
-    public void loadExternalFile(Path file) throws IOException {
+    public synchronized void loadExternalFile(Path file) throws IOException {
+        if (closed) {
+            throw new IllegalStateException("Server settings storage is closed");
+        }
         Objects.requireNonNull(file, "file");
         Path sourcePath = file.toAbsolutePath().normalize();
         String sourceKey = "external:" + sourcePath;
@@ -132,7 +142,11 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         stopWatchingExternalDirectory();
     }
 

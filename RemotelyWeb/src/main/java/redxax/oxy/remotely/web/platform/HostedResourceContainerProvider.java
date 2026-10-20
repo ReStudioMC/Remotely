@@ -8,6 +8,8 @@ import restudio.rebase.resource.ResourceType;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
 import restudio.rebase.resource.provider.OnlineResourceVersion;
+import restudio.rebase.resource.provider.AsyncResourceProvider;
+import restudio.rebase.resource.provider.ResourceCompatibilityTokens;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.config.RebaseConfigStore;
@@ -27,6 +29,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 final class HostedResourceContainerProvider implements ResourceContainerProvider {
@@ -77,6 +80,7 @@ final class HostedResourceContainerProvider implements ResourceContainerProvider
 
     @Override
     public Async<List<ResourceContainerItem>> load(boolean force) {
+        if (force) dependencies.clear();
         return resourceContext.canonicalResourceInventory(force).thenApply(this::resourceSnapshot);
     }
 
@@ -215,6 +219,51 @@ final class HostedResourceContainerProvider implements ResourceContainerProvider
     }
 
     @Override
+    public Async<ResourceDependencies.Removal> dependents(List<ResourceContainerItem> selected, List<ResourceContainerItem> inventory, boolean deleting) {
+        return dependencies.removal(selected, inventory, deleting);
+    }
+
+    @Override
+    public Async<ResourceDependencies.Plan> dependencyChange(ResourceContainerItem resource, OnlineResourceVersion version, List<ResourceContainerItem> inventory) {
+        return dependencies.change(resource, version, inventory);
+    }
+
+    @Override
+    public boolean canInstallDependencies() {
+        return fileCapability("files.pull").available();
+    }
+
+    @Override
+    public Async<OnlineResourceVersion> dependencyVersion(ResourceContainerItem resource, String project, String version) {
+        AsyncResourceProvider provider = marketplace.source(resource.getProviderName());
+        String gameVersion = resourceContext.versionId();
+        Async<OnlineResourceVersion> request = version != null && !version.isBlank() ? provider.getResourceVersionAsync(version)
+                : provider.getLatestCompatibleVersionAsync(project, resourceContext.providerLoaderTokens(resource.getType()),
+                gameVersion == null || gameVersion.isBlank() ? List.of() : List.of(gameVersion), resource.getType()).thenApply(value -> value.orElse(null));
+        return request.thenApply(value -> {
+            if (value == null || !ResourceCompatibilityTokens.matches(value, resourceContext.providerLoaderTokens(resource.getType()), gameVersion, resource.getType())) {
+                throw new IllegalStateException("No Compatible Required Dependency Is Available");
+            }
+            return value;
+        });
+    }
+
+    @Override
+    public Async<Void> installDependency(ResourceContainerItem resource, OnlineResourceVersion version) {
+        return resourceContext.installDependency(resource, version);
+    }
+
+    @Override
+    public Async<Void> repairDependencies(ResourceContainerItem resource, List<ResourceContainerItem> inventory) {
+        return repairDependencies(resource, inventory, null);
+    }
+
+    @Override
+    public Async<Void> repairDependencies(ResourceContainerItem resource, List<ResourceContainerItem> inventory, BiConsumer<String, Integer> progress) {
+        return dependencies.repair(resource, inventory, this, progress);
+    }
+
+    @Override
     public Async<Void> toggle(ResourceContainerItem resource, boolean enabled) {
         if (resource == null || !fileCapability("resources.toggle").available()) return failed("Resource Toggle Is Unavailable");
         String source = key(resource);
@@ -281,13 +330,19 @@ final class HostedResourceContainerProvider implements ResourceContainerProvider
 
     @Override
     public void openResource(ReScreen parent, ResourceContainerItem resource, Runnable refreshed) {
+        openResource(parent, resource, refreshed, () -> true);
+    }
+
+    @Override
+    public void openResource(ReScreen parent, ResourceContainerItem resource, Runnable refreshed, BooleanSupplier current) {
+        if (!current.getAsBoolean()) return;
         ResourceMarketplaceProvider.Card card = card(resource);
         if (card == null && resource != null && resource.getPageUrl() != null && !resource.getPageUrl().isBlank()) {
             ScreenManager.getInstance().runtime().hostActions().openBrowser(resource.getPageUrl());
             return;
         }
         if (card != null && card.provider() != null) {
-            resourceContext.openResource(parent, marketplace, card, resource.getType(), true, screenHost, false, false, refreshed);
+            resourceContext.openResource(parent, marketplace, card, resource.getType(), true, screenHost, false, false, refreshed, current);
         }
     }
 

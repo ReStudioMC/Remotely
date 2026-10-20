@@ -14,6 +14,10 @@ import restudio.rebase.resource.provider.OnlineResource;
 import restudio.rebase.resource.provider.OnlineResourceVersion;
 import restudio.rebase.resource.provider.ResourceProviderException;
 import restudio.rebase.resource.provider.ResourceCompatibilityTokens;
+import restudio.rebase.ui.screens.resources.ResourceContainerItem;
+import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
+import restudio.rebase.ui.screens.resources.ResourceDependencies;
+import restudio.rebase.ui.screens.resources.ResourceEnablePopup;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.platform.GalleryMediaProvider;
 import restudio.rescreen.platform.browser.BrowserGalleryMediaProvider;
@@ -250,15 +254,45 @@ final class HostedResourceOverviewProvider implements ResourceOverviewProvider {
             return;
         }
         long epoch = lifecycle;
-        Async<Void> operation = context.action(request(action, version, file), () -> refreshAfterOperation(epoch, refreshed));
+        Async<Void> operation = reviewDependencies(screen, action, version).thenCompose(target -> {
+            if (!current(epoch) || !active) return Async.failed(new Async.Cancellation());
+            ResourceContainerProvider dependencies = context.dependencyProvider();
+            if (action != Action.DELETE && dependencies != null && (type == ResourceType.MOD || type == ResourceType.PLUGIN)) {
+                ResourceContainerItem resource = new ResourceContainerItem("resource:" + card.provider() + ":" + card.id(), type, card.title(), true);
+                resource.setName(card.title());
+                resource.setProviderName(card.provider());
+                resource.setProjectId(card.id());
+                return ResourceEnablePopup.download(screen, dependencies, resource, target, progress -> {
+                    if (!current(epoch) || !active) return Async.failed(new Async.Cancellation());
+                    return context.action(request(action, target, file), () -> refreshAfterOperation(epoch, refreshed));
+                });
+            }
+            return context.action(request(action, target, file), () -> refreshAfterOperation(epoch, refreshed));
+        });
         publish(epoch, this::notifyChanged);
         track(operation, epoch).whenComplete((ignored, failure) -> {
             if (!current(epoch)) return;
             notifyChanged();
             if (!current(epoch)) return;
-            if (failure != null) context.log("Resource Action Failed", failure);
-            else if (actionChanged != null) actionChanged.run();
+            if (failure != null) {
+                if (!(failure instanceof Async.Cancellation)) context.log("Resource Action Failed", failure);
+            } else if (actionChanged != null) actionChanged.run();
         });
+    }
+
+    private Async<OnlineResourceVersion> reviewDependencies(ReScreen screen, Action action, OnlineResourceVersion selected) {
+        ResourceContainerProvider provider = context.dependencyProvider();
+        if (provider == null || type != ResourceType.MOD && type != ResourceType.PLUGIN) return Async.completed(selected);
+        if (action == Action.DELETE) return provider.load(false).thenCompose(resources -> {
+            List<ResourceContainerItem> installed = ResourceDependencies.inventory(resources).values().stream()
+                    .filter(item -> card.provider().equalsIgnoreCase(item.getProviderName()) && card.id().equals(item.getProjectId())).toList();
+            if (installed.isEmpty()) return Async.failed(new IllegalStateException("Resource Changed. Refresh And Try Again."));
+            return ResourceEnablePopup.removal(screen, provider, installed, true).thenApply(ignored -> selected);
+        });
+        Async<OnlineResourceVersion> target = selected == null ? source.getLatestCompatibleVersionAsync(card.id(), context.providerLoaderTokens(type),
+                context.versionId() == null || context.versionId().isBlank() ? List.of() : List.of(context.versionId()), type).thenApply(value -> value.orElseThrow(
+                () -> new IllegalStateException("No Compatible Resource Version Is Available"))) : Async.completed(selected);
+        return target;
     }
 
     @Override
@@ -488,7 +522,7 @@ final class HostedResourceOverviewProvider implements ResourceOverviewProvider {
         return value;
     }
 
-    private static ResourceMarketplaceProvider.Version version(OnlineResourceVersion value) {
+    static ResourceMarketplaceProvider.Version version(OnlineResourceVersion value) {
         if (value == null) return null;
         List<ResourceMarketplaceProvider.VersionFile> files = value.files == null ? List.of() : value.files.stream()
                 .filter(Objects::nonNull).map(HostedResourceOverviewProvider::file).toList();

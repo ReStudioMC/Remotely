@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.host;
 
+import restudio.rebase.backend.ResourceUsage;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.developer.search.BackupStartSearch;
 import restudio.rebase.platform.jvm.JvmBackupSettingsProvider;
@@ -12,6 +13,39 @@ import redxax.oxy.remotely.network.HostedNetworkPendingStore;
 import redxax.oxy.remotely.network.protocol.NetworkOperationStatus;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.RemotelyManager;
+import restudio.rebase.collaboration.CollaborationServices;
+import redxax.oxy.remotely.collaboration.CollaborationSettings;
+import restudio.rebase.collaboration.CollaborationReSyncHost;
+import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
+import restudio.rebase.platform.jvm.JvmWebSocketTransport;
+import restudio.rebase.settings.controllers.DesktopVersionSettingsAdapters;
+import redxax.oxy.remotely.ui.settings.controllers.DesktopServerJvmSettingsProvider;
+import restudio.rescreen.platform.websocket.WebSocketOptions;
+import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
+import redxax.oxy.remotely.collaboration.DesktopCollaborationExecution;
+import restudio.rebase.collaboration.ServerCollaborationModels.Registration;
+import restudio.rebase.collaboration.CapabilityCollaborationExecution.FileAccess;
+import restudio.rebase.collaboration.CapabilityCollaborationExecution.Guard;
+import redxax.oxy.remotely.collaboration.HostedCollaborationControls;
+import redxax.oxy.remotely.collaboration.HostedCollaborationFiles;
+import restudio.rebase.restudio.community.ReStudioCommunityProviders;
+import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.platform.jvm.JvmRemoteFileSystemProvider;
+import restudio.rebase.collaboration.ServerCollaborationModels.Server;
+import restudio.rebase.collaboration.ServerCollaborationRuntime;
+import restudio.rebase.collaboration.ServerCollaborationOwner;
+import restudio.rebase.collaboration.ServerCollaborationClient;
+import restudio.rebase.collaboration.ControllerCollaborationOwner;
+import restudio.rebase.collaboration.LoadingCollaborationOwner;
+import restudio.rebase.controller.ControllerAssociation;
+import restudio.rebase.controller.ControllerProducts;
+import restudio.rebase.controller.ControllerProjection;
+import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerOwner;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import restudio.rescreen.platform.Clock;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.DesktopRemotelyServerApi;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
@@ -59,6 +93,7 @@ import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.reproxy.ReProxyModels.Suffix;
 import restudio.rebase.restudio.ReStudioEnvironment;
 import restudio.rebase.restudio.api.ReStudioApiClient;
+import restudio.rebase.restudio.api.ReStudioAdminClient;
 import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import redxax.oxy.remotely.ui.server.NetworkAdoptionScreen;
 import redxax.oxy.remotely.ui.server.NetworkMigrationScreen;
@@ -79,6 +114,7 @@ import redxax.oxy.remotely.ui.server.DesktopServerUiCapabilities;
 import redxax.oxy.remotely.ui.server.DesktopServerDevelopmentProvider;
 import redxax.oxy.remotely.ui.server.ServerDevelopmentProvider;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
+import redxax.oxy.remotely.ui.server.ServerRecovery;
 import redxax.oxy.remotely.ui.server.ClientServerDetailsTarget;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.ui.settings.data.DesktopServerSettingsPackMatcher;
@@ -135,6 +171,13 @@ import restudio.rebase.resource.InstanceDropImporter;
 import restudio.rebase.util.Executors;
 import restudio.rebase.util.FileUtils;
 import restudio.rebase.util.ssh.SSHManager;
+import restudio.rebase.util.ssh.SshControllerInstaller;
+import restudio.rebase.controller.jvm.DesktopSshController;
+import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.TextInputWidget;
+import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmHttpTransport;
@@ -143,6 +186,7 @@ import restudio.rebase.platform.jvm.JvmStandardOutputStateParser;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.restudio.AuthStateListener;
 import restudio.rebase.restudio.ReStudio;
+import restudio.rebase.restudio.ReStudioEnvironment;
 import restudio.rebase.restudio.SessionState;
 import restudio.rebase.ui.screens.auth.ReStudioLoginScreen;
 import restudio.rebase.ui.screens.feedback.FeedbackBrowserScreen;
@@ -155,11 +199,22 @@ import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.resources.ResourceContainer;
 import restudio.rebase.ui.screens.resources.DesktopResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
+import restudio.rebase.backend.feature.ControllerUiAccess;
+import restudio.rebase.content.ContentResourceUi;
+import restudio.rebase.content.ContentResourceContainerProvider;
+import restudio.rebase.content.ContentModels;
+import restudio.rebase.content.ContentClient;
+import restudio.rebase.content.ContentService;
+import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
+import restudio.rebase.resource.provider.JvmAsyncResourceProviderAdapter;
+import restudio.rebase.reproxy.ControllerProxyClient;
+import redxax.oxy.remotely.ui.settings.controllers.ControllerProxySettings;
+import redxax.oxy.remotely.ui.settings.controllers.DesktopReProxySettingsCapability;
+import redxax.oxy.remotely.ui.settings.controllers.ReProxySettingsController;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.widgets.IconCustomizerWidget;
 import restudio.rebase.ui.widgets.TerminalWidget;
-import restudio.rebase.ui.worldmap.WorldMapScreen;
-import restudio.rebase.util.VersionUtil;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.platform.http.HttpTransport;
@@ -168,8 +223,12 @@ import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.BrowserUtils;
 import restudio.rescreen.util.Identifier;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -194,6 +253,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -205,6 +265,22 @@ public final class DesktopServerHost implements ServerScreenHost {
     private static final String DESKTOP_HOST_ID = "remotely.desktopHostId";
     private static final String HOSTED_NETWORK_PREFIX = "hosted:";
     private final RemotelyClient client;
+    private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
+    private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
+    private ResourceMarketplaceProviderAdapter controllerMarketplace;
+    private record OwnerView(ControllerBinding binding, String account, ServerCollaborationOwner control) { }
+    private record ApprovalView(ControllerUiAccess access, String account, ControllerApproval value) { }
+    private final Map<Instance, ApprovalView> controllerApprovals = new IdentityHashMap<>();
+    private final Map<String, OwnerView> controllerOwners = new HashMap<>();
+    private final Map<Instance, ControllerProxySettings> controllerProxies = new IdentityHashMap<>();
+    private final Map<Instance, String> controllerProxyAccounts = new IdentityHashMap<>();
+    private final Map<Instance, ControllerUiAccess> controllerProxyAccess = new IdentityHashMap<>();
+    private final InstanceRefresh instanceRefresh = new InstanceRefresh(this);
+    private final Map<String, SharedOwner> collaborationOwners = new LinkedHashMap<>();
+    private record SharedOwner(Instance instance, ServerBackend backend, BackendConfig config, String path, String account,
+                               String stamp, Async<Server> binding, Runnable changed) { }
+
+    private final Set<Runnable> instanceListeners = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Runnable, Consumer<List<NetworkDefinition>>> networkListeners = new IdentityHashMap<>();
     private final Map<Runnable, DesktopNetworkManager> networkListenerOwners = new IdentityHashMap<>();
     private final Map<Runnable, DesktopRemotelyServerApi> hostedNetworkListeners = new IdentityHashMap<>();
@@ -216,6 +292,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<String, ServerModels.ClientServerView> restudioBridgeViews = new ConcurrentHashMap<>();
     private volatile List<ServerModels.ClientServerView> restudioServerSnapshot = List.of();
     private final AtomicLong restudioRequestGeneration = new AtomicLong();
+    private String restudioAuthorityKey = "";
     private final AtomicLong reProxyAuthGeneration = new AtomicLong();
     private final ServerIconProvider iconProvider;
     private final ServerIconManager iconManager;
@@ -232,8 +309,36 @@ public final class DesktopServerHost implements ServerScreenHost {
     private record PluginOwner(ReStudio studio, ReStudioApiClient api, ReStudioEnvironment environment, String user, UUID session) { }
     private PluginOwner pluginOwner;
 
+    private List<Instance> preparedServers;
+    private volatile boolean installed;
+    private volatile boolean closed;
+
     public DesktopServerHost(RemotelyClient client) {
         this.client = Objects.requireNonNull(client, "client");
+        this.iconProvider = client.getComposition().serverIconProvider();
+        this.iconManager = new ServerIconManager(iconProvider);
+        this.pendingHostedNetworks = new HostedNetworkPendingStore(client.getComposition().configManager());
+        preparedServers = InstanceManager.getInstance().getAllInstances().stream().filter(this::isAttachedLocalServer).toList();
+    }
+
+    public void install() {
+        if (closed) throw new IllegalStateException("Server Host Is Closed");
+        if (installed) return;
+        installed = true;
+        if (client.collaboration() != null) {
+            Consumer<ServerCollaborationRuntime.Snapshot> changed = ignored -> invalidateCollaborationOwners();
+            ServerCollaborationRuntime runtime = client.collaborationRuntime();
+            runtime.addListener(changed);
+            client.collaboration().onClose(() -> {
+                runtime.removeListener(changed);
+                List<SharedOwner> owners;
+                synchronized (collaborationOwners) {
+                    owners = List.copyOf(collaborationOwners.values());
+                    collaborationOwners.clear();
+                }
+                owners.forEach(owner -> owner.instance().removeBackendListener(owner.changed()));
+            });
+        }
         JvmReProxyConnectorCapability.configureGamePort(instance -> {
             DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
             if (instance.getNetworkId().isBlank() && (manager == null || manager.getNetworkForInstance(instance.getInstanceId()).isEmpty())) {
@@ -242,9 +347,6 @@ public final class DesktopServerHost implements ServerScreenHost {
             return pluginGamePort(instance);
         });
         ReProxyManager.configure(ReStudio.getInstance().getApi().reProxy(), JvmReProxyConnectorCapability.INSTANCE);
-        this.iconProvider = client.getComposition().serverIconProvider();
-        this.iconManager = new ServerIconManager(iconProvider);
-        this.pendingHostedNetworks = new HostedNetworkPendingStore(client.getComposition().configManager());
         FileExplorerProviders.installAdditionalRootGroups(this, this::reactorExplorerRootGroups);
         RemotelyPackContentIntegration.install(binding -> {
             ResourceForwarding forwarding = serverResourceForwarding(binding.instance());
@@ -253,18 +355,328 @@ public final class DesktopServerHost implements ServerScreenHost {
         addAuthStateListener(this::clearPluginForwarding);
         addAuthStateListener(reProxyAuthGeneration::incrementAndGet);
         ReProxyManager.configureCreation(() -> new ReProxyManager.CreationAdmission(hostedAccount(), reProxyCreationAdmission()));
-        InstanceManager.getInstance().getAllInstances().stream().filter(this::isAttachedLocalServer)
-                .forEach(instance -> pluginForwarding(instance).reconcile());
+        List<Instance> servers = preparedServers;
+        client.getComposition().scheduler().execute(() -> {
+            for (Instance instance : servers) {
+                if (closed) return;
+                pluginForwarding(instance).reconcile();
+            }
+            if (closed) closePluginForwarding();
+        });
+    }
+
+    public void detachUi() {
+        closed = true;
+        preparedServers = List.of();
+        FileExplorerProviders.clearAdditionalRootGroups(this);
+        for (Runnable listener : List.copyOf(instanceListeners)) removeInstanceChangeListener(listener);
+        for (Runnable listener : List.copyOf(authStateListeners.keySet())) removeAuthStateListener(listener);
+        for (Runnable listener : List.copyOf(networkListeners.keySet())) removeNetworkChangeListener(listener);
+        for (Runnable listener : List.copyOf(hostedNetworkListeners.keySet())) removeNetworkChangeListener(listener);
+        for (Runnable listener : List.copyOf(runtimeListeners.keySet())) removeRuntimeChangeListener(listener);
+        stateListeners.forEach((instance, listeners) -> listeners.values().forEach(instance::removeStateListener));
+        stateListeners.clear();
+    }
+
+    public void close() {
+        synchronized (controllerOwners) {
+            CollaborationComposition composition = collaboration();
+            controllerOwners.forEach((source, view) -> { if (composition != null) composition.retireOwner(source, view.control()); else view.control().close(); });
+            controllerOwners.clear();
+        }
+        controllerResources.values().forEach(ContentResourceUi::close);
+        controllerResources.clear();
+        controllerResourceAccess.clear();
+        controllerProxies.values().forEach(ControllerProxySettings::close);
+        controllerProxies.clear();
+        controllerProxyAccess.clear();
+        synchronized (controllerApprovals) { controllerApprovals.clear(); }
+        closePluginForwarding();
+    }
+
+    @Override
+    public CollaborationComposition collaboration() { return client.collaboration(); }
+
+    private CollaborationGuestTarget guest(Object target) { return collaborationGuest(target); }
+
+    @Override
+    public ServerCollaborationSettingsProvider collaborationSettings(Object target) {
+        Instance instance = instance(target);
+        if (instance == null && target instanceof Server server) {
+            CollaborationComposition composition = collaboration();
+            if (composition == null || !server.ownerId().equals(composition.accountSubject().get())) {
+                return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
+            }
+            List<Instance.Binding> matches = Rebase.get().getInstanceManager().catalog().bindings().stream()
+                    .filter(value -> value.current() && value.metadata().server() && server.sourceId().equals(collaborationSource(value.owner()))).toList();
+            if (matches.size() != 1) return ServerCollaborationSettingsProvider.unavailable(matches.isEmpty()
+                    ? "Open This Server On Its Host To Prepare Sharing" : "This Server Has More Than One Local Match");
+            Instance.Binding selected = matches.getFirst();
+            if (!selected.current()) return ServerCollaborationSettingsProvider.unavailable("The Server Connection Changed. Refresh And Try Again");
+            instance = selected.owner();
+        }
+        if (instance == null && target instanceof ServerModels.ClientServerView view) instance = resolve(view);
+        CollaborationComposition composition = collaboration();
+        if (composition == null || instance == null || !instance.isServer()) return ServerCollaborationSettingsProvider.unavailable();
+        String source = collaborationSource(instance);
+        if (source.isBlank()) return ServerCollaborationSettingsProvider.unavailable();
+        ServerBackend backend = instance.currentBackend();
+        ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
+            return controllerOwner(instance, access, composition);
+        }
+        composition.owner(source, instance);
+        bindCollaboration(instance, source).whenComplete((server, failure) -> {
+            if (failure != null) application().execute(() -> application().notify("Collaboration Unavailable",
+                    failure.getMessage() == null ? "Open This Server And Try Sharing Again" : failure.getMessage(), ReSyncNotificationLevel.WARN));
+        });
+        return new ServerCollaborationSettingsProvider(composition.runtime(), source);
+    }
+
+    private ServerCollaborationSettingsProvider controllerOwner(Instance instance, ControllerUiAccess access, CollaborationComposition composition) {
+        ControllerBinding binding = access.binding();
+        ControllerAssociation association = binding.association();
+        String account = composition.accountAuthority().get();
+        String subject = composition.accountSubject().get();
+        if (association.kind() != ControllerAssociation.ResourceKind.SERVER) return ServerCollaborationSettingsProvider.unavailable();
+        if (account == null || account.isBlank() || subject == null || subject.isBlank()) return ServerCollaborationSettingsProvider.unavailable("Sign In To Share This Server");
+        if (association.state() == ControllerAssociation.State.LINKED && !association.ownerId().equals(subject)) return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
+        String source = association.sourceId();
+        synchronized (controllerOwners) {
+            OwnerView current = controllerOwners.get(source);
+            if (current != null && current.binding().equals(binding) && current.account().equals(account)) return controllerSettings(instance, access, composition, current.control(), source, account);
+            if (current != null) composition.retireOwner(source, current.control());
+            ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+                @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
+                @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
+            });
+            Instance selected = instance;
+            ControllerApproval approval = controllerApproval(instance, access, composition, cloud);
+            Function<Server, ServerCollaborationOwner> admitted = server -> {
+                if (server == null) return null;
+                ControllerBinding committed = access.binding();
+                ControllerAssociation linked = committed.association();
+                if (closed || !account.equals(composition.accountAuthority().get()) || !subject.equals(composition.accountSubject().get())
+                        || linked.state() != ControllerAssociation.State.LINKED
+                        || !linked.resourceId().equals(server.id()) || !linked.ownerId().equals(server.ownerId()) || !linked.sourceId().equals(server.sourceId())
+                        || !linked.source().name().equals(server.kind())) throw new SecurityException("The Registered Server Association Changed");
+                return new ControllerCollaborationOwner(cloud, server, client.getComposition().scheduler(), client.getComposition().clock(),
+                        () -> !closed && committed.equals(access.binding()) && account.equals(composition.accountAuthority().get()),
+                        ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.owner." + approval.environment().scope() + "." + subject + "." + server.id()));
+            };
+            ServerCollaborationOwner control = new LoadingCollaborationOwner(JvmAsyncBridge.fromFuture(approval.restore()).thenApply(admitted),
+                    () -> JvmAsyncBridge.fromFuture(approval.host(selected.getName())).thenApply(admitted));
+            controllerOwners.put(source, new OwnerView(binding, account, control));
+            composition.owner(source, selected, control);
+            return controllerSettings(instance, access, composition, control, source, account);
+        }
+    }
+
+    private ServerCollaborationSettingsProvider controllerSettings(Instance instance, ControllerUiAccess access, CollaborationComposition composition,
+                                                                  ServerCollaborationOwner control, String source, String account) {
+        return new ServerCollaborationSettingsProvider(control, source, "", screen -> {
+            if (closed || !(screen instanceof ReScreen owner) || !account.equals(composition.accountAuthority().get())) {
+                throw new IllegalStateException("The Server Or Signed In Account Changed");
+            }
+            ServerDetailsTarget target = detailsTarget(instance);
+            if (target.controllerAccess() != access) throw new IllegalStateException("The Server Controller Changed");
+            ServerRecovery recovery = new ServerRecovery(owner, target, () -> !closed && account.equals(composition.accountAuthority().get())
+                    && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access);
+            return recovery::close;
+        });
+    }
+
+    private ControllerApproval controllerApproval(Instance instance, ControllerUiAccess access, CollaborationComposition composition, ServerCollaborationClient cloud) {
+        String account = composition.accountAuthority().get();
+        synchronized (controllerApprovals) {
+            ReStudioEnvironment environment = ReStudio.getInstance().getEnvironment();
+            ApprovalView current = controllerApprovals.get(instance);
+            if (current != null && current.access() == access && current.account().equals(account) && current.value().environment() == environment) return current.value();
+            if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Controller Approval Is Unavailable");
+            DesktopSshController ssh = access.binding().association().source() == ControllerAssociation.Source.SSH ? manager.existingSshController(instance) : null;
+            ControllerProjection projection = ssh == null ? manager.controller().projection() : ssh.projection();
+            if (!projection.workspace(access.binding().scope().workspaceId()).binding().equals(access.binding())) throw new SecurityException("The Controller Workspace Changed");
+            ControllerApproval value = new ControllerApproval(projection, access.binding().scope().workspaceId(), ssh == null ? null : ssh.peer(), cloud,
+                    ReStudio.getInstance().getApi().async(), composition.accountSubject(), this::controllerApprovalConsent,
+                    () -> !closed && account.equals(composition.accountAuthority().get()) && ReStudio.getInstance().getEnvironment() == environment && instance.currentBackend() != null
+                            && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access, environment);
+            controllerApprovals.put(instance, new ApprovalView(access, account, value));
+            return value;
+        }
+    }
+
+    private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent) {
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        application().execute(() -> {
+            Screen current = ScreenManager.getInstance().getCurrentScreen();
+            if (closed || current == null) { result.complete(false); return; }
+            PopupWidget[] popup = new PopupWidget[1];
+            PopupWidget.Builder builder = new PopupWidget.Builder(consent.title()).width(480).setResizable(false)
+                    .onClose(() -> result.complete(false));
+            consentText(builder, consent.description(), 450);
+            consentText(builder, "Server: " + consent.server(), 450);
+            consentText(builder, "Account Service: " + consent.accountService(), 450);
+            consentText(builder, "Access: " + consent.access(), 450);
+            consentText(builder, "Expires: " + DateTimeFormatter.ofPattern("dd MMM uuuu, HH:mm z").withZone(ZoneId.systemDefault()).format(consent.expires()), 450);
+            consentText(builder, "You Choose Who Can Join And What They Can Access In ReCollab.", 450);
+            builder.addTitleAction("Approve", () -> { result.complete(true); popup[0].hide(); }, PopupWidget.TitleActionRole.PRIMARY);
+            builder.addTitleAction("Cancel", () -> { result.complete(false); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
+            popup[0] = builder.build();
+            current.addDrawableChild(popup[0]);
+            popup[0].show();
+        });
+        return result;
+    }
+
+    private static void consentText(PopupWidget.Builder builder, String text, int width) {
+        for (int start = 0; start < text.length();) {
+            int end = start;
+            int space = -1;
+            while (end < text.length()) {
+                int next = end + Character.charCount(text.codePointAt(end));
+                if (end > start && TextRenderer.tr.getWidth(text.substring(start, next)) > width) break;
+                if (Character.isWhitespace(text.codePointAt(end))) space = end;
+                end = next;
+            }
+            if (end < text.length() && space > start) end = space;
+            builder.addRow(new PopupWidget.PopupRow.Builder(text.substring(start, end)).build());
+            start = end;
+            while (start < text.length() && Character.isWhitespace(text.codePointAt(start))) start += Character.charCount(text.codePointAt(start));
+        }
+    }
+
+    private static String collaborationSource(Instance instance) {
+        String canonical = restudioIdentifier(instance);
+        if (!canonical.isBlank()) return canonical;
+        String id = instance.getInstanceId();
+        return id == null || id.isBlank() ? "" : ControllerProducts.instanceSource("remotely", instance.getBackendConfig() != null
+                && "SSH".equalsIgnoreCase(instance.getBackendConfig().type) ? ControllerAssociation.Source.SSH : ControllerAssociation.Source.LOCAL, id).id();
+    }
+
+    private Async<Server> bindCollaboration(Instance instance, String source) {
+        CollaborationComposition composition = collaboration();
+        ServerCollaborationRuntime runtime = composition.runtime();
+        String account = composition.accountAuthority().get();
+        if (account == null || account.isBlank()) return Async.failed(new IllegalStateException("Sign In To Share This Server"));
+        ServerBackend backend = instance.currentBackend();
+        if (backend == null) return Async.failed(new IllegalStateException("Open This Server Before Sharing It"));
+        BackendConfig config = instance.getBackendConfig();
+        String path = instance.getPath();
+        String stamp = instance.backendStamp();
+        Async<Server> binding = Async.pending();
+        SharedOwner owner = new SharedOwner(instance, backend, config, path, account, stamp, binding, this::invalidateCollaborationOwners);
+        SharedOwner previous;
+        synchronized (collaborationOwners) {
+            previous = collaborationOwners.get(source);
+            if (previous != null && previous.instance() == instance && previous.backend() == backend
+                    && previous.config() == config && Objects.equals(previous.path(), path) && previous.account().equals(account)
+                    && previous.stamp().equals(stamp)) {
+                return previous.binding();
+            }
+            collaborationOwners.put(source, owner);
+        }
+        if (previous != null) {
+            previous.instance().removeBackendListener(previous.changed());
+            runtime.unbind(source);
+        }
+        instance.addBackendListener(owner.changed());
+        try {
+            String kind = backend instanceof ReStudioBackend ? "HOSTED" : isLocalInstance(instance) ? "LOCAL"
+                    : config != null && "SSH".equalsIgnoreCase(config.type) ? "SSH" : "OTHER";
+            Guard guard = (authorization, action, requested) -> {
+                if (!runtime.isCurrent(authorization)) throw new SecurityException("Collaboration Authority Changed");
+                if (instance.currentBackend() != backend || instance.getBackendConfig() != config
+                        || !stamp.equals(instance.backendStamp()) || !Objects.equals(path, instance.getPath())
+                        || !account.equals(composition.accountAuthority().get())) {
+                    runtime.unbind(source);
+                    throw new SecurityException("The Shared Server Connection Changed");
+                }
+            };
+            FileSystemProvider filesystem = backend.getFileSystem();
+            RemoteFileSystemProvider files = filesystem == null ? RemoteFileSystemProvider.unavailable() : filesystem.logical();
+            if (files == null) files = JvmRemoteFileSystemProvider.from(filesystem);
+            FileAccess access = backend instanceof ReStudioBackend hosted
+                    ? new HostedCollaborationFiles(hosted.getServerId(), ReStudioCommunityProviders.current()::collaborationRequest)
+                    : filesystem == null ? FileAccess.unavailable("Server Files Are Unavailable")
+                    : DesktopCollaborationExecution.nativeFiles(backend, path);
+            DesktopCollaborationExecution execution = backend instanceof ReStudioBackend hosted
+                    ? new DesktopCollaborationExecution(DesktopServerUiCapabilities.desktop(instance), instance, backend, files, access,
+                    new HostedCollaborationControls(hosted.getServerId(), ReStudioCommunityProviders.current()::collaborationRequest),
+                    DesktopCollaborationExecution.console(instance), guard, Clock.system(), client.getComposition().scheduler())
+                    : new DesktopCollaborationExecution(DesktopServerUiCapabilities.desktop(instance), instance, backend, files, access,
+                    DesktopCollaborationExecution.console(instance), guard, Clock.system(), client.getComposition().scheduler());
+            CollaborationReSyncHost reSync = new CollaborationReSyncHost(() -> client.getFlowManager().resolveReSyncProfile(source, serverView(instance)).thenApply(resolution -> {
+                if (resolution == null || !resolution.available() || resolution.profile() == null) {
+                    String issue = resolution == null ? null : resolution.issue();
+                    if ("ReSyncServerIdMissing".equals(issue) || "ReSyncServerIdInvalid".equals(issue) || "ReSyncLegacyInstallation".equals(issue)) throw new IllegalStateException("Update ReSync On The Host. Its Server Identity Is Unavailable");
+                    throw new IllegalStateException("ReSync Is Not Configured On The Host");
+                }
+                var profile = resolution.profile();
+                return new CollaborationReSyncHost.RelayEndpoint(profile.serverId(), profile.wsUrl(), profile.apiKey(), WebSocketOptions.empty());
+            }), new JvmWebSocketTransport(32 * 1024 * 1024), client.getComposition().scheduler(), client.getComposition().clock());
+            execution.services(new CollaborationServices(new DesktopCollaborationSettings(instance, Rebase.get().getBackupManager(), Rebase.get().getInstanceManager(), client.getComposition().scheduler(), DesktopVersionSettingsAdapters.catalog(), new DesktopServerJvmSettingsProvider(instance)), reSync));
+            Async<Server> request;
+            synchronized (collaborationOwners) {
+                if (collaborationOwners.get(source) != owner || instance.currentBackend() != backend || instance.getBackendConfig() != config
+                        || !stamp.equals(instance.backendStamp()) || !Objects.equals(path, instance.getPath())) {
+                    throw new SecurityException("The Shared Server Connection Changed");
+                }
+                request = runtime.bind(new Registration(source, kind, instance.getName()), execution);
+            }
+            binding.onCancel(request::cancel);
+            request.whenComplete((server, failure) -> {
+                boolean current;
+                synchronized (collaborationOwners) { current = collaborationOwners.get(source) == owner; }
+                if (!current) binding.cancel();
+                else if (failure != null) binding.fail(failure);
+                else binding.complete(server);
+                if (failure != null) {
+                    boolean removed;
+                    synchronized (collaborationOwners) { removed = collaborationOwners.remove(source, owner); }
+                    if (removed) instance.removeBackendListener(owner.changed());
+                }
+            });
+        } catch (Throwable failure) {
+            boolean removed;
+            synchronized (collaborationOwners) { removed = collaborationOwners.remove(source, owner); }
+            if (removed) instance.removeBackendListener(owner.changed());
+            binding.fail(failure);
+        }
+        return binding;
+    }
+
+    private void invalidateCollaborationOwners() {
+        CollaborationComposition composition = collaboration();
+        if (composition == null) return;
+        Map<String, SharedOwner> invalid = new LinkedHashMap<>();
+        synchronized (collaborationOwners) {
+            collaborationOwners.forEach((source, owner) -> {
+                if (owner.instance().currentBackend() != owner.backend() || owner.instance().getBackendConfig() != owner.config()
+                        || !owner.stamp().equals(owner.instance().backendStamp()) || !Objects.equals(owner.path(), owner.instance().getPath())
+                        || !owner.account().equals(composition.accountAuthority().get())) invalid.put(source, owner);
+            });
+            invalid.keySet().forEach(collaborationOwners::remove);
+        }
+        invalid.forEach((source, owner) -> {
+            owner.instance().removeBackendListener(owner.changed());
+            composition.runtime().unbind(source);
+        });
     }
 
     @Override
     public String collaborationResourceId(Object target) {
+        if (CollaborationComposition.isGuest(target)) return "";
         Instance instance = instance(target);
-        return instance != null && instance.getBackend() instanceof ReStudioBackend backend ? backend.getServerId() : "";
+        if (instance == null) return "";
+        String source = collaborationSource(instance);
+        CollaborationComposition composition = collaboration();
+        String resource = composition == null ? "" : composition.resourceId(source);
+        return resource.isBlank() ? restudioIdentifier(instance) : resource;
     }
 
     @Override
     public ServerModels.ClientServerView serverView(Object value) {
+        if (value instanceof CollaborationGuestTarget target) return target.view();
         if (value instanceof ServerModels.ClientServerView server) return server;
         Instance instance = instance(value);
         if (instance == null) return null;
@@ -309,6 +721,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Object iconTarget(ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return server;
         return resolve(server);
     }
 
@@ -341,6 +754,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerDetailsTarget detailsTarget(Object value) {
+        CollaborationGuestTarget guest = guest(value);
+        if (guest != null) return guest;
         if (value instanceof ServerDetailsTarget target) return target;
         if (value instanceof Instance instance) return new DesktopServerDetailsTarget(instance);
         if (value instanceof ServerModels.ClientServerView server) {
@@ -362,6 +777,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<String> connectionInfo(Object value) {
+        CollaborationGuestTarget shared = guest(value);
+        if (shared != null) return shared.connectionInfo();
         Instance instance = instance(value);
         if (instance == null) return Async.completed("");
         String forwarded = ReProxyManager.getForwardedAddress(reProxyTarget(value));
@@ -490,6 +907,21 @@ public final class DesktopServerHost implements ServerScreenHost {
         return new ReProxyTarget(instance.getInstanceId(), instance.getName(), pluginGamePort(instance),
                 new Binding("", "LOCAL", instance.getInstanceId(), "", "", "", ""),
                 instance.getSettings().getProperty("reproxy.connectionId", ""), instance.getSettings().getProperty("reproxy.bindingId", ""));
+    }
+
+    @Override public boolean supportsReProxy(Object value) {
+        return controllerProxy(value) || reProxyTarget(value) != null;
+    }
+
+    private boolean controllerProxy(Object value) {
+        if (guest(value) != null) return controllerProxyUi(value) != null;
+        Instance instance = instance(value);
+        if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
+        if (instance == null || instance.getBackend() == null) return false;
+        ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        if (access == null) return false;
+        try { return access.owner("proxy") != ControllerOwner.CLIENT; }
+        catch (IllegalStateException absent) { return false; }
     }
 
     @Override
@@ -640,11 +1072,15 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public boolean isReProxyForwarded(Object value) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) return controller.forwarded();
         return ReProxyManager.isForwarded(reProxyTarget(value));
     }
 
     @Override
     public void refreshReProxy(Object value, Runnable onComplete) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) { controller.refresh().whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
         if (reProxyTarget(value) == null) return;
         ReProxyManager.serverSummary().whenComplete((summary, error) -> application().execute(() -> {
             if (onComplete != null) onComplete.run();
@@ -653,6 +1089,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void startReProxy(Object value, Runnable onComplete) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) { controller.change(true).whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) {
             try { unavailable(Action.NETWORK_LIFECYCLE); }
@@ -667,6 +1105,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void stopReProxy(Object value, Runnable onComplete) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) { controller.change(false).whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) {
             try { unavailable(Action.NETWORK_LIFECYCLE); }
@@ -681,6 +1121,11 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void setState(Object value, ServerScreenHost.ServerState state) {
+        if (CollaborationComposition.isGuest(value)) {
+            CollaborationGuestTarget guest = guest(value);
+            if (guest != null && state != null) guest.setState(state);
+            return;
+        }
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) {
             instance = resolve(server);
@@ -723,30 +1168,6 @@ public final class DesktopServerHost implements ServerScreenHost {
         Instance target = instance;
         ServerModels.ClientServerView server = serverView(target);
         PlayerManagerController.getOrCreate(target, capabilities(server)).reloadProviders();
-        if (VersionUtil.isMSMPCompatible(target.getVersionId())) {
-            target.getMSMPManager().handleInstanceStateChange(target.getState());
-        }
-        CompletableFuture.runAsync(() -> {
-            if (Boolean.parseBoolean(target.getSettings().getProperty("provider.msmp.enabled", "true"))
-                    && !target.getMSMPManager().isConnected) {
-                target.getMSMPManager().connect();
-            }
-        });
-    }
-
-    @Override
-    public void onServerTabClosed(Object value) {
-        Instance instance = instance(value);
-        if (instance != null && instance.getMSMPManager() != null) {
-            instance.getMSMPManager().disconnect();
-        }
-    }
-
-    @Override
-    public String msmpStatus(Object value) {
-        Instance instance = instance(value);
-        if (instance == null || !VersionUtil.isMSMPCompatible(instance.getVersionId())) return "Unavailable";
-        return instance.getMSMPManager().isConnected ? "Connected" : "Disconnected";
     }
 
     @Override
@@ -799,7 +1220,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         return server.limits.memory.longValue() * 1024L * 1024L;
     }
 
-    private static Async<ResourceUsageFeature.ResourceUsage> resourceUsage(Instance instance) {
+    private static Async<ResourceUsage> resourceUsage(Instance instance) {
         if (instance == null || instance.getBackend() == null) {
             return Async.failed(new UnsupportedOperationException("Server Statistics Are Unavailable"));
         }
@@ -948,6 +1369,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Object developmentSource(Object candidate) {
+        if (CollaborationComposition.isGuest(candidate)) return guest(candidate) == null ? null : serverView(candidate);
         return developmentSource(candidate instanceof ServerModels.ClientServerView server ? resolve(server) : instance(candidate));
     }
 
@@ -963,11 +1385,17 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openFileExplorer(Screen current, Object value) {
+        if (CollaborationComposition.isGuest(value)) {
+            if (collaboration() != null) collaboration().openFiles(current, value, application());
+            return;
+        }
         openFileExplorer(current, instance(value));
     }
 
     @Override
     public void openServerConfiguration(Screen current, Object value) {
+        CollaborationGuestTarget guest = guest(value);
+        if (guest != null) { CollaborationSettings.open(current, client, this, guest); return; }
         openServerConfiguration(current, instance(value));
     }
 
@@ -983,6 +1411,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerConfigurationTarget configurationTarget(Object value) {
+        CollaborationGuestTarget guest = guest(value);
+        if (guest != null) return guest.configuration();
         Instance resolved = instance(value);
         return resolved == null ? ServerConfigurationTarget.unavailable(value) : new DesktopServerConfigurationTarget(resolved);
     }
@@ -1074,8 +1504,17 @@ public final class DesktopServerHost implements ServerScreenHost {
                                                                    List<String> extraFiles,
                                                                    Runnable reloadDataDrivenSettings,
                                                                    BooleanSupplier allowServerSoftwareChange) {
+        ContentResourceUi content = state.editMode() ? controllerResourceUi(state.original()) : null;
         ConfigurationUi ui = DesktopServerConfigurationUi.create(owner, state, settingsController, remoteVariables, extraFiles,
-                reloadDataDrivenSettings, allowServerSoftwareChange, defaultInstanceLocation());
+                reloadDataDrivenSettings, allowServerSoftwareChange, defaultInstanceLocation(), content == null ? null : content.modpacks(content::unlockPack));
+        ControllerProxySettings controlled = state.editMode() ? controllerProxyUi(state.original()) : null;
+        if (controlled != null) {
+            controlled.owner(() -> owner);
+            Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
+            settings.put("ReProxy", controlled::settings);
+            return new ConfigurationUi(settings, () -> { controlled.pause(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
+                    ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
+        }
         ReProxyTarget target = state.editMode() ? reProxyTarget(state.original()) : null;
         if (target == null) return ui;
         ReProxyServerSettingsController proxy = new ReProxyServerSettingsController(this, state.original(), target);
@@ -1093,18 +1532,29 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerSettingsFeature.Access configurationAccess(Object value) {
+        CollaborationGuestTarget guest = guest(value);
+        if (guest != null) return guest.capabilities().action("settings.read").available() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
         Instance instance = instance(value);
         return instance == null || instance.getBackend() == null ? ServerSettingsFeature.Access.NONE : instance.getBackend().configurationAccess();
     }
 
     @Override
     public ServerUiCapabilityProvider capabilities(ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) {
+            CollaborationGuestTarget guest = guest(server);
+            return guest == null ? ServerUiCapabilityProvider.unavailable() : guest.capabilities();
+        }
         Instance instance = resolve(server);
         return instance == null ? DesktopServerUiCapabilities.desktop() : DesktopServerUiCapabilities.desktop(instance);
     }
 
     @Override
     public ServerUiCapabilityProvider.Availability lifecycleAvailability(Object value) {
+        if (CollaborationComposition.isGuest(value)) {
+            CollaborationGuestTarget guest = guest(value);
+            return guest == null ? ServerUiCapabilityProvider.Availability.missing("The Shared Session Has Ended")
+                    : guest.capabilities().availability(guest.view(), "server.lifecycle");
+        }
         Instance resolved = instance(value);
         if (resolved == null && value instanceof ServerModels.ClientServerView server) resolved = resolve(server);
         if (resolved == null || resolved.getBackend() == null || resolved.getBackend().getExecution() == null) {
@@ -1164,12 +1614,51 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public ReStudioAdminClient adminClient() {
+        return new ReStudioAdminClient(ReStudio.getInstance().getApi().async()::communityRequest);
+    }
+
+    @Override
+    public boolean impersonating() {
+        return ReStudio.getInstance().isImpersonating();
+    }
+
+    @Override
+    public Async<Void> applyImpersonation(ReStudioAdminClient.Impersonation session) {
+        try {
+            ReStudio.getInstance().impersonate(session);
+            return Async.completed(null);
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    @Override
+    public Async<Void> endImpersonation() {
+        ReStudio studio = ReStudio.getInstance();
+        return adminClient().stop().handle((ignored, failure) -> {
+            studio.stopImpersonating();
+            if (failure != null) throw new IllegalStateException("Returned To Your Account. The Support Session Will Expire Automatically", failure);
+            return null;
+        });
+    }
+
+    @Override
     public Async<Identifier> accountAvatar() {
         ReStudio studio = ReStudio.getInstance();
         if (studio == null || !studio.isAuthenticated()) {
             return Async.completed(null);
         }
         return JvmAsyncBridge.fromFuture(studio.loadAvatarId()).exceptionally(ignored -> null);
+    }
+
+    @Override
+    public InstanceRefresh instanceRefresh() {
+        return instanceRefresh;
+    }
+
+    @Override
+    public void prepareInstances() {
     }
 
     @Override
@@ -1188,6 +1677,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (manager != null && manager.isConnected()) activeSessions.put(host.hostId, manager);
             }
             instances.loadInstances();
+            instanceRefresh.reloaded();
             for (RemoteHost host : instances.getRemoteHosts()) {
                 if (host == null || host.isPanelHost()) continue;
                 SSHManager manager = activeSessions.get(host.hostId);
@@ -1471,8 +1961,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public boolean mergeServerScreen(Screen current, ServerModels.ClientServerView server, boolean openDevelopment) {
+        if (CollaborationComposition.isGuest(server)) {
+            if (collaboration() != null) collaboration().open(current, server, client);
+            return true;
+        }
         Instance instance = resolve(server);
         if (instance == null) {
+            ReLog.logger(LogTypes.INSTANCE_LIFECYCLE).component(DesktopServerHost.class).operation("Open Server")
+                    .with("server", restudioIdentifier(server)).with("host", desktopHostId(server)).warn("Server could not be resolved");
             return false;
         }
         String identifier = restudioIdentifier(server);
@@ -1504,14 +2000,25 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<List<ServerModels.ClientServerView>> restudioServers() {
+        return restudioServers(false);
+    }
+
+    @Override
+    public Async<List<ServerModels.ClientServerView>> restudioServers(boolean allUsers) {
         long requestGeneration = restudioRequestGeneration.incrementAndGet();
         ReStudio studio = ReStudio.getInstance();
+        ReStudio.Authority authority = studio == null ? null : studio.authority();
         if (studio == null || !studio.isAuthenticated()) {
             clearRestudioBridge();
             return Async.completed(List.of());
         }
         try {
-            return JvmAsyncBridge.fromFuture(studio.getApi().getServers().thenApply(servers -> {
+            return JvmAsyncBridge.fromFuture(studio.getApi().getServers(allUsers).thenApply(servers -> {
+                ReStudio.Authority currentAuthority = studio.authority();
+                if (requestGeneration != restudioRequestGeneration.get() || authority == null || currentAuthority == null
+                        || !authority.userId().equals(currentAuthority.userId()) || !authority.sessionId().equals(currentAuthority.sessionId())) {
+                    throw new Async.Cancellation();
+                }
                 List<ServerModels.ClientServerView> actualServers = servers == null ? List.of() : servers.stream().filter(Objects::nonNull).toList();
                 Map<String, Instance> nextInstances = new LinkedHashMap<>();
                 Map<String, ServerModels.ClientServerView> nextViews = new LinkedHashMap<>();
@@ -1663,14 +2170,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void addInstanceChangeListener(Runnable listener) {
-        if (listener != null) {
+        if (!closed && listener != null && instanceListeners.add(listener)) {
             Rebase.get().getInstanceManager().addChangeListener(listener);
         }
     }
 
     @Override
     public void removeInstanceChangeListener(Runnable listener) {
-        if (listener != null) {
+        if (listener != null && instanceListeners.remove(listener)) {
             Rebase.get().getInstanceManager().removeChangeListener(listener);
         }
     }
@@ -1734,6 +2241,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         AuthStateListener callback = new AuthStateListener() {
             @Override
             public void onLogin(String email) {
+                ReStudio studio = ReStudio.getInstance();
+                String key = studio.getUserId() + ":" + studio.getSessionId();
+                if (!key.equals(restudioAuthorityKey)) {
+                    restudioAuthorityKey = key;
+                    clearRestudioBridge();
+                }
                 listener.run();
             }
 
@@ -1807,11 +2320,27 @@ public final class DesktopServerHost implements ServerScreenHost {
                             "Managed Network", network.members().stream().map(member -> member.instanceId()).toList(), true,
                             network.proxyInstanceId())).toList();
         } catch (RuntimeException exception) {
-            local = List.of();
+            return Async.failed(exception);
         }
         if (!(client.getApiClient() instanceof DesktopRemotelyServerApi api) || !authenticated()) return Async.completed(local);
         List<ServerScreenHost.NetworkView> localNetworks = local;
-        return api.hostedNetworkViews().thenApply(hosted -> {
+        ReStudio studio = ReStudio.getInstance();
+        UUID session = studio.getSessionId();
+        String account = hostedAccount();
+        BooleanSupplier current = () -> ReStudio.getInstance() == studio && studio.isAuthenticated()
+                && client.getApiClient() == api && Objects.equals(session, studio.getSessionId()) && account.equals(hostedAccount());
+        return api.hostedNetworkViews().handle((hosted, failure) -> {
+            if (!current.getAsBoolean()) throw new IllegalStateException("Hosted Network Account Changed");
+            if (failure != null) {
+                Throwable cause = failure;
+                while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+                String detail = Objects.requireNonNullElse(cause.getMessage(), "Request Failed");
+                application().execute(() -> {
+                    if (current.getAsBoolean()) application().notify("Hosted Network Refresh Failed",
+                            "Local Networks Remain Available. " + detail, ReSyncNotificationLevel.WARN);
+                });
+                return localNetworks;
+            }
             List<ServerScreenHost.NetworkView> merged = new ArrayList<>(localNetworks);
             for (ServerScreenHost.NetworkView network : hosted) {
                 if (network == null || network.id().isBlank()) continue;
@@ -2700,6 +3229,10 @@ public final class DesktopServerHost implements ServerScreenHost {
             return Async.failed(new IllegalStateException("Remote Host Is Unavailable"));
         }
         String normalized = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
+        if ("install-controller".equals(normalized) || "connect-controller".equals(normalized)) {
+            if (remoteHost.isPanelHost()) return Async.failed(new IllegalArgumentException("Choose An SSH Host"));
+            return controllerConsent(remoteHost, "install-controller".equals(normalized));
+        }
         if ("delete".equals(normalized)) {
             Rebase.get().getInstanceManager().removeRemoteHost(remoteHost);
             return Async.completed(null);
@@ -2711,6 +3244,84 @@ public final class DesktopServerHost implements ServerScreenHost {
             return testRemoteHost(remoteHost);
         }
         return Async.failed(new UnsupportedOperationException("Host Action Is Unavailable"));
+    }
+
+    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install) {
+        Async<Void> result = Async.pending();
+        testRemoteHost(remoteHost).whenComplete((ignored, failure) -> {
+            if (failure != null) { result.fail(failure); return; }
+            application().execute(() -> {
+                try {
+                    if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Controller Services Are Unavailable");
+                    DesktopSshController controller = manager.sshController(remoteHost, progress -> application().execute(() ->
+                            application().notify("Controller Setup", progress.featureId() + " " + progress.phase(), ReSyncNotificationLevel.INFO)));
+                    String home = remoteHost.getExistingSshManager().getHome();
+                    RemotePath root = home == null || home.isBlank() ? null : RemotePath.of(home).resolve("remotely/instances");
+                    TextInputWidget folder = new TextInputWidget.Builder().text(root == null ? "" : root.asString()).placeholder("Folder Containing Saved Servers").build();
+                    PopupWidget[] popup = new PopupWidget[1];
+                    PopupWidget.Builder builder = new PopupWidget.Builder(install ? "Install Controller" : "Connect Controller")
+                            .width(480).setResizable(false).onClose(() -> result.fail(new IllegalStateException("Controller Setup Closed")))
+                            .addRow("Server Folder", folder);
+                    builder.addTitleAction(install ? "Install" : "Connect", () -> {
+                        RemotePath selected;
+                        try { selected = RemotePath.of(folder.getText()); }
+                        catch (RuntimeException invalid) { result.fail(invalid); popup[0].hide(); return; }
+                        popup[0].hide();
+                        if (install) controller.prepareInstall().whenComplete((prepared, problem) -> application().execute(() -> {
+                            if (problem != null) { result.fail(problem); return; }
+                            activateController(controller, prepared, selected, result);
+                        }));
+                        else JvmAsyncBridge.fromFuture(controller.connectExisting(selected, Map.of(), Instant.now().plusSeconds(300)))
+                                .whenComplete((value, problem) -> { if (problem == null) result.complete(null); else result.fail(problem); });
+                    }, PopupWidget.TitleActionRole.PRIMARY);
+                    builder.addTitleAction("Cancel", () -> { popup[0].hide(); result.fail(new IllegalStateException("Controller Setup Cancelled")); }, PopupWidget.TitleActionRole.SECONDARY);
+                    popup[0] = builder.build();
+                    Screen screen = ScreenManager.getInstance().getCurrentScreen();
+                    if (screen == null) throw new IllegalStateException("Open The Server Manager First");
+                    screen.addDrawableChild(popup[0]);
+                    popup[0].show();
+                } catch (RuntimeException problem) { result.fail(problem); }
+            });
+        });
+        return result;
+    }
+
+    private void activateController(DesktopSshController controller, DesktopSshController.Prepared prepared, RemotePath root, Async<Void> result) {
+        SshControllerInstaller.LegacyInspection legacy = prepared.legacy();
+        if ("RECOVERY".equals(legacy.state())) { result.fail(new IllegalStateException("The Existing Controller Requires Recovery")); return; }
+        boolean retire = "LEGACY".equals(legacy.state());
+        PopupWidget[] popup = new PopupWidget[1];
+        PopupWidget.Builder builder = new PopupWidget.Builder(retire ? "Update Controller" : "Install Controller").width(480).setResizable(false)
+                .onClose(() -> result.fail(new IllegalStateException("Controller Activation Closed")));
+        builder.addRow(new PopupWidget.PopupRow.Builder(retire ? "Stop And Update" : "Run Background Services")
+                .description(retire ? "Stops The Existing Background Controller Before Starting The Update" : "Runs Background Services On This Host").build());
+        builder.addTitleAction("Details", () -> controllerDetails(legacy), PopupWidget.TitleActionRole.SECONDARY);
+        builder.addTitleAction(retire ? "Stop And Update" : "Install", () -> {
+            popup[0].hide();
+            JvmAsyncBridge.fromFuture(controller.activate(prepared, retire, root, Map.of(), Instant.now().plusSeconds(300)))
+                    .whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); });
+        }, PopupWidget.TitleActionRole.PRIMARY);
+        builder.addTitleAction("Cancel", () -> { popup[0].hide(); result.fail(new IllegalStateException("Controller Activation Cancelled")); }, PopupWidget.TitleActionRole.SECONDARY);
+        popup[0] = builder.build();
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        if (screen == null) { result.fail(new IllegalStateException("Open The Server Manager First")); return; }
+        screen.addDrawableChild(popup[0]);
+        popup[0].show();
+    }
+
+    private void controllerDetails(SshControllerInstaller.LegacyInspection legacy) {
+        PopupWidget.Builder builder = new PopupWidget.Builder("Controller Details").width(560).setResizable(false);
+        builder.addRow(new PopupWidget.PopupRow.Builder("State").description(legacy.state()).build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Build").description(legacy.buildId()).build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Epoch").description(legacy.epoch()).build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Runtime").description(legacy.runtimePath()).build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Host Identity").description(legacy.fingerprint()).build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Manifest").description(legacy.manifestSha256()).build());
+        PopupWidget popup = builder.build();
+        Screen current = ScreenManager.getInstance().getCurrentScreen();
+        if (current == null) return;
+        current.addDrawableChild(popup);
+        popup.show();
     }
 
     @Override
@@ -2830,6 +3441,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
         Instance instance = resolve(server);
         if (instance == null) {
             return ServerScreenHost.super.setServerPower(api, server, signal);
@@ -2873,15 +3485,25 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<ServerHealth> serverHealth(ServerModels.ClientServerView server) {
+        CollaborationGuestTarget guest = guest(server);
+        if (guest != null) return guest.health();
         Instance instance = resolve(server);
         if (instance == null) {
             return Async.failed(new IllegalStateException("Server Is Unavailable"));
         }
-        return JvmAsyncBridge.fromFuture(InstanceApi.of(instance).health().check());
+        ControllerUiAccess access = instance.getBackend() == null ? null : instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        Async<Void> ready = access == null ? Async.completed(null) : access.ready("server-execution");
+        return ready.thenCompose(ignored -> {
+            if (access != null && (instance.getBackend() == null || instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null) != access)) {
+                return Async.failed(new SecurityException("Controller Source Changed"));
+            }
+            return JvmAsyncBridge.fromFuture(InstanceApi.of(instance).health().check());
+        });
     }
 
     @Override
     public TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return ServerScreenHost.super.terminalProvider(api, server);
         Instance instance = resolve(server);
         return instance == null ? null : new DesktopTerminalSessionProvider(instance);
     }
@@ -2889,6 +3511,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public ResourceContainerAdapter createResourceContainer(ReScreen host, Object value, ServerModels.ClientServerView server,
                                                             int x, int y, int width, int height) {
+        ContentResourceUi shared = controllerResourceUi(value == null ? server : value);
+        if (shared != null) return new CanonicalResourceContainerAdapter(new ResourceContainer(host, shared.provider(), x, y, width, height, InstanceResourceWidget::new, true));
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView target) instance = resolve(target);
         if (instance == null && server != null) instance = resolve(server);
@@ -2907,6 +3531,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<List<ResourceContainerItem>> serverResources(Object value) {
+        ContentResourceUi shared = controllerResourceUi(value);
+        if (shared != null) return shared.provider().load(false);
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
         return instance == null ? Async.completed(List.of()) : new DesktopResourceContainerProvider(instance, pluginForwarding(instance)).load(false);
@@ -2914,6 +3540,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ResourceMarketplaceProvider resourceSearchMarketplace(Object value) {
+        ContentResourceUi shared = controllerResourceUi(value);
+        if (shared != null) return shared.marketplace();
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
         return value != null && instance == null ? null : JvmResourceMarketplaceAdapter.provider(instance, true);
@@ -2921,6 +3549,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ResourceBrowserContext resourceSearchContext(Object value, ResourceMarketplaceProvider marketplace) {
+        ContentResourceUi shared = controllerResourceUi(value);
+        if (shared != null) return shared;
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
         return value != null && instance == null ? null : JvmResourceMarketplaceAdapter.context(instance, marketplace);
@@ -2928,6 +3558,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public BackupStartSearch.Backend startBackups(ReScreen owner, Object value) {
+        CollaborationGuestTarget shared = guest(value);
+        if (shared != null) return BackupStartSearch.Backend.local(owner, shared::backupProvider, shared::active);
         Instance resolved = instance(value);
         if (resolved == null && value instanceof ServerModels.ClientServerView server) resolved = resolve(server);
         if (resolved == null) return ServerScreenHost.super.startBackups(owner, value);
@@ -2937,18 +3569,96 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ResourceContainerProvider resourceSearchProvider(Object value) {
+        ContentResourceUi shared = controllerResourceUi(value);
+        if (shared != null) return shared.provider();
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
         return instance == null ? null : new DesktopResourceContainerProvider(instance, pluginForwarding(instance));
     }
 
+    private ResourceMarketplaceProviderAdapter controllerMarketplace() {
+        if (controllerMarketplace == null) controllerMarketplace = new ResourceMarketplaceProviderAdapter(Rebase.get().getResourceProviders().stream()
+                .filter(JvmAsyncResourceProviderAdapter.class::isInstance).map(JvmAsyncResourceProviderAdapter.class::cast).map(JvmAsyncResourceProviderAdapter::source).toList());
+        return controllerMarketplace;
+    }
+
+    private ContentResourceUi controllerResourceUi(Object value) {
+        CollaborationGuestTarget shared = guest(value);
+        if (shared != null) return shared.controllerAvailable() ? shared.resources(controllerMarketplace()) : null;
+        Instance instance = instance(value);
+        if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
+        if (instance == null || !instance.isServer() || instance.getBackend() == null) return null;
+        ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        if (access == null || access.owner(ContentService.FEATURE) == ControllerOwner.CLIENT) return null;
+        if (controllerResourceAccess.get(instance) != access) {
+            ContentResourceUi previous = controllerResources.remove(instance);
+            if (previous != null) previous.close();
+            Instance selected = instance;
+            ContentResourceUi ui = new ContentResourceUi(instance, new ContentClient(access.transport()), () -> {
+                if (selected.getBackend() == null || selected.getBackend().getFeature(ControllerUiAccess.class).orElse(null) != access) throw new SecurityException("Controller Source Changed");
+                return new ContentResourceContainerProvider.Lease(new ContentModels.Target(access.binding(), ContentModels.Namespace.SERVER), access.revision(ContentService.FEATURE));
+            }, access.operations(), controllerMarketplace(), action -> access.owner(ContentService.FEATURE) == ControllerOwner.SERVICE,
+                    selected::getVersionId, selected::getServerSoftwareType, pluginForwarding(instance),
+                    ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.resources." + instance.getInstanceId()), Rebase.get().getConfigManager(), access::observe, () -> access.ready(ContentService.FEATURE), access::refresh);
+            controllerResourceAccess.put(instance, access);
+            controllerResources.put(instance, ui);
+        }
+        return controllerResources.get(instance);
+    }
+
     @Override
     public void openServerReProxySettings(Screen current, Object value) {
+        ControllerProxySettings managed = controllerProxyUi(value);
+        if (managed != null) { managed.open(current); return; }
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) return;
         ReProxyServerSettingsController controller = new ReProxyServerSettingsController(this, value, target);
         SettingsScreen settings = new SettingsScreen(current, target.name(), Map.of("ReProxy", controller::getSettings), () -> {}, controller::cleanup, "ReProxy");
         ScreenManager.getInstance().navigate(current, settings);
+    }
+
+    private ControllerProxySettings controllerProxyUi(Object value) {
+        CollaborationGuestTarget shared = guest(value);
+        if (shared != null) return shared.controllerAvailable() && shared.capabilities().action("proxy.status").available() ? shared.proxySettings() : null;
+        Instance instance = instance(value);
+        if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
+        if (instance == null || instance.getBackend() == null) return null;
+        ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        if (access == null) return null;
+        try { if (access.owner("proxy") == ControllerOwner.CLIENT) return null; }
+        catch (IllegalStateException absent) { return null; }
+        String account = hostedAccount();
+        if (controllerProxyAccess.get(instance) != access || !Objects.equals(controllerProxyAccounts.get(instance), account)) {
+            ControllerProxySettings old = controllerProxies.remove(instance);
+            if (old != null) old.close();
+            Instance selected = instance;
+            BooleanSupplier active = () -> !closed && Objects.equals(account, hostedAccount()) && selected.getBackend() != null
+                    && selected.getBackend().getFeature(ControllerUiAccess.class).orElse(null) == access;
+            ControllerProxyClient proxy = new ControllerProxyClient(access.transport(), () -> new ControllerProxyClient.Lease(access.binding(), access.revision("proxy")));
+            ControllerProxySettings ui = new ControllerProxySettings(selected.getName(), proxy, access.operations(), access::binding, () -> access.ready("proxy"), active,
+                    action -> active.getAsBoolean() && access.owner("proxy") == ControllerOwner.SERVICE);
+            ControllerProxySetup[] setup = new ControllerProxySetup[1];
+            ReProxyTarget target = new ReProxyTarget(selected.getInstanceId(), selected.getName(), pluginGamePort(selected),
+                    new Binding("", "LOCAL", access.binding().instanceId(), "", "", "", ""));
+            DesktopReProxySettingsCapability capability = new DesktopReProxySettingsCapability(target, active, connection -> {
+                try {
+                    if (setup[0] == null) {
+                        CollaborationComposition composition = collaboration();
+                        if (composition == null || account.isBlank()) return Async.failed(new IllegalStateException("Sign In To Set Up ReProxy"));
+                        ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+                            @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
+                            @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
+                        });
+                        setup[0] = new ControllerProxySetup(selected.getName(), access, proxy, controllerApproval(selected, access, composition, cloud), active);
+                    }
+                    return setup[0].attach(connection).thenCompose(ignored -> ui.refresh());
+                } catch (RuntimeException failure) { return Async.failed(failure); }
+            }, connection -> (setup[0] == null ? Async.<Void>completed(null) : setup[0].settle()).thenCompose(ignored -> ui.detach(connection.id())));
+            ui.editor(new ReProxySettingsController(capability, target));
+            controllerProxyAccounts.put(instance, account);
+            controllerProxyAccess.put(instance, access); controllerProxies.put(instance, ui);
+        }
+        return controllerProxies.get(instance);
     }
 
     private boolean isAttachedLocalServer(Instance instance) {
@@ -2970,6 +3680,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private void clearPluginForwarding() {
+        if (closed) return;
         ReStudio studio = ReStudio.getInstance();
         PluginOwner owner = pluginOwner(studio);
         if (owner.equals(pluginOwner)) return;
@@ -3120,6 +3831,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public TerminalWidget createTerminal(RemotelyServerApi api, ServerModels.ClientServerView server, String id,
         int x, int y, int width, int height, TerminalSessionProvider provider) {
+        if (CollaborationComposition.isGuest(server)) {
+            return ServerScreenHost.super.createTerminal(api, server, id, x, y, width, height, terminalProvider(api, server));
+        }
         Instance instance = resolve(server);
         TerminalSessionProvider resolved = provider == null && instance != null ? new DesktopTerminalSessionProvider(instance) : provider;
         String cacheId = instance == null || instance.getInstanceId() == null || instance.getInstanceId().isBlank()
@@ -3129,6 +3843,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerTerminalPlatform terminalPlatform(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return ServerScreenHost.super.terminalPlatform(api, server);
         Instance instance = resolve(server);
         return instance == null ? ServerTerminalPlatform.NONE : new DesktopServerTerminalPlatform(instance);
     }
@@ -3256,6 +3971,15 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void configureTerminalInput(RemotelyServerApi api, ServerModels.ClientServerView server, TerminalWidget terminal) {
         if (terminal == null) return;
+        if (CollaborationComposition.isGuest(server)) {
+            CollaborationGuestTarget guest = guest(server);
+            if (guest == null || !guest.capabilities().action("terminal.sendCommand").available()) terminal.disableFakeInput();
+            else terminal.enableFakeInput("> ", command -> guest.capabilities().sendCommand(guest.view(), command).whenComplete((ignored, failure) -> {
+                if (failure != null) application().execute(() -> application().notify("Command Failed",
+                        failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR));
+            }));
+            return;
+        }
         Instance instance = resolve(server);
         String backendType = terminalBackendType(server, instance);
         switch (terminalInputRoute(backendType)) {
@@ -3306,6 +4030,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<ServerModels.ServerStatus> serverStatus(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).status(server);
         Instance instance = resolve(server);
         if (instance == null) {
             return ServerScreenHost.super.serverStatus(api, server);
@@ -3348,6 +4073,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> sendServerCommand(RemotelyServerApi api, ServerModels.ClientServerView server, String command) {
+        if (CollaborationComposition.isGuest(server)) return capabilities(server).sendCommand(server, command);
         Instance instance = resolve(server);
         if (instance == null || instance.getBackend() == null || instance.getBackend().getExecution() == null) {
             return ServerScreenHost.super.sendServerCommand(api, server, command);
@@ -3450,6 +4176,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openFileExplorer(Screen current, ServerModels.ClientServerView server) {
+        if (CollaborationComposition.isGuest(server)) {
+            if (collaboration() != null) collaboration().openFiles(current, server, application());
+            return;
+        }
         Instance instance = resolve(server);
         if (instance == null) {
             application().openRemoteFiles(current, server);
@@ -3468,6 +4198,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public StorageFiles storageFiles(Object target) {
+        if (CollaborationComposition.isGuest(target)) return ServerScreenHost.super.storageFiles(target);
         Instance instance = instance(target);
         if (instance == null) return ServerScreenHost.super.storageFiles(target);
         String path = instance.getPath();
@@ -3483,12 +4214,15 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Object fileSourceOwner(Object target) {
+        if (CollaborationComposition.isGuest(target)) return guest(target);
         Instance value = instance(target);
         return value == null ? null : value.getBackend();
     }
 
     @Override
     public void openServerConfiguration(Screen current, ServerModels.ClientServerView server) {
+        CollaborationGuestTarget guest = guest(server);
+        if (guest != null) { CollaborationSettings.open(current, client, this, guest); return; }
         Instance instance = resolve(server);
         if (instance != null && configurationAccess(instance) != ServerSettingsFeature.Access.NONE) {
             application().setScreen(new ServerConfigurationScreen(current, instance, findHost(instance), client));
@@ -3506,9 +4240,11 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void openServerConfiguration(Screen current, ServerModels.ClientServerView server, String initialTab,
                                         String diskMiB, String setting) {
+        CollaborationGuestTarget guest = guest(server);
+        if (guest != null) { CollaborationSettings.open(current, client, this, guest, initialTab, setting); return; }
         Instance instance = resolve(server);
         if (instance != null) {
-            ScreenManager.getInstance().navigate(current, new ServerConfigurationScreen(current, instance,
+            application().setScreen(new ServerConfigurationScreen(current, instance,
                     findHost(instance), client, initialTab, diskMiB).focusSetting(setting));
             return;
         }
@@ -3538,6 +4274,12 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openReSyncStudio(Screen current, ServerModels.ClientServerView server) {
+        CollaborationGuestTarget guest = guest(server);
+        if (guest != null) {
+            CollaborationReSyncTransport.open(guest, client.getFlowManager(), client.getComposition().scheduler())
+                    .exceptionally(failure -> { application().notify("ReSync Connection Failed", failure.getMessage(), ReSyncNotificationLevel.ERROR); return null; });
+            return;
+        }
         Instance instance = resolve(server);
         if (instance != null || isReStudioTarget(server)) {
             client.openReSyncStudio(current, instance, server);
@@ -3564,7 +4306,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             unavailable(Action.WORLD);
             return;
         }
-        application().setScreen(new WorldMapScreen(current, instance));
+        application().setScreen(PlayerManagementScreen.worldMap(current, instance, "world", client.getFlowManager(), serverId(server)));
     }
 
     @Override
@@ -3645,6 +4387,13 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
+        if (CollaborationComposition.isGuest(server)) {
+            if (action == Action.FILE_EXPLORER) {
+                ServerUiCapabilityProvider.Availability available = capabilities(server).availability(server, "files.list");
+                return available.available() ? ActionAvailability.enabled() : ActionAvailability.disabled(available.reason());
+            }
+            return ActionAvailability.disabled("This Action Is Unavailable In Collaboration");
+        }
         Instance instance = resolve(server);
         return switch (action) {
             case SERVER_CONFIGURATION -> configurationAccess(instance) == ServerSettingsFeature.Access.NONE
@@ -3741,6 +4490,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void signOut(Screen current) {
+        if (impersonating()) {
+            endImpersonation();
+            return;
+        }
         client.storageBreakdownIndex().clear();
         if (ReStudio.getInstance() != null) {
             ReStudio.getInstance().logoutFromWorkOs();
@@ -3978,7 +4731,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private Instance resolve(ServerModels.ClientServerView server) {
-        if (server == null) {
+        if (server == null || CollaborationComposition.isGuest(server)) {
             return null;
         }
         String identifier = restudioIdentifier(server);
@@ -3990,7 +4743,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (!hostId.isBlank()) {
                 RemoteHost host = findHostById(instances, hostId);
                 if (host == null) return null;
-                return instances.getRemoteInstances(host).stream()
+                return instances.getRemoteInstancesById(host, identifier).stream()
                         .filter(candidate -> matchesDesktopIdentity(server, candidate))
                         .findFirst().orElse(null);
             }
@@ -4000,7 +4753,9 @@ public final class DesktopServerHost implements ServerScreenHost {
                     return value;
                 }
             }
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException failure) {
+            ReLog.logger(LogTypes.INSTANCE_LIFECYCLE).component(DesktopServerHost.class).operation("Resolve Server")
+                    .with("server", identifier).error("Server could not be resolved", failure);
         }
         return null;
     }
@@ -4049,6 +4804,11 @@ public final class DesktopServerHost implements ServerScreenHost {
     private void clearRestudioBridge() {
         clearPluginForwarding();
         restudioRequestGeneration.incrementAndGet();
+        for (Instance instance : restudioBridgeInstances.values()) {
+            client.getSessionManager().shutdown(instance);
+            ServerTerminal.shutdown(instance.getInstanceId());
+            instance.setBackendConfig(null);
+        }
         restudioBridgeInstances.clear();
         restudioBridgeViews.clear();
         restudioServerSnapshot = List.of();

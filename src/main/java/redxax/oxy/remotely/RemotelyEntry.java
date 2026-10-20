@@ -2,16 +2,18 @@ package redxax.oxy.remotely;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.host.ReScreenApplicationHost;
-import redxax.oxy.remotely.host.DesktopServerHost;
-import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.ui.widgets.ServerPulseTitleExtension;
-import redxax.oxy.remotely.network.DesktopNetworkManager;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
 import restudio.rebase.Rebase;
 import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
+import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.update.UpdateAvailablePopup;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.lwjgl.DrawContextLwjgl;
+import restudio.rescreen.platform.lwjgl.MinecraftAssetSource;
+import restudio.rescreen.platform.desktop.StartupTiming;
+import restudio.rescreen.platform.desktop.DesktopStartup;
 import restudio.rescreen.ReStudioEntry;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.ui.core.Screen;
@@ -20,26 +22,206 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.WindowTitleExtension;
 import restudio.rescreen.util.Identifier;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 public class RemotelyEntry extends ReStudioEntry {
     private List<WindowTitleExtension> windowTitleExtensions = List.of();
-    private RemotelySession session;
+    private volatile RemotelySession session;
+    private volatile DesktopStartup startup;
+    private volatile MinecraftAssetSource assets;
+    private volatile boolean closing;
+    private final Object presentationLock = new Object();
+    private Runnable pendingProfile;
+    private boolean screenReady;
+    private volatile boolean presentationClosed;
+
+    @Override
+    public Async<Void> requestExit() {
+        closing = true;
+        DesktopStartup current = startup;
+        discardProfile(current);
+        Async<?> stopped = current == null ? Async.completed(null) : current.stop();
+        return stopped.thenCompose(ignored -> RemotelyInit.drainCommon()).thenCompose(ignored -> {
+            RemotelySession active = session;
+            return active == null ? Async.completed(null) : active.drainedClose();
+        }).thenCompose(ignored -> Async.supplyAsync(() -> {
+            RemotelyInit.closeCommon();
+            assets = null;
+            return null;
+        }));
+    }
+
+    @Override
+    public DesktopStartup.Plan startup() {
+        return this::start;
+    }
+
+    private Async<Void> start(DesktopStartup task) {
+        startup = task;
+        StartupTiming.mark("remotely.entry.init.begin");
+        Thread.ofPlatform().daemon().name("Remotely Warmup").priority(Thread.MIN_PRIORITY).start(RemotelyEntry::warm);
+        return task.background("Preparing Storage", () -> {
+            RemotelyInit.prepareDesktopStorage();
+            return null;
+        }).thenCompose(ignored -> task.ui("Loading Settings", RemotelyInit::prepareWindow))
+                .thenCompose(ignored -> task.background("Connecting Controller", () -> {
+            RemotelyInit.prepareCommon(request -> presentProfile(task, request));
+            prepareAssets(getRemotelyConfigManager());
+            return null;
+        })).thenCompose(ignored -> task.background("Preparing Desktop Services", () -> {
+            RemotelySession active = createSession();
+            session = active;
+            return active;
+        })).thenCompose(active -> {
+            Async<RemotelySession> prepared = task.background("Preparing Client", () -> {
+                StartupTiming.mark("remotely.session.start.begin");
+                active.prepare();
+                StartupTiming.mark("remotely.session.prepare.ready");
+                return active;
+            });
+            StartupTiming.mark("remotely.images.begin");
+            Async<Void> images = task.prepareImages(List.of(
+                    Identifier.icon("missing.png"), Identifier.icon("terminal.png"), Identifier.icon("explorer.png"),
+                    Identifier.icon("remotely.png"), Identifier.icon("steve.png"), Identifier.icon("newTab.png")))
+                    .thenApply(ignored -> { StartupTiming.mark("remotely.images.ready"); return null; });
+            return Async.allOf(prepared, images).thenApply(ignored -> active);
+        }).thenCompose(active -> task.ui("Applying Desktop Settings", () -> {
+            RemotelyInit.installCommon();
+            getRemotelyConfigManager().resumePanorama();
+            active.install();
+            StartupTiming.mark("remotely.session.start.ready");
+        })).thenCompose(ignored -> task.background("Migrating Saved Data", DesktopRemotelyPaths::migrateLegacyAppDataAsync))
+                .thenCompose(migration -> task.await("Migrating Saved Data", migration))
+                .thenCompose(ignored -> task.ui("Opening Server Manager", this::finishStartup))
+                .thenCompose(ignored -> task.background("Starting Background Services", () -> {
+                    RemotelyInit.startCommon();
+                    return null;
+                }))
+                .thenCompose(ignored -> task.<Void>background("Checking For Updates", () -> {
+                    requestUpdates();
+                    return null;
+                })).whenComplete((ignored, failure) -> {
+                    if (failure != null) discardProfile(task);
+                });
+    }
 
     @Override
     public void init() {
+        StartupTiming.mark("remotely.entry.init.begin");
         if (session == null || !session.isInitialized()) {
-            session = RemotelyInit.startSession(DesktopRemotelyComposition.create(new ReScreenApplicationHost()).build());
-            if (Rebase.get().getConfigManager().isUpdateCheckOnStartup()) {
-                Rebase.get().getApplicationUpdateManager().checkForUpdates().thenAccept(updateOpt -> updateOpt.ifPresent(releaseInfo -> ScreenManager.getInstance().execute(() -> UpdateAvailablePopup.show(releaseInfo, Rebase.get().getApplicationUpdateManager()))));
-            }
+            RemotelyInit.initCommon();
+            prepareAssets(getRemotelyConfigManager());
+            session = createSession();
+            StartupTiming.mark("remotely.session.start.begin");
+            session.prepare();
+            session.install();
+            StartupTiming.mark("remotely.session.start.ready");
+            DesktopRemotelyPaths.migrateLegacyAppDataAsync();
+            requestUpdates();
         }
+        finishStartup();
+    }
+
+    private static void warm() {
+        try {
+            RemotelyInit.warmClient();
+            LocalDate.now().format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy"));
+            DesktopTerminalModelProvider.prepare();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    private RemotelySession createSession() {
+        RemotelyComposition.Builder builder = DesktopRemotelyComposition.create(new ReScreenApplicationHost(), startup);
+        StartupTiming.mark("remotely.composition.build.begin");
+        RemotelyComposition composition = builder.build();
+        StartupTiming.mark("remotely.composition.build.ready");
+        return new RemotelySession(composition);
+    }
+
+    private void prepareAssets(RemotelyConfigManager config) {
+        assets = MinecraftAssetsManager.prepare(config).getAssetSource();
+    }
+
+    private void finishStartup() {
         RemotelyClient client = session.client();
         windowTitleExtensions = List.of(new ServerPulseTitleExtension(DesktopNetworkAccess.manager(client)));
 
         client.getHost().ensureTextRenderer();
 
+        StartupTiming.mark("remotely.screens.begin");
         setupScreens();
+        StartupTiming.mark("remotely.screens.ready");
+        StartupTiming.mark("remotely.entry.init.ready");
+        DesktopStartup generation = startup;
+        if (generation != null) {
+            synchronized (presentationLock) {
+                if (!canPresentProfile(generation)) return;
+                screenReady = true;
+            }
+            showProfile(generation);
+        }
+    }
+
+    private void presentProfile(DesktopStartup generation, Runnable request) {
+        synchronized (presentationLock) {
+            if (!canPresentProfile(generation)) {
+                if (startup == generation) pendingProfile = null;
+                return;
+            }
+            pendingProfile = request;
+            if (!screenReady) return;
+        }
+        ScreenManager.getInstance().execute(() -> showProfile(generation));
+    }
+
+    private void showProfile(DesktopStartup generation) {
+        Runnable request;
+        synchronized (presentationLock) {
+            if (!canPresentProfile(generation)) {
+                if (startup == generation) pendingProfile = null;
+                return;
+            }
+            if (!screenReady) return;
+            request = pendingProfile;
+            pendingProfile = null;
+        }
+        if (request != null && canPresentProfile(generation)) request.run();
+    }
+
+    private boolean canPresentProfile(DesktopStartup generation) {
+        return !closing && startup == generation && !presentationClosed && !generation.isStopping();
+    }
+
+    private void discardProfile(DesktopStartup generation) {
+        synchronized (presentationLock) {
+            if (startup != generation) return;
+            presentationClosed = true;
+            screenReady = false;
+            pendingProfile = null;
+        }
+    }
+
+    private void requestUpdates() {
+        if (closing) return;
+        RemotelySession active = session;
+        DesktopStartup generation = startup;
+        if (active == null || !Rebase.get().getConfigManager().isUpdateCheckOnStartup()) return;
+        var updates = Rebase.get().getApplicationUpdateManager();
+        updates.checkForUpdates().thenAccept(updateOpt -> updateOpt.ifPresent(releaseInfo -> {
+            if (!canShowUpdate(active, generation)) return;
+            ScreenManager.getInstance().execute(() -> {
+                if (canShowUpdate(active, generation)) UpdateAvailablePopup.show(releaseInfo, updates);
+            });
+        }));
+    }
+
+    private boolean canShowUpdate(RemotelySession active, DesktopStartup generation) {
+        return !closing && session == active && startup == generation && (generation == null || !generation.isStopping());
     }
 
     @Override
@@ -69,16 +251,32 @@ public class RemotelyEntry extends ReStudioEntry {
 
     @Override
     public IDrawContext getDrawContext() {
-        return new DrawContextLwjgl(MinecraftAssetsManager.get(getRemotelyConfigManager()).getAssetSource());
+        return new DrawContextLwjgl(new MinecraftAssetSource() {
+            @Override
+            public byte[] readAsset(String path) throws IOException {
+                MinecraftAssetSource current = assets;
+                if (current == null) throw new FileNotFoundException(path);
+                return current.readAsset(path);
+            }
+
+            @Override
+            public List<String> listAssets(String prefix, String suffix) throws IOException {
+                MinecraftAssetSource current = assets;
+                return current == null ? List.of() : current.listAssets(prefix, suffix);
+            }
+
+            @Override
+            public long getRevision() {
+                MinecraftAssetSource current = assets;
+                return current == null ? 0L : current.getRevision();
+            }
+        });
     }
 
     @Override
     protected void setupScreens() {
-        ScreenManager screenManager = ScreenManager.getInstance();
-        RemotelyClient client = session.client();
-        ServerManagerScreen superScreen = new ServerManagerScreen(null, client);
-
-        screenManager.setScreen(superScreen);
+        session.client().openServerManager(null);
+        StartupTiming.mark("remotely.initial-screen.ready");
         requestMinecraftAssetsStartupProvision();
     }
 

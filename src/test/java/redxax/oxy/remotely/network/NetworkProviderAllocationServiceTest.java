@@ -1,8 +1,8 @@
 package redxax.oxy.remotely.network;
 
+import restudio.rebase.backend.ServerConnectionInfo;
 import org.junit.jupiter.api.Test;
 import restudio.rebase.backend.BackendConfig;
-import restudio.rebase.backend.feature.ServerInfoFeature;
 import restudio.rebase.instance.Instance;
 
 import java.util.Map;
@@ -18,7 +18,7 @@ class NetworkProviderAllocationServiceTest {
     void preservesTheExactProviderAllocation() {
         Instance instance = provider("Lobby", "server-one");
 
-        NetworkProviderAllocation allocation = service.allocation(instance, new ServerInfoFeature.ServerConnectionInfo("10.0.0.12", "25572"));
+        NetworkProviderAllocation allocation = service.allocation(instance, new ServerConnectionInfo("10.0.0.12", "25572"));
 
         assertEquals(instance.getInstanceId(), allocation.instanceId());
         assertEquals("PTERO", allocation.provider());
@@ -44,8 +44,8 @@ class NetworkProviderAllocationServiceTest {
     void rejectsUnavailableProviderEndpoints() {
         Instance instance = provider("Lobby", "server-one");
 
-        assertThrows(IllegalStateException.class, () -> service.allocation(instance, new ServerInfoFeature.ServerConnectionInfo("Unknown", "0")));
-        assertThrows(IllegalStateException.class, () -> service.allocation(instance, new ServerInfoFeature.ServerConnectionInfo("10.0.0.12", "invalid")));
+        assertThrows(IllegalStateException.class, () -> service.allocation(instance, new ServerConnectionInfo("Unknown", "0")));
+        assertThrows(IllegalStateException.class, () -> service.allocation(instance, new ServerConnectionInfo("10.0.0.12", "invalid")));
     }
 
     private Instance provider(String name, String identifier) {

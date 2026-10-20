@@ -78,6 +78,11 @@ public final class BrowserCommunityProvider implements ReStudioCommunityProvider
     }
 
     @Override
+    public Async<String> collaborationDrainRequest(String path, String body, String hostProof) {
+        return client.collaborationDrainRequest(path, body, hostProof);
+    }
+
+    @Override
     public boolean isAuthenticated() {
         return client.isAuthenticated();
     }

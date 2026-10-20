@@ -4,9 +4,9 @@ import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsFileProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PortManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerGeneralSettingsProvider;
-import redxax.oxy.remotely.ui.settings.controllers.ServerManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerPlanSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerJvmSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsProvider;
@@ -27,10 +27,6 @@ public interface ServerConfigurationUiPlatform {
     String name();
 
     boolean linkedModpack();
-
-    boolean managementCompatible();
-
-    boolean managementEnabled();
 
     VersionSettingsTarget versionTarget();
 
@@ -54,8 +50,6 @@ public interface ServerConfigurationUiPlatform {
 
     ServerGeneralSettingsProvider generalSettingsProvider();
 
-    ServerManagementSettingsProvider managementSettings();
-
     ServerPlanSettingsProvider planSettingsProvider();
 
     BackupSettingsProvider backupProvider();
@@ -67,6 +61,10 @@ public interface ServerConfigurationUiPlatform {
     PortManagementSettingsProvider portProvider();
 
     SubuserSettingsProvider subuserProvider();
+
+    default ServerCollaborationSettingsProvider collaborationSettingsProvider() {
+        return ServerCollaborationSettingsProvider.unavailable();
+    }
 
     PlayerActionsFileProvider playerActionsFileProvider();
 

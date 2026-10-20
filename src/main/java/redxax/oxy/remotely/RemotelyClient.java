@@ -1,6 +1,8 @@
 package redxax.oxy.remotely;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import restudio.rebase.collaboration.ServerCollaborationRuntime;
 
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -12,14 +14,17 @@ import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.network.NetworkManager;
 import redxax.oxy.remotely.session.TerminalSessionManager;
 import redxax.oxy.remotely.flow.registry.NodeDiscoveryPreferences;
+import redxax.oxy.remotely.flow.registry.NodeRegistry;
 import redxax.oxy.remotely.ui.server.PanelServerProvider;
 import redxax.oxy.remotely.ui.server.RemoteHostConnectionProvider;
 import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.ui.server.ServerTerminal;
+import redxax.oxy.remotely.ui.server.rewind.RewindEditor;
 import restudio.rebase.storage.StorageBreakdownIndex;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.ITextRenderer;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.text.FontRegistry;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
@@ -30,10 +35,14 @@ import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.util.Notification;
 
 import java.util.*;
+import java.util.function.Supplier;
 
 public class RemotelyClient {
 
     public static volatile RemotelyClient INSTANCE;
+    private static long ownerEpoch;
+    private volatile Cleared clearedOwner;
+    private volatile ApplicationHostRegistry.Cleared clearedHost;
     private final RemotelyComposition composition;
     private final ApplicationHost host;
     private final ServerUiCapabilityProvider serverUiCapabilityProvider;
@@ -44,13 +53,29 @@ public class RemotelyClient {
     public static ITextRenderer tr;
     private final List<Object> multiTerminalTabs = BrowserSafeState.list();
     private int activeMultiTerminalTabIndex = 0;
-    private final TerminalSessionManager sessionManager;
+    private TerminalSessionManager sessionManager;
     private FlowManager flowManager;
+    private NodeRegistry nodeRegistry;
     private NetworkManager<?, ?> networkManager;
     private RemotelyServerApi apiClient;
-    private ServerManagerScreen serverManagerScreen;
     private final Map<String, ClientServerView> restudioServerViews = BrowserSafeState.map();
-    private final StorageBreakdownIndex storageBreakdownIndex;
+    private StorageBreakdownIndex storageBreakdownIndex;
+    private RewindEditor rewindEditor;
+    private volatile CollaborationComposition collaboration;
+    private volatile boolean initialized;
+    private enum StartupState { NEW, PREPARING, PREPARED, INSTALLING, READY, FAILED }
+    private StartupState startupState = StartupState.NEW;
+    private Async<Void> startupWork = Async.completed(null);
+    private volatile Prepared prepared;
+    private volatile ThemeManager.Prepared appearance;
+    private boolean stopping;
+    private boolean installed;
+    private boolean detached;
+    private final Supplier<Screen> primaryScreenSupplier = () -> new ServerManagerScreen(null, this);
+    private boolean resourcesClosed;
+    private record Prepared(RemotelyConfigStore config, String platform, ThemeManager.Prepared appearance, NodeRegistry nodes) { }
+    private boolean closeRunning;
+    private Async<Void> closeAttempt;
 
     public StorageBreakdownIndex storageBreakdownIndex() {
         return storageBreakdownIndex;
@@ -58,75 +83,181 @@ public class RemotelyClient {
 
     public RemotelyClient(RemotelyComposition composition) {
         this.composition = Objects.requireNonNull(composition, "composition");
-        this.storageBreakdownIndex = new StorageBreakdownIndex(composition.storageBreakdownStore(), composition.storageBreakdownMaxChars());
         this.host = composition.host();
-        ApplicationHostRegistry.install(this.host);
         this.serverUiCapabilityProvider = Objects.requireNonNull(composition.serverUiCapabilityProvider(), "serverUiCapabilityProvider");
         this.panelServerProvider = Objects.requireNonNull(composition.panelServerProvider(), "panelServerProvider");
         this.remoteHostConnectionProvider = Objects.requireNonNull(composition.remoteHostConnectionProvider(), "remoteHostConnectionProvider");
-        this.sessionManager = composition.createTerminalSessionManager();
-        INSTANCE = this;
     }
 
     public void initialize() {
-        Object applicationDirectory = composition.applicationDirectory();
-        if (applicationDirectory != null) {
-            Config.applicationDir = applicationDirectory;
+        try {
+            prepare();
+            install();
+        } catch (RuntimeException | Error failure) {
+            closeCollaboration();
+            throw failure;
         }
-        RemotelyConfigStore configuredManager = composition.configManager();
-        if (configuredManager != null) {
-            Config.setConfigManager(configuredManager);
-            NodeDiscoveryPreferences.configure(configuredManager);
-        }
+    }
 
-        if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE) && Config.configManager != null) {
-            ThemeManager.init();
-        } else {
-            ThemeManager.initBrowserDefaults();
+    public void prepare() {
+        Async<Void> work;
+        synchronized (this) {
+            ensureRunning();
+            if (startupState == StartupState.PREPARED || startupState == StartupState.READY) return;
+            if (startupState != StartupState.NEW) throw new IllegalStateException("Client Preparation Is Unavailable");
+            startupState = StartupState.PREPARING;
+            work = Async.pending();
+            startupWork = work;
         }
-        host.ensureTextRenderer();
-        networkManager = composition.createNetworkManager();
-        if (networkManager != null) {
-            if (!networkManager.getLoadError().isBlank()) {
-                ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getLoadError()).error("Could not load networks");
+        try {
+            composition.prepare();
+            sessionManager = composition.createTerminalSessionManager();
+            storageBreakdownIndex = new StorageBreakdownIndex(composition.storageBreakdownStore(), composition.storageBreakdownMaxChars());
+            RemotelyConfigStore config = composition.configManager();
+            appearance = ThemeManager.prepare(composition.applicationDirectory(), config);
+            collaboration = composition.createCollaboration(this);
+            networkManager = composition.createNetworkManager();
+            if (networkManager != null) {
+                if (!networkManager.getLoadError().isBlank()) {
+                    ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getLoadError()).error("Could not load networks");
+                }
+                if (!networkManager.getJobLoadError().isBlank()) {
+                    ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getJobLoadError()).error("Could not load network jobs");
+                }
             }
-            if (!networkManager.getJobLoadError().isBlank()) {
-                ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getJobLoadError()).error("Could not load network jobs");
+            NodeRegistry nodes = composition.capabilities().has(RemotelyComposition.Capability.NODE_REGISTRY)
+                    ? composition.createNodeRegistry() : null;
+            nodeRegistry = nodes;
+            if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) loadSnippets();
+            String platform = composition.platformName();
+            if (platform == null || platform.isBlank()) platform = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            apiClient = composition.apiClient();
+            if (apiClient == null && composition.capabilities().has(RemotelyComposition.Capability.REFLECTIVE_API_LOOKUP)) {
+                apiClient = composition.createApiClient();
             }
-        }
-        if (composition.capabilities().has(RemotelyComposition.Capability.NODE_REGISTRY)) {
-            composition.createNodeRegistry();
-        }
-        ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyClient.class).info("Client initialized");
-        if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) {
-            loadSnippets();
-        }
-
-        os = composition.platformName();
-        if (os == null || os.isBlank()) {
-            os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        }
-
-        FontRegistry.MONO_FONT = host.getFontIdentifier("remotely", "mono");
-
-        apiClient = composition.apiClient();
-        if (apiClient == null && composition.capabilities().has(RemotelyComposition.Capability.REFLECTIVE_API_LOOKUP)) {
-            apiClient = composition.createApiClient();
-        }
-        if (flowManager == null) {
             flowManager = composition.createFlowManager(this, apiClient);
+            composition.preparePlatform(this);
+            synchronized (this) {
+                ensureRunning();
+                prepared = new Prepared(config, platform, appearance, nodes);
+                startupState = StartupState.PREPARED;
+            }
+        } catch (RuntimeException | Error failure) {
+            synchronized (this) { startupState = StartupState.FAILED; }
+            throw failure;
+        } finally {
+            work.complete(null);
         }
-        Screen rootScreen = composition.createRootScreen(this);
-        if (rootScreen instanceof ServerManagerScreen serverManager) {
-            serverManagerScreen = serverManager;
+    }
+
+    public void install() {
+        Prepared ready;
+        Async<Void> work;
+        synchronized (this) {
+            ensureRunning();
+            if (startupState == StartupState.READY) return;
+            if (startupState != StartupState.PREPARED) throw new IllegalStateException("Client Is Not Prepared");
+            ready = prepared;
+            startupState = StartupState.INSTALLING;
+            work = Async.pending();
+            startupWork = work;
         }
-        if (host.managesPrimaryScreen() && composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)) {
-            ScreenManager.getInstance().setDesktopSuperScreenSupplier(this::getOrCreateServerManagerScreen);
+        try {
+            Config.applicationDir = composition.applicationDirectory();
+            Config.configManager = ready.config();
+            installed = true;
+            composition.install();
+            ApplicationHostRegistry.install(host);
+            installCurrent(this);
+            if (!ThemeManager.install(ready.appearance())) throw new IllegalStateException("Startup Appearance Changed");
+            if (ready.config() != null) {
+                Config.setConfigManagerWithoutThemeReload(ready.config());
+                NodeDiscoveryPreferences.configure(ready.config());
+            }
+            host.ensureTextRenderer();
+            os = ready.platform();
+            FontRegistry.MONO_FONT = host.getFontIdentifier("remotely", "mono");
+            if (flowManager != null) flowManager.install();
+            else if (ready.nodes() != null) ready.nodes().install();
+            rewindEditor = new RewindEditor(this);
+            Screen rootScreen = composition.createRootScreen(this);
+            if (composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)) {
+                ScreenManager screens = ScreenManager.getInstance();
+                if (Config.desktopMode && host.managesPrimaryScreen()) {
+                    Screen primary = rootScreen == null ? primaryScreenSupplier.get() : rootScreen;
+                    screens.setDesktopSuperScreen(primary);
+                }
+                screens.setDesktopSuperScreenSupplier(primaryScreenSupplier);
+            }
+            if (rootScreen != null) host.setScreen(rootScreen);
+            composition.initializePlatform(this);
+            synchronized (this) {
+                ensureRunning();
+                initialized = true;
+                startupState = StartupState.READY;
+            }
+            ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyClient.class).info("Client initialized");
+        } catch (RuntimeException | Error failure) {
+            if (rewindEditor != null) {
+                try { rewindEditor.close(); }
+                catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+                rewindEditor = null;
+            }
+            synchronized (this) { startupState = StartupState.FAILED; }
+            throw failure;
+        } finally {
+            work.complete(null);
         }
-        if (rootScreen != null) {
-            host.setScreen(rootScreen);
+    }
+
+    public static synchronized void installCurrent(RemotelyClient client) {
+        INSTANCE = client;
+        ownerEpoch++;
+    }
+
+    public static synchronized Cleared clearIfCurrent(RemotelyClient owner) {
+        if (owner == null || INSTANCE != owner) return null;
+        installCurrent(null);
+        return new Cleared(ownerEpoch);
+    }
+
+    public Cleared clearedOwner() {
+        return clearedOwner;
+    }
+
+    public ApplicationHostRegistry.Cleared clearedHost() {
+        return clearedHost;
+    }
+
+    public static final class Cleared {
+        private final long epoch;
+        private boolean consumed;
+
+        private Cleared(long epoch) {
+            this.epoch = epoch;
         }
-        composition.initializePlatform(this);
+
+        public boolean restore(RemotelyClient previous) {
+            synchronized (RemotelyClient.class) {
+                if (consumed) return false;
+                consumed = true;
+                if (ownerEpoch != epoch || INSTANCE != null) return false;
+                installCurrent(previous);
+                return true;
+            }
+        }
+    }
+
+    public boolean isInitialized() {
+        return initialized;
+    }
+
+    boolean wasInstalled() {
+        return installed;
+    }
+
+    private void ensureRunning() {
+        if (stopping || resourcesClosed) throw new IllegalStateException("Client Is Closing Or Closed");
     }
 
     private boolean supportsDesktopIntegrations() {
@@ -141,6 +272,10 @@ public class RemotelyClient {
     }
 
     public void openInstanceInTerminal(Object parent, Object instance) {
+        if (CollaborationComposition.isGuest(instance)) {
+            if (collaboration != null) collaboration.open(parent instanceof Screen screen ? screen : null, instance, this);
+            return;
+        }
         if (supportsDesktopIntegrations()) {
             host.setServerActivity(instance, "Terminal");
         }
@@ -172,28 +307,16 @@ public class RemotelyClient {
             host.setManagerActivity();
         }
         if (composition.environment() == RemotelyComposition.Environment.DESKTOP && Config.desktopMode) {
-            Screen desktopSuper = ScreenManager.getInstance().getDesktopSuperScreen();
-            if (desktopSuper instanceof ServerManagerScreen existing) {
-                serverManagerScreen = existing;
+            ScreenManager screens = ScreenManager.getInstance();
+            Screen desktopSuper = screens.getDesktopSuperScreen();
+            if (INSTANCE == this && desktopSuper instanceof ServerManagerScreen existing) {
                 host.setScreen(existing);
                 return;
             }
-            host.setScreen(getOrCreateServerManagerScreen());
+            host.setScreen(primaryScreenSupplier.get());
             return;
         }
         host.setScreen(new ServerManagerScreen(parent, this));
-    }
-
-    private ServerManagerScreen getOrCreateServerManagerScreen() {
-        Screen desktopSuper = ScreenManager.getInstance().getDesktopSuperScreen();
-        if (desktopSuper instanceof ServerManagerScreen existing) {
-            serverManagerScreen = existing;
-            return existing;
-        }
-        if (serverManagerScreen == null) {
-            serverManagerScreen = new ServerManagerScreen(null, this);
-        }
-        return serverManagerScreen;
     }
 
     public void openFileExplorer(Object parent, Object path) {
@@ -201,6 +324,10 @@ public class RemotelyClient {
     }
 
     public void openInstanceFiles(Object parent, Object instance) {
+        if (CollaborationComposition.isGuest(instance)) {
+            if (collaboration != null) collaboration.openFiles(parent instanceof Screen screen ? screen : null, instance, host);
+            return;
+        }
         host.openInstanceFiles(parent, instance, this);
     }
 
@@ -208,31 +335,164 @@ public class RemotelyClient {
         host.openServerTwin(parent, instance, this);
     }
 
+    public CollaborationComposition collaboration() {
+        return collaboration;
+    }
+
+    public ServerCollaborationRuntime collaborationRuntime() {
+        return collaboration == null ? null : collaboration.runtime();
+    }
+
+    public void closeCollaboration() {
+        CollaborationComposition current = collaboration;
+        if (current == null) return;
+        current.drainedClose().whenComplete((ignored, failure) -> {
+            if (failure != null) notifyCloseFailure(this::closeCollaboration);
+            else synchronized (this) { if (collaboration == current) collaboration = null; }
+        });
+    }
+
     public void shutdownAllTerminals() {
-        ServerTerminal.shutdownAll();
+        drainedClose().whenComplete((ignored, failure) -> {
+            if (failure != null) notifyCloseFailure(this::shutdownAllTerminals);
+        });
+    }
+
+    public Async<Void> drainedClose() {
+        Async<Void> attempt;
+        Async<Void> work;
+        synchronized (this) {
+            if (resourcesClosed) return Async.completed(null);
+            if (closeRunning) return closeAttempt;
+            attempt = Async.pending();
+            closeAttempt = attempt;
+            closeRunning = true;
+            stopping = true;
+            prepared = null;
+            work = startupWork;
+        }
+        invalidateAppearance();
+        work.whenComplete((ignored, failure) -> {
+            invalidateAppearance();
+            drainCollaboration(attempt);
+        });
+        return attempt;
+    }
+
+    private void invalidateAppearance() {
+        ThemeManager.Prepared current = appearance;
+        if (current != null) ThemeManager.invalidatePrepared(current);
+    }
+
+    private void drainCollaboration(Async<Void> attempt) {
+        CollaborationComposition current = collaboration;
+        Async<Void> drain;
+        try {
+            drain = current == null ? Async.completed(null) : current.drainedClose();
+        } catch (Throwable failure) {
+            failClose(attempt, failure);
+            return;
+        }
+        attempt.onCancel(drain::cancel);
+        drain.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                failClose(attempt, failure);
+                return;
+            }
+            Runnable detach = () -> {
+                try {
+                    detachUi();
+                    Runnable release = () -> {
+                        try {
+                            closeResources();
+                            synchronized (this) {
+                                resourcesClosed = true;
+                                closeRunning = false;
+                                if (collaboration == current) collaboration = null;
+                            }
+                            attempt.complete(null);
+                        } catch (Throwable error) {
+                            failClose(attempt, error);
+                        }
+                    };
+                    if (composition.scheduler() != null) composition.scheduler().execute(release);
+                    else Async.supplyAsync(() -> {
+                        release.run();
+                        return null;
+                    }).whenComplete((unused, error) -> {
+                        if (error != null) failClose(attempt, error);
+                    });
+                } catch (Throwable error) {
+                    failClose(attempt, error);
+                }
+            };
+            try {
+                host.execute(detach);
+            } catch (Throwable error) {
+                failClose(attempt, error);
+            }
+        });
+    }
+
+    private void failClose(Async<Void> attempt, Throwable failure) {
+        synchronized (this) { closeRunning = false; }
+        attempt.fail(failure);
+    }
+
+    private void detachUi() {
+        if (detached) return;
+        host.detachClient(this);
+        if (installed) {
+            ScreenManager screens = ScreenManager.getInstance();
+            screens.clearDesktopSuperScreenSupplier(primaryScreenSupplier);
+            synchronized (RemotelyClient.class) {
+                if (clearedOwner == null) {
+                    clearedOwner = clearIfCurrent(this);
+                    if (clearedOwner != null) clearedHost = ApplicationHostRegistry.clearIfCurrent(host);
+                }
+            }
+        }
+        initialized = false;
+        detached = true;
+    }
+
+    private void notifyCloseFailure(Runnable retry) {
+        host.execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
+                .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
+                .type(Notification.Type.WARN).action(retry).build());
+    }
+
+    private void closeResources() {
+        if (rewindEditor != null) {
+            rewindEditor.close();
+            rewindEditor = null;
+        }
+        composition.cleanupPlatform(this);
+        composition.closeAgents();
+        if (installed) ServerTerminal.shutdownAll();
         if (composition.capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)) {
             host.shutdownDesktopIntegrations();
         }
         if (flowManager != null) {
             flowManager.shutdown();
         }
-        if (composition.serverSettingsCatalogService() != null) {
-            composition.serverSettingsCatalogService().close();
-        }
-        composition.serverIconProvider().close();
+        if (nodeRegistry != null) nodeRegistry.uninstall();
         if (networkManager != null) {
             networkManager.close();
         }
         if (composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)
                 || composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
-            sessionManager.shutdownAll();
+            if (sessionManager != null) sessionManager.shutdownAll();
         }
-        if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
+        if (installed && composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
             host.shutdownLocalTerminals();
         }
         if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) {
             saveSnippets();
         }
+        composition.closeResources();
+        invalidateAppearance();
+        appearance = null;
     }
 
     public void saveTabIndex(int activeTabIndex) {

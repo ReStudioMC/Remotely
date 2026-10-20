@@ -304,9 +304,8 @@ public final class BrowserApplicationHost implements ApplicationHost {
         }
         ReSyncServerIdentity identity = ReSyncServerIdentity.from(null, server);
         if (!identity.present()) return;
-        String id = identity.serverId();
-        client.getFlowManager().openReSyncStudio(id, server, server.loader == null ? "" : server.loader,
-                server.name == null ? id : server.name);
+        Screen current = parent instanceof Screen screen ? screen : getCurrentScreen();
+        serverScreenHost(client).openReSyncStudio(current, server);
     }
 
     private ServerModels.ClientServerView serverView(Object target) {
