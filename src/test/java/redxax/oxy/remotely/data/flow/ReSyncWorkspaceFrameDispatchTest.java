@@ -1,18 +1,22 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncFrameCodec;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
-import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
@@ -61,16 +65,29 @@ class ReSyncWorkspaceFrameDispatchTest {
     private final List<Probe> probes = new ArrayList<>();
     private final ApplicationHost previousHost = ApplicationHostRegistry.current();
     private final RemotelyClient previousClient = RemotelyClient.INSTANCE;
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void configureScheduler() {
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
 
     @AfterEach
     void closeManagers() {
-        for (int index = probes.size() - 1; index >= 0; index--) {
-            Probe probe = probes.get(index);
-            probe.manager.shutdown();
-            probe.storageSnapshot.close();
+        try {
+            for (int index = probes.size() - 1; index >= 0; index--) {
+                Probe probe = probes.get(index);
+                probe.manager.shutdown();
+            }
+        } finally {
+            ApplicationHostRegistry.install(previousHost);
+            RemotelyClient.INSTANCE = previousClient;
+            TaskSchedulers.configure(previousScheduler);
+            scheduler.close();
         }
-        ApplicationHostRegistry.install(previousHost);
-        RemotelyClient.INSTANCE = previousClient;
     }
 
     @Test
@@ -201,7 +218,6 @@ class ReSyncWorkspaceFrameDispatchTest {
 
     private static final class Probe extends RemotelyClient {
         private final FlowManager manager;
-        private final ServerSettingsRegistry.StorageSnapshot storageSnapshot;
 
         private Probe(Path state) {
             this(state, RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
@@ -209,7 +225,6 @@ class ReSyncWorkspaceFrameDispatchTest {
 
         private Probe(Path state, RemotelyComposition composition) {
             super(composition);
-            storageSnapshot = composition.serverSettingsRegistryStorageSnapshot();
             manager = new FlowManager(this, null, null, DesktopReSyncStorage.fromKey(state));
         }
 

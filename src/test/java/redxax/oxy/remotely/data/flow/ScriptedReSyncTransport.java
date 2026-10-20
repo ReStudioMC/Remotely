@@ -1,5 +1,9 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncDecodedFrame;
+
+import restudio.rebase.resync.ReSyncFrameCodec;
+
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;

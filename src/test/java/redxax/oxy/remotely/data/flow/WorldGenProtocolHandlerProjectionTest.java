@@ -90,7 +90,7 @@ class WorldGenProtocolHandlerProjectionTest {
         CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,
             key, 1L, List.of());
         ReSyncFlowClientTestHarness harness = ReSyncFlowClientTestHarness.connect(server, probe, probe.manager,
-            new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(name + ".json"))), publication);
+            new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(name + ".json"))), publication);
         return new Fixture(server.canonicalText(), probe, harness,
             new WorldGenProtocolHandler(server.canonicalText(), new Gson(), null,
                 () -> harness.client().resourceRevisionReconciler().authorityEpoch(server.canonicalText())));
@@ -119,6 +119,7 @@ class WorldGenProtocolHandlerProjectionTest {
         private FixtureProbe() {
             super(null);
             manager = new FlowManager(this, null);
+            manager.install();
         }
 
         @Override

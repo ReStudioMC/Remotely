@@ -2,7 +2,7 @@ package redxax.oxy.remotely.data.flow;
 
 import restudio.rebase.restudio.ReStudio;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;

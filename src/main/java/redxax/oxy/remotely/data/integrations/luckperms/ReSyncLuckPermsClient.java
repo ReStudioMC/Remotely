@@ -53,6 +53,7 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
     private final Map<String, byte[]> outbound = BrowserSafeState.map();
     private final Set<Listener> listeners = BrowserSafeState.set();
     private final BrowserSafeState.BooleanValue active = new BrowserSafeState.BooleanValue();
+    private AutoCloseable channelWatch;
     private volatile ReSyncLuckPermsNetworkClient networkClient;
     private final ReSyncFlowClient.PluginChannelListener channelListener = new ReSyncFlowClient.PluginChannelListener() {
         @Override
@@ -96,7 +97,10 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
         activate();
         boolean available = flowClient.isPluginChannelAvailable(LuckPermsManagementContract.CHANNEL_ID);
         listener.onAvailability(available, available ? "Connected" : "Waiting For ReSync");
-        return () -> listeners.remove(listener);
+        return () -> {
+            listeners.remove(listener);
+            releaseIfUnused();
+        };
     }
 
     public Async<Overview> overview() {
@@ -150,17 +154,26 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
 
     private <T> Async<T> request(Action action, PageRequest page, SubjectRef subject, PreviewRequest preview, ChangeSet changes,
                                               Function<Response, T> result) {
-        activate();
         String requestId = UUID.randomUUID().toString();
         Request request = new Request(LuckPermsManagementContract.VERSION, requestId, action, page, subject, preview, changes);
         Async<Response> responseFuture = Async.pending();
-        pending.put(requestId, responseFuture);
         byte[] payload = codec.encode(request);
+        pending.put(requestId, responseFuture);
         outbound.put(requestId, payload);
-        send(requestId);
+        try {
+            activate();
+            send(requestId);
+        } catch (RuntimeException | Error failure) {
+            pending.remove(requestId, responseFuture);
+            outbound.remove(requestId);
+            responseFuture.fail(failure);
+            releaseIfUnused();
+            if (failure instanceof Error error) throw error;
+        }
         return AsyncTools.withTimeout(responseFuture, flowClient.scheduler(), Duration.ofSeconds(REQUEST_TIMEOUT_SECONDS)).whenComplete((response, error) -> {
             pending.remove(requestId);
             outbound.remove(requestId);
+            releaseIfUnused();
         })
             .thenApply(response -> {
                 if (!response.success()) {
@@ -174,10 +187,25 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
             });
     }
 
-    private void activate() {
+    private synchronized void activate() {
         if (active.compareAndSet(false, true)) {
             flowClient.addPluginChannelListener(LuckPermsManagementContract.CHANNEL_ID, channelListener);
-            flowClient.subscribePluginChannel(LuckPermsManagementContract.CHANNEL_ID);
+            try {
+                channelWatch = flowClient.watchPluginChannel(LuckPermsManagementContract.CHANNEL_ID);
+            } catch (RuntimeException | Error failure) {
+                active.set(false);
+                flowClient.removePluginChannelListener(LuckPermsManagementContract.CHANNEL_ID, channelListener);
+                throw failure;
+            }
+        }
+    }
+
+    private synchronized void releaseIfUnused() {
+        if (!listeners.isEmpty() || !pending.isEmpty() || !active.compareAndSet(true, false)) return;
+        flowClient.removePluginChannelListener(LuckPermsManagementContract.CHANNEL_ID, channelListener);
+        if (channelWatch != null) {
+            try { channelWatch.close(); } catch (Exception ignored) { }
+            channelWatch = null;
         }
     }
 
@@ -231,10 +259,13 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (active.compareAndSet(true, false)) {
             flowClient.removePluginChannelListener(LuckPermsManagementContract.CHANNEL_ID, channelListener);
-            flowClient.unsubscribePluginChannel(LuckPermsManagementContract.CHANNEL_ID);
+            if (channelWatch != null) {
+                try { channelWatch.close(); } catch (Exception ignored) { }
+                channelWatch = null;
+            }
         }
         listeners.clear();
         failPending("LuckPerms Management Was Closed");

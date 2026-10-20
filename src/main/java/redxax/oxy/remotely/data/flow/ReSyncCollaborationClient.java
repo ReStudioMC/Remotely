@@ -3,7 +3,7 @@ package redxax.oxy.remotely.data.flow;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rescreen.util.JsonTreeParser;
 

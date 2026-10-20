@@ -1,6 +1,11 @@
 package redxax.oxy.remotely.data.flow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphNode;
@@ -37,6 +42,22 @@ final class FlowManagerCoreSaveSettlementTest {
     private static final NodeInstanceId NODE = NodeInstanceId.deterministic("node:save-settlement");
     private static final ServerResourceLocator RESOURCE = new ServerResourceLocator(SERVER,
         ContractRef.of(OWNER, ResourceTypeId.of("flow")), "save-settlement");
+
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void setUp() {
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+    }
 
     @Test
     void recreatedRevisionZeroTemplateSettlesAtTheNextDurableRevision() throws Exception {

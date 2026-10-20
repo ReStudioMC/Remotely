@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncFrameCodec;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;

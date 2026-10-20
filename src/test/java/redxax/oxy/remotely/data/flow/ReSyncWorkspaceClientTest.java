@@ -4,7 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.resync.flow.workspace.LiveDocumentChannel;
 import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.flow.workspace.WorkspaceTarget;

@@ -1,7 +1,17 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.flow.data.FlowGraph;
@@ -52,7 +62,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -80,6 +89,22 @@ class ReSyncFlowClientCoreReceiveTest {
         ContractRef.of(OWNER, CapabilityId.of("resource_revisions"));
     @TempDir
     static Path temporaryDirectory;
+
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void setUp() {
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+    }
 
     @Test
     void receivesCoreDocumentOnlyAfterAuthentication() throws Exception {
@@ -437,14 +462,29 @@ class ReSyncFlowClientCoreReceiveTest {
     }
 
     private static void authenticate(ReSyncFlowClient client, ScriptedReSyncTransport transport) throws Exception {
-        ReSyncFlowClientTestHarness.establish(client, transport, publication());
+        ReSyncFlowClientTestHarness.establish(client, transport, publication(), resourceFeatures());
         assertTypedAuthority(client);
     }
 
+    private static JsonObject resourceFeatures() {
+        JsonObject protocol = new JsonObject();
+        protocol.addProperty("supported", true);
+        protocol.addProperty("resourceContractVersion", "1.0");
+        JsonObject authority = new JsonObject();
+        authority.addProperty("supported", true);
+        authority.addProperty("durable", true);
+        protocol.add("mutationAuthority", authority);
+        JsonObject operations = new JsonObject();
+        operations.add("read", new Gson().toJsonTree(List.of("list", "query", "load")));
+        operations.add("mutate", new Gson().toJsonTree(List.of("save")));
+        protocol.add("resourceOperations", operations);
+        JsonObject features = new JsonObject();
+        features.add("protocolEnvelope", protocol);
+        return features;
+    }
+
     private static void assertTypedAuthority(ReSyncFlowClient client) throws Exception {
-        Field field = ReSyncFlowClient.class.getDeclaredField("authenticated");
-        field.setAccessible(true);
-        assertTrue(((AtomicBoolean) field.get(client)).get());
+        assertTrue(client.handshakeObservation().authenticated());
         Method authorityReady = ReSyncFlowClient.class.getDeclaredMethod("typedMutationAuthorityReady");
         authorityReady.setAccessible(true);
         assertTrue((Boolean) authorityReady.invoke(client));
@@ -471,10 +511,11 @@ class ReSyncFlowClientCoreReceiveTest {
 
     private static void invokeReceive(ReSyncFlowClient client, ProtocolEnvelope<Map<String, Object>> envelope)
         throws Exception {
-        Method method = ReSyncFlowClient.class.getDeclaredMethod("handleProtocolEnvelope", byte[].class);
+        Method method = ReSyncFlowClient.class.getDeclaredMethod("handleProtocolEnvelope", byte[].class, int.class);
         method.setAccessible(true);
-        method.invoke(client, (Object) new ProtocolEnvelopeCodec<Map<String, Object>>(ResourcePayloadCodecs.json())
-            .encodeBytes(envelope));
+        method.invoke(client, new ProtocolEnvelopeCodec<Map<String, Object>>(ResourcePayloadCodecs.json())
+            .encodeBytes(envelope), client.activeTransportGeneration());
+        ReSyncFlowClientTestHarness.drain(client);
     }
 
     private static void bindCoreRequest(ReSyncFlowClient client, ResourceOperationKind operation,
@@ -507,10 +548,7 @@ class ReSyncFlowClientCoreReceiveTest {
     }
 
     private static void drainConnectionCallbacks(ReSyncFlowClient client) throws Exception {
-        Method method = ReSyncFlowClient.class.getDeclaredMethod("submitConnectionCallbackDrain");
-        method.setAccessible(true);
-        CompletableFuture<?> completion = (CompletableFuture<?>) method.invoke(client);
-        completion.get(2L, TimeUnit.SECONDS);
+        ReSyncFlowClientTestHarness.drain(client);
     }
 
     private static void rememberOpenIntent(ReSyncFlowClient client, ReSyncResourceType type, String id) throws Exception {
@@ -641,15 +679,29 @@ class ReSyncFlowClientCoreReceiveTest {
         }
 
         private void establish() throws Exception {
-            ReSyncFlowClientTestHarness.establish(this, transport, publication());
+            ReSyncFlowClientTestHarness.establish(this, transport, publication(), resourceFeatures());
         }
+    }
+
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
     }
 
     private static final class Probe extends RemotelyClient {
         private final FlowManager manager;
 
         private Probe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new FlowManager(this, null);
         }
 
@@ -667,7 +719,7 @@ class ReSyncFlowClientCoreReceiveTest {
         private final CoreOpenManager manager;
 
         private CoreOpenProbe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new CoreOpenManager(this);
         }
 

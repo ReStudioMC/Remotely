@@ -1,6 +1,10 @@
 package redxax.oxy.remotely.data.flow;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.ui.core.ScreenManager;
+import java.time.Duration;
 import redxax.oxy.remotely.flow.data.FlowJson;
 
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
@@ -12,6 +16,7 @@ import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.ui.worldmap.WorldMapChunkSnapshot;
+import restudio.rebase.ui.worldmap.WorldMapChunkPatch;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapOverlay;
 import restudio.rebase.ui.worldmap.WorldMapPoint;
@@ -24,26 +29,51 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
 public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, AutoCloseable {
     private static final String CHUNK_CHANNEL = "chunks";
-    private static final int REQUEST_BATCH_MAGIC = 0x52435131;
-    private static final int RESPONSE_BATCH_MAGIC = 0x52435031;
+    private static final int REQUEST_BATCH_MAGIC = 0x52435132;
+    private static final int RESPONSE_BATCH_MAGIC = 0x52435032;
+    private static final int VIEW_MAGIC = 0x52435632;
+    private static final int COLUMN_MAGIC = 0x52434432;
     private static final int MAX_BATCH_SIZE = 96;
     private static final int COLUMN_COUNT = 16 * 16;
+    private static final BrowserSafeState.LongValue REQUEST_IDS = new BrowserSafeState.LongValue();
 
     private final FlowManager manager;
     private final String serverId;
     private final Map<ChunkKey, WorldMapChunkSnapshot> chunkCache = BrowserSafeState.map();
+    private final Map<ChunkKey, WorldMapChunkPatch> patches = BrowserSafeState.map();
+    private final Map<Consumer<WorldMapChunkPatch>, String> chunkListeners = BrowserSafeState.map();
+    private final long viewTicket = REQUEST_IDS.incrementAndGet();
     private final Map<ChunkKey, PendingChunk> pendingChunks = BrowserSafeState.map();
     private final Set<ChunkKey> queuedChunks = BrowserSafeState.set();
     private final Map<ReSyncFlowClient, ReSyncFlowClient.PluginChannelListener> listeners = BrowserSafeState.map();
     private final Map<ReSyncFlowClient, Consumer<String>> protocolListeners = BrowserSafeState.map();
     private volatile boolean closed;
-    private volatile String selectedWorld = "world";
+    private boolean active = true;
+    private volatile ReSyncFlowClient mapClient;
+    private AutoCloseable mapWatch;
+    private AutoCloseable channelWatch;
+    private AutoCloseable terrainWatch;
+    private long terrainGeneration;
+    private volatile long epoch;
+    private long playersRevision = -1;
+    private String playersWorld = "";
+    private List<MinecraftPlayerLocation> playerView = List.of();
+    private TaskScheduler.ScheduledTask flushTask;
+    private final Set<ChunkKey> sentChunks = BrowserSafeState.set();
+    private String viewWorld;
+    private int minX;
+    private int minZ;
+    private int maxX;
+    private int maxZ;
+    private boolean viewAnnounced;
+    private volatile byte[] viewWithdrawal;
     private volatile Async<ReSyncFlowClient.ReadinessState> readinessWait;
     private volatile boolean readinessRetryUsed;
 
@@ -53,15 +83,18 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override
-    public Async<WorldMapChunkSnapshot> chunk(String worldName, int chunkX, int chunkZ, int priority) {
-        if (closed) {
-            return Async.failed(new IllegalStateException("World Map Provider Closed"));
+    public synchronized Async<WorldMapChunkSnapshot> chunk(String worldName, int chunkX, int chunkZ, int priority) {
+        if (closed || !active) {
+            return Async.failed(new IllegalStateException("World Map Provider Is Inactive"));
         }
         if (manager == null || serverId.isBlank() || worldName == null || worldName.isBlank()) {
             return Async.failed(new IllegalArgumentException("ReSync World Map Configuration Is Incomplete"));
         }
+        bindClient();
         String normalizedWorld = worldName.trim();
-        selectedWorld = normalizedWorld;
+        if (viewWorld != null && (!viewWorld.equals(normalizedWorld) || chunkX < minX || chunkX > maxX || chunkZ < minZ || chunkZ > maxZ)) {
+            return Async.failed(new IllegalStateException("Chunk Is Outside The Visible Map"));
+        }
         ChunkKey key = new ChunkKey(normalizedWorld, chunkX, chunkZ);
         WorldMapChunkSnapshot cached = chunkCache.get(key);
         if (cached != null) {
@@ -71,18 +104,37 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         if (existing != null) {
             return existing.result;
         }
-        PendingChunk pending = new PendingChunk(key, Math.max(0, Math.min(4, priority)), Async.pending());
+        PendingChunk pending = new PendingChunk(key, Math.max(0, Math.min(4, priority)), REQUEST_IDS.incrementAndGet(), Async.pending());
         PendingChunk previous = pendingChunks.putIfAbsent(key, pending);
         if (previous != null) {
             return previous.result;
         }
-        queuedChunks.add(key);
-        pending.result.onCancel(() -> {
+        if (pendingChunks.size() > 1024) {
             pendingChunks.remove(key, pending);
-            queuedChunks.remove(key);
+            return Async.failed(new IllegalStateException("World Map Is Loading Too Many Chunks"));
+        }
+        queuedChunks.add(key);
+        TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> ScreenManager.getInstance().execute(() -> {
+            synchronized (ReSyncWorldMapDataProvider.this) {
+                if (pendingChunks.remove(key, pending)) {
+                    queuedChunks.remove(key);
+                    sentChunks.remove(key);
+                    scheduleFlush();
+                    pending.result.fail(new IllegalStateException("World Map Chunk Request Timed Out"));
+                }
+            }
+        }), Duration.ofSeconds(8));
+        pending.result.whenComplete((value, failure) -> timeout.cancel());
+        pending.result.onCancel(() -> {
+            synchronized (ReSyncWorldMapDataProvider.this) {
+                if (pendingChunks.remove(key, pending)) {
+                    queuedChunks.remove(key);
+                    sentChunks.remove(key);
+                    scheduleFlush();
+                }
+            }
         });
-        bindClient();
-        flushRequests();
+        scheduleFlush();
         return pending.result;
     }
 
@@ -97,17 +149,19 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override
-    public Async<List<MinecraftPlayerLocation>> players(String worldName) {
-        if (closed || manager == null || serverId.isBlank()) {
-            return Async.completed(List.of());
+    public synchronized Async<List<MinecraftPlayerLocation>> players(String worldName) {
+        if (closed || !active || manager == null || serverId.isBlank()) return Async.completed(List.of());
+        bindClient();
+        long revision = manager.getPlayerTrackingRevision(serverId);
+        if (revision != playersRevision || !Objects.equals(worldName, playersWorld)) {
+            playersRevision = revision;
+            playersWorld = worldName;
+            playerView = playerLocations(worldName, manager.getOnlinePlayersForServer(serverId));
         }
-        List<MinecraftPlayerLocation> cached = playerLocations(worldName, manager.getOnlinePlayersForServer(serverId));
-        if (!cached.isEmpty()) {
-            manager.requestPlayerTrackingSnapshot(serverId);
-            return Async.completed(cached);
-        }
-        return manager.requestOnlinePlayers(serverId).thenApply(players -> playerLocations(worldName, players));
+        return Async.completed(playerView);
     }
+
+    @Override public long revision() { return epoch; }
 
     @Override
     public Async<Identifier> head(MinecraftPlayerLocation player) {
@@ -129,12 +183,12 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override
-    public void retry() {
+    public synchronized void retry() {
         if (closed) {
             return;
         }
         Async<ReSyncFlowClient.ReadinessState> wait = readinessWait;
-        queuedChunks.addAll(pendingChunks.keySet());
+        for (ChunkKey key : pendingChunks.keySet()) if (!sentChunks.contains(key)) queuedChunks.add(key);
         if (wait != null && !wait.isDone()) {
             return;
         }
@@ -144,11 +198,14 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (closed) {
             return;
         }
         closed = true;
+        if (flushTask != null) flushTask.cancel();
+        flushTask = null;
+        closeMapWatch();
         Async<ReSyncFlowClient.ReadinessState> wait = readinessWait;
         readinessWait = null;
         if (wait != null && !wait.isDone()) {
@@ -160,15 +217,18 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             entry.getKey().removeProtocolErrorListener(protocolListener);
         }
         listeners.clear();
-        for (PendingChunk pending : pendingChunks.values()) {
+        for (PendingChunk pending : List.copyOf(pendingChunks.values())) {
             pending.result.fail(new IllegalStateException("World Map Provider Closed"));
         }
         pendingChunks.clear();
         queuedChunks.clear();
+        sentChunks.clear();
         chunkCache.clear();
+        patches.clear();
+        chunkListeners.clear();
     }
 
-    private void bindClient() {
+    private synchronized void bindClient() {
         if (closed || manager == null) {
             return;
         }
@@ -181,42 +241,177 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             }
             return;
         }
+        if (client != mapClient) {
+            ReSyncFlowClient previous = mapClient;
+            if (previous != null) {
+                previous.removePluginChannelListener(CHUNK_CHANNEL, listeners.remove(previous));
+                previous.removeProtocolErrorListener(protocolListeners.remove(previous));
+            }
+            closeMapWatch();
+            sentChunks.clear();
+            queuedChunks.addAll(pendingChunks.keySet());
+            chunkCache.clear();
+            patches.clear();
+            viewAnnounced = false;
+            epoch++;
+            mapClient = client;
+            playersRevision = -1;
+            playerView = List.of();
+        }
+        if (active && mapWatch == null) mapWatch = client.watchMap();
         listeners.computeIfAbsent(client, current -> {
             ReSyncFlowClient.PluginChannelListener listener = new ReSyncFlowClient.PluginChannelListener() {
                 @Override
                 public void onData(String channelId, byte[] payload) {
-                    decodeChunkBatch(payload);
+                    if (current == mapClient) decodeChunkBatch(payload, current, epoch);
                 }
 
                 @Override
                 public void onAvailable(String channelId) {
-                    flushRequests();
+                    if (current == mapClient) {
+                        synchronized (ReSyncWorldMapDataProvider.this) { announceView(active); }
+                        scheduleFlush();
+                    }
                 }
 
                 @Override
                 public void onRemoved(String channelId) {
-                    queuedChunks.addAll(pendingChunks.keySet());
+                    ScreenManager.getInstance().execute(() -> {
+                        synchronized (ReSyncWorldMapDataProvider.this) {
+                            if (current != mapClient) return;
+                            chunkCache.clear();
+                            patches.clear();
+                            viewAnnounced = false;
+                            epoch++;
+                            sentChunks.clear();
+                            queuedChunks.addAll(pendingChunks.keySet());
+                        }
+                    });
                 }
             };
             current.addPluginChannelListener(CHUNK_CHANNEL, listener);
-            Consumer<String> protocolListener = message -> failPending(new IllegalStateException(
-                message == null || message.isBlank() ? "ReSync Chunk Request Failed" : message));
+            Consumer<String> protocolListener = message -> {
+                if (current == mapClient) failPending(new IllegalStateException(message == null || message.isBlank() ? "ReSync Chunk Request Failed" : message), current, epoch);
+            };
             current.addProtocolErrorListener(protocolListener);
             protocolListeners.put(current, protocolListener);
             return listener;
         });
-        client.subscribePluginChannel(CHUNK_CHANNEL);
+        if (active && channelWatch == null) channelWatch = client.watchPluginChannel(CHUNK_CHANNEL);
+        if (active && terrainWatch == null) {
+            long token = ++terrainGeneration;
+            terrainWatch = client.subscriptions().acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.MAP_TERRAIN, Long.toString(viewTicket)),
+                    () -> ScreenManager.getInstance().execute(() -> {
+                        synchronized (ReSyncWorldMapDataProvider.this) {
+                            if (!closed && active && mapClient == client && terrainGeneration == token) {
+                                viewAnnounced = false;
+                                announceView(true);
+                            }
+                        }
+                    }), () -> {
+                        byte[] withdrawal = viewWithdrawal;
+                        if (withdrawal != null) client.sendPluginControlData(CHUNK_CHANNEL, withdrawal);
+                    });
+        }
+        if (!viewAnnounced) announceView(active);
+    }
+
+    private void closeMapWatch() {
+        closeTerrainWatch();
+        if (mapWatch != null) {
+            try { mapWatch.close(); } catch (Exception ignored) { }
+            mapWatch = null;
+        }
+        mapClient = null;
+    }
+
+    private void closeTerrainWatch() {
+        if (terrainWatch != null) {
+            try { terrainWatch.close(); } catch (Exception ignored) { }
+            terrainWatch = null;
+        }
+        if (channelWatch != null) {
+            try { channelWatch.close(); } catch (Exception ignored) { }
+            channelWatch = null;
+        }
+        viewAnnounced = false;
+    }
+
+    public synchronized void setActive(boolean value) {
+        if (active == value || closed) return;
+        active = value;
+        if (!value) {
+            closeTerrainWatch();
+            if (mapWatch != null) {
+                try { mapWatch.close(); } catch (Exception ignored) { }
+                mapWatch = null;
+            }
+            for (PendingChunk pending : List.copyOf(pendingChunks.values())) pending.result.cancel();
+        } else {
+            bindClient();
+            scheduleFlush();
+        }
+    }
+
+    @Override
+    public synchronized void view(String world, int minChunkX, int minChunkZ, int maxChunkX, int maxChunkZ) {
+        if (Objects.equals(viewWorld, world) && minX == minChunkX && minZ == minChunkZ && maxX == maxChunkX && maxZ == maxChunkZ) return;
+        viewWorld = world;
+        minX = minChunkX;
+        minZ = minChunkZ;
+        maxX = maxChunkX;
+        maxZ = maxChunkZ;
+        viewAnnounced = false;
+        patches.keySet().removeIf(key -> !key.world.equals(world) || key.chunkX < minX || key.chunkX > maxX || key.chunkZ < minZ || key.chunkZ > maxZ);
+        bindClient();
+        for (PendingChunk pending : List.copyOf(pendingChunks.values())) {
+            ChunkKey key = pending.key;
+            if (!key.world.equals(world) || key.chunkX < minX || key.chunkX > maxX || key.chunkZ < minZ || key.chunkZ > maxZ) pending.result.cancel();
+        }
+    }
+
+    @Override
+    public synchronized AutoCloseable watchChunks(String world, Consumer<WorldMapChunkPatch> listener) {
+        chunkListeners.put(listener, world);
+        bindClient();
+        return () -> {
+            synchronized (ReSyncWorldMapDataProvider.this) { chunkListeners.remove(listener); }
+        };
+    }
+
+    private void announceView(boolean enabled) {
+        ReSyncFlowClient client = mapClient;
+        if (client == null || viewWorld == null || !client.isPluginChannelAvailable(CHUNK_CHANNEL)) return;
+        viewAnnounced = client.sendPluginControlData(CHUNK_CHANNEL, encodeView(enabled));
+        if (viewAnnounced && enabled) viewWithdrawal = encodeView(false);
+    }
+
+    private byte[] encodeView(boolean enabled) {
+        byte[] world = viewWorld.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES * 6 + Long.BYTES + world.length);
+        buffer.putInt(VIEW_MAGIC).putLong(viewTicket).putInt(world.length).put(world);
+        buffer.putInt(minX).putInt(minZ).putInt(enabled ? maxX : minX - 1).putInt(enabled ? maxZ : minZ - 1);
+        return buffer.array();
+    }
+
+    private synchronized void scheduleFlush() {
+        if (closed || flushTask != null) return;
+        flushTask = TaskSchedulers.current().schedule(() -> {
+            synchronized (ReSyncWorldMapDataProvider.this) { flushTask = null; }
+            flushRequests();
+        }, Duration.ofMillis(16));
     }
 
     private synchronized void flushRequests() {
-        if (closed || pendingChunks.isEmpty()) {
+        if (closed || !active || pendingChunks.isEmpty()) {
             return;
         }
-        ReSyncFlowClient client = manager == null ? null : manager.ensureReSyncFlowClient(serverId);
+        bindClient();
+        ReSyncFlowClient client = mapClient;
         if (client == null || !client.isPluginChannelAvailable(CHUNK_CHANNEL)) {
             return;
         }
-        while (!queuedChunks.isEmpty()) {
+        while (!queuedChunks.isEmpty() && sentChunks.size() < 128) {
             PendingChunk first = firstQueued();
             if (first == null) {
                 return;
@@ -224,7 +419,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             List<PendingChunk> batch = new ArrayList<>();
             for (ChunkKey key : List.copyOf(queuedChunks)) {
                 PendingChunk pending = pendingChunks.get(key);
-                if (pending == null || !pending.key.world.equals(first.key.world) || batch.size() >= MAX_BATCH_SIZE) {
+                if (pending == null || !pending.key.world.equals(first.key.world) || batch.size() >= Math.min(MAX_BATCH_SIZE, 128 - sentChunks.size())) {
                     continue;
                 }
                 batch.add(pending);
@@ -238,6 +433,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             }
             for (PendingChunk pending : batch) {
                 queuedChunks.remove(pending.key);
+                sentChunks.add(pending.key);
             }
         }
     }
@@ -287,7 +483,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     private byte[] encodeRequest(String worldName, List<PendingChunk> requests) {
         byte[] worldBytes = worldName.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES * 3 + worldBytes.length + requests.size() * Integer.BYTES * 3);
+        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES * 3 + worldBytes.length + requests.size() * (Integer.BYTES * 3 + Long.BYTES));
         buffer.putInt(REQUEST_BATCH_MAGIC);
         buffer.putInt(worldBytes.length);
         buffer.put(worldBytes);
@@ -296,30 +492,46 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             buffer.putInt(pending.key.chunkX);
             buffer.putInt(pending.key.chunkZ);
             buffer.putInt(pending.priority);
+            buffer.putLong(pending.ticket);
         }
         return buffer.array();
     }
 
-    private void decodeChunkBatch(byte[] payload) {
+    private void decodeChunkBatch(byte[] payload, ReSyncFlowClient source, long generation) {
         if (payload == null || payload.length < Integer.BYTES * 2) {
-            failPending(new IllegalStateException("Invalid ReSync Chunk Response"));
+            failPending(new IllegalStateException("Invalid ReSync Chunk Response"), source, generation);
             return;
         }
         try {
             ByteBuffer buffer = ByteBuffer.wrap(payload);
-            if (buffer.getInt() != RESPONSE_BATCH_MAGIC) {
-                failPending(new IllegalStateException("Invalid ReSync Chunk Response Marker"));
+            int marker = buffer.getInt();
+            if (marker == COLUMN_MAGIC) {
+                decodeColumns(buffer, source, generation);
+                return;
+            }
+            if (marker == 0x52435031) return;
+            if (marker != RESPONSE_BATCH_MAGIC) {
+                failPending(new IllegalStateException("Invalid ReSync Chunk Response Marker"), source, generation);
                 return;
             }
             int count = buffer.getInt();
             if (count < 0 || count > MAX_BATCH_SIZE || buffer.remaining() < count * Integer.BYTES) {
-                failPending(new IllegalStateException("Invalid ReSync Chunk Response Count"));
+                failPending(new IllegalStateException("Invalid ReSync Chunk Response Count"), source, generation);
                 return;
             }
+            List<ChunkReply> replies = new ArrayList<>(count);
             for (int index = 0; index < count; index++) {
+                if (buffer.remaining() < Long.BYTES + Integer.BYTES) throw new IllegalArgumentException("Invalid ReSync Chunk Ticket");
+                long ticket = buffer.getLong();
+                if (buffer.remaining() < Integer.BYTES) throw new IllegalArgumentException("Invalid ReSync Chunk World");
+                int worldLength = buffer.getInt();
+                if (worldLength <= 0 || worldLength > 256 || buffer.remaining() < worldLength + Integer.BYTES) throw new IllegalArgumentException("Invalid ReSync Chunk World");
+                byte[] worldBytes = new byte[worldLength];
+                buffer.get(worldBytes);
+                String world = new String(worldBytes, StandardCharsets.UTF_8);
                 int length = buffer.getInt();
                 if (length <= 0 || length > buffer.remaining()) {
-                    failPending(new IllegalStateException("Invalid ReSync Chunk Response Length"));
+                    failPending(new IllegalStateException("Invalid ReSync Chunk Response Length"), source, generation);
                     return;
                 }
                 ByteBuffer chunkBuffer = buffer.slice();
@@ -327,12 +539,74 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                 buffer.position(buffer.position() + length);
                 WorldMapChunkSnapshot chunk = decodeChunk(chunkBuffer);
                 if (chunk != null) {
-                    completeChunk(chunk);
+                    replies.add(new ChunkReply(new ChunkKey(world, chunk.chunkX(), chunk.chunkZ()), ticket, chunk));
+                }
+                if (chunkBuffer.hasRemaining()) throw new IllegalArgumentException("Unexpected ReSync Chunk Data");
+            }
+            if (buffer.hasRemaining()) throw new IllegalArgumentException("Unexpected ReSync Chunk Response Data");
+            ScreenManager.getInstance().execute(() -> {
+                synchronized (ReSyncWorldMapDataProvider.this) {
+                    if (closed || source != mapClient || generation != epoch) return;
+                    for (ChunkReply reply : replies) completeChunk(reply);
+                }
+            });
+        } catch (RuntimeException failure) {
+            if (source == mapClient && generation == epoch) failPending(failure, source, generation);
+        }
+    }
+
+    private void decodeColumns(ByteBuffer buffer, ReSyncFlowClient source, long generation) {
+        if (buffer.remaining() < Long.BYTES + Integer.BYTES) throw new IllegalArgumentException("Invalid Map Columns");
+        long ticket = buffer.getLong();
+        if (ticket != viewTicket) return;
+        int worldLength = buffer.getInt();
+        if (worldLength <= 0 || worldLength > 256 || buffer.remaining() < worldLength + Long.BYTES + Integer.BYTES) throw new IllegalArgumentException("Invalid Map World");
+        byte[] worldBytes = new byte[worldLength];
+        buffer.get(worldBytes);
+        String world = new String(worldBytes, StandardCharsets.UTF_8);
+        long revision = buffer.getLong();
+        int count = buffer.getInt();
+        if (count < 0 || count > 256) throw new IllegalArgumentException("Invalid Map Column Count");
+        List<WorldMapChunkPatch> updates = new ArrayList<>(count);
+        int total = 0;
+        for (int index = 0; index < count; index++) {
+            if (buffer.remaining() < Integer.BYTES * 3) throw new IllegalArgumentException("Invalid Map Chunk Columns");
+            int x = buffer.getInt();
+            int z = buffer.getInt();
+            int columns = buffer.getInt();
+            total += columns;
+            if (columns <= 0 || columns > 256 || total > 512) throw new IllegalArgumentException("Invalid Map Column Count");
+            List<WorldMapChunkPatch.Column> values = new ArrayList<>(columns);
+            for (int column = 0; column < columns; column++) {
+                if (buffer.remaining() < Short.BYTES * 3) throw new IllegalArgumentException("Invalid Map Column");
+                int position = Short.toUnsignedInt(buffer.getShort());
+                int height = buffer.getShort();
+                int length = Short.toUnsignedInt(buffer.getShort());
+                if (length <= 0 || length > 512 || buffer.remaining() < length) throw new IllegalArgumentException("Invalid Map Block");
+                byte[] block = new byte[length];
+                buffer.get(block);
+                values.add(new WorldMapChunkPatch.Column(position, new String(block, StandardCharsets.UTF_8), height));
+            }
+            updates.add(new WorldMapChunkPatch(x, z, revision, values));
+        }
+        if (buffer.hasRemaining()) throw new IllegalArgumentException("Unexpected Map Columns");
+        ScreenManager.getInstance().execute(() -> {
+            synchronized (ReSyncWorldMapDataProvider.this) {
+                if (closed || !active || source != mapClient || generation != epoch || ticket != viewTicket || !Objects.equals(world, viewWorld)) return;
+                for (WorldMapChunkPatch update : updates) {
+                    if (update.chunkX() < minX || update.chunkX() > maxX || update.chunkZ() < minZ || update.chunkZ() > maxZ) continue;
+                    ChunkKey key = new ChunkKey(world, update.chunkX(), update.chunkZ());
+                    WorldMapChunkPatch previous = patches.get(key);
+                    if (previous != null && previous.revision() >= update.revision()) continue;
+                    patches.put(key, previous == null ? update : previous.merge(update));
+                    WorldMapChunkSnapshot cached = chunkCache.get(key);
+                    if (cached != null && update.changes(cached)) chunkCache.put(key, update.apply(cached));
+                    for (Map.Entry<Consumer<WorldMapChunkPatch>, String> entry : List.copyOf(chunkListeners.entrySet())) {
+                        if (Objects.equals(world, entry.getValue())) entry.getKey().accept(update);
+                    }
                 }
             }
-        } catch (RuntimeException failure) {
-            failPending(failure);
-        }
+        });
     }
 
     private WorldMapChunkSnapshot decodeChunk(ByteBuffer buffer) {
@@ -342,6 +616,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         int chunkX = buffer.getInt();
         int chunkZ = buffer.getInt();
         int paletteSize = Short.toUnsignedInt(buffer.getShort());
+        if (paletteSize == 0 && !buffer.hasRemaining()) return WorldMapChunkSnapshot.empty(chunkX, chunkZ);
         if (paletteSize == 0 || paletteSize > 4096) {
             throw new IllegalArgumentException("Invalid ReSync Chunk Palette");
         }
@@ -366,41 +641,49 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         for (int index = 0; index < COLUMN_COUNT; index++) {
             heights[index] = buffer.getShort();
             int paletteIndex = Short.toUnsignedInt(buffer.getShort());
-            blockIds[index] = paletteIndex < palette.length ? palette[paletteIndex] : "minecraft:air";
+            if (paletteIndex >= palette.length) throw new IllegalArgumentException("Invalid ReSync Chunk Palette Index");
+            blockIds[index] = palette[paletteIndex];
         }
         return new WorldMapChunkSnapshot(chunkX, chunkZ, blockIds, heights, null, null, null);
     }
 
-    private void completeChunk(WorldMapChunkSnapshot chunk) {
-        ChunkKey key = findPendingKey(chunk.chunkX(), chunk.chunkZ());
-        if (key == null) {
-            return;
-        }
+    private void completeChunk(ChunkReply reply) {
+        ChunkKey key = reply.key();
+        PendingChunk expected = pendingChunks.get(key);
+        if (expected == null || expected.ticket() != reply.ticket()) return;
+        WorldMapChunkSnapshot chunk = reply.chunk();
+        WorldMapChunkPatch patch = patches.get(key);
+        if (patch != null) chunk = patch.apply(chunk);
+        if (chunkCache.size() >= 2048) chunkCache.remove(chunkCache.keySet().iterator().next());
         chunkCache.put(key, chunk);
         PendingChunk pending = pendingChunks.remove(key);
         queuedChunks.remove(key);
+        sentChunks.remove(key);
+        scheduleFlush();
         if (pending != null) {
             pending.result.complete(chunk);
         }
     }
 
-    private ChunkKey findPendingKey(int chunkX, int chunkZ) {
-        ChunkKey preferred = new ChunkKey(selectedWorld, chunkX, chunkZ);
-        if (pendingChunks.containsKey(preferred)) {
-            return preferred;
-        }
-        for (ChunkKey key : pendingChunks.keySet()) {
-            if (key.chunkX == chunkX && key.chunkZ == chunkZ) {
-                return key;
-            }
-        }
-        return null;
+    private void failPending(Throwable failure) {
+        failPending(failure, mapClient, epoch);
     }
 
-    private void failPending(Throwable failure) {
-        for (PendingChunk pending : pendingChunks.values()) {
+    private synchronized void failPending(Throwable failure, ReSyncFlowClient source, long generation) {
+        if (source != mapClient || generation != epoch) return;
+        List<PendingChunk> failed = List.copyOf(pendingChunks.values());
+        ScreenManager.getInstance().execute(() -> {
+            synchronized (ReSyncWorldMapDataProvider.this) {
+                if (source == mapClient && generation == epoch) failPendingOnUi(failure, failed);
+            }
+        });
+    }
+
+    private synchronized void failPendingOnUi(Throwable failure, List<PendingChunk> failed) {
+        for (PendingChunk pending : failed) {
             if (pendingChunks.remove(pending.key, pending)) {
                 queuedChunks.remove(pending.key);
+                sentChunks.remove(pending.key);
                 pending.result.fail(failure);
             }
         }
@@ -509,6 +792,8 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private record ChunkKey(String world, int chunkX, int chunkZ) {
     }
 
-    private record PendingChunk(ChunkKey key, int priority, Async<WorldMapChunkSnapshot> result) {
+    private record ChunkReply(ChunkKey key, long ticket, WorldMapChunkSnapshot chunk) {}
+
+    private record PendingChunk(ChunkKey key, int priority, long ticket, Async<WorldMapChunkSnapshot> result) {
     }
 }

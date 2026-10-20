@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncDecodedFrame;
+
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.function.FunctionRevision;

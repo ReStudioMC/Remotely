@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import redxax.oxy.remotely.RemotelyClient;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -57,9 +58,19 @@ public final class ReSyncFlowClientTestHarness implements AutoCloseable {
 
     static ReSyncFlowClientTestHarness establish(ReSyncFlowClient client, ScriptedReSyncTransport transport,
                                                   CatalogCachePublication publication) throws Exception {
+        return establish(client, transport, publication, new JsonObject());
+    }
+
+    static ReSyncFlowClientTestHarness establish(ReSyncFlowClient client, ScriptedReSyncTransport transport,
+                                                  CatalogCachePublication publication, JsonObject features) throws Exception {
         ReSyncFlowClientTestHarness harness = new ReSyncFlowClientTestHarness(client, transport);
+        JsonObject advertised = JsonParser.parseString(capabilities(publication.key().serverId(), publication)).getAsJsonObject();
+        features.entrySet().forEach(entry -> {
+            if (advertised.has(entry.getKey())) throw new IllegalArgumentException("Fixture features cannot replace server identity");
+            advertised.add(entry.getKey(), entry.getValue().deepCopy());
+        });
         client.connect().join();
-        transport.receiveHandshake(capabilities(publication.key().serverId(), publication));
+        transport.receiveHandshake(advertised.toString());
         transport.receiveCatalogPublication(new CatalogCachePublicationCodec().encodeBytes(publication), 2);
         harness.awaitPublication(true);
         return harness;

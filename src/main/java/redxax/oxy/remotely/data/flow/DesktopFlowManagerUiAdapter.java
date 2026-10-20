@@ -1,16 +1,13 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonElement;
-import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
 import redxax.oxy.remotely.flow.ui.DesktopGraphServerAction;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.host.ApplicationHost;
-import redxax.oxy.remotely.ui.widgets.management.PlayerDataPopup;
-import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import restudio.rebase.instance.Instance;
-import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rescreen.config.Config;
@@ -23,7 +20,6 @@ import restudio.rescreen.util.Notification;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.function.Consumer;
 
 public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
     private final Map<String, ArrayDeque<Notification>> pendingWorldSaveNotifications = new HashMap<>();
@@ -99,7 +95,7 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
             return true;
         }
         Screen parentScreen = parent instanceof Screen screen ? screen : host.getCurrentScreen();
-        WorldMapScreen mapScreen = createWorldMapScreen(parentScreen, instance, worldName, location -> selectPlayer(host, instance, location));
+        WorldMapScreen mapScreen = PlayerManagementScreen.worldMap(parentScreen, instance, worldName, manager, actualServerId);
         host.setScreen(mapScreen);
         return true;
     }
@@ -169,24 +165,6 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
 
     private void revealStudioHost(ApplicationHost host, Screen studioScreen) {
         if (host.getCurrentScreen() == null) host.setScreen(studioScreen);
-    }
-
-    private void selectPlayer(ApplicationHost host, Instance instance, MinecraftPlayerLocation location) {
-        if (location == null || location.uuid() == null) return;
-        PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
-        controller.requestPlayerDossier(location.uuid());
-        UnifiedPlayer player = new UnifiedPlayer(location.uuid(), location.name());
-        new PlayerDataPopup(host.getCurrentScreen(), player, controller);
-    }
-
-    private WorldMapScreen createWorldMapScreen(Screen parentScreen, Instance instance, String worldName,
-                                                 Consumer<MinecraftPlayerLocation> onPlayerSelected) {
-        try {
-            return WorldMapScreen.class.getConstructor(Screen.class, Instance.class, String.class, Consumer.class)
-                .newInstance(parentScreen, instance, worldName, onPlayerSelected);
-        } catch (Exception ignored) {
-            return new WorldMapScreen(parentScreen, instance, onPlayerSelected);
-        }
     }
 
     private String saveKey(String serverId, String targetName, long sequence) {

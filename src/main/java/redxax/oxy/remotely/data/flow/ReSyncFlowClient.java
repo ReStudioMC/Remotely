@@ -1,5 +1,8 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncDecodedFrame;
+import restudio.rebase.resync.ReSyncFrameCodec;
+
 import java.time.Duration;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.util.BrowserWork;
@@ -9,7 +12,7 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.RemotelyServerApi;
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -55,6 +58,8 @@ import redxax.oxy.remotely.flow.ui.TradeDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ReSyncResourceDropCapabilities;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
+import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
+import redxax.oxy.remotely.data.flow.player.PlayerStreamStatus;
 import redxax.oxy.remotely.data.flow.world.WorldChannelMessage;
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
@@ -125,6 +130,7 @@ import restudio.resync.flow.protocol.AuthoringTemplateResponse;
 import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
@@ -161,7 +167,6 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -485,6 +490,7 @@ public class ReSyncFlowClient {
     private static final long CATALOG_CHUNK_IDLE_SECONDS = 30L;
     private static final long CATALOG_ACQUISITION_IDLE_NANOS = ((30L) * 1_000_000_000L);
     private static final long CATALOG_ACQUISITION_LIMIT_NANOS = ((60L) * 1_000_000_000L);
+    private static final long CATALOG_TRANSFER_LIMIT_NANOS = ((300L) * 1_000_000_000L);
     private static final int MAX_CONNECTION_EVENT_COUNT = 256;
     private static final long MAX_CONNECTION_EVENT_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_CONNECTION_CALLBACK_COUNT = 512;
@@ -537,7 +543,8 @@ public class ReSyncFlowClient {
     private final Set<CoreGraphResourceListener> coreGraphResourceListeners = BrowserSafeState.set();
     private final Set<CoreGraphMutationListener> coreGraphMutationListeners = BrowserSafeState.set();
     private final Set<CoreGraphListListener> coreGraphListListeners = BrowserSafeState.set();
-    private final Set<String> pluginChannelSubscriptions = BrowserSafeState.set();
+    private final ReSyncSubscriptions subscriptions = new ReSyncSubscriptions();
+    private final Map<String, AutoCloseable> pluginChannelSubscriptions = BrowserSafeState.map();
     private final Set<String> availablePluginChannels = BrowserSafeState.set();
     private final Object outboundLock = new Object();
     private final Object connectionCleanupLock = new Object();
@@ -573,8 +580,13 @@ public class ReSyncFlowClient {
     private final BrowserSafeState.IntegerValue playerControlSequence = new BrowserSafeState.IntegerValue();
     private final Map<String, Async<JsonObject>> pendingPlayerControlRequests = BrowserSafeState.map();
     private volatile JsonObject playerControlCapabilities;
-    private final Set<UUID> watchedPlayers = BrowserSafeState.set();
-    private volatile boolean playerTrackingSubscribed;
+    private volatile PlayerStreamState playerStream = new PlayerStreamState(-1, PlayerStreamStatus.EMPTY);
+
+    private record PlayerStreamState(int generation, PlayerStreamStatus status) {}
+    private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
+    private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
+    private volatile AutoCloseable studioDataWatch;
+    private boolean protocolWatchesHeld;
     private final Map<ReSyncResourceType, Set<String>> pendingOpenResources = BrowserSafeState.map();
     private final Object openIntentLock = new Object();
     private final Map<OpenResourceKey, PendingOpenIntent> pendingOpenIntents = new HashMap<>();
@@ -752,6 +764,7 @@ public class ReSyncFlowClient {
     private final Object transportMutationRetentionLock = new Object();
     private final Map<UUID, PendingCoreGraphRequest> pendingCoreGraphRequests = BrowserSafeState.map();
     private final Map<UUID, CoreRequestRecovery> coreRequestRecoveries = BrowserSafeState.map();
+    private final Map<UUID, CoreResourceCall> coreResourceCalls = BrowserSafeState.map();
     private final Map<UUID, RetainedCoreGraphSave> retainedCoreGraphSaves = BrowserSafeState.map();
     private final Map<UUID, RetainedCoreTransportMutation> retainedCoreTransportMutations = BrowserSafeState.map();
     private final Map<UUID, CoreSaveSessionSettlementRecovery> coreSaveSessionSettlementRecoveries = BrowserSafeState.map();
@@ -1119,36 +1132,128 @@ public class ReSyncFlowClient {
         disconnectListener = listener != null ? listener : () -> {};
     }
 
-    public boolean subscribePluginChannel(String channelId) {
-        if (shutdownRequested) return false;
-        if (!isPluginChannel(channelId)) {
-            return false;
-        }
-        pluginChannelSubscriptions.add(channelId);
-        if (!channelIds.containsKey(channelId)) {
-            return false;
-        }
-        int generation;
-        synchronized (outboundLock) {
-            generation = startupSubscriptionGeneration;
-        }
-        return generation >= 0 ? sendStartupSubscribe(channelId, "", generation) : sendSubscribe(channelId);
+    public ReSyncSubscriptions subscriptions() {
+        return subscriptions;
     }
 
-    public void unsubscribePluginChannel(String channelId) {
-        if (shutdownRequested) return;
-        if (!isPluginChannel(channelId)) {
-            return;
+    public AutoCloseable watchPluginChannel(String channelId) {
+        if (shutdownRequested || !isPluginChannel(channelId)) return () -> {};
+        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, channelId),
+            () -> subscribeChannel(channelId, ""), () -> unsubscribeChannel(channelId));
+    }
+
+    public synchronized boolean subscribePluginChannel(String channelId) {
+        if (shutdownRequested || !isPluginChannel(channelId)) return false;
+        pluginChannelSubscriptions.computeIfAbsent(channelId, this::watchPluginChannel);
+        return isConnectedState() && channelIds.containsKey(channelId);
+    }
+
+    public synchronized void unsubscribePluginChannel(String channelId) {
+        closeSubscription(pluginChannelSubscriptions.remove(channelId));
+    }
+
+    public AutoCloseable watchPlayerTracking() {
+        if (shutdownRequested) return () -> {};
+        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, "player_tracking"),
+            () -> subscribeChannel("player_tracking", "{\"mode\":\"scoped\",\"streamVersion\":1,\"batchVersion\":1,\"diagnosticsVersion\":1,\"roster\":false}"),
+            () -> unsubscribeChannel("player_tracking"));
+    }
+
+    public AutoCloseable watchPlayerResource(ReSyncSubscriptions.Resource resource, String id, Runnable activate, Runnable deactivate) {
+        AutoCloseable channel = watchPlayerTracking();
+        AutoCloseable resourceWatch;
+        try {
+            resourceWatch = subscriptions.acquire(new ReSyncSubscriptions.Key(resource, id), activate, deactivate);
+        } catch (RuntimeException | Error failure) {
+            closeSubscription(channel);
+            throw failure;
         }
-        pluginChannelSubscriptions.remove(channelId);
-        if (!channelIds.containsKey(channelId)) {
-            return;
+        return () -> {
+            try {
+                resourceWatch.close();
+            } finally {
+                channel.close();
+            }
+        };
+    }
+
+    public synchronized void retainStudioData() {
+        if (studioDataWatch != null || shutdownRequested) return;
+        List<AutoCloseable> acquired = new ArrayList<>(3);
+        int hydration = sessionHydrationGeneration.get();
+        int publication = sessionPublicationHydrationGeneration.get();
+        try {
+            acquired.add(watchPlayerRoster());
+            acquired.add(watchWorldData());
+            acquired.add(watchWorldGenData());
+            List<AutoCloseable> leases = List.copyOf(acquired);
+            studioDataWatch = () -> {
+                for (int index = leases.size() - 1; index >= 0; index--) closeSubscription(leases.get(index));
+            };
+            reestablishSession(activeTransportGeneration);
+        } catch (RuntimeException | Error failure) {
+            studioDataWatch = null;
+            for (int index = acquired.size() - 1; index >= 0; index--) closeSubscription(acquired.get(index));
+            sessionHydrationGeneration.set(hydration);
+            sessionPublicationHydrationGeneration.set(publication);
+            throw failure;
         }
+    }
+
+    public synchronized void releaseStudioData() {
+        AutoCloseable previous = studioDataWatch;
+        studioDataWatch = null;
+        closeSubscription(previous);
+        sessionHydrationGeneration.set(-1);
+        sessionPublicationHydrationGeneration.set(-1);
+    }
+
+    public AutoCloseable watchWorldData() {
+        if (shutdownRequested) return () -> {};
+        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, "world_management"),
+            () -> subscribeChannel("world_management", ""), () -> subscribeChannel("world_management", "{\"mode\":\"control\"}"));
+    }
+
+    public AutoCloseable watchWorldGenData() {
+        if (shutdownRequested) return () -> {};
+        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, "worldgen"),
+            () -> subscribeChannel("worldgen", ""), () -> subscribeChannel("worldgen", "{\"mode\":\"control\"}"));
+    }
+
+    private synchronized void retainProtocolChannels() {
+        if (protocolWatchesHeld) return;
+        protocolWatchesHeld = true;
+        for (String channel : List.of("flow", "world_management", "worldgen")) {
+            subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CONTROL_CHANNEL, channel),
+                () -> subscribeChannel(channel, "flow".equals(channel) ? "" : "{\"mode\":\"control\"}"), () -> {});
+        }
+    }
+
+    private void subscribeChannel(String channelId, String data) {
+        if (!channelIds.containsKey(channelId) && isPluginChannel(channelId)) return;
+        int generation = subscriptions.generation();
+        if (generation < 0) return;
+        boolean startup;
+        synchronized (outboundLock) {
+            startup = startupSubscriptionGeneration == generation;
+        }
+        boolean accepted = startup ? sendStartupSubscribe(channelId, data, generation) : sendSubscribe(channelId, data, generation);
+        if (!accepted) throw new IllegalStateException("ReSync Subscription Was Rejected");
+    }
+
+    private void unsubscribeChannel(String channelId) {
+        if (!isConnectedState()) return;
         byte[] channelBytes = channelId.getBytes(StandardCharsets.UTF_8);
         ByteBuffer buffer = ByteBuffer.allocate(4 + channelBytes.length);
         buffer.putInt(channelBytes.length);
         buffer.put(channelBytes);
-        sendFrame(ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE, buffer.array(), CONTROL_CHANNEL_ID);
+        int generation = subscriptions.generation();
+        if (generation >= 0) sendFrame(ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE, buffer.array(), CONTROL_CHANNEL_ID, true, generation);
+    }
+
+    private static void closeSubscription(AutoCloseable subscription) {
+        if (subscription == null) return;
+        try { subscription.close(); } catch (Exception ignored) { }
     }
 
     public boolean sendPluginData(String channelId, byte[] payload) {
@@ -1158,6 +1263,28 @@ public class ReSyncFlowClient {
         }
         Short channel = channelIds.get(channelId);
         return channel != null && sendFrame(ReSyncProtocolContract.MESSAGE_DATA, payload, channel);
+    }
+
+    public boolean sendPluginControlData(String channelId, byte[] payload) {
+        if (shutdownRequested || !isPluginChannelAvailable(channelId)) return false;
+        Short channel = channelIds.get(channelId);
+        int generation = subscriptions.generation();
+        return channel != null && generation >= 0 && sendScopedControlData(channel, payload, generation);
+    }
+
+    private boolean sendScopedControlData(short channel, byte[] payload, int generation) {
+        byte[] data = payload == null ? new byte[0] : payload;
+        boolean admitted;
+        synchronized (outboundLock) {
+            if (shutdownRequested || !isConnected() || activeTransportGeneration != generation) return false;
+            admitted = admitPendingSendPlanLocked(null, Math.max(1, data.length), PendingSendPriority.CONTROL, null, generation, () -> {
+                byte[] retained = data.clone();
+                return new PendingSendPlan(() -> sendFrame(ReSyncProtocolContract.MESSAGE_DATA, retained, channel, false, generation), null, true);
+            });
+        }
+        if (admitted) schedulePendingFlush();
+        else scheduleTransportFailure(generation, "scoped_control_admission");
+        return admitted;
     }
 
     public void addPluginChannelListener(String channelId, PluginChannelListener listener) {
@@ -1556,6 +1683,208 @@ public class ReSyncFlowClient {
         return true;
     }
 
+    public boolean resourceAuthoringAvailable() {
+        return isConnectedState() && hasNegotiatedFlowCapability(resourceCapabilities(), ResourceAuthoringQuery.CAPABILITY.id().value());
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestCoreResource(ResourceOperation operation, BooleanSupplier admission) {
+        return requestCoreResource(operation, operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L, admission);
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestCoreResource(ResourceOperation operation, long expectedRevision, BooleanSupplier admission) {
+        Objects.requireNonNull(operation, "Typed resource operation is required");
+        if (expectedRevision < 0 || expectedRevision == Long.MAX_VALUE
+            || operation instanceof ResourceSaveRequest<?> save && save.expectedRevision() != expectedRevision) {
+            return Async.failed(new IllegalArgumentException("Exact expected revision is required"));
+        }
+        Objects.requireNonNull(admission, "Current authority is required");
+        ServerResourceLocator resource = operation instanceof ResourceLoadRequest load ? load.resource()
+            : operation instanceof ResourceCreateRequest<?> create ? create.resource()
+            : operation instanceof ResourceSaveRequest<?> save ? save.resource() : null;
+        ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.resourceType().value())
+            : operation instanceof ResourceListRequest list ? ReSyncResourceType.byTypeId(list.type().id().value()) : null;
+        if (type == null || !type.isGraph() || protocolServerId() == null || resource != null && !protocolServerId().equals(resource.serverId())
+            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE).contains(operation.kind())) {
+            return Async.failed(new IllegalArgumentException("A typed graph read, create or save is required"));
+        }
+        UUID mutation = operation instanceof ResourceCreateRequest<?> create ? create.mutationId()
+            : operation instanceof ResourceSaveRequest<?> save ? save.mutationId() : null;
+        long expected = expectedRevision;
+        ContentHash hash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash()
+            : operation instanceof ResourceSaveRequest<?> save ? save.payloadHash() : null;
+        CoreResourceCall call = new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), resource,
+            activeTransportGeneration, authorityEpochForTypedEnvelope(), admission);
+        String query = operation instanceof ResourceListRequest list ? list.search() : null;
+        String cursor = operation instanceof ResourceListRequest list ? list.cursor() : null;
+        if (operation.kind() == ResourceOperationKind.LIST) {
+            call.listKey = new CoreListKey(type, query);
+        }
+        if (!admitCoreResourceCall(call)) return call.result;
+        if (call.listKey != null) {
+            UUID occupied;
+            synchronized (coreListGenerationLock) {
+                if (coreResourceCalls.get(call.requestId) != call) return call.result;
+                occupied = activeCoreListCorrelations.putIfAbsent(call.listKey, call.correlationId);
+            }
+            if (occupied != null) {
+                finishCoreResourceCall(call, null, new IllegalStateException("The authoritative resource list is already refreshing"));
+                return call.result;
+            }
+        }
+        if (operation instanceof ResourceCreateRequest<?> create) {
+            if (create.presentation() == null) {
+                finishCoreResourceCall(call, null, new IllegalArgumentException("Creation requires durable presentation intent"));
+                return call.result;
+            }
+            ResourcePresentationIntent previous = pendingCreatePresentations.putIfAbsent(mutation, create.presentation());
+            if (previous != null) {
+                finishCoreResourceCall(call, null, new IllegalStateException("This mutation already has a pending creation. Query its original result before retrying"));
+                return call.result;
+            }
+            call.presentation = create.presentation();
+            call.mutationId = mutation;
+        }
+        PendingCoreGraphRequest pending = coreRequest(call.requestId, type, operation.kind(), resource, expected, mutation,
+            query, cursor, call.correlationId, call.traceId, hash, null);
+        if (!dispatchCoreGraphRequest(pending, operation, hash, mutation != null)) {
+            finishCoreResourceCall(call, null, new IllegalStateException("The typed resource request was not admitted"));
+        }
+        return call.result;
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestResourceAuthoring(ResourceAuthoringQuery query, BooleanSupplier admission) {
+        Objects.requireNonNull(query, "Resource authoring query is required");
+        if (!resourceAuthoringAvailable() || !protocolServerId().equals(query.resource().serverId())) {
+            return Async.failed(new IllegalStateException("This ReSync server does not advertise resource authoring validation and durable mutation lookup"));
+        }
+        CoreResourceCall call = new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), query.resource(),
+            activeTransportGeneration, authorityEpochForTypedEnvelope(), Objects.requireNonNull(admission, "Current authority is required"));
+        call.authoringQuery = query;
+        if (!admitCoreResourceCall(call)) return call.result;
+        ProtocolEnvelope<Map<String, Object>> envelope = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
+            genericResourceContractVersion, UUID.randomUUID(), call.requestId, call.correlationId, call.traceId,
+            protocolServerId(), null, 0L, call.authorityEpoch, null, ResourceAuthoringQuery.OPERATION,
+            Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
+            null, null, null, null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
+        try {
+            if (!call.current() || !sendFrame(MESSAGE_PROTOCOL_ENVELOPE, protocolEnvelopeCodec.encodeBytes(envelope), CONTROL_CHANNEL_ID,
+                false, call.generation, false, delivery -> {
+                    if (!delivery.delivered()) finishCoreResourceCall(call, null, new IllegalStateException("The resource authoring query was not delivered"));
+                })) finishCoreResourceCall(call, null, new IllegalStateException("The resource authoring query was not sent"));
+        } catch (RuntimeException failure) {
+            finishCoreResourceCall(call, null, failure);
+        }
+        return call.result;
+    }
+
+    public Map<String, Object> prepareCoreGraphPayload(ReSyncResourceType type, Object document, long expectedRevision, UUID mutationId,
+                                                      ResourceActivationState activation) {
+        if (type == null || !type.isGraph() || expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) throw new IllegalArgumentException("Invalid graph revision");
+        ServerResourceLocator resource = document instanceof GraphDocument graph ? graph.resource()
+            : document instanceof FunctionSourceDocument source ? source.graph().resource() : null;
+        if (resource == null || !protocolServerId().equals(resource.serverId()) || !type.typeId().equals(resource.resourceType().value())) {
+            throw new IllegalArgumentException("Graph identity differs from the selected server");
+        }
+        return coreGraphAsset(type, resource, document instanceof GraphDocument graph ? graph : null,
+            document instanceof FunctionSourceDocument source ? source : null, expectedRevision + 1L,
+            Objects.requireNonNull(mutationId, "Mutation identity is required"), Objects.requireNonNull(activation, "Activation intent is required"));
+    }
+
+    private boolean admitCoreResourceCall(CoreResourceCall call) {
+        synchronized (coreResourceCalls) {
+            if (coreResourceCalls.size() >= 32 || shutdownRequested || !call.current()) {
+                call.result.completeExceptionally(new IllegalStateException("The resource request is unavailable or its authority changed"));
+                return false;
+            }
+            coreResourceCalls.put(call.requestId, call);
+        }
+        call.result.onCancel(() -> finishCoreResourceCall(call, null,
+            new IllegalStateException("Observation cancelled. An accepted mutation remains recoverable by its identity")));
+        try {
+            TaskScheduler.ScheduledTask timeout = heartbeatScheduler.schedule(() -> finishCoreResourceCall(call, null,
+                new IllegalStateException("No terminal ReSync result was confirmed. Query the same mutation identity before retrying")), Duration.ofSeconds(45L));
+            call.timeout = timeout;
+            if (call.result.isDone()) timeout.cancel();
+        } catch (RuntimeException failure) {
+            finishCoreResourceCall(call, null, failure);
+            return false;
+        }
+        return true;
+    }
+
+    private CoreResourceCall coreResourceCall(UUID correlation) {
+        if (correlation == null) return null;
+        return coreResourceCalls.values().stream().filter(call -> call.correlationId.equals(correlation)).findFirst().orElse(null);
+    }
+
+    private void finishCoreResourceCall(CoreResourceCall call, ProtocolEnvelope<Map<String, Object>> envelope, Throwable failure) {
+        if (call == null || !coreResourceCalls.remove(call.requestId, call)) return;
+        synchronized (coreListGenerationLock) {
+            if (call.listKey != null) activeCoreListCorrelations.remove(call.listKey, call.correlationId);
+        }
+        TaskScheduler.ScheduledTask timeout = call.timeout;
+        if (timeout != null) timeout.cancel();
+        if (call.presentation != null) pendingCreatePresentations.remove(call.mutationId, call.presentation);
+        for (PendingCoreGraphRequest pending : List.copyOf(pendingCoreGraphRequests.values())) {
+            if (!call.correlationId.equals(pending.correlationId())) continue;
+            pendingCoreGraphRequests.remove(pending.requestId(), pending);
+            coreRequestRecoveries.remove(pending.requestId());
+            retainedCoreGraphSaves.remove(pending.requestId());
+            retainedCoreTransportMutations.remove(pending.requestId());
+            if (pending.mutationId() != null) pendingCreatePresentations.remove(pending.mutationId());
+            cancelPendingSend(pending.requestId().toString());
+            activeCoreListCorrelations.remove(new CoreListKey(pending.type(), pending.query()), call.correlationId);
+        }
+        for (Map.Entry<UUID, RetainedCoreTransportMutation> entry : List.copyOf(retainedCoreTransportMutations.entrySet())) {
+            if (call.correlationId.equals(entry.getValue().pending().correlationId())) retainedCoreTransportMutations.remove(entry.getKey(), entry.getValue());
+        }
+        for (Map.Entry<UUID, RetainedCoreGraphSave> entry : List.copyOf(retainedCoreGraphSaves.entrySet())) {
+            if (call.correlationId.equals(entry.getValue().pending().correlationId())) retainedCoreGraphSaves.remove(entry.getKey(), entry.getValue());
+        }
+        corePageContinuations.remove(call.correlationId);
+        coreResourcePageCursors.remove(call.correlationId);
+        if (failure != null) call.result.completeExceptionally(failure);
+        else if (!call.current()) call.result.completeExceptionally(new IllegalStateException("Resource reply authority changed"));
+        else call.result.complete(envelope);
+    }
+
+    private final class CoreResourceCall {
+        private final UUID requestId;
+        private final UUID correlationId;
+        private final UUID traceId;
+        private final ServerResourceLocator resource;
+        private final int generation;
+        private final long authorityEpoch;
+        private final BooleanSupplier admission;
+        private final Async<ProtocolEnvelope<Map<String, Object>>> result = Async.pending();
+        private final CatalogVersion contractVersion = genericResourceContractVersion;
+        private ResourceAuthoringQuery authoringQuery;
+        private UUID mutationId;
+        private ResourcePresentationIntent presentation;
+        private CoreListKey listKey;
+        private volatile TaskScheduler.ScheduledTask timeout;
+
+        private CoreResourceCall(UUID requestId, UUID correlationId, UUID traceId, ServerResourceLocator resource,
+                                 int generation, long authorityEpoch, BooleanSupplier admission) {
+            this.requestId = requestId;
+            this.correlationId = correlationId;
+            this.traceId = traceId;
+            this.resource = resource;
+            this.generation = generation;
+            this.authorityEpoch = authorityEpoch;
+            this.admission = admission;
+        }
+
+        private boolean current() {
+            try {
+                return !shutdownRequested && admission.getAsBoolean() && isConnectionReadyGeneration(generation)
+                    && ReSyncFlowClient.this.authorityEpoch() == authorityEpoch;
+            } catch (RuntimeException failure) {
+                return false;
+            }
+        }
+    }
+
     public CoreGraphDocumentAuthoringAdapter.TemplateTransport authoringTemplateTransport() {
         return this::requestAuthoringTemplate;
     }
@@ -1776,6 +2105,17 @@ public class ReSyncFlowClient {
 
     public boolean catalogAuthorityAllowsTypedMutation() {
         return catalogAuthorityAllowsTypedMutation(catalogAuthority);
+    }
+
+    public boolean isCatalogReady() {
+        return isConnectedState() && (catalogAuthority == CatalogAuthority.LEGACY_COMPATIBILITY
+            || catalogAuthorityAllowsTypedMutation() && typedMutationAuthorityReady());
+    }
+
+    public boolean catalogAcquisitionFailed() {
+        synchronized (catalogLifecycleLock) {
+            return currentCatalogAcquisitionLocked(catalogAcquisition) && catalogAcquisition.failed;
+        }
     }
 
     public Optional<String> catalogAuthorityDiagnostic() {
@@ -2177,7 +2517,6 @@ public class ReSyncFlowClient {
                         clearCatalogPublication("CATALOG_PUBLICATION_DISCONNECTED");
                         disconnectCollaboration("Disconnected", generation);
                         notifyPluginChannelsUnavailable();
-                        playerTrackingSubscribed = false;
                         playerControlCapabilities = null;
                          failPendingConnectionRequests("ReSync Disconnected", true);
                          notifyFlowManagerDisconnected();
@@ -2212,7 +2551,6 @@ public class ReSyncFlowClient {
                         clearCatalogPublication("CATALOG_PUBLICATION_CONNECTION_FAILED");
                         disconnectCollaboration("Connection Failed", generation);
                         notifyPluginChannelsUnavailable();
-                        playerTrackingSubscribed = false;
                         playerControlCapabilities = null;
                          failPendingConnectionRequests("ReSync Connection Failed", true);
                          notifyFlowManagerDisconnected();
@@ -2332,32 +2670,8 @@ public class ReSyncFlowClient {
     }
 
     private void subscribeStartupChannels(int generation) {
-        observeHandshakeStage(generation, HandshakeStage.FLOW_SUBSCRIPTION_SENDING, "flow");
-        if (!sendStartupSubscribe("flow", "", generation)) {
-            observeHandshakeFailure(generation, HandshakeStage.FAILED, "flow_subscription_rejected");
-            return;
-        }
-        observeHandshakeStage(generation, HandshakeStage.FLOW_SUBSCRIBED, "flow");
-        observeHandshakeStage(generation, HandshakeStage.WORLD_MANAGEMENT_SUBSCRIPTION_SENDING, "world_management");
-        if (!sendStartupSubscribe("world_management", "", generation)) {
-            observeHandshakeFailure(generation, HandshakeStage.FAILED, "world_management_subscription_rejected");
-            return;
-        }
-        observeHandshakeStage(generation, HandshakeStage.WORLD_MANAGEMENT_SUBSCRIBED, "world_management");
-        observeHandshakeStage(generation, HandshakeStage.WORLDGEN_SUBSCRIPTION_SENDING, "worldgen");
-        if (!sendStartupSubscribe("worldgen", "", generation)) {
-            observeHandshakeFailure(generation, HandshakeStage.FAILED, "worldgen_subscription_rejected");
-            return;
-        }
-        observeHandshakeStage(generation, HandshakeStage.WORLDGEN_SUBSCRIBED, "worldgen");
-        observeHandshakeStage(generation, HandshakeStage.PLAYER_TRACKING_SUBSCRIPTION_SENDING, "player_tracking");
-        if (!sendStartupSubscribe("player_tracking", "{\"mode\":\"scoped\"}", generation)) {
-            observeHandshakeFailure(generation, HandshakeStage.FAILED, "player_tracking_subscription_rejected");
-            return;
-        }
-        observeHandshakeStage(generation, HandshakeStage.PLAYER_TRACKING_SUBSCRIBED, "player_tracking");
-        playerTrackingSubscribed = true;
-        for (UUID playerId : watchedPlayers) sendPlayerTrackingAction("watch", playerId);
+        retainProtocolChannels();
+        subscriptions.connected(generation);
         observeHandshakeStage(generation, HandshakeStage.STARTUP_SUBSCRIPTIONS_SENT, "startup_subscriptions_sent");
     }
 
@@ -2594,7 +2908,6 @@ public class ReSyncFlowClient {
                 clearCatalogPublication("CATALOG_PUBLICATION_DISCONNECTED");
                 disconnectCollaboration("Disconnected", generation);
                 notifyPluginChannelsUnavailable();
-                playerTrackingSubscribed = false;
                 playerControlCapabilities = null;
                  failPendingConnectionRequests("ReSync Disconnected", true);
                 failPlayerControlRequests("ReSync Disconnected");
@@ -2616,11 +2929,7 @@ public class ReSyncFlowClient {
         return Async.completed(null);
     }
 
-    private boolean sendSubscribe(String channelId) {
-        return sendSubscribe(channelId, "");
-    }
-
-    private boolean sendSubscribe(String channelId, String data) {
+    private boolean sendSubscribe(String channelId, String data, int generation) {
         byte[] channelBytes = channelId.getBytes(StandardCharsets.UTF_8);
         byte[] dataBytes = data == null ? new byte[0] : data.getBytes(StandardCharsets.UTF_8);
         ByteBuffer buffer = ByteBuffer.allocate(4 + channelBytes.length + 4 + dataBytes.length);
@@ -2628,7 +2937,7 @@ public class ReSyncFlowClient {
         buffer.put(channelBytes);
         buffer.putInt(dataBytes.length);
         buffer.put(dataBytes);
-        return sendFrame(ReSyncProtocolContract.MESSAGE_SUBSCRIBE, buffer.array(), CONTROL_CHANNEL_ID);
+        return sendFrame(ReSyncProtocolContract.MESSAGE_SUBSCRIBE, buffer.array(), CONTROL_CHANNEL_ID, true, generation);
     }
 
     private boolean sendStartupSubscribe(String channelId, String data, int generation) {
@@ -3336,6 +3645,29 @@ public class ReSyncFlowClient {
         if (generation >= 0 && !isConnectionReadyGeneration(generation)) {
             return;
         }
+        CoreResourceCall directCall = coreResourceCall(envelope.correlationId());
+        if (directCall != null && ResourceAuthoringQuery.OPERATION.equals(envelope.operation())) {
+            boolean matches = directCall.requestId.equals(envelope.requestId()) && directCall.traceId.equals(envelope.traceId())
+                && protocolServerId().equals(envelope.serverId()) && envelope.resource() == null
+                && envelope.mutationId() == null && envelope.revision() == 0L && envelope.payloadHash() == null && !envelope.deleted()
+                && directCall.generation == generation && directCall.authorityEpoch == envelope.authorityEpoch()
+                && ResourceAuthoringQuery.TYPE.equals(envelope.payloadType()) && envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
+                && directCall.contractVersion.equals(envelope.contractVersion()) && directCall.authoringQuery != null
+                && envelope.kind() == ProtocolEnvelope.Kind.RESPONSE && envelope.status() == ProtocolEnvelope.Status.OK
+                && envelope.body() instanceof ProtocolBody.ControlResponse control
+                && control.action().equals(directCall.authoringQuery.kind().name().toLowerCase(Locale.ROOT))
+                && directCall.authoringQuery.mutationId().toString().equals(control.values().get("mutationId"))
+                && directCall.resource.canonicalText().equals(control.values().get("resource"))
+                && Long.toString(directCall.authorityEpoch).equals(control.values().get("authorityEpoch"))
+                && (directCall.authoringQuery.payload() == null || directCall.authoringQuery.payload().checksum().canonicalText().equals(control.values().get("payloadHash")));
+            finishCoreResourceCall(directCall, matches ? envelope : null,
+                matches ? null : new IllegalStateException("The authoring query returned a rejected or mismatched result"));
+            return;
+        }
+        if (directCall != null && isRejectedProtocolEnvelope(envelope)) {
+            finishCoreResourceCall(directCall, null, new IllegalStateException("The server rejected the typed resource request"));
+            return;
+        }
         if (envelope.body() instanceof ProtocolBody.OptionInvalidationEvent event) {
             handleCoreOptionInvalidation(envelope, event, generation);
             return;
@@ -3753,6 +4085,7 @@ public class ReSyncFlowClient {
             mutationId, "generation", generation, "authorityEpoch", envelope.authorityEpoch(), "revision",
             primary.revision(), "metadataRevision", metadata.revision());
         pendingAggregateCreateReplays.remove(envelope.requestId());
+        finishCoreResourceCall(coreResourceCall(envelope.correlationId()), envelope, null);
     }
 
     private boolean exactAuthoritativeResourceDocument(ReSyncResourceType type,
@@ -5901,6 +6234,10 @@ public class ReSyncFlowClient {
                             tombstones.remove(item.resource());
                         }
                     }
+                    if (coreResourceCall(envelope.correlationId()) != null && resources.size() > 4096) {
+                        failCorePending(pending, "The authoritative graph view exceeds the bounded 4096 resource limit.");
+                        return;
+                    }
                     CoreResourcePageCursor cursor = new CoreResourcePageCursor(
                         envelope.requestId(), envelope.correlationId(), pending.type(), page.operation(), page.nextCursor(),
                         page.complete(), resources, tombstones);
@@ -5915,6 +6252,7 @@ public class ReSyncFlowClient {
                         }
                     } else {
                         notifyCoreGraphListComplete(cursor, pending);
+                        finishCoreResourceCall(coreResourceCall(envelope.correlationId()), envelope, null);
                     }
                     if (!pendingCoreGraphRequests.remove(pending.requestId(), pending)) {
                         return;
@@ -5939,6 +6277,7 @@ public class ReSyncFlowClient {
             } catch (RuntimeException exception) {
                 cancelPendingSend(pending.requestId().toString());
             }
+            finishCoreResourceCall(coreResourceCall(envelope.correlationId()), envelope, null);
             handleCoreConflictWithoutCurrent(envelope, conflict.requestedResource(), pending);
             return;
         }
@@ -6035,6 +6374,10 @@ public class ReSyncFlowClient {
                         "elapsedMs", temporaryLifecycleElapsed(pending.requestId(), true));
                 }
             }
+        }
+        CoreResourceCall completedCall = coreResourceCall(envelope.correlationId());
+        if (completedCall != null && !aggregatePrimaryResponses.contains(envelope.requestId())) {
+            finishCoreResourceCall(completedCall, envelope, null);
         }
     }
 
@@ -6310,7 +6653,12 @@ public class ReSyncFlowClient {
             document != null ? document.mutationId() : envelope.mutationId(),
             document != null ? document.payloadHash() : envelope.payloadHash(), envelope.status(),
             document != null ? document.deleted() : envelope.deleted());
-        settleCoreGraphSaveTracker(envelope, pending, projection, generation, result);
+        CoreResourceCall directCall = coreResourceCall(pending.correlationId());
+        if (directCall == null) settleCoreGraphSaveTracker(envelope, pending, projection, generation, result);
+        else if (result.accepted()) {
+            pendingCreatePresentations.remove(pending.mutationId());
+            if (aggregatePrimaryResponses.contains(pending.requestId())) aggregatePrimarySettlements.add(pending.requestId());
+        }
         if (authoritativeCoreGraphDeleteAck(envelope, pending, projection, document, result)) {
             FlowManager manager = client != null ? client.getFlowManager() : null;
             if (manager != null) {
@@ -7841,6 +8189,7 @@ public class ReSyncFlowClient {
     }
 
     private void reestablishSession(int generation) {
+        if (studioDataWatch == null) return;
         synchronized (outboundLock) {
             boolean publicationHydration = catalogAuthority == CatalogAuthority.TYPED_PUBLICATION;
             if (!isConnectionReadyGeneration(generation)
@@ -8303,25 +8652,14 @@ public class ReSyncFlowClient {
     }
 
     private void subscribePluginChannels() {
-        if (!isConnectedState()) {
-            return;
-        }
-        for (String channelId : new ArrayList<>(pluginChannelSubscriptions)) {
-            if (isPluginChannel(channelId) && channelIds.containsKey(channelId)) {
-                sendSubscribe(channelId);
-            }
+        if (!isConnectedState()) return;
+        for (String channel : List.copyOf(channelIds.keySet())) {
+            if (isPluginChannel(channel)) subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, channel));
         }
     }
 
     private void subscribePluginChannels(int generation) {
-        if (!isConnectionReadyGeneration(generation)) {
-            return;
-        }
-        for (String channelId : new ArrayList<>(pluginChannelSubscriptions)) {
-            if (isPluginChannel(channelId) && channelIds.containsKey(channelId)) {
-                sendStartupSubscribe(channelId, "", generation);
-            }
-        }
+        if (isConnectionReadyGeneration(generation)) subscriptions.connected(generation);
     }
 
     private void notifyPluginChannelsAvailable() {
@@ -8504,6 +8842,7 @@ public class ReSyncFlowClient {
             retirement = new ConnectionRetirement(true, socket, source);
         }
         if (retirement.retired()) {
+            subscriptions.disconnected(generation);
             retireResourceSavesWithoutDispatch();
         }
         return retirement;
@@ -8864,9 +9203,6 @@ public class ReSyncFlowClient {
 
     private void processCatalogPublicationWork(CatalogPublicationWork work) {
         if (work.epoch() != catalogPublicationWorkEpoch.get() || shutdownRequested) {
-            if (work.kind() == CatalogPublicationWork.Kind.CHUNK) {
-                resetCatalogChunkAssembly();
-            }
             releaseCatalogPublicationWork(work.reservedBytes());
             return;
         }
@@ -8918,9 +9254,7 @@ public class ReSyncFlowClient {
                         && catalogChunkTotalLength == chunk.totalLength() && catalogChunkCount == chunk.chunkCount()
                         && Arrays.equals(catalogChunkDigest, digest);
                     if (!sameTransfer) {
-                        if (chunk.chunkIndex() != 0) {
-                            throw new IllegalArgumentException("Catalog publication transfer must begin with chunk zero");
-                        }
+                        if (chunk.chunkIndex() != 0) return;
                         discardedBytes += discardCatalogChunkAssemblyLocked();
                         catalogChunkScope = work.admission().generation();
                         catalogChunkTotalLength = chunk.totalLength();
@@ -9797,31 +10131,94 @@ public class ReSyncFlowClient {
         try {
             String json = new String(data, StandardCharsets.UTF_8);
             JsonObject envelope = gson.fromJson(json, JsonObject.class);
-            String type = envelope != null && envelope.has("type") ? envelope.get("type").getAsString() : "";
-            if ("player_control_capabilities".equals(type)) {
-                playerControlCapabilities = envelope;
-                return;
-            }
-            if ("player_control_response".equals(type)) {
-                String requestId = envelope.has("requestId") ? envelope.get("requestId").getAsString() : "";
-                Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
-                if (pending != null) {
-                    submitConnectionCallback(inboundSource.get(),
-                        () -> settlePlayerControlRequest(requestId, pending, envelope, null), true, true,
-                        () -> settlePlayerControlRequest(requestId, pending, null,
-                            new IllegalStateException("The ReSync player response was too large to deliver.")));
+            if (envelope == null || envelope.size() == 0) throw new IllegalArgumentException("Player Tracking Envelope Is Empty");
+            long received = System.nanoTime();
+            long serverTick = FlowJson.longValue(envelope, "serverTick", -1);
+            if ("player_tracking_batch".equals(FlowJson.string(envelope, "type", ""))) {
+                JsonElement version = envelope.get("version");
+                if (version == null || !version.isJsonPrimitive() || !version.getAsJsonPrimitive().isNumber()
+                    || !"1".equals(version.getAsString())) throw new IllegalArgumentException("Player Tracking Batch Version Is Unsupported");
+                JsonElement updates = envelope.get("updates");
+                if (updates == null || !updates.isJsonArray() || updates.getAsJsonArray().size() == 0
+                    || updates.getAsJsonArray().size() > 64) throw new IllegalArgumentException("Player Tracking Batch Size Is Invalid");
+                for (JsonElement update : updates.getAsJsonArray()) {
+                    if (!update.isJsonObject() || update.getAsJsonObject().size() == 0
+                        || "player_tracking_batch".equals(FlowJson.string(update.getAsJsonObject(), "type", ""))) {
+                        throw new IllegalArgumentException("Player Tracking Batch Entry Is Invalid");
+                    }
                 }
-                return;
-            }
-            PlayerTrackingUpdate update = PlayerTrackingJson.read(envelope);
-            if (update == null) {
-                return;
-            }
-            if (client != null && client.getFlowManager() != null) {
-                client.getFlowManager().applyPlayerTrackingUpdate(serverId, update);
+                submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, 1, null));
+                for (JsonElement update : updates.getAsJsonArray()) {
+                    try {
+                        handlePlayerTrackingEnvelope(update.getAsJsonObject(), received, serverTick);
+                    } catch (Exception e) {
+                        logger().operation("Player Tracking").error("Could not read player tracking update", e);
+                    }
+                }
+            } else {
+                submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, 0, null));
+                handlePlayerTrackingEnvelope(envelope, received, serverTick);
             }
         } catch (Exception e) {
             logger().operation("Player Tracking").error("Could not read player tracking update", e);
+        }
+    }
+
+    private void handlePlayerTrackingEnvelope(JsonObject envelope, long received, long serverTick) {
+        String type = envelope != null && envelope.has("type") ? envelope.get("type").getAsString() : "";
+        if ("player_stream_status".equals(type)) {
+            if (FlowJson.integer(envelope, "version", 0) != 1) return;
+            PlayerStreamStatus.Metrics metrics = new PlayerStreamStatus.Metrics(true,
+                FlowJson.decimal(envelope, "captureMs", 0), FlowJson.decimal(envelope, "capturePeakMs", 0),
+                FlowJson.decimal(envelope, "encodeMs", 0), FlowJson.decimal(envelope, "encodePeakMs", 0),
+                FlowJson.longValue(envelope, "bytesPerSecond", 0), FlowJson.longValue(envelope, "framesPerSecond", 0),
+                FlowJson.integer(envelope, "subscriptions", 0), FlowJson.integer(envelope, "pendingUpdates", 0));
+            submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, -1, metrics));
+            return;
+        }
+        if ("player_visual".equals(type)) {
+            ConnectionSource source = inboundSource.get();
+            PlayerVisualEvent event = PlayerVisualEvent.read(envelope, received, serverTick, source == null ? currentConnectionGeneration() : source.generation());
+            List<Consumer<PlayerVisualEvent>> recipients;
+            synchronized (this) {
+                List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.get(event.playerId());
+                recipients = listeners == null ? List.of() : List.copyOf(listeners);
+            }
+            submitConnectionCallback(inboundSource.get(), () -> {
+                for (Consumer<PlayerVisualEvent> listener : recipients) listener.accept(event);
+            });
+            return;
+        }
+        if ("player_control_capabilities".equals(type)) {
+            submitConnectionCallback(inboundSource.get(), () -> {
+                boolean supported = supportsPlayerVisuals();
+                playerControlCapabilities = envelope;
+                touchPlayerStream(serverTick, -1, null);
+                if (!supported && supportsPlayerVisuals()) {
+                    List<UUID> visualPlayers;
+                    synchronized (this) { visualPlayers = List.copyOf(playerVisualListeners.keySet()); }
+                    for (UUID id : visualPlayers) subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.PLAYER_VISUALS, id.toString()));
+                }
+            });
+            return;
+        }
+        if ("player_control_response".equals(type)) {
+            String requestId = envelope.has("requestId") ? envelope.get("requestId").getAsString() : "";
+            Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
+            if (pending != null) {
+                submitConnectionCallback(inboundSource.get(),
+                    () -> settlePlayerControlRequest(requestId, pending, envelope, null), true, true,
+                    () -> settlePlayerControlRequest(requestId, pending, null,
+                        new IllegalStateException("The ReSync player response was too large to deliver.")));
+            }
+            return;
+        }
+        PlayerTrackingUpdate update = PlayerTrackingJson.read(envelope);
+        if (update == null) {
+            return;
+        }
+        if (client != null && client.getFlowManager() != null) {
+            submitConnectionCallback(inboundSource.get(), () -> client.getFlowManager().applyPlayerTrackingUpdate(serverId, update));
         }
     }
 
@@ -11104,11 +11501,24 @@ public class ReSyncFlowClient {
         }
     }
 
+    private record EncodedRequest(int generation, ProtocolEnvelope<Map<String, Object>> envelope, byte[] bytes) {
+        private long retainedBytes() { return CALLBACK_RETAINED_BYTES + bytes.length; }
+    }
+
+    private EncodedRequest prepareRequest(EncodedRequest previous, Supplier<ProtocolEnvelope<Map<String, Object>>> factory) {
+        int generation = activeTransportGeneration;
+        long epoch = authorityEpochForTypedEnvelope();
+        if (previous != null && previous.generation() == generation && previous.envelope().authorityEpoch() == epoch) return previous;
+        ProtocolEnvelope<Map<String, Object>> envelope = factory.get();
+        return new EncodedRequest(generation, envelope, protocolEnvelopeCodec.encodeBytes(envelope));
+    }
+
     private static final class CoreRequestRecovery {
         private final ResourceOperation operation;
         private final ContentHash payloadHash;
         private final boolean mutation;
         private final ResourceSaveFence fence;
+        private EncodedRequest encoded;
         private int attempt;
         private int responseAttempt;
         private int transportAttempt;
@@ -11137,6 +11547,7 @@ public class ReSyncFlowClient {
                 return false;
             }
             transportAttempt = settledAttempt;
+            encoded = null;
             return true;
         }
 
@@ -11163,6 +11574,7 @@ public class ReSyncFlowClient {
     }
 
     private static final class TypedRequestDelivery {
+        private EncodedRequest encoded;
         private int attempt;
         private int transportAttempt;
         private boolean replayed;
@@ -11182,6 +11594,7 @@ public class ReSyncFlowClient {
                 return false;
             }
             transportAttempt = settledAttempt;
+            encoded = null;
             return true;
         }
 
@@ -13836,8 +14249,8 @@ public class ReSyncFlowClient {
             acquisition.sendQueued = true;
         }
         CatalogAcquisition queued = acquisition;
-        if (!enqueuePendingSend(null, CALLBACK_RETAINED_BYTES, PendingSendPriority.REPLACEABLE,
-            "catalog-acquisition", acquisition.generation, () -> dispatchCatalogAcquisition(queued))) {
+        if (!enqueuePendingSend(null, CALLBACK_RETAINED_BYTES, PendingSendPriority.CONTROL,
+            null, -1, () -> dispatchCatalogAcquisition(queued))) {
             synchronized (catalogLifecycleLock) {
                 if (catalogAcquisition == acquisition && currentCatalogAcquisitionLocked(acquisition)) {
                     acquisition.sendQueued = false;
@@ -13849,39 +14262,61 @@ public class ReSyncFlowClient {
 
     private boolean dispatchCatalogAcquisition(CatalogAcquisition acquisition) {
         byte[] expectedKey;
+        long startedAt;
+        long progressAt;
+        String phase;
+        long dispatchedAt;
         synchronized (catalogLifecycleLock) {
-            acquisition.sendQueued = false;
             if (catalogAcquisition != acquisition || !currentCatalogAcquisitionLocked(acquisition)
                 || acquisition.failed || acquisition.settled || !acquisition.pending
                 || catalogPublicationWorkBytes.get() != 0L || !catalogPublicationWorker.getQueue().isEmpty()) {
+                acquisition.sendQueued = false;
                 return true;
             }
-            long now = catalogAcquisitionNanos();
-            if (!admitsCoreAuthoringRediscovery(acquisition.attempts, now, Long.MIN_VALUE)) {
+            dispatchedAt = catalogAcquisitionNanos();
+            if (!admitsCoreAuthoringRediscovery(acquisition.attempts, dispatchedAt, Long.MIN_VALUE)) {
+                acquisition.sendQueued = false;
                 failCatalogAcquisitionLocked(acquisition, "CATALOG_PUBLICATION.RETRY_EXHAUSTED");
                 return true;
             }
+            startedAt = acquisition.startedAt;
+            progressAt = acquisition.progressAt;
+            phase = acquisition.phase;
             acquisition.pending = false;
             acquisition.attempts++;
-            acquisition.startedAt = now;
-            acquisition.progressAt = now;
+            acquisition.startedAt = dispatchedAt;
+            acquisition.progressAt = dispatchedAt;
             acquisition.phase = "waiting";
             expectedKey = acquisition.full ? new byte[0] : catalogPublicationProjection.acknowledgedKey()
                 .map(CatalogCacheKey::canonicalText).map(value -> value.getBytes(StandardCharsets.UTF_8))
                 .orElseGet(() -> new byte[0]);
             acquisition.full |= expectedKey.length == 0;
             armCatalogAcquisitionTimeoutLocked(acquisition);
-            if (acquisition.failed) return true;
+            if (acquisition.failed) {
+                acquisition.sendQueued = false;
+                return true;
+            }
         }
         ByteBuffer buffer = ByteBuffer.allocate(1 + expectedKey.length);
         buffer.put(ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST);
         buffer.put(expectedKey);
         boolean sent = sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID), false,
             acquisition.generation);
-        traceCatalogAcquisition(acquisition, sent ? "dispatched" : "send_rejected");
-        if (!sent) {
-            retryCatalogAcquisition(acquisition, "CATALOG_PUBLICATION.SEND_REJECTED");
+        synchronized (catalogLifecycleLock) {
+            if (!sent && catalogAcquisition == acquisition && currentCatalogAcquisitionLocked(acquisition)
+                && !acquisition.failed && !acquisition.settled && "waiting".equals(acquisition.phase)
+                && acquisition.progressAt == dispatchedAt) {
+                acquisition.attempts--;
+                acquisition.pending = true;
+                acquisition.startedAt = startedAt;
+                acquisition.progressAt = progressAt;
+                acquisition.phase = phase;
+                armCatalogAcquisitionTimeoutLocked(acquisition);
+                return false;
+            }
+            acquisition.sendQueued = false;
         }
+        if (sent) traceCatalogAcquisition(acquisition, "dispatched");
         return true;
     }
 
@@ -13896,17 +14331,19 @@ public class ReSyncFlowClient {
             acquisition = catalogAcquisition;
             if (!currentCatalogAcquisitionLocked(acquisition) || acquisition.failed || acquisition.settled) return;
             long now = catalogAcquisitionNanos();
-            if (now - acquisition.startedAt >= CATALOG_ACQUISITION_LIMIT_NANOS
-                && (acquisition.pending || catalogPublicationWorkBytes.get() != 0L)) {
-                failCatalogAcquisitionLocked(acquisition, "CATALOG_PUBLICATION.WORKER_STALLED");
+            boolean limitReached = catalogAcquisitionRemaining(acquisition, now) <= 0L;
+            if (limitReached && (acquisition.pending || catalogPublicationWorkBytes.get() != 0L)) {
+                failCatalogAcquisitionLocked(acquisition, "receiving".equals(acquisition.phase)
+                    ? "CATALOG_PUBLICATION.TRANSFER_TIMEOUT" : "CATALOG_PUBLICATION.WORKER_STALLED");
                 catalogPublicationActivity.incrementAndGet();
                 catalogPublicationWorkEpoch.incrementAndGet();
                 expired = true;
             } else if (!acquisition.pending && (now - acquisition.progressAt >= CATALOG_ACQUISITION_IDLE_NANOS
-                || now - acquisition.startedAt >= CATALOG_ACQUISITION_LIMIT_NANOS)) {
+                || limitReached)) {
                 acquisition.pending = true;
                 acquisition.full = true;
                 acquisition.phase = "retry";
+                acquisition.progressAt = now;
                 catalogPublicationActivity.incrementAndGet();
                 catalogPublicationWorkEpoch.incrementAndGet();
                 if (acquisition.attempts >= MAX_CORE_AUTHORING_REDISCOVERY_ATTEMPTS) {
@@ -13927,10 +14364,16 @@ public class ReSyncFlowClient {
         }
     }
 
+    private long catalogAcquisitionRemaining(CatalogAcquisition acquisition, long now) {
+        return "receiving".equals(acquisition.phase)
+            ? CATALOG_TRANSFER_LIMIT_NANOS - (now - acquisition.startedAt)
+            : CATALOG_ACQUISITION_LIMIT_NANOS - (now - acquisition.progressAt);
+    }
+
     private void armCatalogAcquisitionTimeoutLocked(CatalogAcquisition acquisition) {
         cancelCatalogAcquisitionTimeoutLocked();
         long now = catalogAcquisitionNanos();
-        long remaining = CATALOG_ACQUISITION_LIMIT_NANOS - (now - acquisition.startedAt);
+        long remaining = catalogAcquisitionRemaining(acquisition, now);
         if (!acquisition.pending) {
             remaining = Math.min(remaining, CATALOG_ACQUISITION_IDLE_NANOS - (now - acquisition.progressAt));
         }
@@ -13969,6 +14412,7 @@ public class ReSyncFlowClient {
             acquisition.pending = true;
             acquisition.full = true;
             acquisition.phase = reason;
+            acquisition.progressAt = catalogAcquisitionNanos();
             if (acquisition.attempts >= MAX_CORE_AUTHORING_REDISCOVERY_ATTEMPTS) {
                 failCatalogAcquisitionLocked(acquisition, "CATALOG_PUBLICATION.RETRY_EXHAUSTED");
             } else {
@@ -14850,6 +15294,11 @@ public class ReSyncFlowClient {
         if (pending == null || operation == null) {
             return true;
         }
+        CoreResourceCall directCall = coreResourceCall(pending.correlationId());
+        if (directCall != null && !directCall.current()) {
+            finishCoreResourceCall(directCall, null, new IllegalStateException("The original resource action authority changed"));
+            return false;
+        }
         if (!pendingCoreGraphRequests.containsKey(pending.requestId())) {
             return true;
         }
@@ -14887,7 +15336,7 @@ public class ReSyncFlowClient {
                 return false;
             }
             boolean admitted = enqueuePendingSend(pending.requestId().toString(),
-                ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES,
+                mutation ? ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES : CALLBACK_RETAINED_BYTES,
                 () -> dispatchCoreGraphRequest(pending, operation, payloadHash, mutation));
             if (!admitted) {
                 traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -14900,9 +15349,15 @@ public class ReSyncFlowClient {
         int attempt = recovery.dispatched();
         ProtocolEnvelope<Map<String, Object>> envelope;
         try {
-            envelope = coreRequestEnvelope(pending, operation, payloadHash, fence != null ? fence.authorityEpoch() : 0L);
-            int expectedGeneration = fence != null ? fence.transportGeneration() : -1;
-            if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, protocolEnvelopeCodec.encodeBytes(envelope), CONTROL_CHANNEL_ID,
+            EncodedRequest encoded;
+            synchronized (recovery) {
+                encoded = prepareRequest(recovery.encoded, () -> coreRequestEnvelope(pending, operation, payloadHash,
+                    fence != null ? fence.authorityEpoch() : directCall != null ? directCall.authorityEpoch : 0L));
+                recovery.encoded = encoded;
+            }
+            envelope = encoded.envelope();
+            int expectedGeneration = fence != null ? fence.transportGeneration() : directCall != null ? directCall.generation : -1;
+            if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID,
                 false, expectedGeneration, false,
                 result -> settleCoreRequestTransportResult(pending, recovery, attempt, envelope.authorityEpoch(), result))) {
                 recovery.dispatchFailed(attempt);
@@ -14916,8 +15371,7 @@ public class ReSyncFlowClient {
                     diagnoseCoreRead(pending, "admission_false");
                     return false;
                 }
-                boolean admitted = enqueuePendingSend(pending.requestId().toString(),
-                    ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES,
+                boolean admitted = enqueuePendingSend(pending.requestId().toString(), encoded.retainedBytes(),
                     () -> dispatchCoreGraphRequest(pending, operation, payloadHash, mutation, fence));
                 if (!admitted) {
                     traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -15647,6 +16101,11 @@ public class ReSyncFlowClient {
         if (pending == null) {
             return false;
         }
+        CoreResourceCall directCall = coreResourceCall(pending.correlationId());
+        if (directCall != null) {
+            finishCoreResourceCall(directCall, null, new IllegalStateException(message == null ? "The resource request failed" : message));
+            return true;
+        }
         synchronized (transportMutationRetentionLock) {
             synchronized (coreSaveRecoveryLock) {
                 if (retainedCoreGraphSaves.containsKey(pending.requestId())
@@ -15763,7 +16222,8 @@ public class ReSyncFlowClient {
                 failTypedResourceRequest(pending, "The ReSync connection changed before the resource update was sent.");
                 return false;
             }
-            boolean admitted = enqueuePendingSend(pending.requestId().toString(), ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES,
+            boolean admitted = enqueuePendingSend(pending.requestId().toString(),
+                pending.mutation() ? ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES : CALLBACK_RETAINED_BYTES,
                 () -> queuedSend(() -> dispatchTypedResourceRequest(pending)));
             if (!admitted) {
                 traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -15775,8 +16235,13 @@ public class ReSyncFlowClient {
             ignored -> new TypedRequestDelivery());
         int attempt = delivery.dispatched();
         try {
-            envelope = typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : 0L);
-            if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, protocolEnvelopeCodec.encodeBytes(envelope), CONTROL_CHANNEL_ID,
+            EncodedRequest encoded;
+            synchronized (delivery) {
+                encoded = prepareRequest(delivery.encoded, () -> typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : 0L));
+                delivery.encoded = encoded;
+            }
+            envelope = encoded.envelope();
+            if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID,
                 false, expectedGeneration, false,
                 result -> settleTypedRequestTransportResult(pending, delivery, attempt, envelope.authorityEpoch(), result))) {
                 delivery.dispatchFailed(attempt);
@@ -15789,8 +16254,7 @@ public class ReSyncFlowClient {
                     traceDeleteDispatchRejection(pending, "wire_dispatch_rejected");
                     return false;
                 }
-                boolean admitted = enqueuePendingSend(pending.requestId().toString(),
-                    ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES,
+                boolean admitted = enqueuePendingSend(pending.requestId().toString(), encoded.retainedBytes(),
                     () -> queuedSend(() -> dispatchTypedResourceRequest(pending, fence)));
                 if (!admitted) {
                     traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -15982,7 +16446,8 @@ public class ReSyncFlowClient {
             return;
         }
         if (!isConnected()) {
-            enqueuePendingSend(pending.requestId().toString(), ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES,
+            enqueuePendingSend(pending.requestId().toString(), CALLBACK_RETAINED_BYTES
+                    + (pending.legacyPayload() == null ? 0L : pending.legacyPayload().getBytes(StandardCharsets.UTF_8).length),
                 () -> queuedSend(() -> dispatchLegacyResourceRequest(pending)));
             return;
         }
@@ -16450,29 +16915,113 @@ public class ReSyncFlowClient {
         sendPlayerTrackingAction("snapshot", null);
     }
 
+    public boolean supportsPlayerVisuals() { return FlowJson.bool(playerControlCapabilities, "playerVisuals", false); }
+
+    public synchronized AutoCloseable watchPlayerVisuals(UUID playerId, Consumer<PlayerVisualEvent> listener) {
+        if (shutdownRequested || playerId == null || listener == null || !supportsPlayerVisuals()) return () -> {};
+        List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.computeIfAbsent(playerId, ignored -> BrowserSafeState.list());
+        listeners.add(listener);
+        AutoCloseable lease;
+        try {
+            lease = watchPlayerResource(ReSyncSubscriptions.Resource.PLAYER_VISUALS, playerId.toString(),
+                    () -> { if (supportsPlayerVisuals()) sendPlayerTrackingAction("watchVisuals", playerId); },
+                    () -> { if (supportsPlayerVisuals()) sendPlayerTrackingAction("unwatchVisuals", playerId); });
+        } catch (RuntimeException | Error failure) {
+            listeners.remove(listener);
+            if (listeners.isEmpty()) playerVisualListeners.remove(playerId, listeners);
+            throw failure;
+        }
+        return new AutoCloseable() {
+            private boolean released;
+            @Override public void close() throws Exception {
+                synchronized (ReSyncFlowClient.this) {
+                    if (released) return;
+                    released = true;
+                    listeners.remove(listener);
+                    if (listeners.isEmpty()) playerVisualListeners.remove(playerId, listeners);
+                    lease.close();
+                }
+            }
+        };
+    }
+
     public void requestPlayerDossier(UUID playerId) {
         if (shutdownRequested) return;
         sendPlayerTrackingAction("dossier", playerId);
     }
 
-    public void watchPlayer(UUID playerId) {
-        if (shutdownRequested) return;
-        if (playerId == null || !isConnected()) return;
-        if (!playerTrackingSubscribed) {
-            sendSubscribe("player_tracking", "{\"mode\":\"scoped\"}");
-            playerTrackingSubscribed = true;
-        }
-        if (watchedPlayers.add(playerId)) sendPlayerTrackingAction("watch", playerId);
+    public synchronized void watchPlayer(UUID playerId) {
+        if (shutdownRequested || playerId == null) return;
+        watchedPlayers.computeIfAbsent(playerId, ignored -> new ArrayList<>()).add(watchPlayerData(playerId));
     }
 
-    public void unwatchPlayer(UUID playerId) {
-        if (shutdownRequested) return;
-        watchedPlayers.remove(playerId);
-        sendPlayerTrackingAction("unwatch", playerId);
+    public synchronized void unwatchPlayer(UUID playerId) {
+        List<AutoCloseable> watches = watchedPlayers.get(playerId);
+        if (watches == null || watches.isEmpty()) return;
+        closeSubscription(watches.removeLast());
+        if (watches.isEmpty()) watchedPlayers.remove(playerId);
+    }
+
+    public AutoCloseable watchPlayerRoster() {
+        if (shutdownRequested) return () -> {};
+        return watchPlayerResource(ReSyncSubscriptions.Resource.PLAYER_ROSTER, "", () -> sendPlayerTrackingAction("watchRoster", null),
+            () -> sendPlayerTrackingAction("unwatchRoster", null));
+    }
+
+    public AutoCloseable watchPlayerData(UUID playerId) {
+        if (shutdownRequested || playerId == null) return () -> {};
+        return watchPlayerResource(ReSyncSubscriptions.Resource.PLAYER_DETAIL, playerId.toString(), () -> {
+            sendPlayerTrackingAction("watch", playerId);
+            requestPlayerControlCapabilities();
+        }, () -> sendPlayerTrackingAction("unwatch", playerId));
+    }
+
+    public AutoCloseable watchMap() {
+        if (shutdownRequested) return () -> {};
+        return watchPlayerResource(ReSyncSubscriptions.Resource.MAP_LOCATIONS, "", () -> sendPlayerTrackingAction("watchMap", null),
+            () -> sendPlayerTrackingAction("unwatchMap", null));
+    }
+
+    public AutoCloseable watchServerSettings() {
+        if (shutdownRequested) return () -> {};
+        return watchPlayerResource(ReSyncSubscriptions.Resource.SERVER_SETTINGS, "", this::requestPlayerControlCapabilities, () -> {});
     }
 
     public JsonObject getPlayerControlCapabilities() {
         return playerControlCapabilities;
+    }
+
+    public synchronized PlayerStreamStatus playerStreamStatus() {
+        int generation = currentConnectionGeneration();
+        boolean connected = isConnectedState();
+        PlayerStreamState state = playerStream;
+        if (state.generation() == generation && state.status().connected() == connected) return state.status();
+        PlayerStreamStatus previous = state.status();
+        PlayerStreamStatus status = new PlayerStreamStatus(connected, connected ? 0 : previous.receivedAt(), -1, 0,
+            false, false, false, PlayerStreamStatus.Metrics.EMPTY);
+        playerStream = new PlayerStreamState(generation, status);
+        return status;
+    }
+
+    public boolean isPlayerStreamCurrent(int generation) {
+        return generation == currentConnectionGeneration() && isConnectedState();
+    }
+
+    private synchronized void touchPlayerStream(long tick, int batchVersion, PlayerStreamStatus.Metrics metrics) {
+        PlayerStreamStatus previous = playerStreamStatus();
+        boolean editable = false;
+        JsonObject capabilities = playerControlCapabilities;
+        if (capabilities != null && capabilities.has("operations") && capabilities.get("operations").isJsonArray()) {
+            for (JsonElement operation : capabilities.getAsJsonArray("operations")) {
+                if (operation.isJsonPrimitive() && ("onlineInventoryEdit".equals(operation.getAsString()) || "inventoryEdit".equals(operation.getAsString())
+                    || "inventoryEditBatch".equals(operation.getAsString()))) editable = true;
+            }
+        }
+        PlayerStreamStatus status = new PlayerStreamStatus(isConnectedState(), System.currentTimeMillis(),
+            Math.max(previous.serverTick(), tick), batchVersion < 0 ? previous.batchVersion() : Math.max(previous.batchVersion(), batchVersion),
+            FlowJson.bool(capabilities, "playerVisuals", false), FlowJson.bool(capabilities, "playerContainers", false), editable,
+            metrics == null ? previous.metrics() : metrics, FlowJson.integer(capabilities, "playerDiagnosticsVersion", 0) >= 1);
+        playerStream = new PlayerStreamState(currentConnectionGeneration(), status);
     }
 
     public void requestPlayerControlCapabilities() {
@@ -16491,15 +17040,31 @@ public class ReSyncFlowClient {
         request.addProperty("action", action);
         if (playerId != null) request.addProperty("playerId", playerId.toString());
         Async<JsonObject> result = Async.pending();
+        int generation;
         synchronized (outboundLock) {
             if (shutdownRequested || !isConnected()) {
                 return Async.failed(new IllegalStateException(
                     shutdownRequested ? "ReSync client is shut down" : "ReSync Unavailable"));
             }
+            generation = activeTransportGeneration;
             synchronized (pendingPlayerControlRequests) {
                 pendingPlayerControlRequests.put(requestId, result);
             }
         }
+        AutoCloseable channel;
+        try {
+            channel = watchPlayerTracking();
+        } catch (RuntimeException failure) {
+            pendingPlayerControlRequests.remove(requestId, result);
+            result.fail(failure);
+            return result;
+        }
+        result.whenComplete((response, failure) -> {
+            synchronized (outboundLock) {
+                pendingPlayerControlRequests.remove(requestId, result);
+            }
+            closeSubscription(channel);
+        });
         try {
             heartbeatScheduler.schedule(() -> {
                 Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
@@ -16511,7 +17076,22 @@ public class ReSyncFlowClient {
                             new IllegalStateException("The ReSync player request could not be settled.")));
                 }
             }, Duration.ofSeconds(5));
-            sendFrame(4, gson.toJson(request).getBytes(StandardCharsets.UTF_8), numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID));
+            byte[] bytes = gson.toJson(request).getBytes(StandardCharsets.UTF_8);
+            boolean admitted;
+            synchronized (outboundLock) {
+                admitted = pendingPlayerControlRequests.get(requestId) == result && !result.isDone()
+                    && !shutdownRequested && activeTransportGeneration == generation
+                    && admitPendingSendPlanLocked(null, Math.max(1, bytes.length), PendingSendPriority.STANDARD, null, generation,
+                        () -> new PendingSendPlan(() -> {
+                            synchronized (outboundLock) {
+                                if (pendingPlayerControlRequests.get(requestId) != result || result.isDone()) return true;
+                                return sendFrame(ReSyncProtocolContract.MESSAGE_DATA, bytes,
+                                    numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID), false, generation);
+                            }
+                        }, null, true));
+            }
+            if (admitted) schedulePendingFlush();
+            else settlePlayerControlRequest(requestId, result, null, new IllegalStateException("ReSync Connection Changed Before The Request"));
         } catch (Exception exception) {
             pendingPlayerControlRequests.remove(requestId);
             result.fail(exception);
@@ -16521,8 +17101,8 @@ public class ReSyncFlowClient {
 
     private void settlePlayerControlRequest(String requestId, Async<JsonObject> pending,
                                             JsonObject response, Throwable failure) {
-        if (!pendingPlayerControlRequests.remove(requestId, pending)) {
-            return;
+        synchronized (outboundLock) {
+            if (!pendingPlayerControlRequests.remove(requestId, pending)) return;
         }
         if (failure == null) {
             pending.complete(response);
@@ -16565,7 +17145,8 @@ public class ReSyncFlowClient {
         request.addProperty("action", action);
         if (playerId != null) request.addProperty("playerId", playerId.toString());
         byte[] jsonBytes = JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8);
-        sendFrame(4, jsonBytes, numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID));
+        int generation = subscriptions.generation();
+        if (generation >= 0) sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID), jsonBytes, generation);
     }
 
     private void sendWorldRequest(Map<String, Object> request) {
@@ -18275,6 +18856,9 @@ public class ReSyncFlowClient {
     }
 
     private PendingConnectionFailures failPendingConnectionRequests(String message, boolean retainOpenIntents) {
+        for (CoreResourceCall call : List.copyOf(coreResourceCalls.values())) {
+            finishCoreResourceCall(call, null, new IllegalStateException(message + ". Query the original mutation identity after reconnecting"));
+        }
         retainPendingCoreGraphSaves();
         retainPendingTransportMutations();
         failPendingCoreOptionRequests(message);
@@ -19874,8 +20458,11 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, pendingCoreOpenRequests::clear);
         failure = runShutdownStep(failure, corePageContinuations::clear);
         failure = runShutdownStep(failure, activeCoreListCorrelations::clear);
+        failure = runShutdownStep(failure, subscriptions::close);
         failure = runShutdownStep(failure, watchedPlayers::clear);
-        playerTrackingSubscribed = false;
+        failure = runShutdownStep(failure, playerVisualListeners::clear);
+        failure = runShutdownStep(failure, pluginChannelSubscriptions::clear);
+        studioDataWatch = null;
         synchronized (outboundLock) {
             pendingSends.clear();
             pendingSendsByRequest.clear();
@@ -20126,11 +20713,15 @@ public class ReSyncFlowClient {
 
     private void failPlayerControlRequests(String reason) {
         IllegalStateException error = new IllegalStateException(reason);
+        List<Map.Entry<String, Async<JsonObject>>> requests = new ArrayList<>();
         synchronized (pendingPlayerControlRequests) {
             for (Map.Entry<String, Async<JsonObject>> entry : pendingPlayerControlRequests.entrySet()) {
-                Runnable settlement = () -> settlePlayerControlRequest(entry.getKey(), entry.getValue(), null, error);
-                submitConnectionCallback(inboundSource.get(), settlement, true, true, settlement);
+                requests.add(Map.entry(entry.getKey(), entry.getValue()));
             }
+        }
+        for (Map.Entry<String, Async<JsonObject>> entry : requests) {
+            Runnable settlement = () -> settlePlayerControlRequest(entry.getKey(), entry.getValue(), null, error);
+            submitConnectionCallback(inboundSource.get(), settlement, true, true, settlement);
         }
     }
 
@@ -20184,11 +20775,12 @@ public class ReSyncFlowClient {
         String coalesceKey = priority == PendingSendPriority.REPLACEABLE
             ? outboundCoalesceKey(messageType, payload, channel, generation) : null;
         int fence = expectedGeneration >= 0 ? expectedGeneration : generation;
+        boolean disposable = messageType == ReSyncProtocolContract.MESSAGE_SUBSCRIBE || messageType == ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE;
         return admitPendingSendPlanLocked(null, Math.max(1, payload.length), priority, coalesceKey, fence, () -> {
             byte[] retainedPayload = payload.clone();
-            return new PendingSendPlan(() -> sendFrame(messageType, retainedPayload, channel, false, fence, false, resultHandler),
-                replayGeneration -> () -> sendFrame(messageType, retainedPayload, channel, false, replayGeneration,
-                    false, resultHandler));
+            PendingSendReplay replay = disposable ? null : replayGeneration -> () -> sendFrame(messageType, retainedPayload, channel,
+                false, replayGeneration, false, resultHandler);
+            return new PendingSendPlan(() -> sendFrame(messageType, retainedPayload, channel, false, fence, false, resultHandler), replay, disposable);
         });
     }
 
@@ -20472,7 +21064,7 @@ public class ReSyncFlowClient {
         }
         PendingSendPlan plan = Objects.requireNonNull(sendFactory.get(), "Pending send plan is required");
         QueuedSend queued = new QueuedSend(plan.send(), plan.replay(), retainedBytes, priority, coalesceKey, generation,
-            requestId, triggerUpdate);
+            requestId, triggerUpdate, plan.disposable());
         removals.forEach(this::removePendingSendLocked);
         addPendingSendLocked(queued);
         return true;
@@ -20575,7 +21167,9 @@ public class ReSyncFlowClient {
                 if (pending.cancelled()) {
                     outcome = PendingSendOutcome.CANCELLED;
                 } else if (pending.generation() >= 0 && pending.generation() != currentConnectionGeneration()) {
-                    if (pending.replay(currentConnectionGeneration())) {
+                    if (pending.disposable()) {
+                        outcome = PendingSendOutcome.CANCELLED;
+                    } else if (pending.replay(currentConnectionGeneration())) {
                         outcome = PendingSendOutcome.REPLAYED;
                     } else if (pending.requestId() != null) {
                         outcome = PendingSendOutcome.SETTLE;
@@ -20801,7 +21395,11 @@ public class ReSyncFlowClient {
         PendingSend replay(int generation);
     }
 
-    private record PendingSendPlan(PendingSend send, PendingSendReplay replay) {
+    private record PendingSendPlan(PendingSend send, PendingSendReplay replay, boolean disposable) {
+        private PendingSendPlan(PendingSend send, PendingSendReplay replay) {
+            this(send, replay, false);
+        }
+
         private PendingSendPlan {
             send = Objects.requireNonNull(send, "Pending send is required");
         }
@@ -20816,12 +21414,13 @@ public class ReSyncFlowClient {
         private int generation;
         private final String requestId;
         private final PendingTriggerUpdate triggerUpdate;
+        private final boolean disposable;
         private boolean claimed;
         private volatile boolean cancelled;
 
         private QueuedSend(PendingSend send, PendingSendReplay replay, long retainedBytes,
                            PendingSendPriority priority, String coalesceKey, int generation, String requestId,
-                           PendingTriggerUpdate triggerUpdate) {
+                           PendingTriggerUpdate triggerUpdate, boolean disposable) {
             this.send = Objects.requireNonNull(send, "Pending send is required");
             this.replay = replay;
             this.retainedBytes = retainedBytes;
@@ -20830,6 +21429,7 @@ public class ReSyncFlowClient {
             this.generation = generation;
             this.requestId = requestId;
             this.triggerUpdate = triggerUpdate;
+            this.disposable = disposable;
             if (retainedBytes < 1L) {
                 throw new IllegalArgumentException("Pending send bytes must be positive");
             }
@@ -20861,6 +21461,10 @@ public class ReSyncFlowClient {
 
         private PendingTriggerUpdate triggerUpdate() {
             return triggerUpdate;
+        }
+
+        private boolean disposable() {
+            return disposable;
         }
 
         private boolean claim() {

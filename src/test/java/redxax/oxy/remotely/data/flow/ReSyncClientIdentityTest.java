@@ -2,7 +2,7 @@ package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
-import redxax.oxy.remotely.collaboration.CollaborationService;
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
 

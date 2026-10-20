@@ -428,6 +428,15 @@ public class ReSyncConnectionManager {
         }
     }
 
+    public boolean sharesEndpoint(String serverId) {
+        ReSyncConnectionProfile profile = getProfile(serverId);
+        if (profile == null || profile.wsUrl() == null) return false;
+        for (ReSyncConnectionProfile other : flowProfiles.values()) {
+            if (other != profile && profile.wsUrl().equals(other.wsUrl()) && !profile.serverId().equals(other.serverId())) return true;
+        }
+        return false;
+    }
+
     public ReSyncConnectionProfile getProfile(String serverId) {
         if (serverId != null && staleProfileAliases.contains(serverId)) {
             return null;
@@ -439,7 +448,7 @@ public class ReSyncConnectionManager {
         closeServerConnectionAtomically(serverId, null, null);
     }
 
-    private String connectionKey(String serverId) {
+    String connectionKey(String serverId) {
         return serverId == null ? null : profileConnectionKeys.getOrDefault(serverId, serverId);
     }
 
@@ -670,12 +679,21 @@ public class ReSyncConnectionManager {
     }
 
     public ReSyncFlowClient getNetworkClient(ReSyncFrameTransport transport) {
-        if (transport == null || !transport.reconnectable()) return null;
+        if (transport == null) return null;
         OwnedFlowClient owner = networkClients.get(transport);
         if (owner == null) return null;
         String serverId = owner.client.getServerId();
         if (!isOwner(serverId, owner) || owner.callbacksSuppressed || pendingProfileReplacements.containsKey(serverId)) return null;
         return owner.client;
+    }
+
+    public boolean hasNetworkSession(String serverId) {
+        String key = connectionKey(serverId);
+        if (key == null) return false;
+        ProfileReplacement pending = pendingProfileReplacements.get(key);
+        if (pending != null) return pending.liveSession() != null;
+        OwnedFlowClient owner = flowClients.get(key);
+        return owner != null && !owner.client.usesDirectWebSocketTransport();
     }
 
     public void cancelNetworkSession(String serverId, ReSyncFrameTransport transport) {
@@ -702,6 +720,13 @@ public class ReSyncConnectionManager {
             throw new IllegalArgumentException("ReSync API Key Is Required");
         }
         Objects.requireNonNull(transport, "transport");
+        ReSyncFlowClient admitted = getNetworkClient(transport);
+        if (admitted != null) {
+            if (!canonicalId.equals(admitted.getServerId()) || !admitted.matchesDirectProfile(null, apiKey)) {
+                throw new IllegalArgumentException("Resource Connection Identity Changed");
+            }
+            return admitted;
+        }
         if (!transport.reconnectable() && transport.state() != ReSyncFrameTransport.State.NEW) return null;
         return activateLiveSession(new ReSyncLiveServerSession(canonicalId, canonicalId, transport), apiKey);
     }
@@ -2716,6 +2741,9 @@ public class ReSyncConnectionManager {
             case "ReSyncPortMissing" -> "ReSync Port Missing";
             case "ReSyncApiKeyMissing" -> "ReSync API Key Missing";
             case "ReSyncHostMissing" -> "ReSync Host Missing";
+            case "ReSyncServerIdMissing" -> "ReSync Server Identity Missing. Start A Compatible ReSync Build";
+            case "ReSyncLegacyInstallation" -> "This Server Runs A Pre-Rewrite ReSync Build. Install A Current Build To Create Its Identity";
+            case "ReSyncServerIdInvalid" -> "ReSync Server Identity Is Invalid. Recover It Through ReSync";
             case "ReSyncProfileLoading" -> "Checking ReSync";
             case "ReSyncProfileResolutionTimedOut" -> "ReSync Connection Timed Out";
             case "ReSyncProfileResolutionBusy" -> "ReSync Check Is Busy. Try Again";

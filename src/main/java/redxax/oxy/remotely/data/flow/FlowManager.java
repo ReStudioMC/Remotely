@@ -56,7 +56,6 @@ import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 import redxax.oxy.remotely.flow.ui.ScoreboardDesignerScreen;
 import redxax.oxy.remotely.flow.ui.TabDesignerScreen;
 import redxax.oxy.remotely.flow.ui.FlowNodeWidget;
-import redxax.oxy.remotely.ui.widgets.management.PlayerDataPopup;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
@@ -728,6 +727,7 @@ public class FlowManager {
         }
     }
 
+    private final NodeRegistry nodeRegistry;
     private static final BrowserSafeState.ReferenceValue<FlowManager> INSTANCE = new BrowserSafeState.ReferenceValue<>();
     private static final List<String> FLOW_TEMPLATES = List.of("Blank", "Command");
     private static final List<String> CUSTOM_CONTENT_OPTION_CATALOGS = List.of(
@@ -856,6 +856,7 @@ public class FlowManager {
     private final Map<String, ServerConnectionToken> worldSnapshotGenerations = BrowserSafeState.map();
     private final Map<String, WorldGenMembershipVersion> worldGenMembershipVersions = BrowserSafeState.map();
     private final Map<String, Long> projectMembershipRevisions = BrowserSafeState.map();
+    private final Map<ServerConnectionToken, Set<MembershipObserver>> membershipObservers = new HashMap<>();
     private final StudioFullEditorSession studioFullEditorSession = new StudioFullEditorSession();
     private volatile boolean guiOverlayEditable;
     private volatile String guiOverlayServerId;
@@ -1173,12 +1174,13 @@ public class FlowManager {
         if (resolved == null) {
             resolved = defaults;
         }
+        this.nodeRegistry = resolved.nodeRegistry() == null ? resolved.context().nodeRegistry() : resolved.nodeRegistry();
         this.connectionManager = new ReSyncConnectionManager(client, apiClient, catalogPublicationCacheFactory,
             resolved.factory(), resolved.profileProvider(), resolved.notificationSink(), resolved.nodeRegistry(),
             resolved.context());
         this.debugController = new FlowDebugController(this);
         this.worldService = new ReSyncWorldService();
-        this.playerService = new ReSyncPlayerService();
+        this.playerService = new ReSyncPlayerService(connectionManager::connectionKey);
         this.connectionManager.setDisconnectListener(this::handleDisconnectedServerFallback);
         this.connectionManager.setConnectionListener(serverId -> {
             if (!creationJournalLoaded) {
@@ -1211,7 +1213,14 @@ public class FlowManager {
         creationJournalScheduler.setRemoveOnCancelPolicy(true);
         creationJournalScheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         loadCreationJournal();
-        INSTANCE.set(this);
+    }
+
+    public void install() {
+        synchronized (coreLifecycleLock) {
+            if (closed) throw new IllegalStateException("Flow Manager Is Closed");
+            nodeRegistry.install();
+            INSTANCE.set(this);
+        }
     }
 
     public static FlowManager getInstance() {
@@ -1266,6 +1275,17 @@ public class FlowManager {
     public ReSyncFlowClient existingFlowClient(String serverId) {
         ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
         return attachCoreGraphListener(flowClient) ? flowClient : null;
+    }
+
+    public ServerConnectionToken networkConnectionToken(String serverId, ReSyncFrameTransport transport) {
+        ReSyncFlowClient source = connectionManager.getFlowClient(serverId);
+        return source != null && source.usesFrameTransport(transport) ? captureServerConnectionToken(serverId, source) : null;
+    }
+
+    public boolean hasNetworkReSyncSession(String serverId) { return connectionManager.hasNetworkSession(serverId); }
+
+    public Async<ReSyncConnectionManager.ProfileResolution> resolveReSyncProfile(String serverId, ClientServerView server) {
+        return connectionManager.resolveAndStoreProfile(serverId, server);
     }
 
     public ReSyncConnectionManager.ReSyncConnectionProfile reSyncConnectionProfile(String serverId) {
@@ -1379,6 +1399,7 @@ public class FlowManager {
         if (instanceCleanupPending) {
             try {
                 INSTANCE.compareAndSet(this, null);
+                nodeRegistry.uninstall();
                 instanceCleanupPending = INSTANCE.get() == this;
             } catch (Throwable error) {
                 shutdownFailure = appendShutdownFailure(shutdownFailure, error);
@@ -1569,6 +1590,12 @@ public class FlowManager {
         failure = attemptShutdownCleanup(failure, () -> loadedProjectMetadataLists.clear());
         failure = attemptShutdownCleanup(failure, () -> pendingProjectMetadataDocuments.clear());
         failure = attemptShutdownCleanup(failure, () -> typedMemberships.clear());
+        failure = attemptShutdownCleanup(failure, () -> {
+            synchronized (membershipObservers) {
+                membershipObservers.values().forEach(listeners -> listeners.forEach(listener -> listener.active = false));
+                membershipObservers.clear();
+            }
+        });
         failure = attemptShutdownCleanup(failure, () -> worldSnapshotGenerations.clear());
         failure = attemptShutdownCleanup(failure, () -> worldGenMembershipVersions.clear());
         failure = attemptShutdownCleanup(failure, () -> projectMembershipRevisions.clear());
@@ -1713,17 +1740,24 @@ public class FlowManager {
 
     private void openResolvedReSyncStudio(String actualServerId, ClientServerView server, String loaderHint,
                                           String serverTitle) {
+        openResolvedReSyncStudio(actualServerId, server, loaderHint, serverTitle, false);
+    }
+
+    private void openResolvedReSyncStudio(String actualServerId, ClientServerView server, String loaderHint,
+                                          String serverTitle, boolean network) {
         marketplaceImportServerId = actualServerId;
         if (actualServerId != null && !actualServerId.isBlank() && serverTitle != null && !serverTitle.isBlank()) {
             studioServerTitles.put(actualServerId, serverTitle);
         }
         FlowEditorScreen existingScreen = FlowEditorScreen.getStudioScreen(actualServerId);
         if (existingScreen != null) {
+            if (network) existingScreen.prepareLiveStudioWorkspace();
             activateStudioScreen(existingScreen, false);
             requestInitialFlowData(actualServerId, false);
             return;
         }
         FlowEditorScreen screen = new FlowEditorScreen(new FlowGraph(), actualServerId, ScreenManager.getInstance().getCurrentScreen(), server, loaderHint, serverTitle).enableStudioMode();
+        if (network) screen.prepareLiveStudioWorkspace();
         client.getHost().setScreen(screen);
     }
 
@@ -1779,16 +1813,21 @@ public class FlowManager {
         result.whenComplete((ignored, failure) -> {
             if (failure != null && cancelOnFailure) connectionManager.cancelNetworkSession(canonicalId, transport);
         });
-        activateNetworkStudio(canonicalId, displayName, apiKey, transport, current, result, deadline, existing);
+        activateNetworkStudio(canonicalId, displayName, apiKey, transport, current, result, deadline,
+            Clock.system().millis() + 300_000L, existing);
         return result;
     }
 
     private void activateNetworkStudio(String serverId, String displayName, String apiKey, ReSyncFrameTransport transport,
-                                       BooleanSupplier admission, Async<Void> result, long deadline, ReSyncFlowClient expected) {
+                                       BooleanSupplier admission, Async<Void> result, long deadline, long catalogDeadline, ReSyncFlowClient expected) {
         Async.supplyAsync(() -> {
             if (result.isDone()) return null;
             if (!admission.getAsBoolean()) throw new IllegalStateException("Resource Opening Was Cancelled");
-            if (Clock.system().millis() >= deadline) throw new IllegalStateException("Resource Connection Timed Out");
+            long now = Clock.system().millis();
+            ReSyncFlowClient.ReadinessState readiness = expected == null ? ReSyncFlowClient.ReadinessState.DISCONNECTED : expected.readiness();
+            if (now >= deadline && readiness != ReSyncFlowClient.ReadinessState.READY
+                    && readiness != ReSyncFlowClient.ReadinessState.WAITING_FOR_REGISTRY) throw new IllegalStateException("Resource Connection Timed Out");
+            if (now >= catalogDeadline) throw new IllegalStateException("ReSync Catalog Took Too Long To Load. Reconnect To Retry");
             ReSyncFlowClient flowClient = expected == null ? connectionManager.activateNetworkSession(serverId, apiKey, transport) : expected;
             if (flowClient != null && connectionManager.getFlowClient(serverId) != flowClient) throw new IllegalStateException("Resource Connection Changed");
             if (flowClient != null && flowClient.connectionFailure() != ReSyncFlowClient.ConnectionFailure.NONE) {
@@ -1799,6 +1838,7 @@ public class FlowManager {
                     default -> "Resource Connection Is Unavailable";
                 });
             }
+            if (flowClient != null && flowClient.catalogAcquisitionFailed()) throw new IllegalStateException("ReSync Catalog Could Not Load. Reconnect To Retry");
             return flowClient;
         }).whenComplete((flowClient, failure) -> {
             if (result.isDone()) return;
@@ -1806,9 +1846,9 @@ public class FlowManager {
                 result.fail(failure);
                 return;
             }
-            if (flowClient == null || !flowClient.isConnectedState()) {
+            if (flowClient == null || !flowClient.isCatalogReady()) {
                 try {
-                    TaskSchedulers.current().schedule(() -> activateNetworkStudio(serverId, displayName, apiKey, transport, admission, result, deadline, flowClient), Duration.ofMillis(100L));
+                    TaskSchedulers.current().schedule(() -> activateNetworkStudio(serverId, displayName, apiKey, transport, admission, result, deadline, catalogDeadline, flowClient), Duration.ofMillis(100L));
                 } catch (RuntimeException rejected) {
                     result.fail(rejected);
                 }
@@ -1816,7 +1856,7 @@ public class FlowManager {
             }
             ScreenManager.getInstance().execute(() -> {
                 if (result.isDone()) return;
-                if (!admission.getAsBoolean() || connectionManager.getFlowClient(serverId) != flowClient || !flowClient.isConnectedState()) {
+                if (!admission.getAsBoolean() || connectionManager.getFlowClient(serverId) != flowClient || !flowClient.isCatalogReady()) {
                     result.fail(new IllegalStateException("Resource Opening Was Cancelled"));
                     return;
                 }
@@ -1824,9 +1864,7 @@ public class FlowManager {
                     result.fail(new IllegalStateException("Resource Connection Changed"));
                     return;
                 }
-                openResolvedReSyncStudio(serverId, null, "", displayName);
-                FlowEditorScreen screen = FlowEditorScreen.getStudioScreen(serverId);
-                if (screen != null) screen.prepareLiveStudioWorkspace();
+                openResolvedReSyncStudio(serverId, null, "", displayName, true);
                 result.complete(null);
             });
         });
@@ -1907,6 +1945,10 @@ public class FlowManager {
 
     public void ensureFlowClientForStartup(String serverId, ClientServerView server, boolean showNotifications) {
         if (serverId == null || serverId.isBlank()) {
+            return;
+        }
+        if (connectionManager.hasNetworkSession(serverId)) {
+            if (connectionManager.getFlowClient(serverId) != null) ensureSubscribedFlowClient(serverId, showNotifications);
             return;
         }
         if (connectionManager.getProfile(serverId) != null) {
@@ -2036,6 +2078,7 @@ public class FlowManager {
         synchronized (coreLifecycleLock) {
             clearCoreUiTransitions(serverId, generation);
         }
+        publishMembershipChange(serverId);
         return next;
     }
 
@@ -2227,6 +2270,110 @@ public class FlowManager {
         return ensureSubscribedFlowClient(serverId, showNotifications);
     }
 
+    public Async<ReSyncFlowClient> acquireReSyncClientAsync(String serverId, BooleanSupplier admission) {
+        Objects.requireNonNull(admission, "Current authority is required");
+        if (!admission.getAsBoolean()) return Async.failed(reSyncAuthorityChanged());
+        if (closed) return Async.failed(reSyncUnavailable("ReSync is closing."));
+        Async<ReSyncFlowClient> result = Async.pending();
+        connectionManager.ensureFlowClientAsync(serverId, false).whenComplete((candidate, failure) -> {
+            try {
+                if (result.isDone()) return;
+                if (!admission.getAsBoolean()) result.completeExceptionally(reSyncAuthorityChanged());
+                else if (closed) result.completeExceptionally(reSyncUnavailable("ReSync is closing."));
+                else if (failure != null) result.completeExceptionally(reSyncUnavailable("The ReSync connection could not be acquired. Try again."));
+                else if (candidate == null) {
+                    connectionManager.getFlowAvailabilityIssueAsync(serverId, null).whenComplete((issue, error) -> {
+                        try {
+                            if (result.isDone()) return;
+                            if (!admission.getAsBoolean()) result.completeExceptionally(reSyncAuthorityChanged());
+                            else result.completeExceptionally(reSyncUnavailable(reSyncProfileFailure(issue)));
+                        } catch (RuntimeException errorDuringAdmission) {
+                            result.completeExceptionally(errorDuringAdmission);
+                        }
+                    });
+                } else if (attachCoreGraphListener(candidate)) {
+                    awaitReSyncClient(serverId, candidate, admission, result, System.nanoTime() + 30_000_000_000L);
+                } else {
+                    result.completeExceptionally(reSyncUnavailable("The ReSync connection changed during acquisition. Try again."));
+                }
+            } catch (RuntimeException error) {
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
+    }
+
+    private void awaitReSyncClient(String serverId, ReSyncFlowClient expected, BooleanSupplier admission,
+                                  Async<ReSyncFlowClient> result, long deadline) {
+        if (result.isDone()) return;
+        if (!admission.getAsBoolean()) {
+            result.completeExceptionally(reSyncAuthorityChanged());
+            return;
+        }
+        if (closed || connectionManager.getFlowClient(serverId) != expected) {
+            result.completeExceptionally(reSyncUnavailable("The ReSync connection changed during acquisition. Try again."));
+            return;
+        }
+        if (expected.isConnectedState() && expected.handshakeObservation().authenticated()
+            && expected.catalogAuthorityAllowsTypedMutation()
+            && expected.catalogPublicationProjection().active().filter(snapshot -> expected.catalogPublicationProjection()
+                .acknowledgedKey().filter(snapshot.publication().key()::equals).isPresent()).isPresent()
+            && expected.authorityEpoch() > 0L) {
+            result.complete(expected);
+            return;
+        }
+        if (System.nanoTime() - deadline >= 0L || expected.readiness() == ReSyncFlowClient.ReadinessState.INCOMPATIBLE
+            || expected.connectionFailure() == ReSyncFlowClient.ConnectionFailure.ACCESS_DENIED) {
+            result.completeExceptionally(reSyncUnavailable(expected.connectionFailure() == ReSyncFlowClient.ConnectionFailure.ACCESS_DENIED
+                && connectionManager.sharesEndpoint(serverId)
+                ? "Another server answered on this server's ReSync port. Stop the other server or give each server its own ReSync port."
+                : reSyncReadinessFailure(expected)));
+            return;
+        }
+        try {
+            TaskSchedulers.current().schedule(() -> awaitReSyncClient(serverId, expected, admission, result, deadline), Duration.ofMillis(100L));
+        } catch (RuntimeException failure) {
+            result.completeExceptionally(reSyncUnavailable("ReSync could not continue connection acquisition. Try again."));
+        }
+    }
+
+    private static ReSyncAccess.AcquisitionFailure reSyncAuthorityChanged() {
+        return new ReSyncAccess.AcquisitionFailure(ReSyncAccess.AcquisitionFailure.Kind.AUTHORITY_CHANGED,
+            "The original ReSync target authority changed. Start a new request for the current target.");
+    }
+
+    private static ReSyncAccess.AcquisitionFailure reSyncUnavailable(String message) {
+        return new ReSyncAccess.AcquisitionFailure(ReSyncAccess.AcquisitionFailure.Kind.UNAVAILABLE, message);
+    }
+
+    private static String reSyncProfileFailure(String issue) {
+        if (issue == null) return "The ReSync connection could not be acquired. Try again.";
+        return switch (issue) {
+            case "ServerIdMissing", "ServerNotFound", "ReSyncServerNotFound" -> "ReSync could not find the selected server. Reconnect the server and try again.";
+            case "ReSyncNotConfigured", "ReSyncNotEnabled" -> "ReSync is not configured for this server. Install and enable ReSync on the server first.";
+            case "ReSyncPortMissing", "ReSyncApiKeyMissing", "ReSyncHostMissing", "ReSyncServerIdInvalid" -> "The server ReSync connection configuration is incomplete or invalid.";
+            case "ReSyncServerIdMissing" -> "The ReSync plugin has no durable server identity. Install a compatible ReSync build and let its startup establish or recover the identity.";
+            case "ReSyncLegacyInstallation" -> "This server runs a ReSync build from before the persistence rewrite. Install a current ReSync build and choose Archive Legacy Data And Start Fresh to create its identity.";
+            case "ReSyncProfileLoading", "ReSyncProfileResolutionBusy", "ReSyncProfileChanged" -> "The ReSync connection configuration is changing. Try again.";
+            case "ReSyncProfileResolutionTimedOut" -> "Reading the server ReSync connection configuration timed out.";
+            case "ReSyncConfigurationUnavailable" -> "The server ReSync connection configuration could not be read.";
+            case "ReSyncProfileResolutionClosed" -> "ReSync is closing.";
+            default -> "The ReSync connection is unavailable for this server.";
+        };
+    }
+
+    private static String reSyncReadinessFailure(ReSyncFlowClient client) {
+        return switch (client.connectionFailure()) {
+            case ACCESS_DENIED -> "The ReSync endpoint refused this server's credentials. Check that this server is running and that no other server uses the same ReSync port, then check its ReSync credentials.";
+            case PROTOCOL_MISMATCH, RUNTIME_VERSION_MISMATCH -> "The ReSync protocol is incompatible. Update ReSync and Remotely.";
+            case HANDSHAKE_REJECTED -> "The server rejected the ReSync handshake. Check the server ReSync configuration.";
+            case ENDPOINT_UNREACHABLE -> "The ReSync endpoint is unreachable. Check that the server and ReSync are running.";
+            case NONE -> client.handshakeObservation().authenticated()
+                ? "ReSync authenticated but did not acknowledge a current typed catalog before the connection deadline. Check the server ReSync version and catalog status."
+                : "The ReSync connection did not authenticate before the connection deadline. Check that the server and ReSync are running.";
+        };
+    }
+
     public Async<ReSyncFlowClient> ensureFlowClientAsync(String serverId) {
         return connectionManager.ensureFlowClientAsync(serverId, true).thenApply(flowClient -> {
             if (attachCoreGraphListener(flowClient)) {
@@ -2309,10 +2456,11 @@ public class FlowManager {
     }
 
     public void closeServerConnection(String serverId) {
-        ReSyncFlowClient retiringSource = connectionManager.getFlowClient(serverId);
-        long retirementGeneration = beginServerRetirement(serverId);
-        connectionManager.closeServerConnectionAtomically(serverId, removed -> retireCoreGraphServer(serverId, removed), () -> {
-            clearRetiredServerProjection(serverId, retiringSource, retirementGeneration);
+        String ownerId = connectionManager.connectionKey(serverId);
+        ReSyncFlowClient retiringSource = connectionManager.getFlowClient(ownerId);
+        long retirementGeneration = beginServerRetirement(ownerId);
+        connectionManager.closeServerConnectionAtomically(ownerId, removed -> retireCoreGraphServer(ownerId, removed), () -> {
+            clearRetiredServerProjection(ownerId, retiringSource, retirementGeneration);
         });
     }
 
@@ -2444,7 +2592,6 @@ public class FlowManager {
         pendingProjectMetadataHydrations.remove(serverId);
         loadedProjectMetadataLists.remove(serverId);
         typedMemberships.keySet().removeIf(key -> serverId.equals(key.serverId()));
-        worldSnapshotGenerations.remove(serverId);
         worldGenMembershipVersions.remove(serverId);
         advanceProjectMembershipRevision(serverId);
         OptionCatalogCache.getInstance().markServerStale(serverId);
@@ -3092,6 +3239,7 @@ public class FlowManager {
         if (flowClient == null) {
             return;
         }
+        if (FlowEditorScreen.hasOpenStudioScreenForServer(serverId)) flowClient.retainStudioData();
         for (ReSyncResourceType type : List.of(ReSyncResourceType.FLOW, ReSyncResourceType.FUNCTION, ReSyncResourceType.COMMAND)) {
             if (refreshCatalogs || !flowClient.isResourceListAuthoritative(type)) {
                 flowClient.requestResourceList(type);
@@ -3584,9 +3732,16 @@ public class FlowManager {
         flushPendingStudioDocumentOpeners(serverId, studioScreen);
     }
 
+    public void releaseStudioData(String serverId) {
+        if (FlowEditorScreen.hasOpenStudioScreenForServer(serverId)) return;
+        ReSyncFlowClient source = connectionManager.getFlowClient(serverId);
+        if (source != null) source.releaseStudioData();
+    }
+
     public void onStudioReady(String serverId) {
         ServerConnectionToken token = captureServerConnectionToken(serverId);
         runIfCurrentServerConnection(token, () -> {
+            if (FlowEditorScreen.hasOpenStudioScreenForServer(serverId)) token.source().retainStudioData();
             studioFullEditorSession.onReady(serverId);
             FlowEditorScreen studioScreen = FlowEditorScreen.getStudioScreen(serverId);
             flushPendingStudioDocumentOpeners(serverId, studioScreen);
@@ -4192,7 +4347,7 @@ public class FlowManager {
                 if (!closed && !creationJournalLoaded) {
                     loadCreationJournal();
                 }
-            }, java.time.Duration.ofMillis(delayMillis));
+            }, Duration.ofMillis(delayMillis));
         } catch (RuntimeException exception) {
             creationJournalRetryScheduled.set(0);
         }
@@ -7263,7 +7418,7 @@ public class FlowManager {
                 creationJournalScheduler.schedule(() -> {
                     creationJournalCleanupRetryScheduled.set(0);
                     enqueueCreationJournalCleanup();
-                }, java.time.Duration.ofSeconds(CREATION_JOURNAL_RETRY_DELAY_SECONDS));
+                }, Duration.ofSeconds(CREATION_JOURNAL_RETRY_DELAY_SECONDS));
             } catch (RuntimeException exception) {
                 creationJournalCleanupRetryScheduled.set(0);
             }
@@ -13205,6 +13360,85 @@ public class FlowManager {
             return;
         }
         projectMembershipRevisions.put(serverId, projectMembershipRevision.incrementAndGet());
+        publishMembershipChange(serverId);
+    }
+
+    private void publishMembershipChange(String serverId) {
+        List<MembershipObserver> listeners;
+        synchronized (membershipObservers) {
+            listeners = membershipObservers.entrySet().stream().filter(entry -> entry.getKey().serverId().equals(serverId))
+                .flatMap(entry -> entry.getValue().stream()).toList();
+        }
+        for (MembershipObserver listener : listeners) listener.signal();
+    }
+
+    public AutoCloseable observeTypedMembership(ServerConnectionToken token, Runnable changed) {
+        Objects.requireNonNull(token, "A ReSync Connection Is Required");
+        Objects.requireNonNull(changed, "A Resource Listener Is Required");
+        if (!isCurrentServerConnection(token)) throw new IllegalStateException("The ReSync Connection Changed");
+        MembershipObserver observer = new MembershipObserver(token, changed);
+        synchronized (membershipObservers) {
+            if (closed) throw new IllegalStateException("ReSync Is Closing");
+            membershipObservers.computeIfAbsent(token, ignored -> new HashSet<>()).add(observer);
+        }
+        if (!isCurrentServerConnection(token)) observer.signal();
+        return observer;
+    }
+
+    private final class MembershipObserver implements AutoCloseable {
+        private final ServerConnectionToken token;
+        private final Runnable changed;
+        private boolean active = true;
+        private boolean queued;
+
+        private MembershipObserver(ServerConnectionToken token, Runnable changed) { this.token = token; this.changed = changed; }
+
+        private void signal() {
+            synchronized (membershipObservers) {
+                if (!active || queued) return;
+                queued = true;
+            }
+            ScreenManager.getInstance().execute(() -> {
+                synchronized (membershipObservers) {
+                    queued = false;
+                    if (!active || closed) return;
+                }
+                changed.run();
+                if (!isCurrentServerConnection(token)) close();
+            });
+        }
+
+        @Override public void close() {
+            synchronized (membershipObservers) {
+                active = false;
+                Set<MembershipObserver> listeners = membershipObservers.get(token);
+                if (listeners == null) return;
+                listeners.remove(this);
+                if (listeners.isEmpty()) membershipObservers.remove(token);
+            }
+        }
+    }
+
+    public long typedMembershipRevision(ServerConnectionToken token) {
+        if (!isCurrentServerConnection(token)) throw new IllegalStateException("The ReSync Connection Changed");
+        return projectMembershipRevisions.getOrDefault(token.serverId(), 0L);
+    }
+
+    public void requestTypedMembership(ServerConnectionToken token, ReSyncResourceType type, boolean refresh) {
+        if (type == null || !type.enabled() || type == ReSyncResourceType.PROJECT_METADATA) throw new IllegalArgumentException("A Supported ReSync Resource Type Is Required");
+        if (token == null || !isCurrentServerConnection(token) || !attachCoreGraphListener(token.source())) throw new IllegalStateException("The ReSync Connection Changed");
+        if (!runIfCurrentServerConnection(token, () -> {
+            if (!synchronizeAuthorityEpoch(token.serverId())) throw new IllegalStateException("ReSync Resource Access Is Not Ready");
+            TypedMembershipState membership = typedMemberships.get(new TypedMembershipKey(token.serverId(), type));
+            if (refresh || membership == null || !sameWorkspaceRefreshGeneration(membership.token(), token) || !membership.complete()
+                || !token.source().isResourceListAuthoritative(type)) token.source().requestResourceList(type);
+        })) throw new IllegalStateException("The ReSync Connection Changed");
+    }
+
+    public void requestWorldSnapshot(ServerConnectionToken token, boolean refresh) {
+        if (!runIfCurrentServerConnection(token, () -> {
+            if (refresh || currentWorldSnapshot(token) == null) token.source().requestWorldSnapshot();
+        })) throw new IllegalStateException("The ReSync Connection Changed");
     }
 
     public List<ReSyncProjectMetadata.FolderEntry> getProjectFolders(String serverId) {
@@ -15088,8 +15322,31 @@ public class FlowManager {
         }
     }
 
+    public AutoCloseable addPlayerTrackingListener(String serverId, Consumer<PlayerTrackingUpdate> admitted, Runnable unavailable) {
+        AutoCloseable listener = playerService.addListener(serverId, admitted, unavailable);
+        ReSyncFlowClient source = connectionManager.getFlowClient(serverId);
+        AutoCloseable watch;
+        try {
+            watch = source == null ? () -> {} : source.watchPlayerRoster();
+        } catch (RuntimeException | Error failure) {
+            try { listener.close(); } catch (Exception ignored) { }
+            throw failure;
+        }
+        return () -> {
+            try {
+                listener.close();
+            } finally {
+                watch.close();
+            }
+        };
+    }
+
     public void applyPlayerTrackingUpdate(String serverId, PlayerTrackingUpdate update) {
         playerService.applyPlayerTrackingUpdate(serverId, update);
+    }
+
+    public void applyPlayerData(String serverId, UUID playerId, Map<String, Object> data) {
+        playerService.applyPlayerData(serverId, playerId, data);
     }
 
     public PlayerDossier getPlayerDossier(String serverId, UUID playerId) {
@@ -15108,12 +15365,40 @@ public class FlowManager {
         if (serverId == null || serverId.isBlank()) {
             return Async.failed(new IllegalArgumentException("Server Identifier Is Required"));
         }
-        requestPlayerTrackingSnapshot(serverId);
-        return Async.completed(getOnlinePlayersForServer(serverId));
+        ServerConnectionToken token = captureServerConnectionToken(serverId);
+        if (!isCurrentServerConnection(token) || token.source() == null || !token.source().isConnectedState()) {
+            return Async.failed(new IllegalStateException("ReSync Unavailable"));
+        }
+        Async<List<PlayerDossier>> result = Async.pending();
+        AutoCloseable listener = addPlayerTrackingListener(token.serverId(), update -> {
+            if (!isCurrentServerConnection(token)) result.fail(new IllegalStateException("ReSync Connection Changed"));
+            else if ("roster".equalsIgnoreCase(update.getType()) || "snapshot".equalsIgnoreCase(update.getType())) {
+                result.complete(getOnlinePlayersForServer(token.serverId()));
+            }
+        }, () -> result.fail(new IllegalStateException("ReSync Disconnected")));
+        TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(
+            () -> result.fail(new IllegalStateException("ReSync Player Request Timed Out")), Duration.ofSeconds(5));
+        result.whenComplete((players, failure) -> {
+            timeout.cancel();
+            try { listener.close(); } catch (Exception ignored) { }
+        });
+        return result;
     }
 
     public long getPlayerTrackingSnapshotRevision(String serverId) {
         return playerService.snapshotRevision(serverId);
+    }
+
+    public boolean isPlayerRosterCurrent(String serverId) {
+        return playerService.rosterCurrent(serverId);
+    }
+
+    public PlayerTrackingUpdate getPlayerRoster(String serverId) {
+        return playerService.roster(serverId);
+    }
+
+    public long getPlayerTrackingRevision(String serverId) {
+        return playerService.playerRevision(serverId);
     }
 
     public void requestPlayerTrackingSnapshot(String serverId) {
@@ -15137,9 +15422,7 @@ public class FlowManager {
     public AutoCloseable watchPlayer(String serverId, UUID playerId) {
         ReSyncFlowClient client = connectionManager.getFlowClient(serverId);
         if (client == null || !client.isConnectedState() || playerId == null) return () -> {};
-        client.watchPlayer(playerId);
-        client.requestPlayerControlCapabilities();
-        return () -> client.unwatchPlayer(playerId);
+        return client.watchPlayerData(playerId);
     }
 
     public Async<JsonObject> requestPlayerControl(String serverId, String action, UUID playerId, Map<String, Object> payload) {
@@ -15183,12 +15466,17 @@ public class FlowManager {
         return worldService.getWorldSnapshot(serverId);
     }
 
+    public WorldSnapshot currentWorldSnapshot(ServerConnectionToken connection) {
+        return isCurrentServerConnection(connection) && sameWorkspaceRefreshGeneration(worldSnapshotGenerations.get(connection.serverId()), connection)
+            ? worldService.getWorldSnapshot(connection.serverId()) : null;
+    }
+
     public WorldOperationResult getLastWorldOperationResult(String serverId) {
         return worldService.getLastWorldOperationResult(serverId);
     }
 
     public WorldMapSnapshot getWorldMapSnapshot(String serverId, String worldName) {
-        return worldService.getWorldMapSnapshot(serverId, worldName);
+        return worldService.getWorldMapSnapshot(connectionManager.connectionKey(serverId), worldName);
     }
 
     public void applyWorldManagementMessage(String serverId, WorldChannelMessage message) {

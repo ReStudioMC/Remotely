@@ -4,6 +4,15 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.flow.data.FlowGraph;
@@ -76,6 +85,22 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         ContractRef.of(OWNER, CapabilityId.of("resource_create_presentation")));
     @TempDir
     Path tempDir;
+
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void setUp() {
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+    }
 
     @Test
     void genericCreationFromExactTombstoneReachesWireWithLocalDeletedRevisionFence() throws Exception {
@@ -955,11 +980,25 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         return new ServerResourceLocator(SERVER, ContractRef.of(OWNER, ResourceTypeId.of(type.typeId())), id);
     }
 
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
+    }
+
     private static final class Probe extends RemotelyClient {
         private final RetryManager manager;
 
         private Probe(String failFirstId, Path stateRoot) {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new RetryManager(this, failFirstId, stateRoot);
         }
 

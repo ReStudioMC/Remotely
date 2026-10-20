@@ -29,6 +29,9 @@ final class FlowManagerStudioOpenLifecycleTest {
         TestHost host = new TestHost();
         RemotelyClient client = new RemotelyClient(RemotelyComposition.browser(host).build());
         FlowManager manager = new FlowManager(client, null);
+        manager.install();
+        ApplicationHostRegistry.install(host);
+        RemotelyClient.INSTANCE = client;
         Screen launchSurface = new Screen();
         Screen settledSurface = new Screen();
         ClientServerView server = new ClientServerView();
@@ -54,9 +57,6 @@ final class FlowManagerStudioOpenLifecycleTest {
         }
     }
 
-    private static final class TestHost implements ApplicationHost {
-        private final Async<ReSyncProvisioningService.StartupProbeResult> preparation = Async.pending();
-        private Screen screen;
     @Test
     void disconnectedFullEditorClosesFromTheLoadingSurface() {
         ThemeManager.initBrowserDefaults();
@@ -91,6 +91,9 @@ final class FlowManagerStudioOpenLifecycleTest {
         }
     }
 
+    private static final class TestHost implements ApplicationHost {
+        private final Async<ReSyncProvisioningService.StartupProbeResult> preparation = Async.pending();
+        private Screen screen;
 
         @Override
         public void setScreen(Screen screen) {
@@ -124,10 +127,10 @@ final class FlowManagerStudioOpenLifecycleTest {
 
         @Override
         public void openParentScreen(Screen currentScreen, Object parent) {
+            screen = parent instanceof Screen next ? next : null;
         }
 
         @Override
-            screen = parent instanceof Screen next ? next : null;
         public void setClipboard(String text) {
         }
 

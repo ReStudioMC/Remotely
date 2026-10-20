@@ -1,8 +1,20 @@
 package redxax.oxy.remotely.data.flow;
 
+import restudio.rebase.resync.ReSyncDecodedFrame;
+import restudio.rebase.resync.ReSyncFrameCodec;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
 import redxax.oxy.remotely.RemotelyClient;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.contract.canonical.JsonValue;
@@ -36,6 +48,7 @@ import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePage;
 import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
@@ -70,6 +83,87 @@ class GenericCoreGraphRequestTest {
         new ContentHash("b".repeat(64)));
     private static final ProtocolEnvelopeCodec<Map<String, Object>> CODEC =
         new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json());
+
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void setUp() {
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+    }
+
+    @Test
+    void authoringQueryRejectsMismatchedMutationAndChecksumBeforeAcceptingExactResult() {
+        Probe probe = new Probe();
+        CapturingTransport transport = new CapturingTransport();
+        ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), transport, probe,
+            new ReSyncCatalogPublicationCache());
+        try {
+            JsonObject capabilities = genericCapabilities();
+            JsonObject contract = new JsonObject();
+            contract.addProperty("version", ReSyncProtocolContract.FLOW_CONTRACT.version());
+            contract.addProperty("minimumClientVersion", ReSyncProtocolContract.FLOW_CONTRACT.minimumClientVersion());
+            List<String> supported = new ArrayList<>(ReSyncProtocolContract.FLOW_CONTRACT.requiredCapabilities());
+            supported.add(ResourceAuthoringQuery.CAPABILITY.id().value());
+            contract.add("supported", array(supported.toArray(String[]::new)));
+            contract.add("negotiated", array(supported.toArray(String[]::new)));
+            capabilities.add("flowContract", contract);
+            authenticate(client, transport, capabilities);
+            assertTrue(client.resourceAuthoringAvailable());
+            for (int scenario = 0; scenario < 3; scenario++) {
+                ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SAVE,
+                    resource("flow", "authoring-response"), 1L, UUID.randomUUID(),
+                    ResourcePayloadCodecs.json().canonicalize(Map.of("value", "exact")));
+                var pending = client.requestResourceAuthoring(query, () -> true);
+                await(() -> transport.frames().stream()
+                    .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE)
+                    .map(frame -> CODEC.decodeBytes(frame.payload()))
+                    .anyMatch(envelope -> ResourceAuthoringQuery.OPERATION.equals(envelope.operation())
+                        && envelope.body() instanceof ProtocolBody.ControlRequest body
+                        && query.mutationId().equals(ResourceAuthoringQuery.decode(body).mutationId())));
+                ProtocolEnvelope<Map<String, Object>> request = transport.frames().stream()
+                    .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE)
+                    .map(frame -> CODEC.decodeBytes(frame.payload()))
+                    .filter(envelope -> ResourceAuthoringQuery.OPERATION.equals(envelope.operation())
+                        && envelope.body() instanceof ProtocolBody.ControlRequest body
+                        && query.mutationId().equals(ResourceAuthoringQuery.decode(body).mutationId())).findFirst().orElseThrow();
+                assertFalse(pending.isDone());
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("resource", query.resource().canonicalText());
+                result.put("mutationId", scenario == 0 ? UUID.randomUUID().toString() : query.mutationId().toString());
+                result.put("authorityEpoch", Long.toString(request.authorityEpoch()));
+                result.put("revision", "1");
+                result.put("payloadHash", scenario == 1 ? "0".repeat(64) : query.payload().checksum().canonicalText());
+                result.put("status", "valid");
+                result.put("valid", true);
+                result.put("diagnostics", List.of());
+                ProtocolEnvelope<Map<String, Object>> response = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
+                    request.contractVersion(), UUID.randomUUID(), request.requestId(), request.correlationId(), request.traceId(),
+                    request.serverId(), null, 0L, request.authorityEpoch(), null,
+                    ResourceAuthoringQuery.OPERATION, Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE,
+                    null, null, false, null, null, null, null, null, 0L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
+                    new ProtocolBody.ControlResponse("save", result));
+                transport.receiveEnvelope(CODEC.encodeBytes(response));
+                await(pending::isDone);
+                if (scenario < 2) assertNotNull(pending.failure(), "Mismatched validation identity must fail");
+                else {
+                    assertNull(pending.failure());
+                    assertEquals(result, ((ProtocolBody.ControlResponse) pending.value().body()).values());
+                }
+            }
+        } finally {
+            client.shutdown();
+            probe.close();
+        }
+    }
 
     @Test
     void coreRequestPayloadTypeMatchesTheExpectedResponseContract() throws Exception {
@@ -468,8 +562,12 @@ class GenericCoreGraphRequestTest {
     }
 
     private static void authenticate(ReSyncFlowClient client, CapturingTransport transport) {
+        authenticate(client, transport, genericCapabilities());
+    }
+
+    private static void authenticate(ReSyncFlowClient client, CapturingTransport transport, JsonObject capabilities) {
         client.connect().join();
-        transport.receiveHandshake(genericCapabilities().toString());
+        transport.receiveHandshake(capabilities.toString());
         awaitConnected(client);
         establishTypedCatalogAuthority(client);
         awaitStartupSettled(client, transport);
@@ -702,7 +800,7 @@ class GenericCoreGraphRequestTest {
         private final FlowManager manager;
 
         private Probe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new FlowManager(this, null) {
                 @Override
                 public ServerConnectionToken captureServerConnectionToken(String serverId, ReSyncFlowClient source) {
@@ -733,6 +831,20 @@ class GenericCoreGraphRequestTest {
         private void close() {
             manager.shutdown();
         }
+    }
+
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
     }
 
     private static final class CapturingTransport implements ReSyncFrameTransport {

@@ -21,6 +21,7 @@ final class FlowManagerConnectionSnapshotConcurrencyTest {
     void currentConnectionReadsDoNotWaitForTheGenerationMonitor() throws Exception {
         String serverId = ServerId.deterministic("connection-snapshot-concurrency").canonicalText();
         FlowManager manager = new FlowManager(null, null);
+        manager.install();
         ScriptedReSyncTransport transport = new ScriptedReSyncTransport();
         ReSyncFlowClient client = new ReSyncFlowClient(serverId, transport, null);
         try {

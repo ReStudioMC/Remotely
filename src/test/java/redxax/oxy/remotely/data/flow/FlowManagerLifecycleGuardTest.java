@@ -24,8 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class FlowManagerLifecycleGuardTest {
     @Test
     void retiringAnOlderManagerCannotClearThePublishedOwner(@TempDir Path stateRoot) throws Exception {
-        FlowManager older = new FlowManager(null, null, null, redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(stateRoot.resolve("older")));
-        FlowManager newer = new FlowManager(null, null, null, redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(stateRoot.resolve("newer")));
+        FlowManager older = new FlowManager(null, null, null, DesktopReSyncStorage.fromKey(stateRoot.resolve("older")));
+        older.install();
+        FlowManager newer = new FlowManager(null, null, null, DesktopReSyncStorage.fromKey(stateRoot.resolve("newer")));
+        newer.install();
 
         assertSame(newer, FlowManager.getInstance());
         assertDoesNotThrow(older::shutdown);

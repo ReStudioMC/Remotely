@@ -1,6 +1,13 @@
 package redxax.oxy.remotely.data.flow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import redxax.oxy.remotely.util.TaskIdentities;
+import redxax.oxy.remotely.util.DesktopTaskIdentities;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.resync.flow.identity.ServerId;
@@ -37,6 +44,33 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncConnectionManagerLiveSessionTest {
+    private TaskIdentities.Access previousIdentity;
+    private ExecutorService worker;
+    private Async.Snapshot previousAsync;
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void prepareScheduler() {
+        previousIdentity = TaskIdentities.access;
+        DesktopTaskIdentities.install();
+        previousAsync = Async.snapshot();
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+        worker = Executors.newCachedThreadPool();
+        Async.installExecutor(worker::execute, ignored -> Thread.currentThread().interrupt());
+    }
+
+    @AfterEach
+    void closeScheduler() {
+        TaskIdentities.install(previousIdentity);
+        Async.restore(previousAsync);
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+        worker.shutdownNow();
+    }
+
 
     @Test
     void mismatchedFramePeerIdentityIsRejectedBeforeOwnerPublication() {

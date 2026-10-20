@@ -7,18 +7,11 @@ import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
+import restudio.rebase.resync.ReSyncActiveRoot;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Base64;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -195,7 +188,7 @@ public final class DesktopReSyncLocalInstances {
             }
             Path serverIdPath = configPath.resolveSibling("server-id").normalize();
             if (!serverIdPath.getParent().equals(configPath.getParent()) || !Files.isRegularFile(serverIdPath)) {
-                return ReSyncLocalInstances.LocalProfile.missing("ReSyncServerIdMissing", true);
+                return ReSyncLocalInstances.LocalProfile.missing(legacy(pluginsPath, configPath) ? "ReSyncLegacyInstallation" : "ReSyncServerIdMissing", true);
             }
             return ReSyncLocalInstances.LocalProfile.found(Files.readString(configPath), "127.0.0.1",
                 Files.readString(serverIdPath));
@@ -231,7 +224,7 @@ public final class DesktopReSyncLocalInstances {
             Path serverIdPath = configPath.resolveSibling("server-id").normalize();
             if (!serverIdPath.getParent().equals(configPath.getParent())
                 || !Boolean.TRUE.equals(fileExists(fs, serverIdPath))) {
-                return ReSyncLocalInstances.LocalProfile.missing("ReSyncServerIdMissing", true);
+                return ReSyncLocalInstances.LocalProfile.missing(legacy(pluginsPath, configPath) ? "ReSyncLegacyInstallation" : "ReSyncServerIdMissing", true);
             }
             return ReSyncLocalInstances.LocalProfile.found(content, backendHost, readFile(fs, serverIdPath));
         } catch (IllegalStateException error) {
@@ -242,6 +235,10 @@ public final class DesktopReSyncLocalInstances {
         } catch (Exception error) {
             return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncConfigurationUnavailable", false);
         }
+    }
+
+    private static boolean legacy(Path pluginsPath, Path configPath) {
+        return configPath.toAbsolutePath().normalize().equals(pluginsPath.toAbsolutePath().normalize().resolve("ReSync").resolve("config.properties").normalize());
     }
 
     private static Path resolveReSyncConfigPath(Path pluginsPath, CheckedPathPredicate exists,
@@ -262,20 +259,7 @@ public final class DesktopReSyncLocalInstances {
     }
 
     private static Path resolveActiveRoot(Path coordinationRoot, String pointer) {
-        if (pointer == null) {
-            throw new IllegalArgumentException("ReSync active root pointer is unavailable");
-        }
-        String[] lines = pointer.strip().split("\\R", -1);
-        if (lines.length != 3 || !"format=1".equals(lines[0]) || !lines[1].startsWith("root=")
-            || !lines[2].startsWith("hash=")) {
-            throw new IllegalArgumentException("ReSync active root pointer is invalid");
-        }
-        String encoded = lines[1].substring("root=".length());
-        String relative = decodeCanonicalPath(encoded);
-        String expectedHash = lines[2].substring("hash=".length());
-        if (!expectedHash.matches("[0-9a-fA-F]{64}") || !sha256(relative).equalsIgnoreCase(expectedHash)) {
-            throw new IllegalArgumentException("ReSync active root pointer hash is invalid");
-        }
+        String relative = ReSyncActiveRoot.relative(pointer);
         Path relativePath = Path.of(relative);
         Path scope = coordinationRoot.toAbsolutePath().normalize();
         Path activeRoot = scope.resolve(relativePath).normalize();
@@ -284,33 +268,6 @@ public final class DesktopReSyncLocalInstances {
             throw new IllegalArgumentException("ReSync active root pointer escapes its scope");
         }
         return activeRoot;
-    }
-
-    private static String decodeCanonicalPath(String encoded) {
-        try {
-            byte[] bytes = Base64.getUrlDecoder().decode(encoded);
-            String decoded = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes)).toString();
-            if (!Base64.getUrlEncoder().withoutPadding()
-                .encodeToString(decoded.getBytes(StandardCharsets.UTF_8))
-                .equals(encoded)) {
-                throw new IllegalArgumentException("ReSync active root pointer is not canonical");
-            }
-            return decoded;
-        } catch (IllegalArgumentException | CharacterCodingException exception) {
-            throw new IllegalArgumentException("ReSync active root pointer is invalid", exception);
-        }
-    }
-
-    private static String sha256(String value) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                .digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is unavailable", exception);
-        }
     }
 
     @FunctionalInterface
