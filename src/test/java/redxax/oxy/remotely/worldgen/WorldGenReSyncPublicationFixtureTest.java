@@ -6,10 +6,11 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.DesktopReSyncStorage;
 import redxax.oxy.remotely.data.flow.ReSyncCatalogPublicationCache;
-import redxax.oxy.remotely.data.flow.ReSyncDecodedFrame;
+import restudio.rebase.resync.ReSyncDecodedFrame;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
-import redxax.oxy.remotely.data.flow.ReSyncFrameCodec;
+import restudio.rebase.resync.ReSyncFrameCodec;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncLiveServerSession;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
@@ -19,6 +20,7 @@ import redxax.oxy.remotely.flow.data.FlowNode;
 import redxax.oxy.remotely.worldgen.data.WorldGenGraph;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
+import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
 import restudio.resync.flow.identity.ServerId;
@@ -76,7 +78,8 @@ class WorldGenReSyncPublicationFixtureTest {
 
         ProductionWireTransport transport = new ProductionWireTransport(publication.key());
         FlowManager flowManager = new FlowManager(null, null,
-            ignored -> new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(temporaryDirectory.resolve("catalog-cache"))));
+            ignored -> new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(temporaryDirectory.resolve("catalog-cache"))));
+        flowManager.install();
         ReSyncFlowClient client = flowManager.activateLiveReSyncSession(
             new ReSyncLiveServerSession(server.canonicalText(), "WorldGen", transport));
         assertNotNull(client);
@@ -168,7 +171,7 @@ class WorldGenReSyncPublicationFixtureTest {
         }
     }
 
-    private static byte[] handshakeResponse(restudio.resync.flow.cache.CatalogCacheKey key) {
+    private static byte[] handshakeResponse(CatalogCacheKey key) {
         JsonObject capabilities = new JsonObject();
         capabilities.addProperty("serverId", key.serverId().canonicalText());
         capabilities.addProperty("catalogPublicationKey", key.canonicalText());
@@ -221,13 +224,13 @@ class WorldGenReSyncPublicationFixtureTest {
 
     private static final class ProductionWireTransport implements ReSyncFrameTransport {
         private final ReSyncFrameCodec codec = new ReSyncFrameCodec();
-        private final restudio.resync.flow.cache.CatalogCacheKey publicationKey;
+        private final CatalogCacheKey publicationKey;
         private final List<ReSyncDecodedFrame> sentFrames = new ArrayList<>();
         private Consumer<byte[]> frameHandler;
         private Runnable closeHandler;
         private boolean handshakeResponded;
 
-        private ProductionWireTransport(restudio.resync.flow.cache.CatalogCacheKey publicationKey) {
+        private ProductionWireTransport(CatalogCacheKey publicationKey) {
             this.publicationKey = publicationKey;
         }
 

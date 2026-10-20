@@ -88,6 +88,7 @@ public class WorldGenManager {
     private final Map<String, Long> registryInvalidations = new HashMap<>();
     private long registryInvalidationSequence;
     private final Map<String, PendingWorldGenSave> pendingSaves = BrowserSafeState.map();
+    private final Map<String, Set<ProjectObserver>> projectObservers = new HashMap<>();
     private final Map<String, PendingWorldGenDelete> pendingDeletes = BrowserSafeState.map();
     private final Map<String, DeferredWorldGenSave> deferredSaves = new HashMap<>();
     private final Map<String, PendingWorldGenDuplicate> pendingDuplicates = BrowserSafeState.map();
@@ -107,6 +108,60 @@ public class WorldGenManager {
 
     public static WorldGenManager getInstance() {
         return INSTANCE;
+    }
+
+    public AutoCloseable observeProjects(FlowManager.ServerConnectionToken connection, Runnable changed) {
+        Objects.requireNonNull(connection, "A ReSync Connection Is Required");
+        Objects.requireNonNull(changed, "A Project Listener Is Required");
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null || !manager.isCurrentServerConnection(connection)) throw new IllegalStateException("The ReSync Connection Changed");
+        ProjectObserver observer = new ProjectObserver(connection, changed);
+        synchronized (this) {
+            projectObservers.computeIfAbsent(connection.serverId(), ignored -> new HashSet<>()).add(observer);
+        }
+        if (!manager.isCurrentServerConnection(connection)) observer.signal();
+        return observer;
+    }
+
+    private void publishProjects(String serverId) {
+        List<ProjectObserver> observers;
+        synchronized (this) { observers = List.copyOf(projectObservers.getOrDefault(connectionServerId(serverId), Set.of())); }
+        observers.forEach(ProjectObserver::signal);
+    }
+
+    private final class ProjectObserver implements AutoCloseable {
+        private final FlowManager.ServerConnectionToken connection;
+        private final Runnable changed;
+        private boolean active = true;
+        private boolean queued;
+
+        private ProjectObserver(FlowManager.ServerConnectionToken connection, Runnable changed) { this.connection = connection; this.changed = changed; }
+
+        private void signal() {
+            synchronized (WorldGenManager.this) {
+                if (!active || queued) return;
+                queued = true;
+            }
+            ScreenManager.getInstance().execute(() -> {
+                synchronized (WorldGenManager.this) {
+                    queued = false;
+                    if (!active) return;
+                }
+                changed.run();
+                FlowManager manager = FlowManager.getInstance();
+                if (manager == null || !manager.isCurrentServerConnection(connection)) close();
+            });
+        }
+
+        @Override public void close() {
+            synchronized (WorldGenManager.this) {
+                active = false;
+                Set<ProjectObserver> observers = projectObservers.get(connection.serverId());
+                if (observers == null) return;
+                observers.remove(this);
+                if (observers.isEmpty()) projectObservers.remove(connection.serverId());
+            }
+        }
     }
 
     private static BrowserWork.Executor createMutationTimeoutScheduler() {
@@ -336,6 +391,7 @@ public class WorldGenManager {
         cancelPendingDuplicates(normalizedServerId, "ReSync Disconnected");
         previewController.clearServer(normalizedServerId);
         cancelSilentDuplicateTimeouts(normalizedServerId);
+        publishProjects(normalizedServerId);
     }
 
     public synchronized void shutdown() {
@@ -372,6 +428,8 @@ public class WorldGenManager {
         previewController.clearAll();
         cancelSilentDuplicateTimeouts(null);
         cancelPendingDuplicates(null, "ReSync Disconnected");
+        projectObservers.values().forEach(observers -> observers.forEach(observer -> observer.active = false));
+        projectObservers.clear();
     }
 
     public synchronized EpochDecision acceptAuthorityEpoch(String serverId, long authorityEpoch) {
@@ -861,6 +919,7 @@ public class WorldGenManager {
     }
 
     private void publishRegistryInvalidation(String serverId) {
+        publishProjects(serverId);
         NodeRegistry registry = NodeRegistry.getInstance();
         if (registry != null) {
             try {
@@ -3309,6 +3368,7 @@ public class WorldGenManager {
                 "project_store_rejected", 1, 0, "none", startedAt);
             return;
         }
+        publishProjects(serverId);
         traceWorldGenLifecycle(serverId, "worldgen_cache_apply", "project_data", projectId, "", "",
             connectionToken == null ? -1L : connectionToken.generation(), authorityEpoch, revision, "applied",
             "authoritative_project_cached", 1, 1, "pending", startedAt);
@@ -3450,6 +3510,7 @@ public class WorldGenManager {
                 "project_list_store_rejected", ids == null ? 0 : ids.size(), 0, "none", startedAt);
             return;
         }
+        publishProjects(serverId);
         traceWorldGenLifecycle(serverId, "worldgen_cache_apply", "project_list", null, "", "",
             connectionToken == null ? -1L : connectionToken.generation(), authorityEpoch, revision, "applied",
             "authoritative_project_list_cached", ids == null ? 0 : ids.size(), ids == null ? 0 : ids.size(),
@@ -3514,6 +3575,7 @@ public class WorldGenManager {
                 deletion.cancelTimeout();
                 try {
                     projectStore.removeProject(serverId, normalizedProjectId, revision);
+                    publishProjects(serverId);
                 } catch (RuntimeException | Error ignored) {
                 }
                 try {
@@ -3719,6 +3781,7 @@ public class WorldGenManager {
         save.cancelTimeout();
         try {
             projectStore.promoteDraftProject(serverId, save.draftTransfer, authoritativeRevision);
+            publishProjects(serverId);
             save.settleCommitted();
             executeWorldGenMutationUi(() -> save.finish("World Generation Saved", projectId, Notification.Type.SUCCESS));
         } catch (RuntimeException | Error exception) {

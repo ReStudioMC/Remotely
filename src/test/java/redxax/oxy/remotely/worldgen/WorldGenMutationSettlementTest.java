@@ -55,6 +55,7 @@ class WorldGenMutationSettlementTest {
         RecordingTransport firstTransport = new RecordingTransport();
         RecordingTransport secondTransport = new RecordingTransport();
         FlowManager flowManager = new FlowManager(null, null);
+        flowManager.install();
         try {
             ReSyncFlowClient firstClient = flowManager.activateLiveReSyncSession(
                 new ReSyncLiveServerSession(serverId, "WorldGen", firstTransport));
@@ -124,6 +125,7 @@ class WorldGenMutationSettlementTest {
         WorldGenManager manager = WorldGenManager.getInstance();
         String serverId = "worldgen-unavailable-" + UUID.randomUUID();
         FlowManager flowManager = new FlowManager(null, null);
+        flowManager.install();
         try {
             flowManager.activateLiveReSyncSession(new ReSyncLiveServerSession(serverId, "WorldGen", new OpenTransport()));
             WorldGenProject project = manager.createProjectTemplate("Hybrid", "Continental", "unavailable-" + UUID.randomUUID());
@@ -152,6 +154,7 @@ class WorldGenMutationSettlementTest {
         WorldGenManager manager = WorldGenManager.getInstance();
         String serverId = "worldgen-shutdown-" + UUID.randomUUID();
         FlowManager flowManager = new FlowManager(null, null);
+        flowManager.install();
         try {
             ReSyncFlowClient client = flowManager.activateLiveReSyncSession(
                 new ReSyncLiveServerSession(serverId, "WorldGen", new OpenTransport()));

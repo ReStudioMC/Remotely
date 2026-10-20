@@ -26,6 +26,7 @@ class WorldGenManagerAuthorityEpochTest {
         WorldGenManager manager = WorldGenManager.getInstance();
         String serverId = "worldgen-save-admission-" + UUID.randomUUID();
         FlowManager flowManager = new FlowManager(null, null);
+        flowManager.install();
         try {
             ReSyncFlowClient client = flowManager.activateLiveReSyncSession(
                 new ReSyncLiveServerSession(serverId, "WorldGen", new OpenTransport()));
@@ -65,6 +66,7 @@ class WorldGenManagerAuthorityEpochTest {
         WorldGenManager manager = WorldGenManager.getInstance();
         String serverId = "worldgen-reconnect-" + UUID.randomUUID();
         FlowManager flowManager = new FlowManager(null, null);
+        flowManager.install();
         try {
             ReSyncFlowClient client = flowManager.activateLiveReSyncSession(
                 new ReSyncLiveServerSession(serverId, "WorldGen", new OpenTransport()));
