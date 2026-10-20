@@ -39,7 +39,11 @@
     <link rel="preload" as="font" type="font/ttf" href="assets/restudio/fonts/web/MinecraftDefault-Regular.ttf" crossorigin>
     <script>window.__RESCREEN_FONT_CACHE__ = "__RESCREEN_FONT_CACHE__";</script>
     <script src="assets/restudio/web/rescreen-web.js"></script>
+    <script src="assets/restudio/web/downloads.js"></script>
+    <script src="assets/restudio/web/minecraft-assets.js"></script>
     <script src="assets/minecraft/catalog.js"></script>
+    <script src="assets/restudio/remodel/remodel-web.js"></script>
+    <script src="assets/restudio/remodel/models.js"></script>
     <script>
         window.__remotelyUpdate = ReScreenWeb.createUpdateMonitor({
             appTitle: "Remotely",
@@ -85,22 +89,38 @@
 </div>
 <script>
     window.__REMOTELY_WEB_CONFIG__ = window.__REMOTELY_WEB_CONFIG__ || {};
-    window.__remotelySetStatus = function (message) {
+    window.__remotelySetStatus = function (message, failed = true) {
         const status = document.getElementById("remotely-status");
         if (!status) return;
         status.hidden = false;
-        status.dataset.failed = "true";
+        status.dataset.failed = failed ? "true" : "false";
         status.querySelector(".rescreen-boot-message").textContent = String(message || "Remotely Web Could Not Start").slice(0, 240);
         document.title = "Remotely";
     };
 </script>
 <script>
+    const remotelyIcons = ReScreenWeb.installIconAtlas({manifestName: "__RESCREEN_ICON_ATLAS_MANIFEST__"}).catch(error => {
+        console.warn("ReScreen icon atlas unavailable", error);
+    });
     const startRemotely = () => {
         const remotelyBundle = document.createElement("script");
+        let bundleFinished = false;
+        const finishBundle = () => {
+            if (bundleFinished) return false;
+            bundleFinished = true;
+            window.clearTimeout(bundleTimeout);
+            remotelyBundle.onload = null;
+            remotelyBundle.onerror = null;
+            return true;
+        };
+        const bundleTimeout = window.setTimeout(() => {
+            if (!bundleFinished) window.__remotelySetStatus("Remotely Web Is Still Loading", false);
+        }, 60000);
         remotelyBundle.id = "remotely-bundle";
         remotelyBundle.src = "js/remotely-browser.js?v=" + encodeURIComponent(window.__remotelyUpdate.localBuildId);
         remotelyBundle.onload = () => {
-            window.__remotelyUpdate.preflight().then(shouldStart => {
+            if (!finishBundle()) return;
+            remotelyIcons.then(() => window.__remotelyUpdate.preflight()).then(shouldStart => {
                 if (!shouldStart) return;
                 if (typeof window.main !== "function") {
                     window.__remotelySetStatus("Remotely Web Bundle Did Not Load");
@@ -115,15 +135,12 @@
                 }
             }, () => window.__remotelySetStatus("Remotely Web Update Could Not Load"));
         };
-        remotelyBundle.onerror = () => window.__remotelySetStatus("Remotely Web Bundle Did Not Load");
+        remotelyBundle.onerror = () => {
+            if (finishBundle()) window.__remotelySetStatus("Remotely Web Bundle Did Not Load. Reload To Retry");
+        };
         document.body.appendChild(remotelyBundle);
     };
-    Promise.all([
-        window.__remotelyUpdate.preflight(),
-        ReScreenWeb.installIconAtlas({manifestName: "__RESCREEN_ICON_ATLAS_MANIFEST__"}).catch(error => {
-            console.warn("ReScreen icon atlas unavailable", error);
-        })
-    ]).then(([shouldStart]) => {
+    window.__remotelyUpdate.preflight().then(shouldStart => {
         if (shouldStart) startRemotely();
     }, () => window.__remotelySetStatus("Remotely Web Update Could Not Load"));
 </script>

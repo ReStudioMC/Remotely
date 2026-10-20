@@ -1,0 +1,745 @@
+package redxax.oxy.remotely.collaboration;
+
+import restudio.rebase.collaboration.ServerCollaborationRuntime;
+import restudio.rebase.collaboration.ServerCollaborationOwner;
+import restudio.rebase.collaboration.ServerCollaborationModels;
+import restudio.rebase.collaboration.ServerCollaborationClient;
+import restudio.rebase.collaboration.CollaborationGuestAccess;
+import restudio.rebase.collaboration.CollaborationGuestSessions;
+import restudio.rebase.collaboration.CollaborationControllerTransport;
+import restudio.rebase.controller.ControllerOperation;
+
+import redxax.oxy.remotely.RemotelyClient;
+import restudio.rebase.collaboration.ServerCollaborationModels.Server;
+import restudio.rebase.collaboration.ServerCollaborationModels.Participant;
+import restudio.rebase.collaboration.ServerCollaborationModels.RespondRequest;
+import restudio.rebase.collaboration.ServerCollaborationModels.Session;
+import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
+import redxax.oxy.remotely.host.ApplicationHost;
+import restudio.rebase.ui.screens.collaboration.CollaborationScreen;
+import restudio.rebase.restudio.community.ReStudioCommunityProviders;
+import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
+import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
+import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
+import redxax.oxy.remotely.ui.server.ServerTerminalPlatform;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import restudio.rebase.backend.RemotePath;
+import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
+import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
+import restudio.rescreen.platform.Clock;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.platform.websocket.WebSocketTransport;
+import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.rescreen.ReScreen;
+import restudio.rescreen.ui.settings.Setting;
+import restudio.rescreen.ui.widgets.ContextMenuWidget;
+import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.Identifier;
+import restudio.rebase.collaboration.ServerCollaborationModels.JoinRequest;
+
+import java.time.Duration;
+import java.util.UUID;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.HashSet;
+import java.util.function.Consumer;
+import java.util.Objects;
+import java.util.function.Supplier;
+
+public final class CollaborationComposition implements AutoCloseable {
+    private static final ServerTerminalPlatform.Access SIGN_IN = new ServerTerminalPlatform.Access("Sign In To Connect", Identifier.icon("ReCollab.png"), "", null);
+    private static final ServerTerminalPlatform.Access UNAVAILABLE = new ServerTerminalPlatform.Access("Server Access Is Unavailable", Identifier.icon("ReCollab.png"), "", null);
+    private final ServerCollaborationRuntime runtime;
+    private final ServerCollaborationClient client;
+    private final TaskScheduler scheduler;
+    private Presence presence;
+    private TaskScheduler.ScheduledTask presencePoll;
+    private final Set<String> receiptNotices = new HashSet<>();
+    private final Set<String> receiptReads = new HashSet<>();
+    private final ServerCollaborationOwner localOwner;
+    private final Map<String, ServerCollaborationOwner> remoteOwners = new LinkedHashMap<>();
+    private final Map<String, Consumer<Snapshot>> ownerListeners = new LinkedHashMap<>();
+    private RemotelyClient attachedClient;
+    private final CollaborationGuests guests = new CollaborationGuests();
+    private final Supplier<String> accountAuthority;
+    private final Supplier<String> accountSubject;
+    private final List<Runnable> cleanup = new ArrayList<>();
+    private volatile boolean closed;
+    private boolean released;
+    private boolean closeRunning;
+    private Async<Void> closeAttempt;
+    private String authority;
+    private final Map<String, Object> owners = new LinkedHashMap<>();
+    private final Map<String, String> resources = new LinkedHashMap<>();
+    private final Set<String> notices = new HashSet<>();
+    private Consumer<Snapshot> listener;
+    private JoinPrompt joinPrompt;
+    private Async<List<Server>> directoryLoading;
+    private final Map<String, Async<Participant>> joining = new LinkedHashMap<>();
+    private final Map<String, String> joinFailures = new LinkedHashMap<>();
+    private Map<String, Server> directory = Map.of();
+    private Map<String, ServerTerminalPlatform.Access> connections = Map.of();
+
+    public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
+                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject) {
+        this.accountAuthority = Objects.requireNonNull(accountAuthority);
+        this.accountSubject = Objects.requireNonNull(accountSubject);
+        this.client = Objects.requireNonNull(client);
+        this.scheduler = Objects.requireNonNull(scheduler);
+        runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests);
+        localOwner = ServerCollaborationOwner.local(runtime);
+        authority = currentAuthority();
+        presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
+    }
+
+    private synchronized void keepPresence() {
+        if (closed) return;
+        String account = currentAuthority();
+        if (!account.equals(authority)) { accountChanged(); return; }
+        if (account.isBlank()) {
+            presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+            return;
+        }
+        refreshDirectory();
+        if (presence == null) presence = new Presence(account);
+        Presence lease = presence;
+        if (lease.work != null && !lease.work.isDone()) return;
+        Async<Void> actual;
+        try { actual = client.presence(lease.opened ? "PUT" : "POST", lease.id); }
+        catch (Throwable failure) { actual = Async.failed(failure); }
+        Async<Void> sent = actual;
+        Async<Void> request = Async.withTimeout(actual, scheduler, Duration.ofSeconds(15));
+        lease.work = request;
+        request.whenComplete((ignored, failure) -> {
+            if (failure != null) sent.cancel();
+            synchronized (CollaborationComposition.this) {
+                if (closed) return;
+                if (presence != lease || lease.closed || !lease.account.equals(currentAuthority())) {
+                    retirePresence(lease);
+                    return;
+                }
+                if (failure == null) {
+                    lease.opened = true;
+                    presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+                } else {
+                    presence = null;
+                    retirePresence(lease).whenComplete((nothing, cleanup) -> {
+                        synchronized (CollaborationComposition.this) {
+                            if (!closed && presence == null) presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private synchronized Async<Void> stopPresence() {
+        if (presencePoll != null) presencePoll.cancel();
+        presencePoll = null;
+        Presence lease = presence;
+        presence = null;
+        return lease == null ? Async.completed(null) : retirePresence(lease);
+    }
+
+    private synchronized Async<Void> retirePresence(Presence lease) {
+        if (lease.retirement != null) return lease.retirement;
+        lease.closed = true;
+        Async<Void> result = Async.pending();
+        lease.retirement = result;
+        Async<Void> pending = lease.work == null ? Async.completed(null) : lease.work.handle((ignored, failure) -> null);
+        pending.thenCompose(ignored -> lease.account.equals(currentAuthority()) ? Async.withTimeout(client.presence("DELETE", lease.id), scheduler, Duration.ofSeconds(15)) : Async.completed(null))
+                .whenComplete((ignored, failure) -> result.complete(null));
+        return result;
+    }
+
+    private static final class Presence {
+        private final String account;
+        private final String id = UUID.randomUUID().toString();
+        private boolean opened;
+        private boolean closed;
+        private Async<Void> work;
+        private Async<Void> retirement;
+        private Presence(String account) { this.account = account; }
+    }
+
+    private synchronized void refreshDirectory() {
+        if (closed || directoryLoading != null || authority.isBlank()) return;
+        String expected = authority;
+        Async<List<Server>> work = runtime.discover();
+        directoryLoading = work;
+        refreshConnections(runtime.snapshot());
+        work.whenComplete((values, failure) -> {
+            synchronized (CollaborationComposition.this) {
+                if (directoryLoading == work) directoryLoading = null;
+                if (closed || !expected.equals(currentAuthority())) return;
+                refreshConnections(runtime.snapshot());
+            }
+        });
+    }
+
+    public ServerCollaborationRuntime runtime() { return runtime; }
+    public Supplier<String> accountAuthority() { return accountAuthority; }
+    public Supplier<String> accountSubject() { return accountSubject; }
+
+    public synchronized void accountChanged() {
+        synchronized (receiptNotices) { receiptNotices.clear(); }
+        synchronized (receiptReads) { receiptReads.clear(); }
+        String current = currentAuthority();
+        if (closed || current.equals(authority)) return;
+        stopPresence();
+        authority = current;
+        if (directoryLoading != null) directoryLoading.cancel();
+        directoryLoading = null;
+        joining.values().forEach(Async::cancel);
+        joining.clear();
+        joinFailures.clear();
+        directory = Map.of();
+        connections = Map.of();
+        presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
+        closeRemoteOwners();
+        owners.clear();
+        resources.clear();
+        notices.clear();
+        closeJoinPrompt();
+        runtime.accountChanged();
+    }
+
+    private String currentAuthority() {
+        String value = accountAuthority.get();
+        return value == null ? "" : value;
+    }
+
+    public synchronized void owner(String sourceId, Object target) {
+        accountChanged();
+        if (!closed) owners.put(Objects.requireNonNull(sourceId), Objects.requireNonNull(target));
+    }
+
+    public synchronized void owner(String sourceId, Object target, ServerCollaborationOwner control) {
+        owner(sourceId, target);
+        ServerCollaborationOwner previous = remoteOwners.get(sourceId);
+        if (previous != null && previous != control) throw new IllegalStateException("Retire The Previous Owner Projection First");
+        if (previous == control) return;
+        remoteOwners.put(sourceId, Objects.requireNonNull(control));
+        Consumer<Snapshot> listener = ignored -> {
+            RemotelyClient current = attachedClient;
+            if (current != null) current.getHost().execute(() -> notifyOwner(current, runtime.snapshot()));
+        };
+        ownerListeners.put(sourceId, listener);
+        control.addListener(listener);
+    }
+
+    public synchronized void retireOwner(String sourceId, ServerCollaborationOwner expected) {
+        if (!remoteOwners.remove(sourceId, expected)) return;
+        Consumer<Snapshot> listener = ownerListeners.remove(sourceId);
+        if (listener != null) expected.removeListener(listener);
+        expected.close();
+    }
+
+    public synchronized ServerCollaborationOwner ownerControl(String sourceId) { return remoteOwners.getOrDefault(sourceId, localOwner); }
+
+    private Snapshot ownerSnapshot(Snapshot local) {
+        Map<String, ServerCollaborationRuntime.Binding> bindings = new LinkedHashMap<>();
+        Map<String, Server> servers = new LinkedHashMap<>();
+        Map<String, Session> sessions = new LinkedHashMap<>();
+        Map<String, ServerCollaborationRuntime.Approval> approvals = new LinkedHashMap<>();
+        Map<String, ServerCollaborationRuntime.Allowance> allowances = new LinkedHashMap<>();
+        local.bindings().forEach(value -> bindings.put(value.sourceId(), value)); local.servers().forEach(value -> servers.put(value.id(), value));
+        local.sessions().forEach(value -> sessions.put(value.id(), value)); local.approvals().forEach(value -> approvals.put(value.id(), value)); local.allowances().forEach(value -> allowances.put(value.id(), value));
+        Set<String> remoteServers = new HashSet<>();
+        remoteOwners.values().forEach(owner -> owner.snapshot().bindings().stream().filter(value -> value.server() != null).forEach(value -> remoteServers.add(value.server().id())));
+        Set<String> replacedSessions = new HashSet<>();
+        sessions.values().stream().filter(value -> remoteServers.contains(value.serverId())).forEach(value -> replacedSessions.add(value.id()));
+        sessions.values().removeIf(value -> remoteServers.contains(value.serverId()));
+        approvals.values().removeIf(value -> remoteServers.contains(value.serverId()));
+        allowances.values().removeIf(value -> replacedSessions.contains(value.sessionId()));
+        for (ServerCollaborationOwner owner : remoteOwners.values()) {
+            Snapshot view = owner.snapshot();
+            view.bindings().forEach(value -> bindings.put(value.sourceId(), value)); view.servers().forEach(value -> servers.put(value.id(), value));
+            view.sessions().forEach(value -> sessions.put(value.id(), value)); view.approvals().forEach(value -> approvals.put(value.id(), value)); view.allowances().forEach(value -> allowances.put(value.id(), value));
+        }
+        return new Snapshot(List.copyOf(bindings.values()), List.copyOf(servers.values()), List.copyOf(sessions.values()), List.copyOf(approvals.values()), List.copyOf(allowances.values()), local.error());
+    }
+
+    private ServerCollaborationOwner sessionOwner(String sessionId) {
+        List<ServerCollaborationOwner> matches = remoteOwners.values().stream().filter(owner -> owner.snapshot().sessions().stream().anyMatch(value -> value.id().equals(sessionId))).toList();
+        if (matches.size() > 1) throw new IllegalStateException("Owner Source Association Is Ambiguous");
+        return matches.isEmpty() ? localOwner : matches.getFirst();
+    }
+
+    private void closeRemoteOwners() {
+        remoteOwners.forEach((source, owner) -> { Consumer<Snapshot> listener = ownerListeners.get(source); if (listener != null) owner.removeListener(listener); owner.close(); });
+        ownerListeners.clear(); remoteOwners.clear();
+    }
+
+    public synchronized String resourceId(String sourceId) {
+        return closed ? "" : resources.getOrDefault(sourceId, "");
+    }
+
+    public synchronized void attach(RemotelyClient client) {
+        if (closed || listener != null) return;
+        attachedClient = client;
+        onClose(CollaborationScreen.installServers(ReStudioCommunityProviders.current(), runtime, scheduler, accountAuthority, this::hostControls,
+                (screen, server) -> { if (!closed) open(screen, server, client); }, this::serverPanel));
+        listener = value -> {
+            String expected = runtime.snapshotAuthority();
+            client.getHost().execute(() -> { if (expected.equals(currentAuthority())) notifyOwner(client, value); });
+        };
+        runtime.addListener(listener);
+        notifyOwner(client, runtime.snapshot());
+    }
+
+    private synchronized void notifyOwner(RemotelyClient client, Snapshot snapshot) {
+        if (closed || !authority.equals(currentAuthority())) return;
+        snapshot = ownerSnapshot(snapshot);
+        guests.discover(accountSubject.get(), snapshot.servers());
+        Map<String, Server> listed = new LinkedHashMap<>();
+        snapshot.servers().forEach(server -> listed.put(server.id(), server));
+        directory = Map.copyOf(listed);
+        refreshConnections(snapshot);
+        Map<String, Owner> targets = new LinkedHashMap<>();
+        resources.clear();
+        snapshot.bindings().forEach(binding -> {
+            if (binding.bound() && binding.server() != null) resources.put(binding.sourceId(), binding.server().id());
+            if (binding.bound() && binding.server() != null && owners.containsKey(binding.sourceId())) {
+                targets.put(binding.server().id(), new Owner(binding.server(), owners.get(binding.sourceId())));
+            }
+        });
+        Set<String> pending = new HashSet<>();
+        String account = authority;
+        for (Session session : snapshot.sessions()) {
+            Owner target = targets.get(session.serverId());
+            if (target == null || !"ACTIVE".equals(session.state())) continue;
+            for (Participant participant : session.participants()) {
+                if (!"PENDING".equals(participant.state())) continue;
+                String key = "join:" + session.id() + ":" + participant.id() + ":" + participant.revision();
+                pending.add(key);
+                if (notices.contains(key)) continue;
+                new Notification.Builder().message("Collaboration Join Request")
+                        .description((participant.displayName().isBlank() ? participant.username() : participant.displayName())
+                                + " Wants To Join " + target.server().name() + ". Click To Accept Or Deny")
+                        .type(Notification.Type.INFO).dismissAfterSeconds(20)
+                        .action(() -> openJoin(client, account, key, target.server(), session, participant)).build();
+            }
+        }
+        for (ServerCollaborationRuntime.Approval approval : snapshot.approvals()) {
+            Owner target = targets.get(approval.serverId());
+            if (target == null) continue;
+            String key = "approval:" + approval.id();
+            pending.add(key);
+            if (notices.contains(key)) continue;
+            new Notification.Builder().message("Collaboration Approval")
+                    .description(approval.displayName() + " Requested " + approval.action() + " " + approval.path())
+                    .type(Notification.Type.INFO).action(() -> openOwner(client, account, key, target.target())).build();
+        }
+        notices.clear();
+        notices.addAll(pending);
+        if (joinPrompt != null && (!pending.contains(joinPrompt.notice()) || !currentJoin(joinPrompt))) closeJoinPrompt();
+    }
+
+    private synchronized void openJoin(RemotelyClient client, String account, String notice, Server server, Session session, Participant participant) {
+        if (closed || !account.equals(currentAuthority()) || !notices.contains(notice)) return;
+        Screen owner = ScreenManager.getInstance().getCurrentScreen();
+        if (owner == null) return;
+        closeJoinPrompt();
+        PopupWidget popup = new PopupWidget.Builder("Join Request").build();
+        popup.setVisible(false);
+        JoinPrompt prompt = new JoinPrompt(account, notice, session, participant, popup);
+        if (!currentJoin(prompt)) return;
+        joinPrompt = prompt;
+        PopupWidget.Builder builder = new PopupWidget.Builder(popup).width(Math.min(620, Math.max(280, owner.width - 30)))
+                .setMinSize(280, 0).setAntiOutOfBound(true).setResizable(false).virtualizeRows(true)
+                .padding(5).rowGap(4).onClose(() -> closeJoinPrompt(prompt));
+        ServerCollaborationSettingsController.joinPrompt(builder, server, participant,
+                review -> decideJoin(client, prompt, review), () -> decideJoin(client, prompt, null));
+        builder.build();
+        popup.setOwnerScreen(owner);
+        popup.setAnimateLayout(false);
+        popup.fitContentHeight(Math.max(120, ScreenManager.getInstance().getDesktopWorkArea().height() - 20));
+        popup.centerOnOwner();
+        popup.show();
+    }
+
+    private synchronized void decideJoin(RemotelyClient client, JoinPrompt prompt, Boolean review) {
+        if (joinPrompt != prompt || !currentJoin(prompt)) return;
+        closeJoinPrompt();
+        Participant participant = prompt.participant();
+        Async<Participant> result = review == null ? sessionOwner(prompt.session().id()).deny(prompt.session().id(), participant.id())
+                : sessionOwner(prompt.session().id()).accept(prompt.session().id(), participant.id(), new RespondRequest(participant.revision(), "ACCEPT",
+                participant.permissions(), participant.scopes(), review));
+        result.whenComplete((accepted, failure) -> client.getHost().execute(() -> {
+            if (closed || !prompt.account().equals(currentAuthority())) return;
+            if (failure != null) new Notification("Join Request Failed",
+                    failure.getMessage() == null ? "The Request Changed. Open Collaboration And Try Again" : failure.getMessage(), Notification.Type.ERROR);
+            else new Notification(review == null ? "Join Denied" : "Join Accepted",
+                    participant.displayName().isBlank() ? participant.username() : participant.displayName(), Notification.Type.INFO);
+        }));
+    }
+
+    private boolean currentJoin(JoinPrompt prompt) {
+        if (closed || !prompt.account().equals(currentAuthority())) return false;
+        Snapshot current = ownerSnapshot(runtime.snapshot());
+        Session session = prompt.session();
+        boolean bound = current.bindings().stream().anyMatch(binding -> binding.bound() && binding.server() != null
+                && binding.server().enabled() && binding.server().id().equals(session.serverId())
+                && binding.server().ownerId().equals(session.ownerId()));
+        return bound && current.sessions().stream().anyMatch(value -> value.id().equals(session.id())
+                && value.serverId().equals(session.serverId()) && value.ownerId().equals(session.ownerId())
+                && value.generation().equals(session.generation()) && "ACTIVE".equals(value.state())
+                && value.participants().stream().anyMatch(participant -> participant.equals(prompt.participant()) && "PENDING".equals(participant.state())));
+    }
+
+    private synchronized void closeJoinPrompt(JoinPrompt prompt) {
+        if (joinPrompt == prompt) closeJoinPrompt();
+    }
+
+    private void closeJoinPrompt() {
+        JoinPrompt prompt = joinPrompt;
+        joinPrompt = null;
+        if (prompt != null) ScreenManager.getInstance().execute(() -> {
+            prompt.popup().getRows().forEach(row -> row.getWidgets().forEach(WidgetCleanup::cleanup));
+            prompt.popup().hide();
+        });
+    }
+
+    private record Owner(Server server, Object target) {}
+    private record JoinPrompt(String account, String notice, Session session, Participant participant, PopupWidget popup) {}
+
+    private synchronized void openOwner(RemotelyClient client, String account, String notice, Object target) {
+        if (closed || !account.equals(currentAuthority()) || !notices.contains(notice)) return;
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        ServerScreenHost host = client.getHost().serverScreenHost(client);
+        ClientServerView server = host.serverView(target);
+        if (server == null) host.openServerConfiguration(screen, target);
+        else host.openServerConfiguration(screen, server, "ReCollab", "");
+    }
+
+    public synchronized void onClose(Runnable action) {
+        if (released) action.run();
+        else cleanup.add(Objects.requireNonNull(action));
+    }
+
+    public static boolean isGuest(Object value) {
+        if (value instanceof CollaborationGuestTarget) return true;
+        if (value instanceof ServerDetailsTarget target) return isGuest(target.value());
+        if (value instanceof RemoteServerConfigurationTarget target) return isGuest(target.view());
+        return value instanceof ClientServerView server && "COLLABORATION".equalsIgnoreCase(server.backendType);
+    }
+
+    public CollaborationGuestTarget guest(Object value) {
+        if (closed) return null;
+        if (value instanceof CollaborationGuestTarget target) {
+            CollaborationGuestTarget current = guest(target.view());
+            return current != null && current.accountId().equals(target.accountId()) ? current : null;
+        }
+        if (value instanceof ServerDetailsTarget target) return guest(target.value());
+        if (value instanceof RemoteServerConfigurationTarget target) return guest(target.view());
+        if (!(value instanceof ClientServerView server) || !isGuest(server) || server.environment == null) return null;
+        String session = server.environment.get("collaboration.session");
+        CollaborationGuestTarget target = session == null ? null : guests.get(session);
+        if (target == null) {
+            CollaborationGuestAccess access = runtime.guest(server.identifier);
+            if (access != null && access.authorization() != null) target = guests.get(access.authorization().sessionId());
+        }
+        return target != null && target.id().equals(server.identifier) ? target : null;
+    }
+
+    public synchronized List<ClientServerView> views() {
+        if (closed || !authority.equals(currentAuthority())) return List.of();
+        return guests.views().stream().filter(view -> {
+            Server server = directory.get(view.identifier);
+            return server != null && !owners.containsKey(server.sourceId());
+        }).toList();
+    }
+
+    public synchronized String sourceId(ClientServerView view) {
+        Server server = directory.get(view.identifier);
+        return server == null ? "" : server.sourceId();
+    }
+
+    public synchronized ServerTerminalPlatform.Access connection(ClientServerView view) {
+        if (closed || !authority.equals(currentAuthority())) return SIGN_IN;
+        if (guest(view) != null) return null;
+        return connections.getOrDefault(view.identifier, UNAVAILABLE);
+    }
+
+    private void refreshConnections(Snapshot snapshot) {
+        Map<String, ServerTerminalPlatform.Access> values = new LinkedHashMap<>();
+        for (Server server : directory.values()) {
+            if (runtime.guest(server.id()) != null) continue;
+            Session session = server.session();
+            for (Session candidate : snapshot.sessions()) {
+                if (!candidate.serverId().equals(server.id())) continue;
+                if (session == null || Long.parseLong(candidate.generation()) > Long.parseLong(session.generation())
+                        || candidate.generation().equals(session.generation()) && Long.parseLong(candidate.revision()) >= Long.parseLong(session.revision())) session = candidate;
+            }
+            String participantId = session == null ? "" : session.guestParticipantId();
+            Participant participant = session == null || participantId.isBlank() ? null : session.participants().stream()
+                    .filter(value -> value.id().equals(participantId)).findFirst().orElse(null);
+            boolean active = server.enabled() && server.hostingAllowed() && session != null && "ACTIVE".equals(session.state());
+            boolean pending = active && participant != null && participant.state().equals("PENDING");
+            boolean accepted = active && participant != null && participant.state().equals("ACCEPTED");
+            boolean sending = joining.containsKey(server.id());
+            boolean owner = server.ownerId().equals(accountSubject.get());
+            String failure = joinFailures.getOrDefault(server.id(), "");
+            boolean refreshing = !active && directoryLoading != null;
+            String message = refreshing ? "Refreshing Servers" : sending || accepted ? "Connecting" : pending ? "Waiting For The Owner To Accept"
+                    : !server.enabled() ? "Sharing Is Turned Off" : !active ? "Host Unavailable"
+                    : !failure.isBlank() ? failure : owner ? "Connect To Your Server" : "Request Access To Connect";
+            boolean ready = active && !pending && !accepted && !sending;
+            boolean refreshable = !active && !refreshing && !sending;
+            String label = ready ? owner ? "Connect" : "Request Access" : refreshable ? "Refresh" : "";
+            Identifier icon = sending || accepted || refreshing ? Identifier.animatedIcon("loadingGreen") : Identifier.icon("ReCollab.png");
+            values.put(server.id(), new ServerTerminalPlatform.Access(message, icon, label, ready ? () -> connect(server.id()) : refreshable ? this::refreshDirectory : null));
+        }
+        connections = Map.copyOf(values);
+    }
+
+    private synchronized void connect(String id) {
+        if (closed || !authority.equals(currentAuthority()) || joining.containsKey(id)) return;
+        Server server = directory.get(id);
+        if (server == null) return;
+        String expected = authority;
+        joinFailures.remove(id);
+        Async<Participant> work = runtime.join(server, new JoinRequest(UUID.randomUUID().toString(), List.of(), List.of(), false));
+        joining.put(id, work);
+        refreshConnections(runtime.snapshot());
+        work.whenComplete((participant, failure) -> ScreenManager.getInstance().execute(() -> {
+            synchronized (CollaborationComposition.this) {
+                if (closed || !expected.equals(currentAuthority()) || !joining.remove(id, work)) return;
+                if (failure != null) joinFailures.put(id, Objects.requireNonNullElse(failure.getMessage(), "Connection Failed"));
+                refreshConnections(runtime.snapshot());
+            }
+        }));
+    }
+
+    public void openShared(Screen parent, RemotelyClient client) {
+        if (!closed) CollaborationScreen.openTab(parent, "SERVERS", ReStudioCommunityProviders.current());
+    }
+
+    private CollaborationScreen.ServerPanel serverPanel(Screen screen, Server server) {
+        RemotelyClient client;
+        Object target;
+        synchronized (this) {
+            client = closed ? null : attachedClient;
+            target = owners.get(server.sourceId());
+        }
+        ServerCollaborationSettingsProvider connected = client == null ? ServerCollaborationSettingsProvider.unavailable()
+                : client.getHost().serverScreenHost(client).collaborationSettings(target == null ? server : target);
+        ServerCollaborationOwner control;
+        boolean available;
+        synchronized (this) {
+            control = ownerControl(server.sourceId());
+            available = serverControlAvailable(control, server);
+        }
+        ServerCollaborationSettingsProvider provider = available ? new ServerCollaborationSettingsProvider(control, server.sourceId(), "", connected.reviewRecovery())
+                : ServerCollaborationSettingsProvider.unavailable(connected.reason().isBlank()
+                ? "Access Can Be Shared Here. Open This Server On Its Host To Connect Sharing Controls" : connected.reason());
+        ServerCollaborationSettingsController controller = new ServerCollaborationSettingsController(() -> screen, provider,
+                () -> { if (screen instanceof ReScreen owner) owner.requestLayoutUpdate(); });
+        return new CollaborationScreen.ServerPanel() {
+            @Override public List<Setting> settings() { return controller.getSettings(); }
+            @Override public boolean current() {
+                synchronized (CollaborationComposition.this) {
+                    return !closed && ownerControl(server.sourceId()) == control && serverControlAvailable(control, server) == available;
+                }
+            }
+            @Override public void close() { controller.cleanup(); }
+        };
+    }
+
+    private boolean serverControlAvailable(ServerCollaborationOwner control, Server server) {
+        return !closed && server.ownerId().equals(accountSubject.get())
+                && (remoteOwners.get(server.sourceId()) == control || serverBound(control, server));
+    }
+
+    private synchronized boolean hostControls(Server server) {
+        return serverControlAvailable(ownerControl(server.sourceId()), server);
+    }
+
+    private boolean serverBound(ServerCollaborationOwner control, Server server) {
+        return !closed && server.ownerId().equals(accountSubject.get()) && control.snapshot().bindings().stream()
+                .anyMatch(value -> value.sourceId().equals(server.sourceId()) && value.server() != null
+                        && value.server().id().equals(server.id()) && value.server().ownerId().equals(server.ownerId()));
+    }
+
+    public void open(Screen parent, Server server, RemotelyClient client) {
+        CollaborationGuestAccess access = runtime.guest(server.id());
+        CollaborationGuestTarget target = access == null || access.authorization() == null ? null
+                : guests.get(access.authorization().sessionId());
+        ClientServerView view = target == null ? views().stream().filter(value -> value.identifier.equals(server.id())).findFirst().orElse(null) : target.view();
+        open(parent, view, client);
+    }
+
+    public void open(Screen parent, Object value, RemotelyClient client) {
+        CollaborationGuestTarget target = guest(value);
+        ClientServerView view = target == null && value instanceof ClientServerView listed ? listed : target == null ? null : target.view();
+        if (view == null || !isGuest(view) || views().stream().noneMatch(listed -> listed.identifier.equals(view.identifier))) {
+            unavailable();
+            return;
+        }
+        if (target != null) receiptNotice(target);
+        if (parent instanceof ServerDetailsScreen details) details.addInstanceTab(view);
+        else client.getHost().setScreen(new ServerDetailsScreen(parent, client, view));
+    }
+
+    private void receiptNotice(CollaborationGuestTarget target) {
+        List<CollaborationControllerTransport.Pending> pending = target.controllerTransport().pendingReceipts();
+        if (pending.isEmpty() || !target.active()) return;
+        CollaborationControllerTransport.Pending original = pending.getFirst();
+        String key = target.sessionId() + ":" + original.read().request().namespace() + ":" + original.read().request().id();
+        synchronized (receiptNotices) { if (receiptNotices.size() >= 256) receiptNotices.clear(); if (!receiptNotices.add(key)) return; }
+        Notification[] owner = new Notification[1];
+        owner[0] = new Notification.Builder().message("Previous Server Action")
+                .description(target.name() + "\nClick To Check Its Original Receipt")
+                .type(Notification.Type.WARN).autoSlideOut(false).action(() -> checkReceipt(target, original, key, owner[0])).build();
+    }
+
+    private void checkReceipt(CollaborationGuestTarget target, CollaborationControllerTransport.Pending original, String key, Notification notice) {
+        if (!target.active()) return;
+        synchronized (receiptReads) { if (!receiptReads.add(key)) return; }
+        notice.update().message("Checking Server Action").loading(true).action(null).commit();
+        target.controllerTransport().recover(original).whenComplete((receipt, failure) -> ScreenManager.getInstance().execute(() -> {
+            synchronized (receiptReads) { receiptReads.remove(key); }
+            if (!target.active()) { notice.update().message("Receipt Session Has Ended").loading(false).action(null).commit(); return; }
+            if (failure != null) {
+                notice.update().message("Receipt Needs Recovery").description("Click To Check The Original Action Again")
+                        .loading(false).type(Notification.Type.WARN).action(() -> checkReceipt(target, original, key, notice)).commit();
+                return;
+            }
+            boolean complete = receipt.terminal();
+            String message = receipt.state() == ControllerOperation.State.SUCCEEDED ? "Server Action Completed"
+                    : receipt.state() == ControllerOperation.State.CANCELLED ? "Server Action Cancelled"
+                    : complete ? "Server Action Ended" : receipt.state() == ControllerOperation.State.RECOVERY || receipt.state() == ControllerOperation.State.EXPIRED ? "Server Action Needs Recovery" : "Server Action Is Pending";
+            notice.update().message(message).description(receipt.detail()).loading(false)
+                    .type(receipt.state() == ControllerOperation.State.SUCCEEDED ? Notification.Type.SUCCESS : Notification.Type.WARN)
+                    .action(complete ? null : () -> checkReceipt(target, original, key, notice)).commit();
+            if (complete) receiptNotice(target);
+        }));
+    }
+
+    public void openFiles(Screen parent, Object value, ApplicationHost host) {
+        CollaborationGuestTarget target = guest(value);
+        if (target == null) {
+            unavailable();
+            return;
+        }
+        List<RemotePath> roots = target.files().roots();
+        if (roots.isEmpty() || !target.capabilities().action("file.list").available()) {
+            new Notification("Files Unavailable", "This Session Has No Shared Folder", Notification.Type.WARN);
+            return;
+        }
+        if (roots.size() == 1) {
+            openFolder(parent, target, roots.getFirst(), host);
+            return;
+        }
+        ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(parent);
+        for (RemotePath root : roots) menu.addIconItem(root.asString(), "explorer.png",
+                () -> openFolder(parent, target, root, host), "Open Shared Folder");
+        if (parent instanceof ReScreen screen) screen.showContextMenu(parent.width / 2, parent.height / 2, menu);
+        else new Notification("Choose A Shared Folder", "Open Files From The Server Screen", Notification.Type.WARN);
+    }
+
+    private void openFolder(Screen parent, CollaborationGuestTarget target, RemotePath root, ApplicationHost host) {
+        if (guest(target) == null) {
+            unavailable();
+            return;
+        }
+        host.setScreen(new FileExplorerScreen(parent, target.view(), root, root, false, target.files()));
+    }
+
+    private static void unavailable() {
+        new Notification("Collaboration Unavailable", "The Shared Session Has Ended", Notification.Type.WARN);
+    }
+
+    public Async<Void> drainedClose() {
+        Async<Void> attempt;
+        synchronized (this) {
+            closed = true;
+            closeJoinPrompt();
+            if (released) return Async.completed(null);
+            if (closeRunning) return closeAttempt;
+            attempt = Async.pending();
+            closeAttempt = attempt;
+            closeRunning = true;
+        }
+        Async<Void> drain;
+        try { drain = runtime.drainedClose().thenCompose(ignored -> stopPresence()); }
+        catch (Throwable failure) {
+            synchronized (this) { closeRunning = false; }
+            attempt.fail(failure);
+            return attempt;
+        }
+        attempt.onCancel(drain::cancel);
+        drain.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                synchronized (this) { closeRunning = false; }
+                attempt.fail(failure);
+                return;
+            }
+            try {
+                release();
+                synchronized (this) { closeRunning = false; }
+                attempt.complete(null);
+            } catch (Throwable error) {
+                synchronized (this) { closeRunning = false; }
+                attempt.fail(error);
+            }
+        });
+        return attempt;
+    }
+
+    private void release() {
+        if (listener != null) {
+            runtime.removeListener(listener);
+            listener = null;
+        }
+        Throwable failure = null;
+        while (true) {
+            List<Runnable> actions;
+            synchronized (this) {
+                actions = List.copyOf(cleanup);
+                if (actions.isEmpty()) {
+                    released = true;
+                    closeRemoteOwners();
+                    attachedClient = null;
+                    owners.clear();
+                    resources.clear();
+                    notices.clear();
+                    closeJoinPrompt();
+                    return;
+                }
+            }
+            for (Runnable action : actions) {
+                try {
+                    action.run();
+                    synchronized (this) { cleanup.remove(action); }
+                } catch (Throwable error) {
+                    if (failure == null) failure = error;
+                    else failure.addSuppressed(error);
+                }
+            }
+            if (failure != null) break;
+        }
+        if (failure instanceof RuntimeException error) throw error;
+        if (failure instanceof Error error) throw error;
+        if (failure != null) throw new IllegalStateException("Could Not Close Collaboration", failure);
+    }
+
+    @Override
+    public void close() {
+        drainedClose().whenComplete((ignored, failure) -> {
+            if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
+                    .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
+                    .type(Notification.Type.WARN).action(this::close).build());
+        });
+    }
+}

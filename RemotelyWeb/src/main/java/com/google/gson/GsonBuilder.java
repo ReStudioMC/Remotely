@@ -9,6 +9,10 @@ public final class GsonBuilder {
         return this;
     }
 
+    public GsonBuilder serializeNulls() {
+        return this;
+    }
+
     public Gson create() {
         return new Gson();
     }

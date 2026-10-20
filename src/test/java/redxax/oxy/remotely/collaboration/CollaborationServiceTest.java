@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.collaboration;
 
+import restudio.rebase.collaboration.CollaborationService;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

@@ -16,7 +16,6 @@ import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsProvider
 import redxax.oxy.remotely.ui.settings.controllers.ServerGeneralSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerJvmSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsProvider;
-import redxax.oxy.remotely.ui.settings.controllers.ServerManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerPlanSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.SubuserSettingsProvider;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentDataController;
@@ -132,8 +131,6 @@ class BrowserServerSoftwareCatalogSerializationTest {
             @Override public Object originalTarget() { return target; }
             @Override public String name() { return target.name(); }
             @Override public boolean linkedModpack() { return false; }
-            @Override public boolean managementCompatible() { return false; }
-            @Override public boolean managementEnabled() { return false; }
             @Override public VersionSettingsTarget versionTarget() { return target; }
             @Override public VersionSettingsCatalog versionCatalog() { return null; }
             @Override public ModpackSettingsTarget modpackTarget() { return target; }
@@ -143,7 +140,6 @@ class BrowserServerSoftwareCatalogSerializationTest {
             @Override public ServerJvmSettingsProvider jvmSettingsProvider() { return null; }
             @Override public ServerFeatureSettingsProvider featureSettingsProvider() { return null; }
             @Override public ServerGeneralSettingsProvider generalSettingsProvider() { return null; }
-            @Override public ServerManagementSettingsProvider managementSettings() { return null; }
             @Override public ServerPlanSettingsProvider planSettingsProvider() { return null; }
             @Override public BackupSettingsProvider backupProvider() { return null; }
             @Override public PortManagementSettingsProvider portProvider() { return null; }
