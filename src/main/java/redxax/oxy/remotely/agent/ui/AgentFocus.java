@@ -1,0 +1,88 @@
+package redxax.oxy.remotely.agent.ui;
+
+import com.google.gson.JsonObject;
+import restudio.rebase.backend.RemotePath;
+import restudio.rescreen.ui.desktop.StartEntry;
+import restudio.rescreen.util.Identifier;
+import restudio.resync.flow.identity.ContractRef;
+import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.ResourceKey;
+import restudio.resync.flow.identity.ResourceTypeId;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+public record AgentFocus(String kind, String serverId, String path, String resourceType, String resourceId, String label,
+                         String id, Map<String, String> facts, Identifier icon) {
+    public AgentFocus(String kind, String serverId, String path, String resourceType, String resourceId, String label) {
+        this(kind, serverId, path, resourceType, resourceId, label, identity(serverId, path, resourceId), Map.of(), null);
+    }
+
+    private static String identity(String server, String path, String resource) {
+        if (resource != null && !resource.isEmpty()) return resource;
+        return path != null && !path.isEmpty() ? path : Objects.requireNonNullElse(server, "");
+    }
+
+    public static AgentFocus from(StartEntry entry) {
+        StartEntry.Selection selected = Objects.requireNonNull(entry.selection());
+        Map<String, String> facts = selected.facts();
+        return new AgentFocus(selected.kind(), facts.getOrDefault("serverId", ""), facts.getOrDefault("path", ""),
+                facts.getOrDefault("resourceType", ""), facts.getOrDefault("resourceId", ""), entry.title(), selected.id(), facts, entry.icon());
+    }
+
+    public static AgentFocus file(String serverId, String path, String label, String root) {
+        Map<String, String> facts = new LinkedHashMap<>();
+        facts.put("serverId", Objects.requireNonNullElse(serverId, ""));
+        facts.put("path", Objects.requireNonNullElse(path, ""));
+        if (root != null && !root.isBlank() && path != null && !path.isBlank()) {
+            RemotePath folder = RemotePath.of(root);
+            RemotePath file = RemotePath.of(path);
+            if (file.startsWith(folder)) {
+                facts.put("root", folder.value());
+                facts.put("relativePath", folder.relativize(file).value());
+            }
+        }
+        return new AgentFocus("file", serverId, path, "", "", label, path, facts, Identifier.icon("file.png"));
+    }
+
+    public AgentFocus {
+        kind = bounded(kind, 32);
+        serverId = bounded(serverId, 256);
+        path = bounded(path, 4096);
+        resourceType = bounded(resourceType, 128);
+        resourceId = bounded(resourceId, 256);
+        label = bounded(label, 256);
+        id = bounded(id, 4096);
+        facts = facts == null ? Map.of() : Map.copyOf(facts);
+        if (facts.size() > 24 || facts.entrySet().stream().anyMatch(entry -> entry.getKey().length() > 64 || entry.getValue().length() > 4096)
+                || facts.entrySet().stream().mapToInt(entry -> entry.getKey().length() + entry.getValue().length()).sum() > 6144) throw new IllegalArgumentException("Context Reference Is Too Large");
+    }
+
+    public static AgentFocus empty() { return new AgentFocus("", "", "", "", "", "Your Workspace"); }
+
+    private static String bounded(String value, int limit) {
+        String next = Objects.requireNonNullElse(value, "");
+        return next.length() <= limit ? next : "";
+    }
+
+    public JsonObject reference() {
+        JsonObject reference = new JsonObject();
+        reference.addProperty("kind", kind);
+        reference.addProperty("id", id);
+        reference.addProperty("label", label);
+        JsonObject details = new JsonObject();
+        facts.forEach(details::addProperty);
+        if (kind.equals("resync") && Set.of("flow", "function", "command").contains(resourceType) && !resourceId.isBlank()) {
+            ResourceKey resource = new ResourceKey(ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(resourceType)), resourceId);
+            details.addProperty("resourceKey", resource.canonicalText());
+        }
+        reference.add("facts", details);
+        reference.addProperty("serverId", serverId);
+        reference.addProperty("path", path);
+        reference.addProperty("resourceType", resourceType);
+        reference.addProperty("resourceId", resourceId);
+        return reference;
+    }
+}

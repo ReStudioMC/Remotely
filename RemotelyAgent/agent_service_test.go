@@ -14,6 +14,26 @@ import (
 	"time"
 )
 
+func TestInterruptedControllerSelectionKeepsParkedRecovery(t *testing.T) {
+    previous := &controllerSelection{SchemaVersion:1, LaunchID:"6a154058-0216-4ccb-91b1-ad26b1924929", ManifestSHA256:strings.Repeat("1",64), ReleaseID:"old-release", BuildID:"old-build", ServiceID:"fixture-service", Epoch:"3250796b-f371-40e6-b7fd-f442a8bce7cb"}
+    selected := *previous
+    selected.LaunchID = "dc6fd333-349b-4861-89e3-b77ad66a6653"
+    selected.ManifestSHA256 = strings.Repeat("2",64)
+    selected.Previous = previous.ManifestSHA256
+    selected.BuildID = "new-build"
+    selected.ReleaseID = "new-release"
+    selected.Epoch = ""
+    receipt := &controllerRetirement{State:"PARKED", ServiceID:previous.ServiceID, Epoch:previous.Epoch, BuildID:previous.BuildID, ReleaseID:previous.ReleaseID, ManifestSHA256:previous.ManifestSHA256, OperationID:"cf93cdea-8627-4ce9-8a6a-cdfbdb3a41a7:recovery:"+strings.Repeat("3",64)}
+    raw, err := json.Marshal(map[string]any{"schemaVersion":1,"state":"RECOVERY","previous":previous,"next":selected,"error":"Controller Readiness Is Unconfirmed", "priorRetirementSha256":"original-stamp"})
+    if err != nil { t.Fatal(err) }
+    recovered, err := controllerPreviousSelection(raw,&selected,receipt,"original-stamp")
+    if err != nil || recovered == nil || recovered.ManifestSHA256 != previous.ManifestSHA256 { t.Fatalf("original handoff was not resumed: %v",err) }
+    selected.LaunchID = "338d8889-c8d7-42fe-823d-687f749e2ec9"
+    if _, err := controllerPreviousSelection(raw,&selected,receipt,"original-stamp"); err == nil { t.Fatal("changed selection was accepted") }
+    selected.LaunchID = "dc6fd333-349b-4861-89e3-b77ad66a6653"
+    if _, err := controllerPreviousSelection(raw,&selected,receipt,"changed-stamp"); err == nil { t.Fatal("changed retirement was accepted") }
+}
+
 func TestLifecycleStopInputSeparatesPendingTerminalLine(t *testing.T) {
 	if lifecycleStopInput != "\nstop\n" {
 		t.Fatalf("lifecycle stop input = %q, want a line separator followed by stop", lifecycleStopInput)

@@ -81,12 +81,36 @@ type ModpackSpec struct {
 	TimeoutSec            int         `json:"timeoutSec"`
 }
 
+var controllerBootstrapOnly string
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
 	}
+    if controllerBootstrapOnly == "1" {
+        switch os.Args[1] {
+        case "controller-install", "controller-plan", "controller-java", "controller-launch", "controller-discover", "controller-startup", "controller-legacy":
+        default:
+            fmt.Fprintln(os.Stderr, "Controller Bootstrap Accepts Install Operations Only")
+            os.Exit(2)
+        }
+    }
 	switch os.Args[1] {
+	case "controller-install":
+		cmdControllerInstall(os.Args[2:])
+	case "controller-plan":
+		cmdControllerPlan(os.Args[2:])
+	case "controller-java":
+		cmdControllerJava(os.Args[2:])
+	case "controller-launch":
+		cmdControllerLaunch(os.Args[2:])
+    case "controller-legacy":
+        cmdControllerLegacy(os.Args[2:])
+	case "controller-discover":
+		cmdControllerDiscover(os.Args[2:])
+	case "controller-startup":
+		cmdControllerStartup(os.Args[2:])
 	case "--version", "version":
 		fmt.Println(agentVersion)
 	case "index":

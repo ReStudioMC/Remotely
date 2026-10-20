@@ -354,8 +354,14 @@ func (w *agentWebSocket) readMessage() (byte, []byte, error) {
 			if err := w.writeMessage(0xa, payload); err != nil {
 				return 0, nil, err
 			}
+			if w.readTimeout > 0 && messageOpcode == 0 {
+				_ = w.conn.SetReadDeadline(time.Now().Add(w.readTimeout))
+			}
 			continue
 		case 0xa:
+			if w.readTimeout > 0 && messageOpcode == 0 {
+				_ = w.conn.SetReadDeadline(time.Now().Add(w.readTimeout))
+			}
 			continue
 		case 0x1, 0x2:
 			if messageOpcode != 0 {
