@@ -1,14 +1,15 @@
 package redxax.oxy.remotely.data.playerdata.sources;
 
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
-import redxax.oxy.remotely.data.playerdata.PlayerAttributeValue;
-import redxax.oxy.remotely.data.playerdata.PlayerData;
-import redxax.oxy.remotely.data.playerdata.PlayerEffect;
-import redxax.oxy.remotely.data.playerdata.PlayerEnderChest;
-import redxax.oxy.remotely.data.playerdata.PlayerItem;
-import redxax.oxy.remotely.data.playerdata.PlayerLocation;
-import redxax.oxy.remotely.data.playerdata.PlayerStatistic;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import restudio.rebase.minecraft.player.PlayerAttributeValue;
+import restudio.rebase.minecraft.player.PlayerData;
+import restudio.rebase.minecraft.player.PlayerEffect;
+import restudio.rebase.minecraft.player.PlayerEnderChest;
+import restudio.rebase.minecraft.player.PlayerItem;
+import restudio.rebase.minecraft.player.PlayerLocation;
+import restudio.rebase.minecraft.player.PlayerStatistic;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
@@ -29,8 +30,6 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
 
 public final class PlayerDataParser {
-    private static final Gson gson = new Gson();
-
     private PlayerDataParser() {
     }
 
@@ -66,10 +65,35 @@ public final class PlayerDataParser {
     public static Map<String, Object> parseStats(String json) {
         try {
             if (json == null || json.isBlank()) return Collections.emptyMap();
-            return gson.fromJson(json, new TypeToken<Map<String, Object>>() {}.getType());
+            JsonElement root = JsonParser.parseString(json);
+            if (!root.isJsonObject()) return Collections.emptyMap();
+            Object value = statValue(root, 0);
+            if (!(value instanceof Map<?, ?> map)) return Collections.emptyMap();
+            Map<String, Object> stats = new LinkedHashMap<>();
+            map.forEach((key, item) -> stats.put(String.valueOf(key), item));
+            return stats;
         } catch (Exception ignored) {
             return Collections.emptyMap();
         }
+    }
+
+    private static Object statValue(JsonElement value, int depth) {
+        if (depth > 128) throw new IllegalArgumentException("Statistics Nesting Is Too Deep");
+        if (value == null || value.isJsonNull()) return null;
+        if (value.isJsonObject()) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            value.getAsJsonObject().entrySet().forEach(entry -> result.put(entry.getKey(), statValue(entry.getValue(), depth + 1)));
+            return result;
+        }
+        if (value.isJsonArray()) {
+            List<Object> result = new ArrayList<>();
+            value.getAsJsonArray().forEach(item -> result.add(statValue(item, depth + 1)));
+            return result;
+        }
+        JsonPrimitive primitive = value.getAsJsonPrimitive();
+        if (primitive.isBoolean()) return primitive.getAsBoolean();
+        if (primitive.isNumber()) return primitive.getAsDouble();
+        return primitive.getAsString();
     }
 
     public static List<PlayerStatistic> flattenStats(Map<String, Object> stats) {
@@ -164,7 +188,7 @@ public final class PlayerDataParser {
 
         return new PlayerData(health, food, saturation, xpLevel, xpProgress, xpTotal, location, gameMode, flying,
                 fallFlying, inventory, armor, offhand, enderChest, effects, attributes, Collections.emptyMap(),
-                Collections.emptyList(), timestamp, onlineOnly);
+                Collections.emptyList(), timestamp, onlineOnly, getInt(root, "SelectedItemSlot", -1), getDouble(root, "AbsorptionAmount", getDouble(root, "absorption", 0)));
     }
 
     private static PlayerLocation parseLocation(Nbt.Tag root) {
@@ -215,9 +239,7 @@ public final class PlayerDataParser {
             int slot = getByteAsInt(tag, "Slot", Integer.MIN_VALUE);
             if (slot == Integer.MIN_VALUE) slot = index;
             if (id == null) continue;
-            Map<String, Object> tagData = tagToMap(tag, "tag");
-            if (tagData.isEmpty()) tagData = tagToMap(tag, "components");
-            items.add(new PlayerItem(id, count, slot, tagData));
+            items.add(parseItem(tag, id, count, slot));
             index++;
         }
         return items;
@@ -270,9 +292,7 @@ public final class PlayerDataParser {
         if (id == null || id.isBlank() || "minecraft:air".equalsIgnoreCase(id)) return null;
         int count = getByteAsInt(item, "Count", -1);
         if (count < 0) count = getInt(item, "count", 0);
-        Map<String, Object> tagData = tagToMap(item, "tag");
-        if (tagData.isEmpty()) tagData = tagToMap(item, "components");
-        return new PlayerItem(id, count, slot, tagData);
+        return parseItem(item, id, count, slot);
     }
 
     private static List<PlayerItem> parseHandItemsOffhand(Nbt.Tag root) {
@@ -284,10 +304,17 @@ public final class PlayerDataParser {
         if (id == null || id.isBlank() || "minecraft:air".equalsIgnoreCase(id)) return Collections.emptyList();
         int count = getByteAsInt(tag, "Count", -1);
         if (count < 0) count = getInt(tag, "count", 0);
-        Map<String, Object> tagData = tagToMap(tag, "tag");
         List<PlayerItem> out = new ArrayList<>(1);
-        out.add(new PlayerItem(id, count, -106, tagData));
+        out.add(parseItem(tag, id, count, -106));
         return out;
+    }
+
+    private static PlayerItem parseItem(Nbt.Tag item, String id, int count, int slot) {
+        Map<String, Object> tag = tagToMap(item, "tag");
+        Map<String, Object> components = tagToMap(item, "components");
+        if (tag.isEmpty()) tag = components;
+        Map<String, Object> visual = components.isEmpty() ? Map.of() : Map.of("components", components);
+        return new PlayerItem(id, count, slot, tag, 64, visual);
     }
 
     private static List<PlayerEffect> parseEffects(Nbt.Tag root) {

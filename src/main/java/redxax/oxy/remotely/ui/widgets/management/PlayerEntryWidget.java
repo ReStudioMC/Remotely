@@ -5,9 +5,10 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import restudio.resync.permissions.LuckPermsManagementContract.PageRequest;
 import redxax.oxy.remotely.data.managed.PlayerAction;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
+import redxax.oxy.remotely.data.player.management.PlayerOperation;
+import redxax.oxy.remotely.data.player.model.PlayerHead;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
-import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
@@ -17,24 +18,15 @@ import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.TimeUtils;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 
 public class PlayerEntryWidget extends MountableButtonWidget {
 
     private UnifiedPlayer player;
     private final PlayerManagerController controller;
-    private final Identifier opIcon = Identifier.icon("op.png");
-    private final Identifier deopIcon = Identifier.icon("deop.png");
-    private final Identifier whitelistIcon = Identifier.icon("start.png");
-    private final Identifier unwhitelistIcon = Identifier.icon("stop.png");
-    private String faceName;
-    private boolean faceRequested;
+    private final PlayerHead head;
 
     private String cachedPrefix = "";
     private String cachedSuffix = "";
@@ -49,13 +41,16 @@ public class PlayerEntryWidget extends MountableButtonWidget {
     private final List<SquareButtonWidget> actionButtons = new ArrayList<>();
     private boolean buttonsInitialized = false;
     private int lastActionsHash = Integer.MIN_VALUE;
-    private boolean whitelistVisible;
+    private int controlsStamp = Integer.MIN_VALUE;
 
     public PlayerEntryWidget(UnifiedPlayer player, PlayerManagerController controller) {
         super(player.getName(), "", "", BrowserSafeState.list(), null);
         setCursorHoverReactive(true);
         this.player = player;
         this.controller = controller;
+        this.head = new PlayerHead(ScreenManager.getInstance().imageAssets(), 64);
+        this.head.update(player.getName(), player.getUuid());
+        setIcon(Identifier.icon("steve.png"));
         this.ClickableWhenInactive = true;
         setHeight(30);
         iconSize = 26;
@@ -65,102 +60,56 @@ public class PlayerEntryWidget extends MountableButtonWidget {
 
     private void setupButtons() {
         mountedWidgets.clear();
-        kickButton = new SquareButtonWidget.Builder()
-            .imagePath("delete.png").size(18, 18).hint("Kick Player").accentType(ThemeManager.getAccent("danger"))
-            .onClick(() -> controller.kickPlayer(player, "Kicked by operator")).build();
-
-        banButton = new SquareButtonWidget.Builder().imagePath("close.png").size(18, 18).hint("Ban Player")
-            .accentType(ThemeManager.getAccent("danger")).onClick(() -> {
-                if (player.getBan().getValue() != null) {
-                    controller.unbanPlayer(player);
-                } else {
-                    new BanPlayerPopup(ScreenManager.getInstance().getCurrentScreen(), player, controller);
-                }
-            }).build();
-
-        opButton = new SquareButtonWidget.Builder()
-            .identifier(opIcon).size(18, 18).hint("Op Player")
-            .accentType(ThemeManager.getAccent("calm"))
-            .onClick(() -> controller.toggleOp(player)).build();
-
-        whitelistButton = new SquareButtonWidget.Builder()
-            .identifier(whitelistIcon).size(18, 18).hint("Whitelist Player")
-            .onClick(() -> controller.setWhitelisted(player, !controller.isWhitelisted(player))).build();
-
-        infoButton = new SquareButtonWidget.Builder()
-            .imagePath("info.png").size(18, 18).hint("Player Data")
-            .accentType(ThemeManager.getAccent("calm"))
-            .onClick(this::openPlayerDataPopup)
-            .build();
-        infoButton.active = true;
-
+        kickButton = new SquareButtonWidget.Builder().size(18, 18).onClick(() -> PlayerActionMenu.perform(ScreenManager.getInstance().getCurrentScreen(), player, controller, PlayerOperation.Type.KICK)).build();
+        banButton = new SquareButtonWidget.Builder().size(18, 18).onClick(() -> PlayerActionMenu.perform(ScreenManager.getInstance().getCurrentScreen(), player, controller, player.getBan().getValue() == null ? PlayerOperation.Type.BAN : PlayerOperation.Type.UNBAN)).build();
+        opButton = new SquareButtonWidget.Builder().size(18, 18).onClick(() -> PlayerActionMenu.perform(ScreenManager.getInstance().getCurrentScreen(), player, controller, player.isOp() ? PlayerOperation.Type.DEOP : PlayerOperation.Type.OP)).build();
+        whitelistButton = new SquareButtonWidget.Builder().size(18, 18).onClick(() -> PlayerActionMenu.perform(ScreenManager.getInstance().getCurrentScreen(), player, controller, controller.isWhitelisted(player) ? PlayerOperation.Type.UNWHITELIST : PlayerOperation.Type.WHITELIST)).build();
+        infoButton = new SquareButtonWidget.Builder().imagePath("info.png").size(18, 18).hint("Player Data").accentType(ThemeManager.getAccent("calm")).onClick(this::openPlayerData).build();
         updateButtonsState(controller.isServerRunning());
     }
 
     public void update(UnifiedPlayer newPlayerState) {
         this.player = newPlayerState;
         this.name = player.getName() != null ? player.getName() : "Unknown";
+        head.update(player.getName(), player.getUuid());
+        setIcon(head.image());
         boolean serverRunning = controller.isServerRunning();
         updateButtonsState(serverRunning);
     }
 
     private void updateButtonsState(boolean serverRunning) {
         List<PlayerAction> actions = controller.getPlayerActions();
-        kickButton.active = player.isOnline() && serverRunning;
-        boolean isBanned = player.getBan().getValue() != null;
-        boolean isOp = player.isOp();
-        updateBanButton(isBanned, serverRunning);
-        updateOpButton(isOp, serverRunning);
-        boolean showWhitelist = controller.isWhitelistEnabled();
-        boolean whitelisted = controller.isWhitelisted(player);
-        whitelistButton.setIcon(whitelisted ? unwhitelistIcon : whitelistIcon);
-        whitelistButton.hint = whitelisted ? "Unwhitelist Player" : "Whitelist Player";
-        whitelistButton.active = controller.canExecutePlayerAction(whitelisted ? "unwhitelist" : "whitelist");
+        controlsStamp = PlayerActionMenu.stamp(player, controller);
+        PlayerActionMenu.configure(kickButton, player, controller, PlayerOperation.Type.KICK);
+        PlayerActionMenu.configure(banButton, player, controller, player.getBan().getValue() == null ? PlayerOperation.Type.BAN : PlayerOperation.Type.UNBAN);
+        PlayerActionMenu.configure(opButton, player, controller, player.isOp() ? PlayerOperation.Type.DEOP : PlayerOperation.Type.OP);
+        PlayerActionMenu.configure(whitelistButton, player, controller, controller.isWhitelisted(player) ? PlayerOperation.Type.UNWHITELIST : PlayerOperation.Type.WHITELIST);
         int actionsHash = hashActions(actions);
-        if (!buttonsInitialized || actionsHash != lastActionsHash || showWhitelist != whitelistVisible) {
+        if (!buttonsInitialized || actionsHash != lastActionsHash) {
             rebuildActionButtons(actions);
             mountedWidgets.clear();
             mountedWidgets.addAll(actionButtons);
-            mountedWidgets.add(infoButton);
-            mountedWidgets.add(banButton);
             mountedWidgets.add(kickButton);
+            mountedWidgets.add(banButton);
             mountedWidgets.add(opButton);
-            if (showWhitelist) mountedWidgets.add(whitelistButton);
+            mountedWidgets.add(whitelistButton);
+            mountedWidgets.add(infoButton);
             buttonsInitialized = true;
             lastActionsHash = actionsHash;
-            whitelistVisible = showWhitelist;
         }
-        for (SquareButtonWidget actionButton : actionButtons) {
-            actionButton.active = serverRunning;
-        }
+        for (SquareButtonWidget button : actionButtons) button.setActive(controller.canExecutePlayerAction("command"));
     }
 
-    private void updateBanButton(boolean isBanned, boolean serverRunning) {
-        banButton.setIcon(Identifier.icon(isBanned ? "heart.png" : "close.png"));
-        banButton.hint = isBanned ? "Unban Player" : "Ban Player";
-        banButton.accentType = isBanned ? ThemeManager.getAccent("nice") : ThemeManager.getAccent("danger");
-        banButton.active = controller.canExecutePlayerAction(isBanned ? "unban" : "ban");
-    }
 
-    private void updateOpButton(boolean isOp, boolean serverRunning) {
-        opButton.setIcon(isOp ? deopIcon : opIcon);
-        opButton.hint = isOp ? "De-Op Player" : "Op Player";
-        opButton.active = controller.canExecutePlayerAction(isOp ? "deop" : "op");
-    }
 
     private void rebuildActionButtons(List<PlayerAction> actions) {
+        for (SquareButtonWidget button : actionButtons) button.cleanup();
         actionButtons.clear();
         if (actions == null) return;
         for (PlayerAction action : actions) {
-            SquareButtonWidget actionButton = new SquareButtonWidget.Builder().identifier(Identifier.icon(action.icon)).size(18, 18).hint(action.name).onClick(() -> {
-                List<String> variables = findCustomVariables(action.command);
-                if (variables.isEmpty()) {
-                    controller.runCustomCommand(player, action.command);
-                } else {
-                    showVariableInputPopup(player, action, variables);
-                }
-            }).build();
-            actionButtons.add(actionButton);
+            SquareButtonWidget button = new SquareButtonWidget.Builder().identifier(Identifier.icon(action.icon)).size(18, 18).hint(action.name + "\n" + action.command)
+                    .onClick(() -> PlayerActionMenu.custom(ScreenManager.getInstance().getCurrentScreen(), player, controller, action)).build();
+            actionButtons.add(button);
         }
     }
 
@@ -180,20 +129,10 @@ public class PlayerEntryWidget extends MountableButtonWidget {
     @Override
     public void tick() {
         super.tick();
-        if (opButton.active != controller.canExecutePlayerAction(player.isOp() ? "deop" : "op")
-                || kickButton.active != (player.isOnline() && controller.isServerRunning())) updateButtonsState(controller.isServerRunning());
-        String nextFaceName = player.getName();
-        if ((!faceRequested || !Objects.equals(faceName, nextFaceName))
-                && RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            String source = PlayerAvatarUrl.resolve(nextFaceName, player.getUuid(), 64);
-            Identifier fetchedFaceId = source.isBlank() ? null : RemotelyClient.INSTANCE.getHost().registerRemoteImage(source);
-            if (fetchedFaceId != null) {
-                faceName = nextFaceName;
-                faceRequested = true;
-                setGeneratedIcon(fetchedFaceId);
-                this.iconSize = 26;
-            }
-        }
+        if (controlsStamp != PlayerActionMenu.stamp(player, controller)) updateButtonsState(controller.isServerRunning());
+        head.update(player.getName(), player.getUuid());
+        Identifier face = head.image();
+        if (!Objects.equals(getIconId(), face)) setIcon(face);
 
         if (!lpDataRequested) {
             ReSyncLuckPermsClient lp = controller.getLuckPermsClient();
@@ -239,7 +178,7 @@ public class PlayerEntryWidget extends MountableButtonWidget {
             active = true;
             description = statusText;
         } else {
-            description = "Offline";
+            description = player.getOnline().getValue() == null ? "Presence Unknown" : "Offline";
             if (player.isOp()) description += " | Operator";
             long lastSeen = player.getLastSeenValue();
             if (lastSeen > 0) {
@@ -254,54 +193,15 @@ public class PlayerEntryWidget extends MountableButtonWidget {
         super.drawContent(ctx, mouseX, mouseY);
     }
 
-    private void openPlayerDataPopup() {
-        new PlayerDataPopup(ScreenManager.getInstance().getCurrentScreen(), player, controller);
+    @Override
+    public void cleanup() {
+        head.close();
+        super.cleanup();
     }
 
-    private List<String> findCustomVariables(String command) {
-        List<String> variables = new ArrayList<>();
-        Pattern pattern = Pattern.compile("\\$([a-zA-Z0-9_]+)");
-        Matcher matcher = pattern.matcher(command);
-        while (matcher.find()) {
-            String var = matcher.group(1);
-            if (!"name".equalsIgnoreCase(var) && !"uuid".equalsIgnoreCase(var) && !variables.contains(var)) {
-                variables.add(var);
-            }
-        }
-        return new ArrayList<>(variables);
+    private void openPlayerData() {
+        ScreenManager.getInstance().setScreen(new PlayerManagementScreen(player, controller, ScreenManager.getInstance().getCurrentScreen()));
     }
 
-    private void showVariableInputPopup(UnifiedPlayer player, PlayerAction action, List<String> variables) {
-        PopupWidget.Builder builder = new PopupWidget.Builder("Execute: " + action.name)
-            .width(300).setAntiOutOfBound(true).setResizable(true);
 
-        Map<String, TextInputWidget> inputs = new HashMap<>();
-        Runnable execute = () -> {
-            String command = action.command;
-            for (Map.Entry<String, TextInputWidget> entry : inputs.entrySet()) {
-                String value = entry.getValue().getText();
-                command = command.replace("$" + entry.getKey(), value);
-            }
-            controller.runCustomCommand(player, command);
-            builder.getWidget().setVisible(false);
-        };
-        for (String var : variables) {
-            TextInputWidget input = new TextInputWidget.Builder().placeholder("Enter value for $" + var).build();
-            inputs.put(var, input);
-            input.onEnter = () -> {
-                int index = variables.indexOf(var);
-                if (index >= 0 && index < variables.size() - 1) {
-                    TextInputWidget nextWidget = inputs.get(variables.get(index + 1));
-                    ((PopupWidget) builder.getWidget()).setFocusedWidget(nextWidget);
-                } else {
-                    execute.run();
-                }
-            };
-            builder.addRow("", input);
-        }
-        builder.addTitleAction("Execute", execute, PopupWidget.TitleActionRole.PRIMARY);
-        PopupWidget popup = builder.build();
-        ScreenManager.getInstance().getCurrentScreen().addDrawableChild(popup);
-        popup.show();
-    }
 }

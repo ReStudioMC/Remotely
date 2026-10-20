@@ -1,0 +1,228 @@
+package redxax.oxy.remotely.ui.server;
+
+import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
+import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import restudio.rebase.minecraft.MinecraftPlayerLocation;
+import restudio.rebase.minecraft.player.PlayerLocation;
+import restudio.rebase.ui.worldmap.WorldMapProvider;
+import restudio.rebase.ui.worldmap.WorldMapMarker;
+import restudio.rebase.ui.worldmap.WorldMapScreen;
+import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.ui.worldmap.WorldMapSession;
+import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.input.ReMouseButton;
+import restudio.rescreen.platform.input.ReMouseEvent;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.widgets.AnimatedWidget;
+
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+
+import static restudio.rescreen.config.Config.deltaTime;
+
+final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
+    private final PlayerManagementScreen screen;
+    private WorldMapSession session;
+    private ReSyncWorldMapDataProvider live;
+    private PlayerLocation position;
+    private UUID player;
+    private String world = "";
+    private boolean connected;
+    private boolean reading;
+    private boolean activeMap;
+    private boolean closed;
+    private long generation;
+    private long refreshAt;
+    private double centerX;
+    private double centerZ;
+    private List<MinecraftPlayerLocation> players = List.of();
+    private final Map<UUID, WorldMapMarker> markers = new HashMap<>();
+
+    PlayerMapPreview(PlayerManagementScreen screen) {
+        super(0, 0, 400, 1, "");
+        this.screen = screen;
+        animateElevation = false;
+        entranceAnimationEnabled = false;
+        enableHoverColors = false;
+        setClickableSurface(false);
+    }
+
+    void update(PlayerManagementSnapshot snapshot) {
+        if (closed) return;
+        UUID target = screen.player.getUuid();
+        PlayerLocation next = snapshot == null || snapshot.playerData() == null ? null : snapshot.playerData().location();
+        boolean online = screen.controller.isReSyncPlayerManagementAvailable();
+        String dimension = next == null || next.dimension() == null ? "" : next.dimension();
+        if (!target.equals(player) || !dimension.equals(world) || connected != online) {
+            release();
+            player = target;
+            world = dimension;
+            connected = online;
+            if (next != null) { centerX = next.x(); centerZ = next.z(); }
+        }
+        position = next;
+        if (next != null) target(player, next.x(), next.z());
+        if (position == null || world.isBlank() || session != null) return;
+        Object source = screen.controller.getInstance();
+        if (connected) {
+            live = new ReSyncWorldMapDataProvider(manager(), screen.controller.getReSyncServerId());
+            source = new WorldMapSource(screen.controller.getInstance(), live);
+        }
+        session = WorldMapProvider.current().open(source, world, null, null);
+    }
+
+    void active(boolean value) {
+        boolean changed = activeMap != value;
+        activeMap = value;
+        if (live != null) live.setActive(value);
+        if (changed && value && session != null) session.renderer().retryPendingTiles();
+    }
+
+    @Override public void tick() {
+        super.tick();
+        if (!activeMap || closed || session == null || position == null) return;
+        long now = System.currentTimeMillis();
+        if (reading || now < refreshAt) return;
+        refreshAt = now + (connected ? 250 : 2000);
+        reading = true;
+        long ticket = generation;
+        session.players().locations().whenComplete((locations, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || ticket != generation) return;
+            reading = false;
+            if (failure == null && locations != players) {
+                players = locations == null ? List.of() : List.copyOf(locations);
+                Set<UUID> retained = new HashSet<>();
+                retained.add(player);
+                for (MinecraftPlayerLocation nearby : players) {
+                    if (!matches(nearby)) continue;
+                    retained.add(nearby.uuid());
+                    target(nearby.uuid(), nearby.x(), nearby.z());
+                }
+                markers.keySet().retainAll(retained);
+            }
+        }));
+    }
+
+    private void target(UUID id, double x, double z) {
+        WorldMapMarker marker = markers.get(id);
+        if (marker == null) markers.put(id, new WorldMapMarker(x, z, world));
+        else marker.target(x, z, world);
+    }
+
+    private float zoom() { return Math.max(0.5f, Math.max(getWidth(), getHeight()) / 160f); }
+
+    @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        if (session == null || position == null) {
+            if (getHeight() >= 24) context.drawText("Waiting For Player Position", getX() + 8, getY() + 8, 0xFFAAAAAA, false);
+            return;
+        }
+        if (activeMap) {
+            for (WorldMapMarker marker : markers.values()) marker.advance(deltaTime);
+            WorldMapMarker selected = markers.get(player);
+            if (selected != null) {
+                centerX = selected.x();
+                centerZ = selected.z();
+            }
+        }
+        float zoom = zoom();
+        float panX = getWidth() / 2f - (float) centerX;
+        float panY = getHeight() / 2f - (float) centerZ;
+        context.pushScissorState();
+        context.enableScissor(getX(), getY(), getX() + getWidth(), getY() + getHeight());
+        context.getMatrices().push();
+        context.getMatrices().translate(getX() + getWidth() / 2f, getY() + getHeight() / 2f, 0);
+        context.getMatrices().scale(zoom, zoom, 1);
+        context.getMatrices().translate(-getWidth() / 2f + panX, -getHeight() / 2f + panY, 0);
+        session.renderer().render(context, panX, panY, zoom, getWidth(), getHeight());
+        context.getMatrices().pop();
+        for (MinecraftPlayerLocation nearby : players) {
+            if (!matches(nearby)) continue;
+            marker(context, nearby.uuid());
+        }
+        marker(context, player);
+        if (getHeight() >= 24) context.drawText(world + " · X " + Math.round(position.x()) + " · Z " + Math.round(position.z()), getX() + 6, getY() + getHeight() - 14, 0xFFFFFFFF, true);
+        context.popScissorState();
+    }
+
+    private boolean matches(MinecraftPlayerLocation location) {
+        return location.uuid() != null && !location.uuid().equals(player) && Objects.equals(location.dimension(), world);
+    }
+
+    private void marker(IDrawContext context, UUID id) {
+        WorldMapMarker marker = markers.get(id);
+        if (marker == null) return;
+        float left = getX() + getWidth() / 2f + (float) (marker.x() - centerX) * zoom() - 6;
+        float top = getY() + getHeight() / 2f + (float) (marker.z() - centerZ) * zoom() - 6;
+        context.getMatrices().push();
+        context.getMatrices().translate(left, top, 0);
+        context.fill(-1, -1, 13, 13, 0xAA000000);
+        context.drawPixelArt(screen.playerFace(id), 0, 0, 12, 12);
+        context.getMatrices().pop();
+    }
+
+    @Override public boolean mouseClicked(ReMouseEvent event) {
+        if (!isMouseOver(event.x(), event.y()) || event.button() != ReMouseButton.LEFT) return false;
+        for (MinecraftPlayerLocation nearby : players) {
+            if (!matches(nearby)) continue;
+            WorldMapMarker marker = markers.get(nearby.uuid());
+            if (marker == null) continue;
+            double x = getX() + getWidth() / 2d + (marker.x() - centerX) * zoom();
+            double y = getY() + getHeight() / 2d + (marker.z() - centerZ) * zoom();
+            if (Math.abs(x - event.x()) <= 8 && Math.abs(y - event.y()) <= 8) {
+                screen.selectPlayer(nearby.uuid());
+                return event.finish(true);
+            }
+        }
+        open();
+        return event.finish(true);
+    }
+
+    void open() {
+        if (closed || position == null || world.isBlank()) return;
+        ReSyncWorldMapDataProvider provider = connected ? new ReSyncWorldMapDataProvider(manager(), screen.controller.getReSyncServerId()) : null;
+        Object source = provider == null ? screen.controller.getInstance() : new WorldMapSource(screen.controller.getInstance(), provider);
+        WorldMapScreen map = new WorldMapScreen(screen, source, world, location -> {
+            if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldMapScreen current) current.close();
+            screen.selectPlayer(location.uuid());
+        }) {
+            @Override public void removed() {
+                if (provider != null) provider.close();
+                super.removed();
+            }
+            @Override public void close() {
+                if (provider != null) provider.close();
+                super.close();
+            }
+        };
+        double x = position.x();
+        double z = position.z();
+        ScreenManager.getInstance().setScreen(map);
+        map.centerOn(x, z);
+    }
+
+    private FlowManager manager() {
+        return RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();
+    }
+
+    private void release() {
+        generation++;
+        reading = false;
+        players = List.of();
+        markers.clear();
+        refreshAt = 0;
+        if (session != null) session.renderer().close();
+        session = null;
+        if (live != null) live.close();
+        live = null;
+    }
+
+    @Override public void cleanup() { closed = true; release(); }
+}

@@ -120,7 +120,7 @@ public class StandardLogSource implements IPlayerSource {
             String ip = joinMatcher.group(2);
             UUID uuid = resolveUuid(name);
             if (uuid != null) {
-                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", getPriority());
+                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", presencePriority());
                 PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(uuid, name);
                 update.setOnline(true);
                 update.setIp(ip);
@@ -130,7 +130,7 @@ public class StandardLogSource implements IPlayerSource {
 
                 if (!baselineMode) historyCollector.startSession(uuid, name, ip, now);
             } else if (service != null) {
-                service.markOnlineByName(name, ip, System.currentTimeMillis(), "log", getPriority());
+                service.markOnlineByName(name, ip, System.currentTimeMillis(), "log", presencePriority());
             }
             return;
         }
@@ -140,7 +140,7 @@ public class StandardLogSource implements IPlayerSource {
             String name = fastJoin.group(1);
             UUID uuid = resolveUuid(name);
             if (uuid != null) {
-                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", getPriority());
+                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", presencePriority());
                 PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(uuid, name);
                 update.setOnline(true);
                 long now = System.currentTimeMillis();
@@ -148,7 +148,7 @@ public class StandardLogSource implements IPlayerSource {
                 service.submitUpdate(batch);
                 if (!baselineMode) historyCollector.startSession(uuid, name, null, now);
             } else if (service != null) {
-                service.markOnlineByName(name, null, System.currentTimeMillis(), "log", getPriority());
+                service.markOnlineByName(name, null, System.currentTimeMillis(), "log", presencePriority());
             }
             return;
         }
@@ -158,7 +158,7 @@ public class StandardLogSource implements IPlayerSource {
             String name = leaveMatcher.group(1);
             UUID uuid = resolveUuid(name);
             if (uuid != null) {
-                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", getPriority());
+                PlayerUpdateBatch batch = new PlayerUpdateBatch("log", presencePriority());
                 PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(uuid, name);
                 update.setOnline(false);
                 batch.add(update);
@@ -237,6 +237,8 @@ public class StandardLogSource implements IPlayerSource {
             }
         }
     }
+
+    private int presencePriority() { return baselineMode ? getPriority() : 30; }
 
     private void resetLogOnlinePlayers() {
         PlayerUpdateBatch batch = new PlayerUpdateBatch("log", getPriority());

@@ -3,6 +3,7 @@ package redxax.oxy.remotely.ui.widgets.management;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import redxax.oxy.remotely.data.player.management.PlayerOperation;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -98,16 +99,16 @@ class PlayerManagerControllerCapabilityTest {
         controller.fullRefresh();
         assertTrue(controller.canExecutePlayerAction("op"));
         assertFalse(controller.canExecutePlayerAction("kick"));
-        controller.toggleOp(player);
+        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.OP, "", false).join().success());
         var operators = JsonParser.parseString(capabilities.files.get("ops.json")).getAsJsonArray();
         assertEquals(2, operators.size());
         assertTrue(operators.get(0).getAsJsonObject().get("custom").getAsBoolean());
         assertEquals(4, operators.get(1).getAsJsonObject().get("level").getAsInt());
-        controller.banPlayer(player, "Offline Ban", false).join();
+        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.BAN, "Offline Ban", false).join().success());
         assertEquals("Offline Ban", JsonParser.parseString(capabilities.files.get("banned-players.json")).getAsJsonArray().get(0).getAsJsonObject().get("reason").getAsString());
-        controller.unbanPlayer(player);
+        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.UNBAN, "", false).join().success());
         assertEquals("[]", capabilities.files.get("banned-players.json"));
-        controller.setWhitelisted(player, false);
+        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.UNWHITELIST, "", false).join().success());
         assertFalse(controller.isWhitelisted(player));
         assertEquals(List.of("whitelist", "whitelist"), capabilities.actions);
     }

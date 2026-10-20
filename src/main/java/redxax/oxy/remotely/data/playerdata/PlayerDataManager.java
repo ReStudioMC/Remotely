@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.playerdata;
 
+import restudio.rebase.minecraft.player.PlayerData;
+
 import redxax.oxy.remotely.util.BrowserSafeState;
 
 import redxax.oxy.remotely.data.player.model.PlayerAttribute;
@@ -13,9 +15,38 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
+import restudio.rebase.backend.player.PlayerSnapshot;
 
 
 public class PlayerDataManager {
+    private final Object lock = new Object();
+    private final Map<UUID, Long> playerTokens = BrowserSafeState.map();
+    private Identity identity;
+    private long identityToken;
+    private long nextToken;
+    private record Identity(String owner, String epoch, String generation) {}
+    private record Token(long identity, long player) {}
+
+    public boolean admit(PlayerSnapshot snapshot) {
+        Identity next = new Identity(snapshot.owner(), snapshot.epoch(), snapshot.generation());
+        synchronized (lock) {
+            if (next.equals(identity)) return false;
+            identity = next;
+            identityToken++;
+            dataByPlayer.clear();
+            lastRefreshByPlayer.clear();
+            inFlight.clear();
+            playerTokens.clear();
+            return true;
+        }
+    }
+
+    private Token token(UUID player) { return new Token(identityToken, playerTokens.getOrDefault(player, 0L)); }
+    private boolean current(UUID player, Token token) {
+        synchronized (lock) { return token.identity() == identityToken && token.player() == playerTokens.getOrDefault(player, 0L); }
+    }
+    private Async<PlayerData> invalidated() { return Async.failed(new IllegalStateException("Player Data Identity Changed")); }
+
     private final Map<UUID, PlayerAttribute<PlayerData>> dataByPlayer = BrowserSafeState.map();
     private final List<PlayerDataSource> sources = new ArrayList<>();
     private final Map<UUID, Long> lastRefreshByPlayer = BrowserSafeState.map();
@@ -23,54 +54,47 @@ public class PlayerDataManager {
 
     public void registerSource(PlayerDataSource source) {
         if (source == null) return;
-        sources.add(source);
-        sources.sort(Comparator.comparingInt(PlayerDataSource::getPriority).reversed());
+        synchronized (lock) {
+            sources.add(source);
+            sources.sort(Comparator.comparingInt(PlayerDataSource::getPriority).reversed());
+        }
     }
 
     public Async<PlayerData> get(UUID uuid, String name, boolean online) {
         if (uuid == null) return Async.completed(PlayerData.empty());
-        PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
-        if (cached != null && cached.getValue() != null) {
-            return Async.completed(cached.getValue());
+        synchronized (lock) {
+            PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
+            if (cached != null && cached.getValue() != null) return Async.completed(cached.getValue());
+            return refresh(uuid, name, online);
         }
-        return refresh(uuid, name, online);
     }
 
     public Async<PlayerData> refresh(UUID uuid, String name, boolean online) {
         if (uuid == null) return Async.completed(PlayerData.empty());
-        Comparator<PlayerDataSource> comparator = Comparator.comparingInt(PlayerDataSource::getPriority).reversed();
-        if (online) {
-            comparator = Comparator.comparingInt((PlayerDataSource s) -> s.isOnlineOnly() ? 1 : 0).reversed()
-                    .thenComparing(comparator);
+        synchronized (lock) {
+            Comparator<PlayerDataSource> comparator = Comparator.comparingInt(PlayerDataSource::getPriority).reversed();
+            if (online) comparator = Comparator.comparingInt((PlayerDataSource source) -> source.isOnlineOnly() ? 1 : 0).reversed().thenComparing(comparator);
+            List<PlayerDataSource> chain = sources.stream().filter(source -> online || !source.isOnlineOnly()).sorted(comparator).toList();
+            return tryChain(chain, 0, uuid, name, online, token(uuid));
         }
-        List<PlayerDataSource> chain = sources.stream()
-                .filter(s -> online || !s.isOnlineOnly())
-                .sorted(comparator)
-                .toList();
-        if (chain.isEmpty()) {
-            return Async.completed(PlayerData.empty());
-        }
-        return tryChain(chain, 0, uuid, name, online);
     }
 
     public Async<PlayerData> refreshIfDue(UUID uuid, String name, boolean online, long minIntervalMs) {
         if (uuid == null) return Async.completed(PlayerData.empty());
-        synchronized (inFlight) {
+        synchronized (lock) {
             long now = System.currentTimeMillis();
             Async<PlayerData> current = inFlight.get(uuid);
             if (current != null && !current.isDone()) return current;
             PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
             Long last = lastRefreshByPlayer.get(uuid);
-            if (cached != null && cached.getValue() != null && last != null && minIntervalMs > 0 && now - last < minIntervalMs) {
-                return Async.completed(cached.getValue());
-            }
+            if (cached != null && cached.getValue() != null && last != null && minIntervalMs > 0 && now - last < minIntervalMs) return Async.completed(cached.getValue());
             Async<PlayerData> next = refresh(uuid, name, online).thenApply(data -> {
-                if (data == null || isEffectivelyEmpty(data)) throw new IllegalStateException(new IllegalStateException("Player Data Unavailable"));
+                if (data == null || isEffectivelyEmpty(data)) throw new IllegalStateException("Player Data Unavailable");
                 return data;
             });
             inFlight.put(uuid, next);
             next.whenComplete((data, error) -> {
-                inFlight.remove(uuid, next);
+                synchronized (lock) { inFlight.remove(uuid, next); }
             });
             return next;
         }
@@ -86,6 +110,7 @@ public class PlayerDataManager {
         if (data.totalExperience() >= 0) return false;
         if (data.location() != null) return false;
         if (data.gameMode() != null && !data.gameMode().isBlank()) return false;
+        if (data.selectedSlot() >= 0) return false;
         if (data.inventory() != null && !data.inventory().isEmpty()) return false;
         if (data.armor() != null && !data.armor().isEmpty()) return false;
         if (data.offhand() != null && !data.offhand().isEmpty()) return false;
@@ -97,41 +122,44 @@ public class PlayerDataManager {
         return true;
     }
 
-    private Async<PlayerData> tryChain(List<PlayerDataSource> chain, int index, UUID uuid, String name, boolean online) {
-        if (index >= chain.size()) {
-            return Async.completed(PlayerData.empty());
-        }
-        PlayerDataSource source = chain.get(index);
-        return source.fetch(uuid, name).thenCompose(snapshot -> {
-            if (snapshot == null || snapshot.data() == null) {
-                return tryChain(chain, index + 1, uuid, name, online);
-            }
-            PlayerData next = snapshot.data();
-            PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
-            if ("world".equalsIgnoreCase(snapshot.source()) && online) {
-                next = preserveStatsIfMissing(next, cached);
-            }
-            if ("rcon".equalsIgnoreCase(snapshot.source())) {
-                next = preserveStatsIfMissing(next, cached);
-            }
-            if (("rcon".equalsIgnoreCase(snapshot.source()) || "rcon-core".equalsIgnoreCase(snapshot.source())) && index + 1 < chain.size()) {
-                PlayerData live = next;
-                return tryChain(chain, index + 1, uuid, name, online).thenApply(saved -> {
-                    PlayerData merged = mergeRcon(live, saved, "rcon-core".equalsIgnoreCase(snapshot.source()));
-                    String savedSource = getSource(uuid);
-                    String mergedSource = !isEffectivelyEmpty(saved) && "world".equalsIgnoreCase(savedSource) ? snapshot.source() + "+world" : snapshot.source();
-                    dataByPlayer.put(uuid, new PlayerAttribute<>(merged, mergedSource, snapshot.priority()));
+    private Async<PlayerData> tryChain(List<PlayerDataSource> chain, int index, UUID uuid, String name, boolean online, Token token) {
+        synchronized (lock) {
+            if (!current(uuid, token)) return invalidated();
+            if (index >= chain.size()) return Async.completed(PlayerData.empty());
+            PlayerDataSource source = chain.get(index);
+            return source.fetch(uuid, name, () -> current(uuid, token)).thenCompose(snapshot -> {
+                synchronized (lock) {
+                    if (!current(uuid, token)) return invalidated();
+                    if (snapshot == null || snapshot.data() == null) return tryChain(chain, index + 1, uuid, name, online, token);
+                    PlayerData next = snapshot.data();
+                    PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
+                    if ("world".equalsIgnoreCase(snapshot.source()) && online || "rcon".equalsIgnoreCase(snapshot.source())) next = preserveStatsIfMissing(next, cached);
+                    if (("rcon".equalsIgnoreCase(snapshot.source()) || "rcon-core".equalsIgnoreCase(snapshot.source())) && index + 1 < chain.size()) {
+                        PlayerData live = next;
+                        return tryChain(chain, index + 1, uuid, name, online, token).thenApply(saved -> {
+                            synchronized (lock) {
+                                if (!current(uuid, token)) throw new IllegalStateException("Player Data Identity Changed");
+                                PlayerData merged = mergeRcon(live, saved, "rcon-core".equalsIgnoreCase(snapshot.source()));
+                                String savedSource = getSource(uuid);
+                                String mergedSource = !isEffectivelyEmpty(saved) && "world".equalsIgnoreCase(savedSource) ? snapshot.source() + "+world" : snapshot.source();
+                                dataByPlayer.put(uuid, new PlayerAttribute<>(merged, mergedSource, snapshot.priority()));
+                                lastRefreshByPlayer.put(uuid, System.currentTimeMillis());
+                                return merged;
+                            }
+                        });
+                    }
+                    dataByPlayer.put(uuid, new PlayerAttribute<>(next, snapshot.source(), snapshot.priority()));
                     lastRefreshByPlayer.put(uuid, System.currentTimeMillis());
-                    return merged;
-                });
-            }
-            dataByPlayer.put(uuid, new PlayerAttribute<>(next, snapshot.source(), snapshot.priority()));
-            lastRefreshByPlayer.put(uuid, System.currentTimeMillis());
-            return Async.completed(next);
-        }).exceptionallyCompose(ex -> {
-            ReLog.logger(LogTypes.MINECRAFT).source(LogSource.resource(source.getId(), source.getId())).component(PlayerDataManager.class).operation("Load Player Data").error("Player data source failed", ex);
-            return tryChain(chain, index + 1, uuid, name, online);
-        });
+                    return Async.completed(next);
+                }
+            }).exceptionallyCompose(error -> {
+                synchronized (lock) {
+                    if (!current(uuid, token)) return invalidated();
+                    ReLog.logger(LogTypes.MINECRAFT).source(LogSource.resource(source.getId(), source.getId())).component(PlayerDataManager.class).operation("Load Player Data").error("Player data source failed", error);
+                    return tryChain(chain, index + 1, uuid, name, online, token);
+                }
+            });
+        }
     }
 
     private PlayerData preserveStatsIfMissing(PlayerData next, PlayerAttribute<PlayerData> cached) {
@@ -151,22 +179,26 @@ public class PlayerDataManager {
                 next.flying(), next.fallFlying(), next.inventory(), next.armor(), next.offhand(),
                 next.enderChest(), next.effects(), next.attributes(),
                 currentStats, cached.getValue().flattenedStatistics(),
-                next.lastModified(), next.onlineOnly());
+                next.lastModified(), next.onlineOnly(), next.selectedSlot(), next.absorption());
     }
 
     public void clear(UUID uuid) {
         if (uuid != null) {
-            dataByPlayer.remove(uuid);
-            lastRefreshByPlayer.remove(uuid);
-            inFlight.remove(uuid);
+            synchronized (lock) {
+                playerTokens.put(uuid, ++nextToken);
+                dataByPlayer.remove(uuid);
+                lastRefreshByPlayer.remove(uuid);
+                inFlight.remove(uuid);
+            }
         }
     }
 
     public String getSource(UUID uuid) {
         if (uuid == null) return null;
-        PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
-        if (cached == null) return null;
-        return cached.getSource();
+        synchronized (lock) {
+            PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
+            return cached == null ? null : cached.getSource();
+        }
     }
 
     private PlayerData mergeRcon(PlayerData live, PlayerData saved, boolean coreOnly) {
@@ -176,10 +208,10 @@ public class PlayerDataManager {
                 live.experienceLevel() >= 0 ? live.experienceLevel() : saved.experienceLevel(), live.experienceProgress() >= 0 ? live.experienceProgress() : saved.experienceProgress(),
                 live.totalExperience() >= 0 ? live.totalExperience() : saved.totalExperience(), live.location() != null ? live.location() : saved.location(),
                 live.gameMode() != null ? live.gameMode() : saved.gameMode(), live.flying(), live.fallFlying(), base.inventory(), base.armor(), base.offhand(), base.enderChest(),
-                base.effects(), base.attributes(), saved.statistics(), saved.flattenedStatistics(), Math.max(live.lastModified(), saved.lastModified()), true);
+                base.effects(), base.attributes(), saved.statistics(), saved.flattenedStatistics(), Math.max(live.lastModified(), saved.lastModified()), true, live.selectedSlot(), live.absorption());
     }
 
     public long getLastRefreshAt(UUID uuid) {
-        return uuid == null ? 0L : lastRefreshByPlayer.getOrDefault(uuid, 0L);
+        synchronized (lock) { return uuid == null ? 0L : lastRefreshByPlayer.getOrDefault(uuid, 0L); }
     }
 }

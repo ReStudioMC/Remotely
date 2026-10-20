@@ -1,7 +1,8 @@
 package redxax.oxy.remotely.data.playerdata.sources;
 
 import org.junit.jupiter.api.Test;
-import redxax.oxy.remotely.data.playerdata.PlayerData;
+import restudio.rebase.minecraft.player.PlayerDataParser;
+import restudio.rebase.minecraft.player.PlayerData;
 
 import java.io.ByteArrayOutputStream;
 import java.util.zip.GZIPOutputStream;
@@ -15,12 +16,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PlayerDataParserTest {
     @Test
     void parsesModernItemsAndComponents() {
-        PlayerData data = PlayerDataParser.parsePlayerDataFromSnbt("{Health:20.0f,foodLevel:18,XpLevel:7,Pos:[1.5d,64.0d,-3.25d],Inventory:[{Slot:0b,id:\"minecraft:diamond_sword\",count:1,components:{\"minecraft:custom_name\":\"Blade\"}}]}");
+        PlayerData data = PlayerDataParser.parsePlayerDataFromSnbt("{Health:20.0f,foodLevel:18,XpLevel:7,SelectedItemSlot:3,Pos:[1.5d,64.0d,-3.25d],Inventory:[{Slot:3b,id:\"minecraft:diamond_sword\",count:1,components:{\"minecraft:custom_name\":\"Blade\"}}]}");
 
         assertEquals(20.0d, data.health());
         assertEquals(1, data.inventory().size());
         assertFalse(data.inventory().getFirst().tag().isEmpty());
         assertEquals(1.5d, data.location().x());
+        assertEquals(3, data.selectedSlot());
+        assertEquals("minecraft:diamond_sword", data.mainHand().id());
+        assertEquals("Blade", data.mainHand().tag().get("minecraft:custom_name"));
+        PlayerData unknown = PlayerDataParser.parsePlayerDataFromSnbt("{Inventory:[{Slot:0b,id:\"minecraft:stone\",Count:1b}]}");
+        assertEquals(-1, unknown.selectedSlot());
+        assertNull(unknown.mainHand());
     }
 
     @Test

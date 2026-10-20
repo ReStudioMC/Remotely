@@ -2,37 +2,54 @@ package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
-import redxax.oxy.remotely.data.playerdata.PlayerData;
-import redxax.oxy.remotely.data.playerdata.PlayerItem;
+import redxax.oxy.remotely.data.player.management.PlayerOperationResult;
+import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import redxax.oxy.remotely.data.player.management.PlayerSection;
+import restudio.rebase.minecraft.player.PlayerData;
+import restudio.rebase.minecraft.player.PlayerItem;
+import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import redxax.oxy.remotely.flow.ui.MinecraftUiPreviewRenderer;
+import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import restudio.rescreen.game.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
-import restudio.rescreen.game.MinecraftGameItems;
+import restudio.rescreen.game.MinecraftPlayerAnimation;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.IMatrixStack;
 import restudio.rescreen.platform.input.ReMouseButton;
+import restudio.rescreen.platform.input.ReKeyEvent;
+import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.game.MinecraftRenderItem;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.Widget;
+import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.core.WidgetComposite;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.SearchUtils;
-import restudio.rescreen.util.Notification;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
-public class InventoryWidget extends AnimatedWidget {
+public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, WidgetComposite {
     private static final int INV_TEXTURE_WIDTH = 256;
     private static final int INV_TEXTURE_HEIGHT = 256;
     private static final int SLOT_SIZE = 18;
@@ -61,19 +78,21 @@ public class InventoryWidget extends AnimatedWidget {
     private static final int CHEST_GUI_PLAYER_INV_HEIGHT = 96;
     private static final int CHEST_GUI_BOTTOM_TEXTURE_Y = 126;
     private static final int SEARCH_DIM_COLOR = 0x88000000;
+    private static final Map<Integer, String> COMMAND_SLOTS = commandSlots();
 
     public enum Mode {
         INVENTORY,
         ENDER_CHEST
     }
 
-    private final UnifiedPlayer player;
+    private UnifiedPlayer player;
     private final PlayerManagerController controller;
     private final Mode mode;
     private final BooleanSupplier editableSupplier;
     private final Runnable interactionCallback;
     private final LongConsumer refreshScheduler;
 
+    private final PlayerItemMoves itemMoves = new PlayerItemMoves();
     private final Map<Integer, PlayerItem> inventory = new HashMap<>();
     private final Map<Integer, PlayerItem> enderItems = new HashMap<>();
     private final PlayerItem[] armor = new PlayerItem[4];
@@ -90,14 +109,40 @@ public class InventoryWidget extends AnimatedWidget {
     private int lastGuiHeight;
 
     private PlayerItem heldItem;
-    private String lastDragSlot;
+    private final Map<String, PlayerItem> dragSlots = new LinkedHashMap<>();
+    private PlayerItem dragItem;
+    private ReMouseButton dragButton;
+    private String pressedSlot;
+    private boolean dragging;
     private final Map<String, PlayerItem> pendingUpdates = new LinkedHashMap<>();
+    private final Set<String> inFlightSlots = new HashSet<>();
+    private final Set<String> failedSlots = new HashSet<>();
+    private final IconButton recovery = new IconButton.Builder().imagePath("reload.png").size(14, 14).animateElevation(false)
+            .hint("Refresh Inventory").onClick(this::refreshInventory).build();
+    private final List<Widget> children = List.of(recovery);
+    private final List<PlayerItem> pendingDrops = new ArrayList<>();
     private long lastClickAtMs;
     private String lastClickKey;
-    private long syncBlockUntilMs;
+    private PlayerItem lastQuickItem;
+    private boolean editInFlight;
+    private PlayerData deferredData;
+    private long deferredRevision = -1L;
+    private final Map<PlayerItem, Map<String, Object>> stackTags = new IdentityHashMap<>();
     private String searchQuery = "";
     private int lastMouseX;
     private int lastMouseY;
+    private final PlayerAppearance appearance;
+    private boolean playerPreviewVisible = true;
+    private boolean playerPreviewMasked;
+    private final Map<PlayerItem, ItemView> itemViews = new IdentityHashMap<>();
+    private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item) {}
+    private PlayerData sourceData;
+    private Map<PlayerItem, PlayerItem> admittedItems = Map.of();
+    private long targetGeneration;
+    private long editRevision = -1;
+    private long admittedRevision = -1;
+    private boolean suspended;
+    private boolean closed;
 
     public InventoryWidget(int x, int y, int width, int height, UnifiedPlayer player, PlayerManagerController controller, PlayerData data, Mode mode, BooleanSupplier editableSupplier, Runnable interactionCallback, LongConsumer refreshScheduler) {
         super(x, y, width, height, "");
@@ -108,34 +153,111 @@ public class InventoryWidget extends AnimatedWidget {
         this.editableSupplier = editableSupplier;
         this.interactionCallback = interactionCallback;
         this.refreshScheduler = refreshScheduler;
-        if (data != null) {
-            if (data.inventory() != null) {
-                for (PlayerItem item : data.inventory()) {
-                    if (item != null) {
-                        inventory.put(item.slot(), item);
-                    }
-                }
-            }
-            if (data.armor() != null) {
-                mapArmor(data.armor());
-            }
-            if (data.enderChest() != null && data.enderChest().items() != null) {
-                for (PlayerItem item : data.enderChest().items()) {
-                    if (item != null) {
-                        enderItems.put(item.slot(), item);
-                    }
-                }
-            }
-        }
-
-        this.offhand = data != null && data.offhand() != null && !data.offhand().isEmpty() ? data.offhand().getFirst() : null;
+        appearance = mode == Mode.INVENTORY ? new PlayerAppearance(player, controller) : null;
+        setData(data);
         initSlotPositions();
         animateElevation = false;
         flat = true;
         transparent = true;
-        active = false;
+        active = true;
         enableHoverColors = false;
         entranceAnimationEnabled = false;
+        recovery.setVisible(false);
+    }
+
+    @Override public List<Widget> getChildWidgets() { return children; }
+
+    public void setData(PlayerData data) {
+        setData(data, -1L);
+    }
+
+    public void setData(PlayerData data, long revision) {
+        setData(data, revision, player != null && player.isOnline());
+    }
+
+    public void setData(PlayerData data, long revision, boolean animate) {
+        if (closed || revision >= 0 && revision < admittedRevision) return;
+        if (isInteractionActive()) {
+            if (revision >= deferredRevision) {
+                deferredData = data;
+                deferredRevision = revision;
+            }
+            return;
+        }
+        admittedRevision = revision;
+        if (!animate) itemMoves.clear();
+        if (sourceData == data) return;
+        sourceData = data;
+        if (appearance != null) appearance.update(data);
+        Map<PlayerItem, PlayerItem> previousItems = admittedItems;
+        Map<PlayerItem, PlayerItem> nextItems = new HashMap<>();
+        admittedItems = nextItems;
+        inventory.clear();
+        enderItems.clear();
+        for (int index = 0; index < armor.length; index++) armor[index] = null;
+        offhand = null;
+        if (data == null) {
+            itemMoves.clear();
+            return;
+        }
+        if (data.inventory() != null) {
+            for (PlayerItem item : data.inventory()) if (item != null) inventory.put(item.slot(), resident(item, previousItems, nextItems));
+        }
+        if (data.armor() != null) mapArmor(data.armor().stream().filter(Objects::nonNull).map(item -> resident(item, previousItems, nextItems)).toList());
+        if (data.enderChest() != null && data.enderChest().items() != null) {
+            for (PlayerItem item : data.enderChest().items()) if (item != null) enderItems.put(item.slot(), resident(item, previousItems, nextItems));
+        }
+        offhand = data.offhand() != null && !data.offhand().isEmpty() ? data.offhand().getFirst() : null;
+        if (offhand != null) offhand = resident(offhand, previousItems, nextItems);
+        itemMoves.admit(visibleItems(), animate);
+    }
+
+    private PlayerItem resident(PlayerItem item, Map<PlayerItem, PlayerItem> previous, Map<PlayerItem, PlayerItem> next) {
+        PlayerItem resident = previous.getOrDefault(item, item);
+        next.put(resident, resident);
+        return resident;
+    }
+
+    public void retarget(UnifiedPlayer value) {
+        Objects.requireNonNull(value);
+        if (closed) return;
+        boolean changed = player == null || !player.getUuid().equals(value.getUuid());
+        if (changed) suspend();
+        player = value;
+        if (appearance != null) appearance.retarget(value);
+        suspended = false;
+    }
+
+    public void suspend() {
+        if (closed) return;
+        targetGeneration++;
+        suspended = true;
+        heldItem = null;
+        pendingUpdates.clear();
+        inFlightSlots.clear();
+        clearRecovery();
+        pendingDrops.clear();
+        editRevision = -1;
+        admittedRevision = -1;
+        clearDrag();
+        lastClickKey = null;
+        lastClickAtMs = 0;
+        lastQuickItem = null;
+        editInFlight = false;
+        deferredData = null;
+        deferredRevision = -1L;
+        lastMouseX = Integer.MIN_VALUE;
+        lastMouseY = Integer.MIN_VALUE;
+        sourceData = null;
+        admittedItems = Map.of();
+        itemMoves.clear();
+        itemViews.clear();
+        stackTags.clear();
+        inventory.clear();
+        enderItems.clear();
+        for (int index = 0; index < armor.length; index++) armor[index] = null;
+        offhand = null;
+        if (appearance != null) appearance.update(null);
     }
 
     public void setSearchQuery(String searchQuery) {
@@ -143,109 +265,213 @@ public class InventoryWidget extends AnimatedWidget {
     }
 
     public boolean isInteractionActive() {
-        return heldItem != null || !pendingUpdates.isEmpty() || System.currentTimeMillis() < syncBlockUntilMs;
+        return heldItem != null || dragItem != null || !pendingUpdates.isEmpty() || !pendingDrops.isEmpty() || editInFlight;
     }
 
     @Override
     protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
+        if (dragItem != null && !ScreenManager.getInstance().isRenderingPointerAvailable()) cancelDrag();
         lastMouseX = mouseX;
         lastMouseY = mouseY;
         if (mode == Mode.ENDER_CHEST) {
             drawEnderChest(ctx, mouseX, mouseY);
-            return;
+        } else drawInventory(ctx, mouseX, mouseY);
+        if (recovery.isVisible()) {
+            recovery.setPosition(lastBaseX + 158, lastBaseY + 2);
+            recovery.setActive(refreshScheduler != null && !isInteractionActive());
+            recovery.render(ctx, mouseX, mouseY, 0f);
         }
-        drawInventory(ctx, mouseX, mouseY);
     }
 
     @Override
     public void renderHintOverlay(IDrawContext context) {
         super.renderHintOverlay(context);
-        drawHoveredItemTooltip(context);
+        if (heldItem != null && ScreenManager.getInstance().isRenderingPointerAvailable()) {
+            context.pushScissorState();
+            context.clearScissor();
+            drawHeldItem(context, lastMouseX, lastMouseY);
+            context.popScissorState();
+        } else if (recovery.isVisible() && recovery.isMouseOver(lastMouseX, lastMouseY)) recovery.renderHintOverlay(context);
+        else drawHoveredItemTooltip(context);
+    }
+
+    public boolean hasCursorItem() { return heldItem != null; }
+
+    void resetItemMoves() { itemMoves.clear(); }
+
+    void setPlayerAnimation(MinecraftPlayerAnimation animation) {
+        if (appearance != null) appearance.setAnimation(animation);
     }
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
-        markInteraction();
-        if (!canManipulateInventory()) {
-            return false;
-        }
+        if (visible && !closed && recovery.isVisible() && dispatchMouseClicked(recovery, event)) return true;
+        if (!visible || !canManipulateInventory()) return false;
+        admitCurrentInventory();
+        if (dragItem != null) cancelDrag();
         double mouseX = event.x();
         double mouseY = event.y();
         ReMouseButton button = event.button();
         SlotSelection selection = findSelection(mouseX, mouseY);
-        if (selection == null) {
-            if (heldItem != null && (button == ReMouseButton.LEFT || button == ReMouseButton.RIGHT)) {
-                if (isWithinWidgetBounds(mouseX, mouseY)) {
-                    return false;
-                }
-                heldItem = null;
-                flushPendingUpdatesIfReady();
-                return true;
-            }
-            return false;
+        if (selection == null || selection.commandSlot == null) {
+            if (heldItem == null || isWithinWidgetBounds(mouseX, mouseY) || button != ReMouseButton.LEFT && button != ReMouseButton.RIGHT) return false;
+            deleteCursor(button == ReMouseButton.RIGHT ? 1 : heldItem.count());
+            markInteraction();
+            flushPendingUpdatesIfReady();
+            return true;
         }
-        if (selection.commandSlot == null) {
-            return false;
-        }
+        markInteraction();
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        if (screen != null) screen.setFocusedWidget(this);
+        clearDrag();
         long now = System.currentTimeMillis();
-        boolean doubleLeftClick = button == ReMouseButton.LEFT && Objects.equals(lastClickKey, selection.key) && now - lastClickAtMs <= 250L;
+        if (event.modifiers().shift() && (button == ReMouseButton.LEFT || button == ReMouseButton.RIGHT)) {
+            PlayerItem template = selection.item != null ? selection.item : lastQuickItem;
+            boolean collect = button == ReMouseButton.LEFT && lastQuickItem != null && template != null && canStack(lastQuickItem, template)
+                    && Objects.equals(lastClickKey, selection.key) && now - lastClickAtMs <= 250L;
+            boolean handled = collect ? quickMoveAll(selection.key, template) : quickMove(selection);
+            lastQuickItem = template;
+            lastClickKey = selection.key;
+            lastClickAtMs = now;
+            flushPendingUpdatesIfReady();
+            return handled;
+        }
+        lastQuickItem = null;
+        boolean doubleClick = button == ReMouseButton.LEFT && heldItem != null && Objects.equals(lastClickKey, selection.key) && now - lastClickAtMs <= 250L;
         lastClickAtMs = now;
         lastClickKey = selection.key;
-        if (doubleLeftClick) {
+        if (doubleClick) {
             boolean handled = handleDoubleClick(selection);
             flushPendingUpdatesIfReady();
             return handled;
         }
-        if (button == ReMouseButton.MIDDLE) {
-            if (selection.item != null) {
-                heldItem = copyItem(selection.item, 64);
-                return true;
+        if (button == ReMouseButton.MIDDLE && heldItem == null) {
+            if (selection.item == null || !creative()) return false;
+            heldItem = copyItem(selection.item, selection.item.maxStackSize());
+            return true;
+        }
+        if (button != ReMouseButton.LEFT && button != ReMouseButton.RIGHT && (button != ReMouseButton.MIDDLE || !creative())) return false;
+        if (heldItem != null) {
+            dragItem = heldItem;
+            dragButton = button;
+            pressedSlot = selection.key;
+            if ((selection.item == null || canStack(selection.item, dragItem)) && (selection.item == null || selection.item.count() < capacity(dragItem))) {
+                dragSlots.put(selection.key, selection.item);
             }
-            return false;
+            return true;
         }
-        if (button == ReMouseButton.LEFT) {
-            boolean handled = handleLeftClick(selection);
-            flushPendingUpdatesIfReady();
-            return handled;
-        }
-        if (button == ReMouseButton.RIGHT) {
-            boolean handled = handleRightClick(selection);
-            flushPendingUpdatesIfReady();
-            return handled;
-        }
-        return false;
+        boolean handled = button == ReMouseButton.LEFT ? handleLeftClick(selection) : handleRightClick(selection);
+        flushPendingUpdatesIfReady();
+        return handled;
     }
 
     @Override
     public boolean mouseDragged(ReMouseEvent event) {
-        markInteraction();
-        if (!canManipulateInventory() || (event.button() != ReMouseButton.LEFT && event.button() != ReMouseButton.RIGHT) || heldItem == null || heldItem.count() <= 0) {
-            return false;
-        }
+        if (!visible || !canManipulateInventory() || dragItem == null || event.button() != dragButton) return false;
         SlotSelection selection = findSelection(event.x(), event.y());
-        if (selection == null || selection.commandSlot == null) {
-            return false;
-        }
-        if (selection.key.equals(lastDragSlot)) {
-            return false;
-        }
-        if (placeOne(selection)) {
-            lastDragSlot = selection.key;
-            return true;
-        }
-        return false;
+        if (selection == null || selection.commandSlot == null || dragSlots.containsKey(selection.key)) return true;
+        if (selection.item != null && (!canStack(selection.item, dragItem) || selection.item.count() >= capacity(dragItem))) return true;
+        if (dragButton != ReMouseButton.MIDDLE && dragSlots.size() >= dragItem.count()) return true;
+        dragSlots.put(selection.key, selection.item);
+        dragging = true;
+        previewDrag();
+        return true;
     }
 
     @Override
     public boolean mouseReleased(ReMouseEvent event) {
-        if (event.button() == ReMouseButton.LEFT) {
-            lastDragSlot = null;
-            flushPendingUpdatesIfReady();
+        if (recovery.isVisible() && dispatchMouseReleased(recovery, event)) return true;
+        if (dragItem == null || event.button() != dragButton) return false;
+        if ((dragging || dragButton == ReMouseButton.MIDDLE) && !dragSlots.isEmpty()) {
+            previewDrag();
+            for (String key : dragSlots.keySet()) sendSlotUpdate(resolveCommandSlotByKey(key), resolveItemByKey(key));
+        } else {
+            heldItem = dragItem;
+            PlayerItem slotItem = resolveItemByKey(pressedSlot);
+            SlotSelection selection = new SlotSelection(pressedSlot, slotItem, resolveCommandSlotByKey(pressedSlot));
+            if (dragButton == ReMouseButton.LEFT) handleLeftClick(selection);
+            else handleRightClick(selection);
         }
-        if (event.button() == ReMouseButton.RIGHT) {
+        clearDrag();
+        flushPendingUpdatesIfReady();
+        return true;
+    }
+
+    @Override
+    public boolean keyPressed(ReKeyEvent event) {
+        if (!visible || !canManipulateInventory() || dragItem != null || event.repeat()) return false;
+        admitCurrentInventory();
+        if (event.key() == ReKey.Q && heldItem != null) {
+            if (!dropAvailable()) return true;
+            dropCursor(event.modifiers().control() ? heldItem.count() : 1);
             flushPendingUpdatesIfReady();
+            return true;
         }
-        return false;
+        if (heldItem != null) return false;
+        SlotSelection selection = findSelection(lastMouseX, lastMouseY);
+        if (selection == null || selection.commandSlot == null) return false;
+        if (event.key() == ReKey.Q) {
+            if (selection.item == null) return false;
+            if (!dropAvailable()) return true;
+            int count = event.modifiers().control() ? selection.item.count() : 1;
+            queueDrop(copyItem(selection.item, count));
+            writeSlot(selection.key, copyItem(selection.item, selection.item.count() - count));
+            markInteraction();
+            flushPendingUpdatesIfReady();
+            return true;
+        }
+        String target = switch (event.key()) {
+            case DIGIT_1 -> "hotbar_0";
+            case DIGIT_2 -> "hotbar_1";
+            case DIGIT_3 -> "hotbar_2";
+            case DIGIT_4 -> "hotbar_3";
+            case DIGIT_5 -> "hotbar_4";
+            case DIGIT_6 -> "hotbar_5";
+            case DIGIT_7 -> "hotbar_6";
+            case DIGIT_8 -> "hotbar_7";
+            case DIGIT_9 -> "hotbar_8";
+            case F -> "offhand";
+            default -> null;
+        };
+        if (target == null || target.equals(selection.key)) return false;
+        PlayerItem other = resolveItemByKey(target);
+        if (other != null && other.count() > capacity(other)) return true;
+        writeSlot(selection.key, other);
+        writeSlot(target, selection.item);
+        markInteraction();
+        flushPendingUpdatesIfReady();
+        return true;
+    }
+
+    private void clearDrag() {
+        dragItem = null;
+        dragButton = null;
+        pressedSlot = null;
+        dragging = false;
+        dragSlots.clear();
+    }
+
+    private void cancelDrag() {
+        for (Map.Entry<String, PlayerItem> entry : dragSlots.entrySet()) setSlotItem(entry.getKey(), entry.getValue());
+        heldItem = dragItem;
+        clearDrag();
+    }
+
+    private boolean creative() { return sourceData != null && "creative".equalsIgnoreCase(sourceData.gameMode()); }
+
+    private void previewDrag() {
+        if (dragItem == null || dragSlots.isEmpty()) return;
+        int each = dragButton == ReMouseButton.RIGHT ? 1 : dragItem.count() / dragSlots.size();
+        int remaining = dragItem.count();
+        for (Map.Entry<String, PlayerItem> entry : dragSlots.entrySet()) {
+            PlayerItem original = entry.getValue();
+            int count = original == null ? 0 : original.count();
+            int transfer = dragButton == ReMouseButton.MIDDLE ? capacity(dragItem) - count
+                    : Math.min(remaining, Math.min(each, capacity(dragItem) - count));
+            setSlotItem(entry.getKey(), copyItem(dragItem, count + transfer));
+            if (dragButton != ReMouseButton.MIDDLE) remaining -= transfer;
+        }
+        heldItem = remaining > 0 ? copyItem(dragItem, remaining) : null;
     }
 
     private void drawInventory(IDrawContext ctx, int mouseX, int mouseY) {
@@ -257,57 +483,78 @@ public class InventoryWidget extends AnimatedWidget {
         int bgH = INV_TEXTURE_HEIGHT;
         int visibleW = Math.max(1, Math.min(bgW, INV_TEXTURE_WIDTH - INV_TRIM_RIGHT));
         int visibleH = Math.max(1, Math.min(bgH, INV_TEXTURE_HEIGHT - INV_TRIM_BOTTOM));
+        float scale = 1f;
+        int renderedW = Math.max(1, Math.round(visibleW * scale));
+        int renderedH = Math.max(1, Math.round(visibleH * scale));
         int centerX = getX() + availableW / 2;
         int centerY = getY() + availableH / 2;
-        int baseX = centerX - visibleW / 2;
-        int baseY = centerY - visibleH / 2;
+        int baseX = centerX - renderedW / 2;
+        int baseY = centerY - renderedH / 2;
         lastBaseX = baseX;
         lastBaseY = baseY;
-        lastScale = 1f;
-        lastVisibleW = visibleW;
-        lastVisibleH = visibleH;
+        lastScale = scale;
+        lastVisibleW = renderedW;
+        lastVisibleH = renderedH;
 
         if (gameAssets.exists(backgroundReference)) {
-            ctx.enableScissor(baseX, baseY, baseX + visibleW, baseY + visibleH);
-            drawMinecraftTexture(ctx, gameAssets, backgroundReference, gameAssets.getImageId(backgroundReference), baseX, baseY, bgW, bgH, 0, 0, bgW, bgH);
-            ctx.disableScissor();
+            float clipX = ctx.scissorFollowsMatrices() ? 0 : renderX() - getX();
+            float clipY = ctx.scissorFollowsMatrices() ? 0 : renderY() - getY();
+            ctx.pushScissorState();
+            try {
+                ctx.enableScissor(baseX + clipX, baseY + clipY, baseX + renderedW + clipX, baseY + renderedH + clipY);
+                if (playerPreviewMasked) {
+                    drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 0, 0, 176, 8);
+                    drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 0, 8, 26, 70);
+                    drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 75, 8, 101, 70);
+                    drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 0, 78, 176, 88);
+                } else {
+                    drawMinecraftTexture(ctx, gameAssets, backgroundReference, gameAssets.getImageId(backgroundReference), baseX, baseY, Math.round(bgW * scale), Math.round(bgH * scale), 0, 0, bgW, bgH);
+                }
+            } finally {
+                ctx.popScissorState();
+            }
+        }
+
+        if (playerPreviewVisible) {
+            PlayerPreview preview = playerPreview();
+            renderPlayer(ctx, preview.x(), preview.y(), preview.width(), preview.height(), mouseX, mouseY, preview.scale());
         }
 
         for (int row = 0; row < 3; row++) {
             for (int col = 0; col < 9; col++) {
                 int slotIndex = 9 + row * 9 + col;
                 int packed = slotPositions.getOrDefault("inv_" + slotIndex, pack(0, 0));
-                drawItem(ctx, inventory.get(slotIndex), baseX, baseY, unpackX(packed), unpackY(packed), 1f);
+                drawSlot(ctx, slotIndex, inventory.get(slotIndex), baseX, baseY, unpackX(packed), unpackY(packed), scale);
             }
         }
 
         for (int col = 0; col < 9; col++) {
             int packed = slotPositions.getOrDefault("hotbar_" + col, pack(0, 0));
-            drawItem(ctx, inventory.get(col), baseX, baseY, unpackX(packed), unpackY(packed), 1f);
+            drawSlot(ctx, col, inventory.get(col), baseX, baseY, unpackX(packed), unpackY(packed), scale);
         }
 
         int helmet = slotPositions.getOrDefault("helmet", pack(0, 0));
         int chest = slotPositions.getOrDefault("chest", pack(0, 0));
         int legs = slotPositions.getOrDefault("legs", pack(0, 0));
         int boots = slotPositions.getOrDefault("boots", pack(0, 0));
-        drawItem(ctx, armor[3], baseX, baseY, unpackX(helmet), unpackY(helmet), 1f);
-        drawItem(ctx, armor[2], baseX, baseY, unpackX(chest), unpackY(chest), 1f);
-        drawItem(ctx, armor[1], baseX, baseY, unpackX(legs), unpackY(legs), 1f);
-        drawItem(ctx, armor[0], baseX, baseY, unpackX(boots), unpackY(boots), 1f);
+        drawSlot(ctx, 103, armor[3], baseX, baseY, unpackX(helmet), unpackY(helmet), scale);
+        drawSlot(ctx, 102, armor[2], baseX, baseY, unpackX(chest), unpackY(chest), scale);
+        drawSlot(ctx, 101, armor[1], baseX, baseY, unpackX(legs), unpackY(legs), scale);
+        drawSlot(ctx, 100, armor[0], baseX, baseY, unpackX(boots), unpackY(boots), scale);
 
         int offhandPacked = slotPositions.getOrDefault("offhand", pack(0, 0));
-        drawItem(ctx, offhand, baseX, baseY, unpackX(offhandPacked), unpackY(offhandPacked), 1f);
+        drawSlot(ctx, 104, offhand, baseX, baseY, unpackX(offhandPacked), unpackY(offhandPacked), scale);
 
         int craft0 = slotPositions.getOrDefault("craft_0", pack(0, 0));
         int craft1 = slotPositions.getOrDefault("craft_1", pack(0, 0));
         int craft2 = slotPositions.getOrDefault("craft_2", pack(0, 0));
         int craft3 = slotPositions.getOrDefault("craft_3", pack(0, 0));
-        drawItem(ctx, inventory.get(CRAFT_SLOT_0), baseX, baseY, unpackX(craft0), unpackY(craft0), 1f);
-        drawItem(ctx, inventory.get(CRAFT_SLOT_1), baseX, baseY, unpackX(craft1), unpackY(craft1), 1f);
-        drawItem(ctx, inventory.get(CRAFT_SLOT_2), baseX, baseY, unpackX(craft2), unpackY(craft2), 1f);
-        drawItem(ctx, inventory.get(CRAFT_SLOT_3), baseX, baseY, unpackX(craft3), unpackY(craft3), 1f);
+        drawSlot(ctx, 80, inventory.get(CRAFT_SLOT_0), baseX, baseY, unpackX(craft0), unpackY(craft0), scale);
+        drawSlot(ctx, 81, inventory.get(CRAFT_SLOT_1), baseX, baseY, unpackX(craft1), unpackY(craft1), scale);
+        drawSlot(ctx, 82, inventory.get(CRAFT_SLOT_2), baseX, baseY, unpackX(craft2), unpackY(craft2), scale);
+        drawSlot(ctx, 83, inventory.get(CRAFT_SLOT_3), baseX, baseY, unpackX(craft3), unpackY(craft3), scale);
+        drawItemMoves(ctx);
 
-        drawHeldItem(ctx, mouseX, mouseY);
     }
 
     private void drawEnderChest(IDrawContext ctx, int mouseX, int mouseY) {
@@ -337,7 +584,7 @@ public class InventoryWidget extends AnimatedWidget {
         for (int row = 0; row < 3; row++) {
             for (int col = 0; col < 9; col++) {
                 int slotIndex = row * 9 + col;
-                drawItem(ctx, enderItems.get(slotIndex), baseX, baseY, gridX + col * SLOT_SIZE, gridY + row * SLOT_SIZE, 1f);
+                drawSlot(ctx, 1000 + slotIndex, enderItems.get(slotIndex), baseX, baseY, gridX + col * SLOT_SIZE, gridY + row * SLOT_SIZE, 1f);
             }
         }
 
@@ -345,16 +592,16 @@ public class InventoryWidget extends AnimatedWidget {
         for (int row = 0; row < 3; row++) {
             for (int col = 0; col < 9; col++) {
                 int slotIndex = 9 + row * 9 + col;
-                drawItem(ctx, inventory.get(slotIndex), baseX, baseY, gridX + col * SLOT_SIZE, playerInvY + row * SLOT_SIZE, 1f);
+                drawSlot(ctx, slotIndex, inventory.get(slotIndex), baseX, baseY, gridX + col * SLOT_SIZE, playerInvY + row * SLOT_SIZE, 1f);
             }
         }
 
         int hotbarY = CHEST_GUI_TOP_MARGIN + rows * SLOT_SIZE + CHEST_GUI_HOTBAR_OFFSET;
         for (int col = 0; col < 9; col++) {
-            drawItem(ctx, inventory.get(col), baseX, baseY, gridX + col * SLOT_SIZE, hotbarY, 1f);
+            drawSlot(ctx, col, inventory.get(col), baseX, baseY, gridX + col * SLOT_SIZE, hotbarY, 1f);
         }
+        drawItemMoves(ctx);
 
-        drawHeldItem(ctx, mouseX, mouseY);
     }
 
     private void drawHeldItem(IDrawContext ctx, int mouseX, int mouseY) {
@@ -368,8 +615,105 @@ public class InventoryWidget extends AnimatedWidget {
         if (heldItem.count() > 1) {
             String text = String.valueOf(heldItem.count());
             int textW = TextRenderer.tr.getWidth(text);
-            ctx.drawText(text, mouseX + 8 - textW, mouseY + 7, 0xFFFFFFFF, true);
+            ctx.drawText(text, mouseX + 8 - textW, mouseY + 1, 0xFFFFFFFF, true);
         }
+    }
+
+    private Map<Integer, PlayerItem> visibleItems() {
+        Map<Integer, PlayerItem> items = new LinkedHashMap<>();
+        for (int slot = 0; slot < 36; slot++) {
+            PlayerItem item = inventory.get(slot);
+            if (item != null) items.put(slot, item);
+        }
+        if (mode == Mode.ENDER_CHEST) {
+            for (int slot = 0; slot < 27; slot++) {
+                PlayerItem item = enderItems.get(slot);
+                if (item != null) items.put(1000 + slot, item);
+            }
+        } else {
+            for (int slot = 0; slot < armor.length; slot++) if (armor[slot] != null) items.put(100 + slot, armor[slot]);
+            if (offhand != null) items.put(104, offhand);
+            for (int slot = CRAFT_SLOT_0; slot <= CRAFT_SLOT_3; slot++) {
+                PlayerItem item = inventory.get(slot);
+                if (item != null) items.put(slot, item);
+            }
+        }
+        return items;
+    }
+
+    private PlayerItemMoves.Point itemPosition(int slot) {
+        if (mode == Mode.ENDER_CHEST) {
+            int x;
+            int y;
+            if (slot >= 1000 && slot < 1027) {
+                int index = slot - 1000;
+                x = CHEST_GUI_SIDE_MARGIN + index % 9 * SLOT_SIZE;
+                y = CHEST_GUI_TOP_MARGIN + index / 9 * SLOT_SIZE;
+            } else if (slot >= 9 && slot < 36) {
+                x = CHEST_GUI_SIDE_MARGIN + (slot - 9) % 9 * SLOT_SIZE;
+                y = CHEST_GUI_TOP_MARGIN + 3 * SLOT_SIZE + CHEST_GUI_PLAYER_INV_OFFSET + (slot - 9) / 9 * SLOT_SIZE;
+            } else if (slot >= 0 && slot < 9) {
+                x = CHEST_GUI_SIDE_MARGIN + slot * SLOT_SIZE;
+                y = CHEST_GUI_TOP_MARGIN + 3 * SLOT_SIZE + CHEST_GUI_HOTBAR_OFFSET;
+            } else return null;
+            return new PlayerItemMoves.Point(lastBaseX + x, lastBaseY + y);
+        }
+        String key = slot >= 0 && slot < 9 ? "hotbar_" + slot : slot >= 9 && slot < 36 ? "inv_" + slot : switch (slot) {
+            case 100 -> "boots";
+            case 101 -> "legs";
+            case 102 -> "chest";
+            case 103 -> "helmet";
+            case 104 -> "offhand";
+            case CRAFT_SLOT_0 -> "craft_0";
+            case CRAFT_SLOT_1 -> "craft_1";
+            case CRAFT_SLOT_2 -> "craft_2";
+            case CRAFT_SLOT_3 -> "craft_3";
+            default -> null;
+        };
+        Integer packed = key == null ? null : slotPositions.get(key);
+        return packed == null ? null : new PlayerItemMoves.Point(lastBaseX + Math.round(unpackX(packed) * lastScale), lastBaseY + Math.round(unpackY(packed) * lastScale));
+    }
+
+    private void drawItemMoves(IDrawContext context) {
+        float scale = mode == Mode.ENDER_CHEST ? 1f : lastScale;
+        itemMoves.draw(this::itemPosition, (item, x, y) -> {
+            context.getMatrices().push();
+            try {
+                context.getMatrices().translate(x, y, 0);
+                drawItem(context, item, 0, 0, 0, 0, scale);
+            } finally {
+                context.getMatrices().pop();
+            }
+        });
+    }
+
+    private void drawSlot(IDrawContext context, int slot, PlayerItem item, int baseX, int baseY, int slotX, int slotY, float scale) {
+        drawItem(context, itemMoves.display(slot, item), baseX, baseY, slotX, slotY, scale);
+        String command = COMMAND_SLOTS.get(slot);
+        boolean pending = pendingUpdates.containsKey(command) || inFlightSlots.contains(command);
+        boolean failed = failedSlots.contains(command);
+        if (!pending && !failed) return;
+        int left = baseX + Math.round(slotX * scale);
+        int top = baseY + Math.round(slotY * scale);
+        int size = Math.round(SLOT_SIZE * scale);
+        int color = failed ? 0xCCE46D65 : 0xBBD9B65B;
+        context.fill(left + 1, top + size - 1, left + size - 1, top + size, color);
+        if (failed) {
+            context.fill(left, top, left + 1, top + size, color);
+            context.fill(left + size - 1, top, left + size, top + size, color);
+        }
+    }
+
+    private static Map<Integer, String> commandSlots() {
+        Map<Integer, String> slots = new HashMap<>();
+        for (int slot = 0; slot < 36; slot++) slots.put(slot, slot < 9 ? "hotbar." + slot : "inventory." + (slot - 9));
+        for (int slot = 0; slot < 27; slot++) slots.put(1000 + slot, "enderchest." + slot);
+        slots.put(100, "armor.feet");
+        slots.put(101, "armor.legs");
+        slots.put(102, "armor.chest");
+        slots.put(103, "armor.head");
+        slots.put(104, "weapon.offhand");
+        return Map.copyOf(slots);
     }
 
     private void drawItem(IDrawContext ctx, PlayerItem item, int baseX, int baseY, int slotX, int slotY, float scale) {
@@ -533,14 +877,15 @@ public class InventoryWidget extends AnimatedWidget {
             sendSlotUpdate(selection.commandSlot, null);
             return true;
         }
+        int limit = capacity(heldItem);
         if (slotItem == null) {
-            setSlotItem(selection.key, copyItem(heldItem, heldItem.count()));
-            sendSlotUpdate(selection.commandSlot, heldItem);
-            heldItem = null;
+            int transfer = Math.min(limit, heldItem.count());
+            writeSlot(selection.key, copyItem(heldItem, transfer));
+            heldItem = heldItem.count() > transfer ? copyItem(heldItem, heldItem.count() - transfer) : null;
             return true;
         }
-        if (canStack(slotItem, heldItem) && slotItem.count() < 64) {
-            int transfer = Math.min(64 - slotItem.count(), heldItem.count());
+        if (canStack(slotItem, heldItem)) {
+            int transfer = Math.min(limit - slotItem.count(), heldItem.count());
             if (transfer <= 0) {
                 return false;
             }
@@ -551,6 +896,7 @@ public class InventoryWidget extends AnimatedWidget {
             heldItem = remain > 0 ? copyItem(heldItem, remain) : null;
             return true;
         }
+        if (heldItem.count() > limit) return false;
         PlayerItem oldSlot = copyItem(slotItem, slotItem.count());
         setSlotItem(selection.key, copyItem(heldItem, heldItem.count()));
         sendSlotUpdate(selection.commandSlot, heldItem);
@@ -572,6 +918,7 @@ public class InventoryWidget extends AnimatedWidget {
             sendSlotUpdate(selection.commandSlot, updated);
             return true;
         }
+        if (slotItem != null && !canStack(slotItem, heldItem)) return handleLeftClick(selection);
         return placeOne(selection);
     }
 
@@ -587,7 +934,7 @@ public class InventoryWidget extends AnimatedWidget {
             heldItem = heldItem.count() > 1 ? copyItem(heldItem, heldItem.count() - 1) : null;
             return true;
         }
-        if (!canStack(slotItem, heldItem) || slotItem.count() >= 64) {
+        if (!canStack(slotItem, heldItem) || slotItem.count() >= capacity(heldItem)) {
             return false;
         }
         PlayerItem updatedSlot = copyItem(slotItem, slotItem.count() + 1);
@@ -612,10 +959,10 @@ public class InventoryWidget extends AnimatedWidget {
             if (!canStack(slotItem, template)) {
                 continue;
             }
-            if (total >= 64) {
+            if (total >= template.maxStackSize()) {
                 break;
             }
-            int take = Math.min(slotItem.count(), 64 - total);
+            int take = Math.min(slotItem.count(), template.maxStackSize() - total);
             if (take <= 0) {
                 continue;
             }
@@ -693,32 +1040,220 @@ public class InventoryWidget extends AnimatedWidget {
         if (commandSlot == null || player == null || player.getName() == null || player.getName().isBlank()) {
             return;
         }
+        if (pendingUpdates.isEmpty() && pendingDrops.isEmpty()) editRevision = admittedRevision;
         pendingUpdates.put(commandSlot, item == null ? null : copyItem(item, item.count()));
     }
 
+    private void queueDrop(PlayerItem item) {
+        if (pendingUpdates.isEmpty() && pendingDrops.isEmpty()) editRevision = admittedRevision;
+        for (int index = 0; index < pendingDrops.size(); index++) {
+            PlayerItem existing = pendingDrops.get(index);
+            if (canStack(existing, item) && existing.count() + item.count() <= item.maxStackSize()) {
+                pendingDrops.set(index, copyItem(existing, existing.count() + item.count()));
+                return;
+            }
+        }
+        pendingDrops.add(item);
+    }
+
+    private boolean dropAvailable() {
+        if (controller.canDropInventoryItems()) return true;
+        showRecovery("Update ReSync To Drop Items.");
+        return false;
+    }
+
+    private void dropCursor(int count) {
+        queueDrop(copyItem(heldItem, count));
+        deleteCursor(count);
+    }
+
+    private void deleteCursor(int count) {
+        heldItem = copyItem(heldItem, heldItem.count() - count);
+        clearDrag();
+    }
+
     private boolean canStack(PlayerItem first, PlayerItem second) {
-        return first != null && second != null && Objects.equals(first.id(), second.id()) && Objects.equals(first.tag(), second.tag());
+        return first != null && second != null && Objects.equals(first.id(), second.id()) && first.maxStackSize() == second.maxStackSize()
+                && stackTag(first).equals(stackTag(second));
+    }
+
+    private Map<String, Object> stackTag(PlayerItem item) {
+        if (stackTags.size() >= 256 && !stackTags.containsKey(item)) stackTags.clear();
+        return stackTags.computeIfAbsent(item, value -> {
+            Map<String, Object> tag = new LinkedHashMap<>(value.tag());
+            tag.remove("amount");
+            tag.remove("count");
+            tag.remove("Count");
+            tag.remove("slot");
+            tag.remove("Slot");
+            return tag;
+        });
     }
 
     private PlayerItem copyItem(PlayerItem item, int count) {
-        return item == null ? null : new PlayerItem(item.id(), Math.max(1, count), item.slot(), item.tag());
+        return item == null || count <= 0 ? null : new PlayerItem(item.id(), count, item.slot(), item.tag(), item.maxStackSize(), item.visual());
+    }
+
+    private int capacity(PlayerItem item) {
+        return item == null ? 0 : item.maxStackSize();
+    }
+
+    private String equipmentSlot(PlayerItem item) {
+        if (item == null || item.id() == null) return null;
+        String id = item.id();
+        if (id.endsWith("_helmet") || id.endsWith("_head") || id.endsWith("_skull") || id.equals("minecraft:carved_pumpkin")) return "helmet";
+        if (id.endsWith("_chestplate") || id.equals("minecraft:elytra")) return "chest";
+        if (id.endsWith("_leggings")) return "legs";
+        if (id.endsWith("_boots")) return "boots";
+        if (id.equals("minecraft:shield")) return "offhand";
+        return null;
+    }
+
+    private void writeSlot(String key, PlayerItem item) {
+        setSlotItem(key, item);
+        sendSlotUpdate(resolveCommandSlotByKey(key), item);
+    }
+
+    private boolean quickMoveAll(String source, PlayerItem template) {
+        if (heldItem != null || template == null) return false;
+        boolean handled = false;
+        for (String key : getGatherOrder()) {
+            boolean group = mode == Mode.ENDER_CHEST ? key.startsWith("ender_") == source.startsWith("ender_")
+                    : source.startsWith("hotbar_") ? key.startsWith("hotbar_") : key.startsWith("inv_");
+            PlayerItem item = resolveItemByKey(key);
+            if (!group || !canStack(item, template)) continue;
+            handled |= quickMove(new SlotSelection(key, item, resolveCommandSlotByKey(key)));
+        }
+        return handled;
+    }
+
+    private boolean quickMove(SlotSelection selection) {
+        if (heldItem != null || selection.item == null) return false;
+        PlayerItem item = selection.item;
+        List<String> targets = new ArrayList<>();
+        boolean ender = selection.key.startsWith("ender_");
+        boolean storage = selection.key.startsWith("inv_") || selection.key.startsWith("hotbar_");
+        if (mode == Mode.ENDER_CHEST && storage) {
+            for (int slot = 0; slot < 27; slot++) targets.add("ender_" + slot);
+        } else {
+            String equipment = mode == Mode.INVENTORY && storage ? equipmentSlot(item) : null;
+            if (equipment != null && resolveItemByKey(equipment) == null) {
+                writeSlot(equipment, copyItem(item, 1));
+                writeSlot(selection.key, copyItem(item, item.count() - 1));
+                return true;
+            }
+            if (mode == Mode.ENDER_CHEST || !storage) {
+                for (int slot = 9; slot < 36; slot++) targets.add("inv_" + slot);
+                for (int slot = 0; slot < 9; slot++) targets.add("hotbar_" + slot);
+                if (ender) Collections.reverse(targets);
+            } else if (selection.key.startsWith("hotbar_")) {
+                for (int slot = 9; slot < 36; slot++) targets.add("inv_" + slot);
+            } else {
+                for (int slot = 0; slot < 9; slot++) targets.add("hotbar_" + slot);
+            }
+        }
+        int remaining = item.count();
+        for (int pass = 0; pass < 2 && remaining > 0; pass++) {
+            for (String key : targets) {
+                PlayerItem current = resolveItemByKey(key);
+                if (key.equals(selection.key) || (pass == 0 ? current == null || !canStack(current, item) : current != null)) continue;
+                int count = current == null ? 0 : current.count();
+                int transfer = Math.min(remaining, Math.max(0, capacity(item) - count));
+                if (transfer == 0) continue;
+                writeSlot(key, copyItem(item, count + transfer));
+                remaining -= transfer;
+                if (remaining == 0) break;
+            }
+        }
+        if (remaining == item.count()) return false;
+        writeSlot(selection.key, copyItem(item, remaining));
+        return true;
     }
 
     private void flushPendingUpdatesIfReady() {
-        if (heldItem != null || pendingUpdates.isEmpty()) {
-            return;
-        }
-        syncBlockUntilMs = System.currentTimeMillis() + 550L;
+        if (closed || suspended || editInFlight || heldItem != null || dragItem != null || pendingUpdates.isEmpty() && pendingDrops.isEmpty()) return;
         Map<String, PlayerItem> edits = new LinkedHashMap<>(pendingUpdates);
+        inFlightSlots.clear();
+        inFlightSlots.addAll(edits.keySet());
         pendingUpdates.clear();
-        controller.editPlayerInventory(player, edits, controller.getInventoryRevision(player.getUuid())).whenComplete((success, error) -> {
-            if (error != null || !Boolean.TRUE.equals(success)) {
-                ScreenManager.getInstance().execute(() -> new Notification("Inventory", "Inventory changed before the edit completed.", Notification.Type.ERROR));
+        List<PlayerItem> drops = List.copyOf(pendingDrops);
+        pendingDrops.clear();
+        UnifiedPlayer target = player;
+        long ticket = targetGeneration;
+        long revision = editRevision;
+        editRevision = -1;
+        editInFlight = true;
+        controller.editPlayerInventory(target, edits, drops, revision).whenComplete((result, error) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || suspended || ticket != targetGeneration) return;
+            editInFlight = false;
+            if (error != null || result == null || !result.success() || result.authoritativeData() == null || result.revision() < 0L) {
+                rejectEdit(result, error);
+                return;
             }
-        });
-        if (refreshScheduler != null) {
-            refreshScheduler.accept(180L);
+            inFlightSlots.clear();
+            clearRecovery();
+            admittedRevision = result.revision();
+            if (!pendingUpdates.isEmpty() || !pendingDrops.isEmpty()) editRevision = admittedRevision;
+            if (heldItem == null && dragItem == null && pendingUpdates.isEmpty() && pendingDrops.isEmpty()) {
+                PlayerData next = deferredRevision > admittedRevision ? deferredData : result.authoritativeData();
+                long nextRevision = Math.max(admittedRevision, deferredRevision);
+                deferredData = null;
+                deferredRevision = -1;
+                setData(next, nextRevision, false);
+            }
+            flushPendingUpdatesIfReady();
+            if (refreshScheduler != null) refreshScheduler.accept(0L);
+        }));
+    }
+
+    private void rejectEdit(PlayerOperationResult result, Throwable error) {
+        failedSlots.clear();
+        failedSlots.addAll(inFlightSlots);
+        failedSlots.addAll(pendingUpdates.keySet());
+        inFlightSlots.clear();
+        heldItem = null;
+        clearDrag();
+        pendingUpdates.clear();
+        pendingDrops.clear();
+        editRevision = -1L;
+        PlayerData authoritative = result == null ? null : result.authoritativeData();
+        long revision = result == null ? -1L : result.revision();
+        if (deferredRevision > revision) {
+            authoritative = deferredData;
+            revision = deferredRevision;
         }
+        deferredData = null;
+        deferredRevision = -1L;
+        sourceData = null;
+        admittedRevision = -1L;
+        setData(authoritative, revision, false);
+        String reason = result == null ? "" : result.reason();
+        String message = switch (reason) {
+            case "InventoryChanged" -> authoritative == null ? "Inventory Changed In Game. Refreshing Items." : "Inventory Changed In Game. Current Items Restored.";
+            case "PlayerOffline" -> "Player Is Offline.";
+            case "Unauthorized" -> "Inventory Editing Is Not Allowed.";
+            case "PlayerDataUnavailable" -> "Player Data Is Unavailable.";
+            case "InventoryDropsUnavailable" -> "Update ReSync To Drop Items.";
+            default -> error == null && authoritative != null ? "Inventory Edit Failed. Current Items Restored." : "Inventory Edit Was Not Confirmed. Refreshing Items.";
+        };
+        showRecovery(message);
+        if (refreshScheduler != null) refreshScheduler.accept(0L);
+    }
+
+    private void showRecovery(String message) {
+        recovery.setHint(message + "\nRefresh Inventory, Then Try Your Edit Again.");
+        recovery.setVisible(true);
+    }
+
+    private void clearRecovery() {
+        failedSlots.clear();
+        recovery.setVisible(false);
+    }
+
+    private void refreshInventory() {
+        if (closed || suspended || isInteractionActive()) return;
+        clearRecovery();
+        if (refreshScheduler != null) refreshScheduler.accept(0L);
     }
 
     private SlotSelection findSelection(double mouseX, double mouseY) {
@@ -731,7 +1266,7 @@ public class InventoryWidget extends AnimatedWidget {
             int slotX = lastBaseX + Math.round(unpackX(packed) * lastScale);
             int slotY = lastBaseY + Math.round(unpackY(packed) * lastScale);
             int slotSize = Math.round(SLOT_SIZE * lastScale);
-            if (mouseX < slotX || mouseX > slotX + slotSize || mouseY < slotY || mouseY > slotY + slotSize) {
+            if (mouseX < slotX || mouseX >= slotX + slotSize || mouseY < slotY || mouseY >= slotY + slotSize) {
                 continue;
             }
             return new SlotSelection(key, resolveItemByKey(key), resolveCommandSlotByKey(key));
@@ -747,7 +1282,7 @@ public class InventoryWidget extends AnimatedWidget {
                 int slotIndex = row * 9 + col;
                 int slotX = lastBaseX + gridX + col * SLOT_SIZE;
                 int slotY = lastBaseY + gridY + row * SLOT_SIZE;
-                if (mouseX < slotX || mouseX > slotX + SLOT_SIZE || mouseY < slotY || mouseY > slotY + SLOT_SIZE) {
+                if (mouseX < slotX || mouseX >= slotX + SLOT_SIZE || mouseY < slotY || mouseY >= slotY + SLOT_SIZE) {
                     continue;
                 }
                 return new SlotSelection("ender_" + slotIndex, enderItems.get(slotIndex), "enderchest." + slotIndex);
@@ -759,7 +1294,7 @@ public class InventoryWidget extends AnimatedWidget {
                 int slotIndex = 9 + row * 9 + col;
                 int slotX = lastBaseX + gridX + col * SLOT_SIZE;
                 int slotY = lastBaseY + playerInvY + row * SLOT_SIZE;
-                if (mouseX < slotX || mouseX > slotX + SLOT_SIZE || mouseY < slotY || mouseY > slotY + SLOT_SIZE) {
+                if (mouseX < slotX || mouseX >= slotX + SLOT_SIZE || mouseY < slotY || mouseY >= slotY + SLOT_SIZE) {
                     continue;
                 }
                 return new SlotSelection("inv_" + slotIndex, inventory.get(slotIndex), "inventory." + (slotIndex - 9));
@@ -769,7 +1304,7 @@ public class InventoryWidget extends AnimatedWidget {
         for (int col = 0; col < 9; col++) {
             int slotX = lastBaseX + gridX + col * SLOT_SIZE;
             int slotY = lastBaseY + hotbarY;
-            if (mouseX < slotX || mouseX > slotX + SLOT_SIZE || mouseY < slotY || mouseY > slotY + SLOT_SIZE) {
+            if (mouseX < slotX || mouseX >= slotX + SLOT_SIZE || mouseY < slotY || mouseY >= slotY + SLOT_SIZE) {
                 continue;
             }
             return new SlotSelection("hotbar_" + col, inventory.get(col), "hotbar." + col);
@@ -839,13 +1374,23 @@ public class InventoryWidget extends AnimatedWidget {
     }
 
     private void markInteraction() {
+        itemMoves.clear();
+        clearRecovery();
         if (interactionCallback != null) {
             interactionCallback.run();
         }
     }
 
     private boolean canManipulateInventory() {
-        return editableSupplier != null && editableSupplier.getAsBoolean() && controller != null && controller.canEditPlayerInventory(player);
+        return !closed && !suspended && sourceData != null && admittedRevision >= 0L && editableSupplier != null && editableSupplier.getAsBoolean() && controller != null && controller.canEditPlayerInventory(player);
+    }
+
+    private void admitCurrentInventory() {
+        if (isInteractionActive()) return;
+        PlayerManagementSnapshot snapshot = controller.getPlayerManagementService().getSnapshot(player);
+        PlayerSection section = mode == Mode.ENDER_CHEST ? PlayerSection.ENDER_CHEST : PlayerSection.INVENTORY;
+        long revision = snapshot.section(section).revision();
+        if (revision > admittedRevision && snapshot.playerData() != null) setData(snapshot.playerData(), revision, false);
     }
 
     private MinecraftGameAssets getGameAssets() {
@@ -865,8 +1410,83 @@ public class InventoryWidget extends AnimatedWidget {
         MinecraftUiPreviewRenderer.drawImage(ctx, fallbackId, x, y, width, height);
     }
 
+    private void drawInventoryRegion(IDrawContext context, MinecraftGameAssets assets, MinecraftAssetReference reference,
+                                     int baseX, int baseY, int u, int v, int width, int height) {
+        float offsetX = context.scissorFollowsMatrices() ? 0 : renderX() - getX();
+        float offsetY = context.scissorFollowsMatrices() ? 0 : renderY() - getY();
+        context.pushScissorState();
+        try {
+            context.enableScissor(baseX + u + offsetX, baseY + v + offsetY, baseX + u + width + offsetX, baseY + v + height + offsetY);
+            drawMinecraftTexture(context, assets, reference, assets.getImageId(reference), baseX, baseY,
+                INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT, 0, 0, INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT);
+        } finally {
+            context.popScissorState();
+        }
+    }
+
+    public void setPlayerPreviewMasked(boolean masked) {
+        playerPreviewMasked = masked;
+    }
+
+    void renderPlayerBackdrop(IDrawContext context) {
+        if (mode != Mode.INVENTORY || !playerPreviewMasked || !isVisible()) return;
+        MinecraftGameAssets assets = getGameAssets();
+        MinecraftAssetReference reference = assets.containerTexture("inventory.png");
+        if (!assets.exists(reference)) return;
+        PlayerPreview preview = playerPreview();
+        IMatrixStack matrices = context.getMatrices();
+        context.pushScissorState();
+        matrices.push();
+        try {
+            matrices.translate(renderX() - getX(), renderY() - getY(), 0);
+            drawInventoryRegion(context, assets, reference, preview.x() - 26, preview.y() - 8, 26, 8, 49, 70);
+        } finally {
+            matrices.pop();
+            context.popScissorState();
+        }
+    }
+
+    public void renderPlayer(IDrawContext context, int x, int y, int width, int height, int mouseX, int mouseY, float scale) {
+        renderPlayer(context, (float) x, y, width, height, mouseX, mouseY, scale);
+    }
+
+    public void renderPlayer(IDrawContext context, float x, float y, float width, float height, float mouseX, float mouseY, float scale) {
+        renderPlayer(context, x, y, width, height, mouseX, mouseY, scale, EntityPreviewWidget.Tracking.MOUSE);
+    }
+
+    void renderPlayer(IDrawContext context, float x, float y, float width, float height, float mouseX, float mouseY, float scale, EntityPreviewWidget.Tracking tracking) {
+        if (appearance != null) appearance.render(context, x, y, width, height, mouseX, mouseY, scale, tracking);
+    }
+
+    record PlayerPreview(int x, int y, int width, int height, float scale) {}
+
+    PlayerPreview playerPreview() {
+        int baseX = getX() + getWidth() / 2 - (INV_TEXTURE_WIDTH - INV_TRIM_RIGHT) / 2;
+        int baseY = getY() + getHeight() / 2 - (INV_TEXTURE_HEIGHT - INV_TRIM_BOTTOM) / 2;
+        return new PlayerPreview(baseX + 26, baseY + 8, 50, 70, 1.8f);
+    }
+
+    void setPlayerPreviewVisible(boolean visible) { playerPreviewVisible = visible; }
+
+    MinecraftGameAssets gameAssets() { return getGameAssets(); }
+
+    @Override public void cleanup() {
+        if (closed) return;
+        suspend();
+        closed = true;
+        if (appearance != null) appearance.close();
+        itemViews.clear();
+    }
+
     private MinecraftRenderItem toRenderItem(PlayerItem item) {
-        return item == null ? null : MinecraftGameItems.fromTag(item.id(), item.count(), item.tag());
+        if (item == null) return null;
+        ItemIconPreview.Projection projection = PlayerItemPreview.projection(controller == null ? "" : controller.getReSyncServerId(), item);
+        ItemView cached = itemViews.get(item);
+        if (cached != null && cached.projection() == projection) return cached.item();
+        MinecraftRenderItem rendered = PlayerItemPreview.render(item, projection);
+        if (itemViews.size() >= 256) itemViews.clear();
+        itemViews.put(item, new ItemView(projection, rendered));
+        return rendered;
     }
 
     private String formatLabel(String raw) {

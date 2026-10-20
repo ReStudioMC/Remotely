@@ -5,7 +5,7 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.util.AsyncTools;
 
 import redxax.oxy.remotely.DesktopRemotelyPaths;
-import redxax.oxy.remotely.data.playerdata.PlayerData;
+import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import restudio.rebase.api.RebaseAPI;
@@ -74,7 +74,7 @@ public class WorldPlayerDataSource implements PlayerDataSource {
                             data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
                             data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(),
                             data.enderChest(), data.effects(), data.attributes(), stats,
-                            PlayerDataParser.flattenStats(stats), data.lastModified(), data.onlineOnly());
+                            PlayerDataParser.flattenStats(stats), data.lastModified(), data.onlineOnly(), data.selectedSlot(), data.absorption());
                 }
                 return data;
             });

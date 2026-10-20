@@ -3,10 +3,14 @@ package redxax.oxy.remotely.data.playerdata;
 import restudio.rescreen.platform.Async;
 
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 public interface PlayerDataSource {
     String getId();
     int getPriority();
     boolean isOnlineOnly();
     Async<PlayerDataSnapshot> fetch(UUID uuid, String name);
+    default Async<PlayerDataSnapshot> fetch(UUID uuid, String name, BooleanSupplier valid) {
+        return valid.getAsBoolean() ? fetch(uuid, name) : Async.completed(null);
+    }
 }

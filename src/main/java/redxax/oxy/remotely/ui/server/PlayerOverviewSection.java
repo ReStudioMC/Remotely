@@ -1,47 +1,196 @@
 package redxax.oxy.remotely.ui.server;
 
-import redxax.oxy.remotely.data.player.management.PlayerSection;
-import restudio.rescreen.util.TimeUtils;
+import redxax.oxy.remotely.data.managed.PlayerAction;
+import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import redxax.oxy.remotely.ui.widgets.management.PlayerActionMenu;
+import redxax.oxy.remotely.ui.widgets.management.PlayerDetails;
+import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.ActionValue;
+import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.Actions;
+import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.TitledRowWidget;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
+import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.util.Identifier;
 
-final class PlayerOverviewSection {
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+
+final class PlayerOverviewSection implements AutoCloseable {
+    private static final int MIN_MAP_HEIGHT = 96;
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("MMM d, HH:mm").withZone(ZoneId.systemDefault());
     private final PlayerManagementScreen screen;
+    private final Container container;
+    private final PlayerDetails details = new PlayerDetails();
+    private final PlayerMapPreview map;
+    private final PopupWidget nearby;
+    private final int mapChrome;
+    private int mapHeight = -1;
+    private int mapWidth = -1;
+    private final PopupWidget commands = new PopupWidget.Builder("Custom Actions").pos(0, 0).setAntiOutOfBound(false).setResizable(false).setExpandWithDropdowns(true)
+            .enableCollapseOnClose(true).padding(5).rowGap(4).build();
+    private final MountableButtonWidget identity;
+    private String playTime = "Unknown";
+    private String lastSeen = "Unknown";
+    private int sessionCount;
+    private final MountableButtonWidget ban = PlayerManagementScreen.line("Ban", "", "close.png");
+    private final Map<String, Command> actions = new LinkedHashMap<>();
+    private final List<IconButton> controls;
+    private String stamp = "";
+    private Actions actionSource;
+    private boolean commandsAllowed;
+    private int controlsStamp = Integer.MIN_VALUE;
+    private boolean closed;
+    private UUID target;
 
-    PlayerOverviewSection(PlayerManagementScreen screen) {
+    PlayerOverviewSection(PlayerManagementScreen screen, Container container) {
         this.screen = screen;
+        this.container = container;
+        map = new PlayerMapPreview(screen);
+        nearby = new PopupWidget.Builder("Nearby Players").pos(0, 0).setAntiOutOfBound(false).setResizable(false)
+                .setExpandWithDropdowns(true).enableCollapseOnClose(true).setMinSize(1, 1).padding(4).topPadding(0).rowGap(0).build();
+        nearby.addTitleAction("Open Map", map::open, PopupWidget.TitleActionRole.SECONDARY);
+        map.setHeight(MIN_MAP_HEIGHT);
+        nearby.setRows(List.of(new PopupWidget.PopupRow.Builder("", map).minHeight(MIN_MAP_HEIGHT).build()));
+        nearby.fitContentHeight();
+        mapChrome = nearby.getHeight() - map.getHeight();
+        identity = new MountableButtonWidget.Builder(PlayerDetails.name(screen.player)).iconPath("steve.png").build();
+        identity.setHeight(34);
+        controls = PlayerActionMenu.mount(identity, screen, () -> screen.player, screen.controller);
+        identity.setOnClick(screen::copyUuid);
+        container.replaceWidgets(List.of(identity, details.widget(), nearby, ban, commands));
+        ban.setVisible(false);
+        retarget(screen.player);
     }
 
-    void render() {
-        float scroll = screen.overviewContainer.getScrollOffset();
-        screen.overviewContainer.clearWidgets();
-        screen.overviewContainer.columns(2);
-        screen.overviewContainer.addWidget(screen.createLabel("Player"));
-        screen.overviewContainer.addWidget(screen.createLabel("Live"));
-        if (screen.addSectionFeedback(screen.overviewContainer, PlayerSection.OVERVIEW) && screen.liveData == null) {
-            finish(scroll);
-            return;
+    void retarget(UnifiedPlayer player) {
+        if (closed) return;
+        if (!player.getUuid().equals(target)) {
+            target = player.getUuid();
+            playTime = "Unknown";
+            lastSeen = "Unknown";
+            sessionCount = 0;
+            stamp = "";
+            details.update(null);
+            map.update(null);
         }
-        screen.overviewContainer.addWidget(screen.createRow("Name", screen.resolveDisplayName(), screen.resolveIdentityLabel()));
-        screen.overviewContainer.addWidget(screen.createRow("Source", screen.resolveLiveSource(), screen.resolveLiveSourceMeta()));
-        screen.overviewContainer.addWidget(screen.createRow("Server", screen.controller.getReSyncServerId(), screen.compact(screen.controller.getServerName())));
-        screen.overviewContainer.addWidget(screen.createRow("Status", screen.resolveStatusText(), screen.resolveStatusMeta()));
-        screen.overviewContainer.addWidget(screen.createRow("UUID", screen.player.getUuid().toString(), "Copy From Header"));
-        screen.overviewContainer.addWidget(screen.createRow("Operator", screen.player.isOp() ? "Enabled" : "Disabled", screen.resolveBanMeta()));
-        screen.overviewContainer.addWidget(screen.createRow("PlayTime", screen.formatDuration(screen.resolveTotalPlayTime()), screen.resolveSessionMeta()));
-        screen.overviewContainer.addWidget(screen.createRow("LastSeen", screen.formatTimestamp(screen.resolveLastSeen()), TimeUtils.timeSense(screen.resolveLastSeen())));
-        screen.overviewContainer.addWidget(screen.createRow("Activity", String.valueOf(screen.dossier != null ? screen.dossier.getRecentEvents().size() : 0), "Recent Events"));
-        screen.overviewContainer.addWidget(screen.createRow("Sessions", String.valueOf(screen.resolveSessionCount()), "Tracked History"));
-        screen.overviewContainer.addWidget(screen.createRow("Modules", String.valueOf(screen.collectModuleIds(screen.dossier).size()), "Tracked Sources"));
-        screen.overviewContainer.addWidget(screen.createRow("Data", String.valueOf(screen.dossier != null ? screen.dossier.getFacets().size() : 0), "Facet States"));
-        if (screen.liveData == null) {
-            screen.overviewContainer.addWidget(screen.createEmptyRow("Live Data", "Waiting for player data."));
+        controlsStamp = Integer.MIN_VALUE;
+        tick();
+    }
+
+    void update(PlayerManagementSnapshot value) {
+        if (closed || value == null || !screen.player.getUuid().equals(value.player().getUuid())) return;
+        details.update(value);
+        map.update(value);
+        if (value.dossier() != null) {
+            var dossier = value.dossier();
+            playTime = PlayerDetails.duration(dossier.getTotalPlayTimeMs());
+            sessionCount = dossier.getSessions().size();
+            lastSeen = date(dossier.getLastSeenAt());
         } else {
-            screen.addLiveOverviewRows();
+            long now = System.currentTimeMillis();
+            long total = value.localSessions().stream().mapToLong(visit -> Math.max(0, (visit.endTime > 0 ? visit.endTime : screen.player.isOnline() ? now : visit.startTime) - visit.startTime)).sum();
+            playTime = PlayerDetails.duration(total);
+            sessionCount = value.localSessions().size();
+            lastSeen = date(screen.player.getLastSeenValue());
         }
-        finish(scroll);
+        tick();
+        container.updateWidgetPositions();
     }
 
-    private void finish(float scroll) {
-        screen.overviewContainer.updateWidgetPositions();
-        screen.overviewContainer.setScrollOffset(scroll);
+    void tick() {
+        if (closed) return;
+        String next = PlayerDetails.name(screen.player) + "|" + screen.player.isOnline() + "|" + screen.player.isOp() + "|" + screen.player.getBan().getValue() + "|" + screen.controller.isWhitelisted(screen.player) + "|" + playTime + "|" + lastSeen + "|" + sessionCount;
+        if (!next.equals(stamp)) {
+            stamp = next;
+            identity.setName(PlayerDetails.name(screen.player));
+            identity.setDescription((screen.player.isOnline() ? "Online" : "Offline") + (screen.player.isOp() ? " · Operator" : "") + (screen.controller.isWhitelisted(screen.player) ? " · Whitelisted" : "") + " · " + playTime + " Played · " + sessionCount + " Sessions · Last Seen " + lastSeen);
+            ban.setVisible(screen.player.getBan().getValue() != null);
+            ban.setDescription(String.valueOf(screen.player.getBan().getValue()));
+        }
+        Identifier face = screen.playerFace(screen.player.getUuid());
+        if (!Objects.equals(identity.getIconId(), face)) identity.setIcon(face);
+        int controlsState = PlayerActionMenu.stamp(screen.player, screen.controller);
+        if (controlsState != controlsStamp) {
+            controlsStamp = controlsState;
+            PlayerActionMenu.update(controls, screen.player, screen.controller);
+        }
+        boolean allowed = screen.controller.canExecutePlayerAction("command");
+        if (allowed != commandsAllowed) {
+            commandsAllowed = allowed;
+            actions.values().forEach(action -> action.widget().setActive(allowed));
+        }
+        Actions configured = screen.controller.playerActionsSnapshot();
+        if (configured == actionSource) { resize(); return; }
+        actionSource = configured;
+        List<PopupWidget.PopupRow> rows = new ArrayList<>();
+        Set<String> retained = new LinkedHashSet<>();
+        for (ActionValue value : configured.values()) {
+            if (value.command() == null || value.command().isBlank()) continue;
+            PlayerAction action = new PlayerAction(value.name(), value.icon(), value.command());
+            action.uuid = value.uuid();
+            retained.add(action.uuid);
+            Command entry = actions.computeIfAbsent(action.uuid, id -> {
+                MountableButtonWidget widget = PlayerManagementScreen.line(action.name, action.command, action.icon);
+                return new Command(widget, new PopupWidget.PopupRow.Builder("", widget).id(id).minHeight(30).build());
+            });
+            entry.widget().setName(action.name);
+            entry.widget().setDescription(action.command);
+            entry.widget().setIcon(Identifier.icon(action.icon));
+            entry.widget().setOnClick(() -> screen.executePlayerAction(action));
+            entry.widget().setActive(allowed);
+            rows.add(entry.row());
+        }
+        actions.entrySet().removeIf(entry -> {
+            if (retained.contains(entry.getKey())) return false;
+            WidgetCleanup.cleanup(entry.getValue().widget());
+            return true;
+        });
+        List<PopupWidget.PopupRow> pairs = new ArrayList<>();
+        for (int index = 0; index < rows.size(); index += 2) {
+            TitledRowWidget.Builder pair = new TitledRowWidget.Builder().fieldSpacing(6).minFieldWidth(112).size(400, 30);
+            for (int item = index; item < Math.min(index + 2, rows.size()); item++) pair.addField("", rows.get(item).getWidgets().getFirst());
+            pairs.add(new PopupWidget.PopupRow.Builder("", pair.build()).minHeight(30).build());
+        }
+        commands.setRows(pairs);
+        commands.setTitleBadge(Integer.toString(rows.size()));
+        commands.setVisible(!rows.isEmpty());
+        container.updateWidgetPositions();
+        resize();
     }
+
+    private static String date(long time) { return time > 0 ? DATE.format(Instant.ofEpochMilli(time)) : "Unknown"; }
+    void resize() {
+        if (closed) return;
+        int occupied = container.calculateTotalHeight() - nearby.getHeight();
+        int height = Math.max(MIN_MAP_HEIGHT, container.getContentHeight() - container.getPadding() * 2 - occupied - mapChrome);
+        int width = nearby.getWidth();
+        if (mapHeight == height && mapWidth == width) return;
+        mapHeight = height;
+        mapWidth = width;
+        map.setHeight(height);
+        int collapsedHeight = nearby.getHeight();
+        nearby.fitContentHeight();
+        if (nearby.isCollapsed) {
+            nearby.setHeight(collapsedHeight);
+            nearby.snapAnimatedHeight();
+        }
+        nearby.scrollController().snap(0);
+        container.updateWidgetPositions();
+    }
+
+    void active(boolean value) { map.active(value && !nearby.isCollapsed); }
+    @Override public void close() { closed = true; map.cleanup(); }
+    private record Command(MountableButtonWidget widget, PopupWidget.PopupRow row) {}
 }

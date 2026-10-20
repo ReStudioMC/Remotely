@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.data.player;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import java.util.HashSet;
 
 import redxax.oxy.remotely.data.player.action.IActionExecutor;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
@@ -15,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public class PlayerService {
@@ -25,6 +28,12 @@ public class PlayerService {
     private final Map<String, PendingOnline> pendingOnlineByName = BrowserSafeState.map();
     private int notificationBatchDepth;
     private boolean notificationPending;
+    private volatile PresenceObservation presenceObservation;
+    private volatile Map<UUID, Boolean> reSyncPresence = Map.of();
+    private volatile long reSyncUntil;
+
+    private record PresenceObservation(PlayerSnapshot snapshot, Map<UUID, PlayerSnapshot.Presence> players) {
+    }
 
     private record PendingOnline(String ip, long lastSeen, String source, int priority) {
     }
@@ -46,8 +55,14 @@ public class PlayerService {
     }
     
     public void submitUpdate(PlayerUpdateBatch batch) {
+        submitUpdate(batch, null);
+    }
+
+    public void submitUpdate(PlayerUpdateBatch batch, Map<UUID, Long> presenceRevisions) {
         for (PlayerUpdateBatch.PlayerUpdate update : batch.getUpdates()) {
+            boolean discovered = registry.get(update.getUuid()) == null;
             UnifiedPlayer player = registry.getOrCreate(update.getUuid(), update.getName());
+            if (discovered && !"api".equals(batch.getSource())) applyPresence(player);
             
             if (update.getName() != null && !update.getName().isEmpty()) {
                 player.setName(update.getName());
@@ -56,7 +71,10 @@ public class PlayerService {
             String src = batch.getSource();
             int prio = batch.getPriority();
 
-            if (update.getOnline() != null) player.updateOnline(update.getOnline(), src, prio);
+            if (update.getOnline() != null) {
+                if (presenceRevisions == null) player.updateOnline(update.getOnline(), src, prio);
+                else player.updateOnline(update.getOnline(), src, prio, presenceRevisions.getOrDefault(player.getUuid(), 0L));
+            }
             if (update.getPing() != null) player.updatePing(update.getPing(), src, prio);
             if (update.getOp() != null) player.updateOp(update.getOp(), src, prio);
             if (update.getLastSeen() != null && "world".equalsIgnoreCase(src)) {
@@ -76,6 +94,121 @@ public class PlayerService {
         notifyListeners();
     }
 
+    public synchronized void applySnapshot(PlayerSnapshot snapshot) {
+        boolean fresh = snapshot.presenceCurrent(System.currentTimeMillis());
+        Map<UUID, PlayerSnapshot.Presence> observed = BrowserSafeState.map();
+        for (PlayerSnapshot.Player player : snapshot.players()) observed.put(player.uuid(), player.presence());
+        presenceObservation = new PresenceObservation(snapshot, Map.copyOf(observed));
+        Set<UUID> retained = new HashSet<>();
+        Set<UUID> listed = new HashSet<>();
+        PlayerUpdateBatch batch = new PlayerUpdateBatch("api", 30);
+        for (PlayerSnapshot.Player player : snapshot.players()) {
+            listed.add(player.uuid());
+            PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(player.uuid(), player.name());
+            if (fresh && player.presence() != PlayerSnapshot.Presence.UNKNOWN) {
+                update.setOnline(player.presence() == PlayerSnapshot.Presence.ONLINE);
+                retained.add(player.uuid());
+            }
+            if (player.operator() != null) update.setOp(player.operator());
+            if (player.ping() != null) update.setPing(player.ping());
+            batch.add(update);
+        }
+        if (fresh && snapshot.complete()) for (UnifiedPlayer player : registry.getAll()) {
+            if (listed.contains(player.getUuid())) continue;
+            PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(player.getUuid(), player.getName());
+            update.setOnline(false);
+            retained.add(player.getUuid());
+            batch.add(update);
+        }
+        beginNotificationBatch();
+        try {
+            releaseOnlineSource("api", retained);
+            if (fresh) {
+                Set<UUID> unresolved = new HashSet<>();
+                for (UnifiedPlayer player : registry.getAll()) {
+                    if (!hasCurrentPresence(player.getUuid())) unresolved.add(player.getUuid());
+                }
+                releaseOnlineSource("resync", unresolved);
+            }
+            submitUpdate(batch);
+            applyReSyncFallback();
+        } finally { endNotificationBatch(); }
+    }
+
+    public synchronized void renewSnapshot(PlayerSnapshot snapshot) {
+        PresenceObservation current = presenceObservation;
+        if (current != null && current.snapshot().stamp().equals(snapshot.stamp())
+                && (current.snapshot().capturedAt() != snapshot.capturedAt() || current.snapshot().freshUntil() != snapshot.freshUntil())) {
+            presenceObservation = new PresenceObservation(snapshot, current.players());
+        }
+    }
+
+    public synchronized void clearSnapshot() {
+        presenceObservation = null;
+        beginNotificationBatch();
+        try {
+            releaseOnlineSource("api", Set.of());
+            applyReSyncFallback();
+        } finally { endNotificationBatch(); }
+    }
+
+    public boolean hasCurrentPresence(UUID playerId) {
+        PresenceObservation current = presenceObservation;
+        if (current == null || !current.snapshot().presenceCurrent(System.currentTimeMillis())) return false;
+        PlayerSnapshot.Presence presence = current.players().get(playerId);
+        return presence == null ? current.snapshot().complete() : presence != PlayerSnapshot.Presence.UNKNOWN;
+    }
+
+    private synchronized void applyPresence(UnifiedPlayer player) {
+        PresenceObservation current = presenceObservation;
+        if (current == null || !current.snapshot().presenceCurrent(System.currentTimeMillis())) {
+            if (System.currentTimeMillis() < reSyncUntil) player.updateOnline(reSyncPresence.getOrDefault(player.getUuid(), false), "resync", 40);
+            return;
+        }
+        PlayerSnapshot.Presence presence = current.players().get(player.getUuid());
+        if (presence == null && current.snapshot().complete()) presence = PlayerSnapshot.Presence.OFFLINE;
+        if (presence != null && presence != PlayerSnapshot.Presence.UNKNOWN) player.updateOnline(presence == PlayerSnapshot.Presence.ONLINE, "api", 30);
+        else if (System.currentTimeMillis() < reSyncUntil) player.updateOnline(reSyncPresence.getOrDefault(player.getUuid(), false), "resync", 40);
+    }
+
+    public synchronized void applyReSyncPresence(Map<UUID, Boolean> players, long until) {
+        reSyncPresence = Map.copyOf(players);
+        reSyncUntil = until;
+    }
+
+    public synchronized void renewReSyncPresence(long until) {
+        reSyncUntil = until;
+        applyReSyncFallback();
+    }
+
+    private void applyReSyncFallback() {
+        if (System.currentTimeMillis() >= reSyncUntil) return;
+        PlayerUpdateBatch batch = new PlayerUpdateBatch("resync", 40);
+        for (UnifiedPlayer player : registry.getAll()) {
+            if (hasCurrentPresence(player.getUuid())) continue;
+            boolean online = reSyncPresence.getOrDefault(player.getUuid(), false);
+            if (player.hasOnlineSource("resync") && player.isOnline() == online) continue;
+            PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(player.getUuid(), player.getName());
+            update.setOnline(online);
+            batch.add(update);
+        }
+        if (!batch.getUpdates().isEmpty()) submitUpdate(batch);
+    }
+
+    public synchronized void clearReSyncPresence() {
+        reSyncPresence = Map.of();
+        reSyncUntil = 0;
+        releaseOnlineSource("resync", Set.of());
+    }
+
+    public void releaseOnlineSource(String source, Set<UUID> retained) {
+        boolean changed = false;
+        for (UnifiedPlayer player : registry.getAll()) {
+            if (!retained.contains(player.getUuid())) changed |= player.releaseOnline(source);
+        }
+        if (changed) notifyListeners();
+    }
+
     public void shutdown() {
         for (IPlayerSource source : snapshot(sources)) {
             source.disable();
@@ -84,6 +217,7 @@ public class PlayerService {
         executors.clear();
         listeners.clear();
         pendingOnlineByName.clear();
+        presenceObservation = null;
     }
 
     public UUID resolveUuid(String name) {

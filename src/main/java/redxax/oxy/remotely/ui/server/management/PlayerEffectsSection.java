@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.ui.server.management;
 
-import redxax.oxy.remotely.data.playerdata.PlayerEffect;
+import restudio.rebase.minecraft.player.PlayerEffect;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.AnimatedButton;

@@ -1,14 +1,18 @@
 package redxax.oxy.remotely.data.player.model;
 
-import redxax.oxy.remotely.util.BrowserSafeState;
-
 import java.util.UUID;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import java.util.HashMap;
+import java.util.Map;
 
 public class UnifiedPlayer {
     private final UUID uuid;
     private volatile String name;
 
-    private volatile PlayerAttribute<Boolean> online = new PlayerAttribute<>(false, "default", -1);
+    private volatile PlayerAttribute<Boolean> online = new PlayerAttribute<>(null, "default", -1);
+    private final Map<String, Presence> presence = new HashMap<>();
+    private long onlineRevision;
+    private record Presence(PlayerAttribute<Boolean> value, long order) {}
     private volatile PlayerAttribute<Integer> ping = new PlayerAttribute<>(-1, "default", -1);
     private volatile PlayerAttribute<Boolean> op = new PlayerAttribute<>(false, "default", -1);
     private volatile PlayerAttribute<BanInfo> ban = new PlayerAttribute<>(null, "default", -1);
@@ -39,6 +43,8 @@ public class UnifiedPlayer {
     public PlayerAttribute<String> getIp() { return ip; }
     public PlayerAttribute<Long> getLastSeen() { return lastSeen; }
 
+    public PlayerSnapshot.Presence presence() { return online.getValue() == null ? PlayerSnapshot.Presence.UNKNOWN : online.getValue() ? PlayerSnapshot.Presence.ONLINE : PlayerSnapshot.Presence.OFFLINE; }
+
     public boolean isOnline() { return online.getValue() != null && online.getValue(); }
     public int getPingValue() { return ping.getValue() == null ? -1 : ping.getValue(); }
     public boolean isOp() { return op.getValue() != null && op.getValue(); }
@@ -51,8 +57,33 @@ public class UnifiedPlayer {
         return current;
     }
 
-    public void updateOnline(boolean value, String source, int priority) {
-        this.online = resolve(this.online, value, source, priority);
+    public synchronized long onlineRevision() { return onlineRevision; }
+
+    public synchronized boolean hasOnlineSource(String source) { return presence.containsKey(source); }
+
+    public synchronized void updateOnline(boolean value, String source, int priority) {
+        presence.put(source, new Presence(new PlayerAttribute<>(value, source, priority), ++onlineRevision));
+        resolveOnline();
+    }
+
+    public synchronized void updateOnline(boolean value, String source, int priority, long expectedRevision) {
+        if (onlineRevision == expectedRevision) updateOnline(value, source, priority);
+    }
+
+    public synchronized boolean releaseOnline(String source) {
+        if (presence.remove(source) == null) return false;
+        onlineRevision++;
+        resolveOnline();
+        return true;
+    }
+
+    private void resolveOnline() {
+        Presence selected = null;
+        for (Presence candidate : presence.values()) {
+            if (selected == null || candidate.value().getPriority() > selected.value().getPriority()
+                    || candidate.value().getPriority() == selected.value().getPriority() && candidate.order() > selected.order()) selected = candidate;
+        }
+        online = selected == null ? new PlayerAttribute<>(null, "default", -1) : selected.value();
     }
 
     public void updatePing(int value, String source, int priority) {

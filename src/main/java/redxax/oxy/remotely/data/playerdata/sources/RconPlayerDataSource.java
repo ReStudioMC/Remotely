@@ -1,641 +1,85 @@
 package redxax.oxy.remotely.data.playerdata.sources;
 
-import java.time.Duration;
-
-import redxax.oxy.remotely.util.TaskSchedulers;
-
-import redxax.oxy.remotely.util.AsyncTools;
-
-import redxax.oxy.remotely.util.BrowserSafeState;
-
-import redxax.oxy.remotely.data.playerdata.PlayerData;
+import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
-import redxax.oxy.remotely.data.playerdata.PlayerEnderChest;
-import redxax.oxy.remotely.data.playerdata.PlayerItem;
-import restudio.rebase.minecraft.RconClient;
-import restudio.rebase.instance.Instance;
-
-import restudio.rescreen.logging.LogSource;
-import restudio.rescreen.logging.LogTypes;
-import restudio.rescreen.logging.ReLog;
-import restudio.rescreen.logging.ReLogger;
-
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.minecraft.PlayerRead;
 import restudio.rescreen.platform.Async;
 
+import java.time.Duration;
+import java.util.UUID;
+import java.util.Set;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
-public class RconPlayerDataSource implements PlayerDataSource {
-    private static final String ID = "rcon";
-    private static final Map<String, RconSession> SESSIONS = BrowserSafeState.map();
-    private static final long IDLE_CLOSE_MS = 0L;
-    private static final int[] INVENTORY_SLOTS = buildInventorySlots();
-    private static final int[] ENDER_SLOTS = buildEnderSlots();
+public final class RconPlayerDataSource implements PlayerDataSource {
+    private static final Set<String> MODES = Set.of("survival", "creative", "adventure", "spectator");
+    private final Function<PlayerRead.Request, Async<PlayerRead.Result>> reader;
 
-    private final Instance instance;
-    private final boolean includeStats;
-    public RconPlayerDataSource(Instance instance) {
-        this(instance, false);
+    public RconPlayerDataSource(Function<PlayerRead.Request, Async<PlayerRead.Result>> reader) {
+        this.reader = Objects.requireNonNull(reader);
     }
 
-    public RconPlayerDataSource(Instance instance, boolean includeStats) {
-        this.instance = instance;
-        this.includeStats = includeStats;
-    }
-
-    @Override
-    public String getId() {
-        return ID;
-    }
-
-    @Override
-    public int getPriority() {
-        return 30;
-    }
-
-    @Override
-    public boolean isOnlineOnly() {
-        return true;
-    }
+    @Override public String getId() { return "rcon"; }
+    @Override public int getPriority() { return 30; }
+    @Override public boolean isOnlineOnly() { return true; }
 
     @Override
     public Async<PlayerDataSnapshot> fetch(UUID uuid, String name) {
-        if (uuid == null || instance == null) return Async.completed(null);
-        return AsyncTools.withTimeout(AsyncTools.supply(TaskSchedulers.current(), () -> {
-            String host = resolveHost();
-            int port = resolvePort();
-            String password = instance.getServerProperties().getProperty("rcon.password", "");
-            if (host == null || host.isBlank() || password.isBlank()) {
-                return null;
-            }
-            try {
-                long deadline = System.nanoTime() + Duration.ofSeconds(4).toNanos();
-                RconSession session = SESSIONS.computeIfAbsent(host + ":" + port, k -> new RconSession(host, port));
-                if (IDLE_CLOSE_MS > 0) session.closeIfIdle(IDLE_CLOSE_MS);
-
-                String selector = resolveSelector(name, uuid);
-                RconFetch fetched = fetchPlayerData(session, password, selector, name, uuid, deadline);
-                if (fetched == null || fetched.data() == null) return null;
-                PlayerData data = fetched.data();
-                data = new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(),
-                        data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
-                        data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(),
-                        data.enderChest(), data.effects(), data.attributes(), data.statistics(),
-                        PlayerDataParser.flattenStats(data.statistics()), data.lastModified(), true);
-
-                if (includeStats && session.isStable()) {
-                    try {
-                        String statsTarget = name != null && !name.isBlank() ? name : uuid.toString();
-                        String statsResponse = session.execute(password, remainingTimeout(deadline), "stats " + statsTarget, false);
-                        if (statsResponse != null && !statsResponse.isBlank()) {
-                            Map<String, Object> stats = PlayerDataParser.parseStats(statsResponse);
-                            if (stats != null && !stats.isEmpty()) {
-                                data = new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(),
-                                        data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
-                                        data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(),
-                                        data.enderChest(), data.effects(), data.attributes(), stats,
-                                        PlayerDataParser.flattenStats(stats), data.lastModified(), true);
-                            }
-                        }
-                    } catch (Exception e) {
-                        logger().operation("Fetch Player Statistics").error("RCON statistics request failed", e);
-                    }
-                }
-
-                return new PlayerDataSnapshot(uuid, data, fetched.aggregate() ? ID : "rcon-core", getPriority());
-            } catch (Exception e) {
-                logger().operation("Fetch Player Data").error("RCON player data request failed", e);
-                return null;
-            }
-        }), TaskSchedulers.current(), Duration.ofSeconds(4));
+        return fetch(uuid, name, null, () -> true);
     }
 
-    private RconFetch fetchPlayerData(RconSession session, String password, String selector, String name, UUID uuid, long deadline) throws Exception {
-        RconFetch data = fetchPlayerDataByPaths(session, password, selector, name, uuid, deadline);
-        if (data != null) return data;
-        String fallback = resolveFallbackTarget(name, uuid);
-        if (fallback != null && !fallback.isBlank() && !fallback.equals(selector)) {
-            return fetchPlayerDataByPaths(session, password, fallback, name, uuid, deadline);
-        }
-        return null;
+    @Override
+    public Async<PlayerDataSnapshot> fetch(UUID uuid, String name, BooleanSupplier valid) {
+        return fetch(uuid, name, null, valid);
     }
 
-    private RconFetch fetchPlayerDataByPaths(RconSession session, String password, String selector, String name, UUID uuid, long deadline) throws Exception {
-        if (!session.isStable()) return null;
-
-        String aggregate = session.executeWithDebug(password, remainingTimeout(deadline), "data get entity " + selector, true, "RconDebug");
-        String snbt = extractSnbt(aggregate);
-        if (snbt != null && !snbt.isBlank()) {
-            PlayerData parsed = PlayerDataParser.parsePlayerDataFromSnbt(snbt);
-            if (parsed != null) return new RconFetch(parsed, true);
-        }
-
-        String health = coreField(session, password, selector, "Health", deadline);
-        String food = coreField(session, password, selector, "foodLevel", deadline);
-        String xpLevel = coreField(session, password, selector, "XpLevel", deadline);
-        String pos = coreField(session, password, selector, "Pos", deadline);
-        String gameType = coreField(session, password, selector, "playerGameType", deadline);
-        String saturation = null;
-        String xpProgress = null;
-        String xpTotal = null;
-        String rotation = null;
-        String dimension = null;
-        String abilities = null;
-        String fallFlying = null;
-        InventorySlots inventorySlots = null;
-        EquipmentSlots equipmentSlots = null;
-        List<PlayerItem> enderOverride = null;
-        String inventory = null;
-        debugField("Inventory", inventory);
-        String armor = null;
-        String offhand = null;
-        String equipment = null;
-        debugField("ArmorItems", armor);
-        debugField("OffhandItems", offhand);
-        debugField("equipment", equipment);
-        String effects = null;
-        String attributes = null;
-        String ender = null;
-        debugField("EnderItems", ender);
-        debugField("ActiveEffects", effects);
-        debugField("Attributes", attributes);
-
-        Map<String, String> fields = new LinkedHashMap<>();
-        putField(fields, "Health", health);
-        putField(fields, "foodLevel", food);
-        putField(fields, "foodSaturationLevel", saturation);
-        putField(fields, "XpLevel", xpLevel);
-        putField(fields, "XpP", xpProgress);
-        putField(fields, "XpTotal", xpTotal);
-        putField(fields, "Pos", pos);
-        putField(fields, "Rotation", rotation);
-        putField(fields, "Dimension", dimension);
-        putField(fields, "playerGameType", gameType);
-        putField(fields, "abilities", abilities);
-        putField(fields, "FallFlying", fallFlying);
-        putField(fields, "Inventory", inventory);
-        putField(fields, "equipment", equipment);
-        putField(fields, "EnderItems", ender);
-        putField(fields, "active_effects", effects);
-        putField(fields, "attributes", attributes);
-
-        PlayerData parsed = PlayerDataParser.parsePlayerDataFromFields(fields, true);
-        if (parsed == null) {
-            logger().operation("Parse Player Data").with("player", name != null ? name : uuid).warn("Could not parse RCON player snapshot");
-            return null;
-        }
-        if (inventorySlots != null || equipmentSlots != null || enderOverride != null) {
-            List<PlayerItem> nextInventory = inventorySlots != null ? inventorySlots.inventory() : parsed.inventory();
-            List<PlayerItem> nextArmor = parsed.armor();
-            if (equipmentSlots != null && !equipmentSlots.armor().isEmpty()) {
-                nextArmor = equipmentSlots.armor();
-            } else if (inventorySlots != null && !inventorySlots.armor().isEmpty()) {
-                nextArmor = inventorySlots.armor();
-            }
-            List<PlayerItem> nextOffhand = parsed.offhand();
-            if (equipmentSlots != null && !equipmentSlots.offhand().isEmpty()) {
-                nextOffhand = equipmentSlots.offhand();
-            } else if (inventorySlots != null && !inventorySlots.offhand().isEmpty()) {
-                nextOffhand = inventorySlots.offhand();
-            }
-            PlayerEnderChest nextEnder = enderOverride != null ? new PlayerEnderChest(enderOverride) : parsed.enderChest();
-            parsed = new PlayerData(parsed.health(), parsed.food(), parsed.saturation(), parsed.experienceLevel(),
-                    parsed.experienceProgress(), parsed.totalExperience(), parsed.location(), parsed.gameMode(),
-                    parsed.flying(), parsed.fallFlying(), nextInventory, nextArmor, nextOffhand,
-                    nextEnder, parsed.effects(), parsed.attributes(), parsed.statistics(),
-                    parsed.flattenedStatistics(), parsed.lastModified(), parsed.onlineOnly());
-        }
-        return new RconFetch(parsed, false);
+    public Async<PlayerDataSnapshot> fetch(UUID uuid, String name, PlayerSnapshot.Stamp expected, BooleanSupplier valid) {
+        if (uuid == null || name == null || !name.matches("[A-Za-z0-9_]{1,16}") || valid == null || !valid.getAsBoolean()) return Async.completed(null);
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        PlayerRead.Request request = new PlayerRead.Request(uuid, name, PlayerRead.Kind.FULL, expected);
+        Async<PlayerDataSnapshot> fetch = reader.apply(request).thenCompose(result -> {
+            if (!valid.getAsBoolean() || result != null && (!uuid.equals(result.playerId()) || !name.equals(result.name())
+                    || expected != null && (!expected.epoch().equals(result.epoch()) || !expected.generation().equals(result.generation())))) return Async.completed(null);
+            return parse(uuid, name, result, expected, valid).thenCompose(snapshot -> {
+                if (!valid.getAsBoolean()) return Async.completed(null);
+                if (snapshot != null || result == null || !result.available() || result.aggregate().isEmpty()) return Async.completed(snapshot);
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0 || !valid.getAsBoolean()) return Async.completed(null);
+                PlayerRead.Request core = new PlayerRead.Request(uuid, name, PlayerRead.Kind.CORE, expected);
+                return AsyncTools.withTimeout(reader.apply(core), TaskSchedulers.current(), Duration.ofNanos(remaining)).thenCompose(next -> {
+                    if (!valid.getAsBoolean() || next == null || !result.epoch().equals(next.epoch()) || !result.generation().equals(next.generation())) return Async.completed(null);
+                    return parse(uuid, name, next, expected, valid);
+                });
+            });
+        });
+        return AsyncTools.withTimeout(fetch, TaskSchedulers.current(), Duration.ofNanos(Math.max(1L, deadline - System.nanoTime())))
+                .thenApply(snapshot -> valid.getAsBoolean() ? snapshot : null).exceptionally(error -> null);
     }
 
-    private InventorySlots fetchInventorySlots(RconSession session, String password, String selector) {
-        try {
-            List<PlayerItem> inventory = new ArrayList<>();
-            List<PlayerItem> armor = new ArrayList<>();
-            List<PlayerItem> offhand = new ArrayList<>();
-            for (int slot : INVENTORY_SLOTS) {
-                String path = "Inventory[{Slot:" + slot + "b}]";
-                String value = extractDataValue(session.execute(password, resolveTimeout(), "data get entity " + selector + " " + path, false));
-                if (value == null || value.isBlank()) continue;
-                PlayerItem item = parseItemFromSnbt(value, slot);
-                if (item == null) continue;
-                int resolvedSlot = item.slot();
-                if (resolvedSlot == -106) {
-                    offhand.add(item);
-                } else if (resolvedSlot >= 100 && resolvedSlot <= 103) {
-                    armor.add(item);
-                } else {
-                    inventory.add(item);
-                }
-            }
-            return new InventorySlots(inventory, armor, offhand);
-        } catch (Exception e) {
-            logger().operation("Fetch Player Inventory").error("RCON inventory request failed", e);
-            return null;
-        }
+    private boolean recognized(PlayerData data) {
+        return data != null && (Double.isFinite(data.health()) && data.health() >= 0 || data.food() >= 0 || data.experienceLevel() >= 0 || data.totalExperience() >= 0
+                || data.selectedSlot() >= 0 || data.location() != null && Double.isFinite(data.location().x()) && Double.isFinite(data.location().y()) && Double.isFinite(data.location().z())
+                || data.gameMode() != null && MODES.contains(data.gameMode())
+                || !data.inventory().isEmpty() || !data.armor().isEmpty() || !data.offhand().isEmpty() || !data.enderChest().items().isEmpty() || !data.effects().isEmpty() || !data.attributes().isEmpty());
     }
 
-    private EquipmentSlots fetchEquipmentSlots(RconSession session, String password, String selector) {
-        try {
-            List<PlayerItem> armor = new ArrayList<>();
-            PlayerItem head = fetchEquipmentItem(session, password, selector, "head", 103);
-            if (head != null) armor.add(head);
-            PlayerItem chest = fetchEquipmentItem(session, password, selector, "chest", 102);
-            if (chest != null) armor.add(chest);
-            PlayerItem legs = fetchEquipmentItem(session, password, selector, "legs", 101);
-            if (legs != null) armor.add(legs);
-            PlayerItem feet = fetchEquipmentItem(session, password, selector, "feet", 100);
-            if (feet != null) armor.add(feet);
-            PlayerItem offhand = fetchEquipmentItem(session, password, selector, "offhand", -106);
-            if (offhand == null) offhand = fetchEquipmentItem(session, password, selector, "off_hand", -106);
-            if (offhand == null) offhand = fetchEquipmentItem(session, password, selector, "offHand", -106);
-            List<PlayerItem> offhandList = offhand != null ? List.of(offhand) : Collections.emptyList();
-            return new EquipmentSlots(armor, offhandList);
-        } catch (Exception e) {
-            logger().operation("Fetch Player Equipment").error("RCON equipment request failed", e);
-            return null;
-        }
-    }
-
-    private PlayerItem fetchEquipmentItem(RconSession session, String password, String selector, String key, int slot) throws Exception {
-        String value = extractDataValue(session.execute(password, resolveTimeout(), "data get entity " + selector + " equipment." + key, false));
-        if (value == null || value.isBlank()) return null;
-        return parseItemFromSnbt(value, slot);
-    }
-
-    private List<PlayerItem> fetchEnderSlots(RconSession session, String password, String selector) {
-        try {
-            List<PlayerItem> items = new ArrayList<>();
-            for (int slot : ENDER_SLOTS) {
-                String path = "EnderItems[{Slot:" + slot + "b}]";
-                String value = extractDataValue(session.execute(password, resolveTimeout(), "data get entity " + selector + " " + path, false));
-                if (value == null || value.isBlank()) continue;
-                PlayerItem item = parseItemFromSnbt(value, slot);
-                if (item != null) items.add(item);
-            }
-            return items;
-        } catch (Exception e) {
-            logger().operation("Fetch Ender Chest").error("RCON Ender Chest request failed", e);
-            return null;
-        }
-    }
-
-    private PlayerItem parseItemFromSnbt(String snbt, int fallbackSlot) {
-        if (snbt == null || snbt.isBlank()) return null;
-        Nbt.Tag tag = Nbt.parseSnbt(snbt);
-        if (tag == null) return null;
-        if (tag.value instanceof List<?> list) {
-            if (list.isEmpty()) return null;
-            if (list.get(0) instanceof Nbt.Tag first && (first.name == null || first.name.isEmpty())) {
-                for (Object obj : list) {
-                    if (obj instanceof Nbt.Tag itemTag) {
-                        PlayerItem parsed = toPlayerItem(itemTag, fallbackSlot);
-                        if (parsed != null) return parsed;
-                    }
-                }
-                return null;
-            }
-            return toPlayerItem(new Nbt.Tag("item", list), fallbackSlot);
-        }
-        return null;
-    }
-
-    private PlayerItem toPlayerItem(Nbt.Tag tag, int fallbackSlot) {
-        if (tag == null) return null;
-        String id = getString(tag, "id", null);
-        if (id == null) return null;
-        int count = getByteAsInt(tag, "Count", -1);
-        if (count < 0) count = getInt(tag, "count", 0);
-        int slot = getByteAsInt(tag, "Slot", Integer.MIN_VALUE);
-        if (slot == Integer.MIN_VALUE) slot = fallbackSlot;
-        Map<String, Object> tagData = tagToMap(tag, "tag");
-        if (tagData.isEmpty()) tagData = tagToMap(tag, "components");
-        return new PlayerItem(id, count, slot, tagData);
-    }
-
-    private Map<String, Object> tagToMap(Nbt.Tag root, String key) {
-        Nbt.Tag tag = Nbt.find(root, key);
-        if (tag == null) return Collections.emptyMap();
-        if (tag.value instanceof List<?> list) {
-            return Nbt.toMap(new Nbt.Tag(key, list));
-        }
-        if (tag.value instanceof Map<?, ?> map) {
-            Map<String, Object> out = new LinkedHashMap<>();
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                out.put(String.valueOf(entry.getKey()), entry.getValue());
-            }
-            return out;
-        }
-        return Collections.emptyMap();
-    }
-
-    private String getString(Nbt.Tag root, String key, String def) {
-        if (root == null) return def;
-        Nbt.Tag t = Nbt.find(root, key);
-        if (t == null || t.value == null) return def;
-        if (t.value instanceof String s) return s;
-        return String.valueOf(t.value);
-    }
-
-    private int getInt(Nbt.Tag root, String key, int def) {
-        if (root == null) return def;
-        Nbt.Tag t = Nbt.find(root, key);
-        if (t == null || t.value == null) return def;
-        if (t.value instanceof Number n) return n.intValue();
-        return def;
-    }
-
-    private int getByteAsInt(Nbt.Tag root, String key, int def) {
-        if (root == null) return def;
-        Nbt.Tag t = Nbt.find(root, key);
-        if (t == null || t.value == null) return def;
-        if (t.value instanceof Number n) return n.intValue();
-        return def;
-    }
-
-
-    private static int[] buildInventorySlots() {
-        int[] slots = new int[45];
-        int index = 0;
-        for (int i = 0; i <= 35; i++) {
-            slots[index++] = i;
-        }
-        for (int i = 80; i <= 83; i++) {
-            slots[index++] = i;
-        }
-        for (int i = 100; i <= 103; i++) {
-            slots[index++] = i;
-        }
-        slots[index] = -106;
-        return slots;
-    }
-
-    private static int[] buildEnderSlots() {
-        int[] slots = new int[27];
-        for (int i = 0; i <= 26; i++) {
-            slots[i] = i;
-        }
-        return slots;
-    }
-
-    private record RconFetch(PlayerData data, boolean aggregate) {
-    }
-
-    private record InventorySlots(List<PlayerItem> inventory, List<PlayerItem> armor, List<PlayerItem> offhand) {
-    }
-
-    private record EquipmentSlots(List<PlayerItem> armor, List<PlayerItem> offhand) {
-    }
-
-    private boolean appendValue(StringBuilder sb, String key, String value) {
-        if (value == null || value.isBlank()) return false;
-        if (sb.length() > 1 && sb.charAt(sb.length() - 1) != '{') sb.append(',');
-        sb.append(key).append(':').append(value);
-        return true;
-    }
-
-    private void putField(Map<String, String> fields, String key, String value) {
-        if (fields == null || key == null || value == null) return;
-        String v = value.trim();
-        if (v.isBlank()) return;
-        fields.put(key, v);
-    }
-
-    private void debugField(String label, String value) {
-        String v = value != null ? value.trim() : "";
-    }
-
-    private String extractDataValue(String response) {
-        if (response == null) return null;
-        String trimmed = response.trim();
-        if (trimmed.isEmpty()) return null;
-        String lower = trimmed.toLowerCase();
-        if (lower.contains("no entity") || lower.contains("not found") || lower.contains("found no elements matching")) return null;
-        int idx = trimmed.indexOf("entity data:");
-        if (idx >= 0) {
-            int colon = trimmed.indexOf(':', idx);
-            if (colon >= 0 && colon + 1 < trimmed.length()) return trimmed.substring(colon + 1).trim();
-        }
-        int colon = trimmed.indexOf(':');
-        if (colon >= 0 && colon + 1 < trimmed.length()) return trimmed.substring(colon + 1).trim();
-        return trimmed;
-    }
-
-    private String resolveSelector(String name, UUID uuid) {
-        if (name != null && !name.isBlank()) {
-            String safeName = name.replace("\\\"", "");
-            return "@a[name=\"" + safeName + "\",limit=1]";
-        }
-        return uuid != null ? uuid.toString() : "";
-    }
-
-    private String resolveFallbackTarget(String name, UUID uuid) {
-        if (name != null && !name.isBlank()) return name;
-        return uuid != null ? uuid.toString() : null;
-    }
-
-    private String safePreview(String response) {
-        if (response == null) return "null";
-        String cleaned = response.replace('\n', ' ').replace('\r', ' ').trim();
-        int max = 240;
-        if (cleaned.length() <= max) return cleaned;
-        return cleaned.substring(0, max);
-    }
-
-    private String resolveHost() {
-        String host = instance.getServerProperties().getProperty("rcon.ip", "");
-        if (!host.isBlank()) return host;
-        return "127.0.0.1";
-    }
-
-    private int resolvePort() {
-        String portStr = instance.getServerProperties().getProperty("rcon.port", "25575");
-        if (portStr.isBlank()) portStr = "25575";
-        try {
-            return Integer.parseInt(portStr);
-        } catch (Exception ignored) {
-            return 25575;
-        }
-    }
-
-    private int resolveTimeout() {
-        return 4000;
-    }
-
-    private String coreField(RconSession session, String password, String selector, String field, long deadline) throws Exception {
-        return extractDataValue(session.executeWithDebug(password, remainingTimeout(deadline), "data get entity " + selector + " " + field, false, "RconDebug"));
-    }
-
-    private int remainingTimeout(long deadline) {
-        long remaining = Duration.ofNanos(deadline - System.nanoTime()).toMillis();
-        if (remaining <= 0L) throw new IllegalStateException("RCON Player Refresh Timed Out");
-        return (int) Math.clamp(remaining, 1L, resolveTimeout());
-    }
-
-    private String extractSnbt(String response) {
-        if (response == null) return null;
-        String normalized = response.replace("\r", "").replace("\n", " ");
-        int start = indexOfIgnoreCase(normalized, "entity data:");
-        if (start >= 0) {
-            start = normalized.indexOf('{', start);
-        } else {
-            start = normalized.indexOf('{');
-        }
-        if (start < 0) return null;
-        int end = findMatchingBraceEnd(normalized, start);
-        if (end < 0) return null;
-        return normalized.substring(start, end + 1);
-    }
-
-    private int indexOfIgnoreCase(String text, String target) {
-        if (text == null || target == null) return -1;
-        return text.toLowerCase().indexOf(target.toLowerCase());
-    }
-
-    private int findMatchingBraceEnd(String s, int start) {
-        int depth = 0;
-        boolean inQuotes = false;
-        char quote = 0;
-        for (int i = start; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (inQuotes) {
-                if (c == '\\' && i + 1 < s.length()) {
-                    i++;
-                    continue;
-                }
-                if (c == quote) {
-                    inQuotes = false;
-                    quote = 0;
-                }
-                continue;
-            }
-            if (c == '\'' || c == '"') {
-                inQuotes = true;
-                quote = c;
-                continue;
-            }
-            if (c == '{') {
-                depth++;
-                continue;
-            }
-            if (c == '}') {
-                depth--;
-                if (depth == 0) return i;
-            }
-        }
-        return -1;
-    }
-
-    private ReLogger logger() {
-        return ReLog.logger(LogTypes.MINECRAFT).source(LogSource.instance(instance.getInstanceId(), instance.getName())).component(RconPlayerDataSource.class);
-    }
-
-    private static final class RconSession {
-        private final String host;
-        private final int port;
-
-        private RconClient client;
-        private String authedPassword;
-        private long lastUsed;
-        private int consecutiveFailures;
-        private long stableUntil;
-
-        private RconSession(String host, int port) {
-            this.host = host;
-            this.port = port;
-            this.lastUsed = System.currentTimeMillis();
-        }
-
-        synchronized void closeIfIdle(long maxIdleMs) {
-            if (client == null) return;
-            long now = System.currentTimeMillis();
-            if (now - lastUsed < maxIdleMs) return;
-            closeNow();
-        }
-
-        synchronized boolean isStable() {
-            return System.currentTimeMillis() >= stableUntil;
-        }
-
-        synchronized String execute(String password, int timeoutMs, String command) throws Exception {
-            return execute(password, timeoutMs, command, true);
-        }
-
-        synchronized String execute(String password, int timeoutMs, String command, boolean allowMultiPacket) throws Exception {
-            long now = System.currentTimeMillis();
-            if (now < stableUntil && client == null) {
-                throw new IllegalStateException("RCON backoff");
-            }
-            lastUsed = System.currentTimeMillis();
-            ensureConnected(password, timeoutMs);
-            try {
-                String out = client.execute(command, allowMultiPacket);
-                lastUsed = System.currentTimeMillis();
-                consecutiveFailures = 0;
-                return out;
-            } catch (Exception e) {
-                consecutiveFailures++;
-                long backoff = Math.min(2500L, 250L * consecutiveFailures);
-                stableUntil = System.currentTimeMillis() + backoff;
-                logger().operation("Run RCON Command").with("command", command).error("RCON command failed", e);
-                closeNow();
-                throw e;
-            }
-        }
-
-        synchronized String executeWithDebug(String password, int timeoutMs, String command, boolean allowMultiPacket, String tag) throws Exception {
-            long now = System.currentTimeMillis();
-            if (now < stableUntil && client == null) {
-                throw new IllegalStateException("RCON backoff");
-            }
-            lastUsed = System.currentTimeMillis();
-            ensureConnected(password, timeoutMs);
-            try {
-                String out = client.executeWithDebug(command, allowMultiPacket, tag);
-                lastUsed = System.currentTimeMillis();
-                consecutiveFailures = 0;
-                return out;
-            } catch (Exception e) {
-                consecutiveFailures++;
-                long backoff = Math.min(2500L, 250L * consecutiveFailures);
-                stableUntil = System.currentTimeMillis() + backoff;
-                logger().operation("Run RCON Command").with("command", command).error("RCON command failed", e);
-                closeNow();
-                throw e;
-            }
-        }
-
-        private ReLogger logger() {
-            return ReLog.logger(LogTypes.MINECRAFT).source(LogSource.server(host + ":" + port, host + ":" + port)).component(RconPlayerDataSource.class);
-        }
-
-        private void ensureConnected(String password, int timeoutMs) throws Exception {
-            if (client == null) {
-                client = new RconClient(host, port, timeoutMs);
-                authedPassword = null;
-            }
-            if (authedPassword == null || !authedPassword.equals(password)) {
-                if (!client.authenticate(password)) {
-                    closeNow();
-                    throw new IllegalStateException("RCON auth failed");
-                }
-                authedPassword = password;
-            }
-        }
-
-        private void closeNow() {
-            if (client == null) return;
-            try {
-                client.close();
-            } catch (Exception ignored) {
-            }
-            client = null;
-            authedPassword = null;
-        }
+    private Async<PlayerDataSnapshot> parse(UUID uuid, String name, PlayerRead.Result result, PlayerSnapshot.Stamp expected, BooleanSupplier valid) {
+        if (!valid.getAsBoolean() || result == null || !result.available() || !uuid.equals(result.playerId()) || !name.equals(result.name())
+                || expected != null && (!expected.epoch().equals(result.epoch()) || !expected.generation().equals(result.generation()))) return Async.completed(null);
+        return AsyncTools.supply(TaskSchedulers.current(), () -> {
+            if (!valid.getAsBoolean()) return null;
+            boolean aggregate = !result.aggregate().isEmpty();
+            PlayerData data = aggregate ? PlayerDataParser.parsePlayerDataFromSnbt(result.aggregate()) : PlayerDataParser.parsePlayerDataFromFields(result.fields(), true);
+            if (!recognized(data)) return null;
+            data = new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(), data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
+                    data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(), data.enderChest(), data.effects(), data.attributes(), data.statistics(),
+                    PlayerDataParser.flattenStats(data.statistics()), result.observedAt(), true, data.selectedSlot(), data.absorption());
+            return valid.getAsBoolean() ? new PlayerDataSnapshot(uuid, data, aggregate ? "rcon" : "rcon-core", getPriority()) : null;
+        }).exceptionally(error -> null);
     }
 }

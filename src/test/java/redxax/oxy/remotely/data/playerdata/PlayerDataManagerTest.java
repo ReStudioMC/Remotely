@@ -1,15 +1,22 @@
 package redxax.oxy.remotely.data.playerdata;
 
+import restudio.rebase.minecraft.player.PlayerData;
+
 import org.junit.jupiter.api.Test;
 import restudio.rescreen.platform.Async;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
 import java.util.UUID;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 class PlayerDataManagerTest {
     @Test
@@ -53,4 +60,36 @@ class PlayerDataManagerTest {
         assertEquals(1, fetches.get());
         assertEquals("test", manager.getSource(playerId));
     }
+    @Test
+    void oldReadsCannotRepopulateAfterIdentityChangeOrClear() {
+        PlayerDataManager manager = new PlayerDataManager();
+        UUID player = UUID.randomUUID();
+        AtomicInteger fetches = new AtomicInteger();
+        List<CompletableFuture<PlayerDataSnapshot>> reads = List.of(new CompletableFuture<>(), new CompletableFuture<>(), new CompletableFuture<>());
+        manager.registerSource(new PlayerDataSource() {
+            @Override public String getId() { return "test"; }
+            @Override public int getPriority() { return 100; }
+            @Override public boolean isOnlineOnly() { return false; }
+            @Override public Async<PlayerDataSnapshot> fetch(UUID uuid, String name) { return JvmAsyncBridge.fromFuture(reads.get(fetches.getAndIncrement())); }
+        });
+        manager.admit(new PlayerSnapshot("server", "epoch", "1", "0", 0, 0, new PlayerSnapshot.Availability(PlayerSnapshot.Status.UNAVAILABLE, ""), false, List.of(), PlayerHistory.Coverage.unknown(), Set.of()));
+        manager.refreshIfDue(player, "Player", false, 0L);
+        manager.admit(new PlayerSnapshot("server", "epoch", "2", "0", 0, 0, new PlayerSnapshot.Availability(PlayerSnapshot.Status.UNAVAILABLE, ""), false, List.of(), PlayerHistory.Coverage.unknown(), Set.of()));
+        manager.refreshIfDue(player, "Player", false, 0L);
+        manager.clear(player);
+        Async<PlayerData> current = manager.refreshIfDue(player, "Player", false, 0L);
+        PlayerData empty = PlayerData.empty();
+        PlayerData data = new PlayerData(20, empty.food(), empty.saturation(), empty.experienceLevel(), empty.experienceProgress(), empty.totalExperience(), empty.location(), empty.gameMode(), empty.flying(),
+                empty.fallFlying(), empty.inventory(), empty.armor(), empty.offhand(), empty.enderChest(), empty.effects(), empty.attributes(), empty.statistics(), empty.flattenedStatistics(), empty.lastModified(), empty.onlineOnly());
+        reads.get(0).complete(new PlayerDataSnapshot(player, data, "old-generation", 100));
+        reads.get(1).complete(new PlayerDataSnapshot(player, data, "before-clear", 100));
+        assertNull(manager.getSource(player));
+        assertSame(current, manager.refreshIfDue(player, "Player", false, 0L));
+        reads.get(2).complete(new PlayerDataSnapshot(player, data, "current", 100));
+        current.join();
+        assertEquals("current", manager.getSource(player));
+        assertSame(data, manager.get(player, "Player", false).join());
+        assertEquals(3, fetches.get());
+    }
+
 }
