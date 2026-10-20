@@ -1,3 +1,7 @@
+import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.Category
+import org.gradle.api.component.AdhocComponentWithVariants
 import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.publish.maven.MavenPublication
@@ -250,15 +254,22 @@ while (browserSourceQueue.isNotEmpty()) {
 require(missingBrowserSources.isEmpty()) {
     "Remotely Browser Source Closure Is Incomplete:\n${missingBrowserSources.sorted().joinToString("\n")}"
 }
-val browserDesktopOnlyClasses = setOf(
+val browserExcludedClasses = setOf(
     "redxax.oxy.remotely.servers.QuickServerSyncManager",
     "redxax.oxy.remotely.servers.ReProxyAutoStartService",
     "redxax.oxy.remotely.servers.JvmReProxyConnectorCapability",
     "redxax.oxy.remotely.servers.ReverseProxyManager",
     "redxax.oxy.remotely.flow.ui.BoundedAssetLoadQueue",
-    "redxax.oxy.remotely.flow.ui.BoundedImageDecoder"
+    "redxax.oxy.remotely.flow.ui.BoundedImageDecoder",
+    "redxax.oxy.remotely.data.playerdata.PlayerAttributeValue",
+    "redxax.oxy.remotely.data.playerdata.PlayerData",
+    "redxax.oxy.remotely.data.playerdata.PlayerEffect",
+    "redxax.oxy.remotely.data.playerdata.PlayerEnderChest",
+    "redxax.oxy.remotely.data.playerdata.PlayerItem",
+    "redxax.oxy.remotely.data.playerdata.PlayerLocation",
+    "redxax.oxy.remotely.data.playerdata.PlayerStatistic"
 )
-val browserSourceIncludes = browserRequiredSources.filterNot { it.className in browserDesktopOnlyClasses }.map { it.relativePath }.toSortedSet()
+val browserSourceIncludes = browserRequiredSources.filterNot { it.className in browserExcludedClasses }.map { it.relativePath }.toSortedSet()
 
 val browser by sourceSets.creating {
     java.srcDirs(browserMainSourceRoot, browserNetworkCoreSourceRoot)
@@ -267,14 +278,25 @@ val browser by sourceSets.creating {
     resources.include("server-settings/**")
 }
 
+val browserLibraries by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, "restudio-browser"))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    }
+}
+
 dependencies {
     implementation("dev.restudio:reproxy-connector:2.0.0")
-    add(browser.implementationConfigurationName, "com.google.code.gson:gson:2.10.1")
-    add(browser.implementationConfigurationName, files(
-        "../ReScreen/build/libs/ReScreen-1.0-browser.jar",
-        "../Rebase/build/libs/Rebase-1.0-SNAPSHOT-browser.jar",
-        "../ReSync/ReSyncCore/build/libs/ReSyncCore-1.3.0-browser.jar"
-    ))
+    add(browser.compileOnlyConfigurationName, "com.google.code.gson:gson:2.10.1")
+    add(browser.implementationConfigurationName, "io.github.canary-prism:querz-nbt:6.2.1")
+    add(browserLibraries.name, "dev.restudio:rescreen:1.0")
+    add(browserLibraries.name, "dev.restudio:rebase:1.0-SNAPSHOT")
+    add(browserLibraries.name, "restudio.resync:ReSyncCore:1.3.0")
+    add(browser.implementationConfigurationName, files(browserLibraries))
 }
 
 tasks.named(browser.compileJavaTaskName) {
@@ -346,6 +368,11 @@ val browserJar by tasks.registering(Jar::class) {
 val browserElements by configurations.creating {
     isCanBeConsumed = true
     isCanBeResolved = false
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, "restudio-browser"))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    }
 }
 
 artifacts {
@@ -375,7 +402,7 @@ val sourceRuntimeInputs = linkedMapOf(
     "Remotely" to listOf("build/classes/java/main", "build/resources/main"),
     "NetworkCore" to listOf("NetworkCore/build/classes/java/main", "NetworkCore/build/resources/main"),
     "ReScreen" to listOf("../ReScreen/build/classes/java/main", "../ReScreen/build/resources/main"),
-    "Rebase" to listOf("../Rebase/build/classes/java/main", "../Rebase/build/resources/main"),
+    "Rebase" to listOf("../Rebase/build/classes/java/main", "../Rebase/build/resources/main", "../Rebase/build/controller/resources", "../Rebase/build/controller/catalog"),
     "Remodel" to listOf("../Remodel/build/classes/java/main", "../Remodel/build/resources/main"),
     "ReSyncCore" to listOf("../ReSync/ReSyncCore/build/classes/java/main", "../ReSync/ReSyncCore/build/resources/main")
 )
@@ -387,6 +414,8 @@ val stageSourceRuntime = tasks.register<Sync>("stageSourceRuntime") {
             ":NetworkCore:classes",
             gradle.includedBuild("ReScreen").task(":classes"),
             gradle.includedBuild("Rebase").task(":classes"),
+            gradle.includedBuild("Rebase").task(":controllerJar"),
+            gradle.includedBuild("Rebase").task(":stageControllerCatalog"),
             gradle.includedBuild("Remodel").task(":classes"),
             gradle.includedBuild("ReSync").task(":ReSyncCore:classes")
         )
@@ -435,6 +464,8 @@ if (useReStudioSourceDependencies) {
             gradle.includedBuild("ReScreen").task(":classes"),
             gradle.includedBuild("ReScreen").task(":liveAgentJar"),
             gradle.includedBuild("Rebase").task(":classes"),
+            gradle.includedBuild("Rebase").task(":controllerJar"),
+            gradle.includedBuild("Rebase").task(":stageControllerCatalog"),
             gradle.includedBuild("Remodel").task(":classes"),
             gradle.includedBuild("ReSync").task(":ReSyncCore:classes")
         )
@@ -646,7 +677,6 @@ tasks.register<Jar>("fatJar") {
     }
 }
 
-val packageJarName = "Remotely-App.jar"
 val cleanVersion = version.toString().substringBefore('-').replace(Regex("[^0-9.]"), "")
 val developerWindowsUpgradeUuid = UUID.nameUUIDFromBytes("net.restudiomc.remotely.windows.development".toByteArray()).toString()
 
@@ -678,7 +708,6 @@ fun nextLocalInstallerBuildNumber(version: String): Int {
     }
 }
 
-val installerOutputDir = layout.buildDirectory.dir("dist").get().asFile
 val installerBuildNumber = providers.gradleProperty("remotely.buildNumber")
     .orElse(providers.environmentVariable("GITHUB_RUN_NUMBER"))
     .orElse(providers.environmentVariable("CI_PIPELINE_IID"))
@@ -693,131 +722,104 @@ val releaseInstallerBuild = providers.gradleProperty("remotely.releaseInstallerB
 val javaLauncher = extensions.getByType<JavaToolchainService>().launcherFor {
     languageVersion.set(JavaLanguageVersion.of(21))
 }
-val jpackageExecutable = javaLauncher.map {
-    val executable = if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) "jpackage.exe" else "jpackage"
-    File(it.metadata.installationPath.asFile, "bin/$executable").absolutePath
-}
-val packagedRuntimeModules = "java.base,java.desktop,java.net.http,java.security.jgss,java.sql,jdk.crypto.ec,jdk.httpserver,jdk.management,jdk.net,jdk.security.auth,jdk.unsupported"
-val packagedJlinkOptions = "--strip-debug --no-man-pages --no-header-files --compress=2"
-
-fun preparePackageInput(stagingDir: File, outputDir: File, artifactName: String) {
-    outputDir.deleteRecursively()
-    stagingDir.deleteRecursively()
-    stagingDir.mkdirs()
-    copy {
-        from(tasks.named<Jar>("fatJar").flatMap { it.archiveFile })
-        into(stagingDir)
-        rename { packageJarName }
-    }
-    requireReleaseClasses(fileTree(stagingDir) { include("*.jar") }.files, artifactName)
-}
-
-tasks.register<Exec>("createInstaller") {
-    dependsOn("fatJar")
-
-    val stagingDir = layout.buildDirectory.dir("package-input/windows").get().asFile
-    val iconPath = layout.projectDirectory.file("packaging/Remotely.ico").asFile.absolutePath
-
-    doFirst {
-        preparePackageInput(stagingDir, installerOutputDir, "Remotely Windows Installer")
-        val isDeveloperBuild = developerBuild.get()
-        val requestedBuildNumber = installerBuildNumber.orNull
-        val buildNumber = if (!isDeveloperBuild && !releaseInstallerBuild.get()) {
-            null
-        } else if (requestedBuildNumber != null) {
-            requestedBuildNumber.toIntOrNull() ?: throw GradleException("Installer build number must be numeric")
-        } else if (releaseInstallerBuild.get()) {
-            throw GradleException("Public installer build number is required")
-        } else {
-            nextLocalInstallerBuildNumber(cleanVersion)
+val desktopTools = providers.gradleProperty("desktopPackagingRoot").orElse("../ReStudio/scripts/packaging")
+val desktopPython = providers.gradleProperty("desktopPython").orElse("python3")
+val desktopArchitecture = providers.gradleProperty("desktopArchitecture").orElse(
+    providers.provider {
+        when (val architecture = System.getProperty("os.arch").lowercase()) {
+            "aarch64", "arm64" -> "aarch64"
+            "amd64", "x86_64", "x64" -> "x64"
+            else -> throw GradleException("Unsupported desktop architecture: $architecture")
         }
-        val installerVersion = buildNumber?.let { sequencedInstallerVersion(cleanVersion, it) } ?: cleanVersion
-        val packageName = if (isDeveloperBuild) "Remotely Developer" else "Remotely"
-        val upgradeArguments = if (isDeveloperBuild) arrayOf("--win-upgrade-uuid", developerWindowsUpgradeUuid) else emptyArray()
+    }
+)
+val desktopRelease = providers.gradleProperty("desktopRelease").map { value ->
+    value.toBooleanStrictOrNull() ?: throw GradleException("desktopRelease must be true or false")
+}.orElse(false)
 
-        commandLine(
-            jpackageExecutable.get(),
-            "--type", "exe",
-            "--dest", installerOutputDir.absolutePath,
-            "--input", stagingDir.absolutePath,
-            "--name", packageName,
-            "--main-jar", packageJarName,
-            "--main-class", application.mainClass.get(),
-            "--app-version", installerVersion,
-            *upgradeArguments,
-            "--icon", iconPath,
-            "--add-modules", packagedRuntimeModules,
-            "--jlink-options", packagedJlinkOptions,
-            "--win-shortcut",
-            "--win-menu",
-            "--win-menu-group", "ReStudio",
-            "--win-dir-chooser",
-            "--java-options", "-Dfile.encoding=UTF-8",
-            "--java-options", "-Xmx4G",
-            "--java-options", "--enable-native-access=ALL-UNNAMED"
-        )
+fun desktopTask(taskName: String, platform: String, formats: List<String>, operation: String = "package") {
+    tasks.register<Exec>(taskName) {
+        group = "distribution"
+        dependsOn("fatJar")
+        doFirst {
+            requireReleaseClasses(listOf(tasks.named<Jar>("fatJar").get().archiveFile.get().asFile), "Remotely Desktop Package")
+            val configFile = file("packaging/app.json")
+            @Suppress("UNCHECKED_CAST")
+            val config = groovy.json.JsonSlurper().parse(configFile) as MutableMap<String, Any>
+            @Suppress("UNCHECKED_CAST")
+            val icons = config["icons"] as MutableMap<String, String>
+            icons.replaceAll { _, value -> File(configFile.parentFile, value).canonicalPath }
+            providers.gradleProperty("remotely.packageIcon").orNull?.let { icons[platform] = file(it).absolutePath }
+            config["licenseFile"] = file("LICENSE").absolutePath
+            @Suppress("UNCHECKED_CAST")
+            val windows = config["windows"] as MutableMap<String, Any>
+            if (platform == "windows") {
+                val requestedBuildNumber = installerBuildNumber.orNull
+                val buildNumber = if (!developerBuild.get() && !releaseInstallerBuild.get()) {
+                    null
+                } else if (requestedBuildNumber != null) {
+                    requestedBuildNumber.toIntOrNull() ?: throw GradleException("Installer build number must be numeric")
+                } else if (releaseInstallerBuild.get()) {
+                    throw GradleException("Public installer build number is required")
+                } else {
+                    nextLocalInstallerBuildNumber(cleanVersion)
+                }
+                buildNumber?.let { windows["installerVersion"] = sequencedInstallerVersion(cleanVersion, it) }
+                if (developerBuild.get()) {
+                    config["name"] = "Remotely Developer"
+                    config["id"] = "remotely-developer"
+                    windows["appId"] = developerWindowsUpgradeUuid
+                }
+            }
+            val output = layout.buildDirectory.dir("packaging/$platform").get().asFile
+            val generated = layout.buildDirectory.file("package-config/$platform/app.json").get().asFile
+            generated.parentFile.mkdirs()
+            generated.writeText(groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(config)))
+            val arguments = mutableListOf(
+                desktopPython.get(), File(file(desktopTools.get()), "desktop.py").absolutePath, operation,
+                "--config", generated.absolutePath, "--jar", tasks.named<Jar>("fatJar").get().archiveFile.get().asFile.absolutePath,
+                "--jdk", javaLauncher.get().metadata.installationPath.asFile.absolutePath, "--version", version.toString(),
+                "--platform", platform, "--architecture", desktopArchitecture.get(), "--output", output.absolutePath
+            )
+            formats.forEach { arguments.addAll(listOf("--format", it)) }
+            if (desktopRelease.get()) arguments.add("--release")
+            commandLine(arguments)
+        }
+        doLast {
+            if (taskName == "createInstaller" || taskName == "createMacDmg") {
+                delete(layout.buildDirectory.dir(if (platform == "windows") "dist" else "dist-macos"))
+                copy {
+                    from(layout.buildDirectory.dir("packaging/$platform/artifacts"))
+                    include(if (platform == "windows") "*.exe" else "*.dmg")
+                    into(layout.buildDirectory.dir(if (platform == "windows") "dist" else "dist-macos"))
+                }
+            } else if (taskName == "createLinuxAppImage") {
+                delete(layout.buildDirectory.dir("app-image/Remotely"))
+                copy {
+                    from(layout.buildDirectory.dir("packaging/linux/image"))
+                    into(layout.buildDirectory.dir("app-image/Remotely"))
+                }
+            }
+        }
     }
 }
 
-tasks.register<Exec>("createLinuxAppImage") {
-    dependsOn("fatJar")
+desktopTask("createInstaller", "windows", listOf("exe"))
+desktopTask("createMacDmg", "macos", listOf("dmg"))
+desktopTask("createLinuxAppImage", "linux", emptyList(), "prepare")
+desktopTask("createLinuxPackages", "linux", listOf("appimage", "deb", "rpm", "arch", "tar.gz"))
 
-    val stagingDir = layout.buildDirectory.dir("package-input/linux").get().asFile
-    val outputDir = layout.buildDirectory.dir("app-image").get().asFile
-    val iconPath = layout.projectDirectory.file("packaging/Remotely.png").asFile.absolutePath
 
-    doFirst {
-        preparePackageInput(stagingDir, outputDir, "Remotely Linux AppImage")
-    }
-
-    commandLine(
-        jpackageExecutable.get(),
-        "--type", "app-image",
-        "--dest", outputDir.absolutePath,
-        "--input", stagingDir.absolutePath,
-        "--name", "Remotely",
-        "--main-jar", packageJarName,
-        "--main-class", application.mainClass.get(),
-        "--app-version", cleanVersion,
-        "--icon", iconPath,
-        "--add-modules", packagedRuntimeModules,
-        "--jlink-options", packagedJlinkOptions,
-        "--java-options", "-Dfile.encoding=UTF-8",
-        "--java-options", "-Xmx4G",
-        "--java-options", "--enable-native-access=ALL-UNNAMED"
-    )
+sourceSets.main {
+    java.srcDir("src/jvm/java")
 }
 
-tasks.register<Exec>("createMacDmg") {
-    dependsOn("fatJar")
 
-    val stagingDir = layout.buildDirectory.dir("package-input/macos").get().asFile
-    val outputDir = layout.buildDirectory.dir("dist-macos").get().asFile
-    val iconPath = providers.gradleProperty("remotely.packageIcon").orElse(
-        layout.projectDirectory.file("packaging/Remotely.icns").asFile.absolutePath
-    )
-    val macVersion = cleanVersion.split('.').take(3).joinToString(".")
-
-    doFirst {
-        preparePackageInput(stagingDir, outputDir, "Remotely macOS Disk Image")
+components.named<AdhocComponentWithVariants>("java") {
+    addVariantsFromConfiguration(browserElements) {
+        mapToMavenScope("compile")
+        mapToOptional()
     }
-
-    commandLine(
-        jpackageExecutable.get(),
-        "--type", "dmg",
-        "--dest", outputDir.absolutePath,
-        "--input", stagingDir.absolutePath,
-        "--name", "Remotely",
-        "--main-jar", packageJarName,
-        "--main-class", application.mainClass.get(),
-        "--app-version", macVersion,
-        "--icon", iconPath.get(),
-        "--add-modules", packagedRuntimeModules,
-        "--jlink-options", packagedJlinkOptions,
-        "--mac-package-identifier", "net.restudiomc.remotely",
-        "--java-options", "-Dfile.encoding=UTF-8",
-        "--java-options", "-Xmx4G",
-        "--java-options", "--enable-native-access=ALL-UNNAMED",
-        "--java-options", "-XstartOnFirstThread"
-    )
 }
+
+apply(from = file(desktopTools.get()).resolve("archives.gradle"))

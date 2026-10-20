@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "id": "remotely",
+  "name": "Remotely",
+  "mainClass": "redxax.oxy.remotely.RemotelyInit",
+  "vendor": "ReStudio",
+  "description": "Minecraft Server IDE",
+  "homepage": "https://restudiomc.net/remotely",
+  "license": "LicenseRef-Remotely",
+  "icons": {
+    "windows": "Remotely.ico",
+    "macos": "Remotely.png",
+    "linux": "Remotely.png"
+  },
+  "runtime": {
+    "modules": [
+      "java.base",
+      "java.compiler",
+      "java.desktop",
+      "java.net.http",
+      "java.security.jgss",
+      "java.sql",
+      "jdk.crypto.ec",
+      "jdk.httpserver",
+      "jdk.jfr",
+      "jdk.management",
+      "jdk.net",
+      "jdk.security.auth",
+      "jdk.unsupported",
+      "jdk.zipfs"
+    ],
+    "jvmArgs": [
+      "-Dfile.encoding=UTF-8",
+      "-Xmx4G",
+      "--enable-native-access=ALL-UNNAMED"
+    ],
+    "macosJvmArgs": [
+      "-XstartOnFirstThread"
+    ]
+  },
+  "windows": {
+    "appId": "dca5a634-f23f-5a8b-9c22-6b086088e55e"
+  },
+  "macos": {
+    "bundleId": "net.restudiomc.remotely",
+    "minimumVersion": "11.0"
+  },
+  "linux": {
+    "categories": [
+      "Development",
+      "System"
+    ],
+    "qualifiedArchitectures": [
+      "x64"
+    ],
+    "dependencies": {
+      "deb": [
+        "libc6",
+        "libstdc++6",
+        "libx11-6",
+        "libxext6",
+        "libxrandr2",
+        "libxcursor1",
+        "libxi6",
+        "libgl1",
+        "libfreetype6",
+        "fontconfig",
+        "libsecret-1-0"
+      ],
+      "rpm": [
+        "glibc",
+        "libstdc++",
+        "libX11",
+        "libXext",
+        "libXrandr",
+        "libXcursor",
+        "libXi",
+        "libglvnd-glx",
+        "freetype",
+        "fontconfig",
+        "libsecret"
+      ],
+      "arch": [
+        "glibc",
+        "gcc-libs",
+        "libx11",
+        "libxext",
+        "libxrandr",
+        "libxcursor",
+        "libxi",
+        "libglvnd",
+        "freetype2",
+        "fontconfig",
+        "libsecret"
+      ]
+    }
+  },
+  "licenseFile": "../LICENSE",
+  "channels": {
+    "enabled": [],
+    "r2": {
+      "endpoint": "",
+      "bucket": "",
+      "prefix": "packages/remotely",
+      "publicUrl": "",
+      "publicServing": {
+        "mode": "",
+        "verified": false,
+        "evidence": ""
+      }
+    },
+    "signingKey": "",
+    "aur": {
+      "repository": "",
+      "archiveUrl": ""
+    },
+    "snap": {
+      "name": "remotely",
+      "classicApproved": false,
+      "publisherId": "",
+      "snapId": ""
+    },
+    "flatpak": {
+      "appId": "net.restudiomc.remotely",
+      "runtime": "org.freedesktop.Platform",
+      "runtimeVersion": "25.08",
+      "qualified": false
+    }
+  }
+}

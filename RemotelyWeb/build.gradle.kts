@@ -1,3 +1,6 @@
+import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.Category
 import org.gradle.api.tasks.Sync
 import org.teavm.gradle.api.SourceFilePolicy
 import org.teavm.gradle.tasks.GenerateJavaScriptTask
@@ -8,6 +11,8 @@ import java.util.ArrayDeque
 import java.util.function.BiFunction
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 private data class BrowserClassConstant(val nameIndex: Int)
 
@@ -105,7 +110,7 @@ repositories {
 }
 
 dependencies {
-    implementation(project(path = ":", configuration = "browserElements"))
+    implementation("io.github.canary-prism:querz-nbt:6.2.1")
     compileOnly("org.teavm:teavm-core:0.15.0")
     implementation("org.teavm:teavm-jso:0.15.0")
     implementation("org.teavm:teavm-jso-apis:0.15.0")
@@ -114,12 +119,23 @@ dependencies {
     teavm(teavm.libs.jsoApis)
 }
 
+val browserLibraries by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage::class.java, "restudio-browser"))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+    }
+}
+
 dependencies {
-    implementation(files(
-        "../../ReScreen/build/libs/ReScreen-1.0-browser.jar",
-        "../../Rebase/build/libs/Rebase-1.0-SNAPSHOT-browser.jar",
-        "../../ReSync/ReSyncCore/build/libs/ReSyncCore-1.3.0-browser.jar"
-    ))
+    add(browserLibraries.name, project(":"))
+    add(browserLibraries.name, "dev.restudio:rescreen:1.0")
+    add(browserLibraries.name, "dev.restudio:rebase:1.0-SNAPSHOT")
+    add(browserLibraries.name, "restudio.resync:ReSyncCore:1.3.0")
+    implementation(files(browserLibraries))
 }
 
 java {
@@ -386,6 +402,31 @@ val generateCatalogWorker by tasks.registering(GenerateJavaScriptTask::class) {
     sourceFilePolicy.set(SourceFilePolicy.DO_NOTHING)
 }
 val minecraftAssetsDirectory = providers.environmentVariable("REMOTELY_MINECRAFT_ASSETS_DIR").orNull?.let(::file)
+val generatedMinecraftAssets = layout.buildDirectory.dir("generated/minecraft-assets")
+val minecraftAssetsVersion = providers.environmentVariable("REMOTELY_MINECRAFT_VERSION").orElse("latest-release")
+val browserModels = layout.buildDirectory.dir("generated/remodel")
+val prepareBrowserModels by tasks.registering {
+    val definitions = listOf("player", "player_slim", "cape", "elytra").associateWith { file("../../Remodel/src/main/resources/$it.bbmodel") }
+    inputs.files(definitions.values)
+    outputs.dir(browserModels)
+    doLast {
+        val data = definitions.entries.joinToString(",") { (name, source) -> "\"$name\":" + source.readText() }
+        val identity = MessageDigest.getInstance("SHA-256").digest(data.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val directory = browserModels.get().asFile
+        directory.mkdirs()
+        directory.resolve("models.js").writeText("window.ReModelBrowserModels={identity:\"$identity\",models:{$data}};")
+    }
+}
+val prepareMinecraftAssets by tasks.registering(Exec::class) {
+    onlyIf { minecraftAssetsDirectory == null }
+    inputs.file("scripts/prepare-minecraft-assets.py")
+    inputs.property("version", minecraftAssetsVersion)
+    inputs.property("refresh", if (minecraftAssetsVersion.get() == "latest-release") LocalDate.now(ZoneOffset.UTC).toString() else "pinned")
+    outputs.dir(generatedMinecraftAssets)
+    commandLine("python3", file("scripts/prepare-minecraft-assets.py"), "--output", generatedMinecraftAssets.get().asFile,
+        "--version", minecraftAssetsVersion.get(),
+        "--cache", file("../../../ReArtifacts/cache/minecraft-assets"))
+}
 val buildBrowserSsh by tasks.registering(Exec::class) {
     val output = browserSshAssets.get().asFile
     inputs.files(fileTree("src/main/go/browser-ssh"))
@@ -403,7 +444,7 @@ tasks.register<Sync>("browserDist") {
     }
     val distribution = layout.buildDirectory.dir("generated/teavm/remotely")
     val atlasDirectory = layout.buildDirectory.dir("generated/icon-atlas")
-    dependsOn(tasks.named("generateJavaScript"), generateCatalogWorker, verifyBrowserGraph, buildBrowserSsh,
+    dependsOn(tasks.named("generateJavaScript"), generateCatalogWorker, verifyBrowserGraph, buildBrowserSsh, prepareMinecraftAssets, prepareBrowserModels,
         tasks.named("verifyIconAtlas"))
     from(layout.projectDirectory.dir("src/main/resources"))
     from(layout.buildDirectory.dir("generated/teavm/js")) {
@@ -424,6 +465,13 @@ tasks.register<Sync>("browserDist") {
     from(layout.projectDirectory.dir("../../ReScreen/src/main/resources/assets")) {
         into("assets")
     }
+    from(layout.projectDirectory.dir("../../Remodel/src/main/resources")) {
+        include("remodel-web.js")
+        into("assets/restudio/remodel")
+    }
+    from(browserModels) {
+        into("assets/restudio/remodel")
+    }
     from(layout.projectDirectory.dir("../src/main/resources/assets")) {
         into("assets")
     }
@@ -439,6 +487,10 @@ tasks.register<Sync>("browserDist") {
     if (minecraftAssetsDirectory != null) {
         from(minecraftAssetsDirectory) {
             into("assets/minecraft")
+        }
+    } else {
+        from(generatedMinecraftAssets) {
+            include("assets/minecraft/**")
         }
     }
     into(distribution)
@@ -462,8 +514,8 @@ tasks.register<Sync>("browserDist") {
         require(sshWorker.isFile && sshWorker.length() > 0) { "Remotely Web SSH worker is missing or empty: $sshWorker" }
         require(sshEngine.isFile && sshEngine.length() > 0) { "Remotely Web SSH engine is missing or empty: $sshEngine" }
         require(sshRuntime.isFile && sshRuntime.length() > 0) { "Remotely Web Go runtime is missing or empty: $sshRuntime" }
-        require(minecraftCatalog.exists() == minecraftManifest.exists()) {
-            "Remotely Web Minecraft assets require both catalog.js and manifest.json"
+        require(minecraftCatalog.isFile && minecraftManifest.isFile) {
+            "Remotely Web Minecraft Assets Require A Catalog And Manifest"
         }
         if (minecraftCatalog.isFile) {
             val verification = ProcessBuilder("python3", file("scripts/prepare-minecraft-assets.py").absolutePath,
@@ -472,7 +524,9 @@ tasks.register<Sync>("browserDist") {
         }
 
         val digest = MessageDigest.getInstance("SHA-256")
-        (listOf(bundle, sshWorker, sshEngine, sshRuntime) + listOfNotNull(minecraftCatalog.takeIf(File::isFile))).forEach { artifact ->
+        val rendering = listOf("assets/restudio/web/downloads.js", "assets/restudio/web/minecraft-assets.js", "assets/restudio/remodel/remodel-web.js", "assets/restudio/remodel/models.js").map(root::resolve)
+        require(rendering.all { it.isFile && it.length() > 0 }) { "Remotely Web Model And Asset Runtime Is Missing" }
+        (listOf(bundle, sshWorker, sshEngine, sshRuntime) + rendering + listOfNotNull(minecraftCatalog.takeIf(File::isFile))).forEach { artifact ->
             digest.update(artifact.name.toByteArray())
             digest.update(0.toByte())
             digest.update(artifact.readBytes())
@@ -480,9 +534,7 @@ tasks.register<Sync>("browserDist") {
         }
         val buildId = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
         val markerPattern = Regex("""(<meta\s+name="remotely-build-id"\s+content=")[^"]*(">)""")
-        val indexHtml = index.readText().let { html ->
-            if (minecraftCatalog.isFile) html else html.replace("    <script src=\"assets/minecraft/catalog.js\"></script>\n", "")
-        }
+        val indexHtml = index.readText()
         require(markerPattern.containsMatchIn(indexHtml)) { "Remotely Web build marker meta tag is missing: $index" }
         val manifests = atlasDirectory.get().asFile.listFiles { candidate -> candidate.isFile && candidate.name.matches(Regex("atlas-[0-9a-f]{64}\\.json")) }.orEmpty()
         require(manifests.size == 1) { "Remotely Web Distribution Requires Exactly One Content-Versioned Icon Atlas" }
