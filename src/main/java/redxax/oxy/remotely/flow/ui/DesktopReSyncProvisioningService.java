@@ -52,7 +52,9 @@ public final class DesktopReSyncProvisioningService {
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
     private final Duration publicationTimeout;
     private final SecureRandom secureRandom = new SecureRandom();
+    private final Object releaseLock = new Object();
     private ReSyncRelease latestReSyncRelease;
+    private CompletableFuture<ReSyncRelease> releaseRequest;
 
     public DesktopReSyncProvisioningService() { this(Duration.ofSeconds(30)); }
 
@@ -173,7 +175,10 @@ public final class DesktopReSyncProvisioningService {
     }
 
     void clearReleaseCache() {
-        latestReSyncRelease = null;
+        synchronized (releaseLock) {
+            latestReSyncRelease = null;
+            releaseRequest = null;
+        }
     }
 
     Optional<ReSyncInstallationStatus> installationStatus(String serverId, ClientServerView startupServer) {
@@ -366,9 +371,20 @@ public final class DesktopReSyncProvisioningService {
     }
 
     private ReSyncRelease fetchLatestReSyncRelease() {
-        if (latestReSyncRelease != null) {
-            return latestReSyncRelease;
+        CompletableFuture<ReSyncRelease> pending;
+        boolean fetch;
+        synchronized (releaseLock) {
+            ReSyncRelease resident = latestReSyncRelease;
+            if (resident != null) return resident;
+            pending = releaseRequest;
+            fetch = pending == null;
+            if (fetch) {
+                pending = new CompletableFuture<>();
+                releaseRequest = pending;
+            }
         }
+        if (!fetch) return pending.join();
+        ReSyncRelease result = null;
         try {
             HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(RESYNC_RELEASE_METADATA_URL))
@@ -380,17 +396,24 @@ public final class DesktopReSyncProvisioningService {
                 return null;
             }
             JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
-            latestReSyncRelease = new ReSyncRelease(
+            result = new ReSyncRelease(
                 jsonString(json, "id"),
                 jsonString(json, "version"),
                 jsonString(json, "fileName"),
                 jsonString(json, "checksum"),
                 jsonString(json, "changelog")
             );
-            return latestReSyncRelease;
         } catch (Exception ignored) {
-            return null;
+        } finally {
+            synchronized (releaseLock) {
+                if (releaseRequest == pending) {
+                    latestReSyncRelease = result;
+                    releaseRequest = null;
+                }
+            }
+            pending.complete(result);
         }
+        return result;
     }
 
     private String jsonString(JsonObject json, String key) {

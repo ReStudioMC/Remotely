@@ -1,7 +1,5 @@
 package redxax.oxy.remotely.flow.ui;
 
-import redxax.oxy.remotely.util.BrowserSafeState;
-
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.OptionCatalogCache;
 import redxax.oxy.remotely.data.flow.OptionCatalogLoader;
@@ -11,47 +9,31 @@ import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
 import restudio.rescreen.game.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.game.MinecraftGameEntities;
+import restudio.rescreen.game.MinecraftRenderEntity;
+import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.game.MinecraftRenderItem;
-import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DoubleSliderWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.util.Identifier;
-import restudio.rescreen.util.UiTasks;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
 public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     private static final String ENTITY_TYPE_OPTIONS_SOURCE = "server:minecraft:entity_type";
-    private static final long SKIN_RETRY_DELAY_MS = 60000L;
-    private static final int SKIN_PREVIEW_CACHE_MAX_ENTRIES = 128;
-    private static final Map<String, Identifier> SKIN_PREVIEW_CACHE = Collections.synchronizedMap(
-        new LinkedHashMap<>(SKIN_PREVIEW_CACHE_MAX_ENTRIES, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Identifier> eldest) {
-                if (size() <= SKIN_PREVIEW_CACHE_MAX_ENTRIES) {
-                    return false;
-                }
-                ScreenManager.getInstance().imageAssets().releaseImage(eldest.getValue());
-                return true;
-            }
-        }
-    );
-    private static final Map<String, Long> SKIN_PREVIEW_FAILURES = BrowserSafeState.map();
-    private static final Set<String> SKIN_PREVIEW_FETCHING = BrowserSafeState.set();
-    private static final Map<String, Identifier> EQUIPMENT_SLOT_TEXTURES = new LinkedHashMap<>();
+    private final Map<String, Identifier> equipmentTextures = new LinkedHashMap<>();
+    private MinecraftGameAssets equipmentAssets;
+    private long equipmentAssetRevision;
     private static final List<String> FALLBACK_ENTITY_TYPE_OPTIONS = List.of(
         "allay", "armadillo", "armor_stand", "axolotl", "bat", "bee",
         "blaze", "bogged", "breeze", "camel", "cat", "cave_spider",
@@ -70,7 +52,13 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
         "zombie_horse", "zombie_villager", "zombified_piglin"
     );
 
-    protected NpcEntityPreviewWidget npcEntityPreview;
+    protected EntityPreviewWidget npcEntityPreview;
+    private final Map<String, ItemIconPreview.Projection> equipmentProjections = new LinkedHashMap<>();
+    private final Map<String, MinecraftRenderItem> equipmentItems = new LinkedHashMap<>();
+    private Map<String, Object> previewTag = Map.of();
+    private String previewSkinName = "";
+    private MinecraftRenderEntity previewEntity;
+    private Map<String, Object> entityTag;
     protected final Map<String, IconButton> npcEquipmentButtons = new LinkedHashMap<>();
 
     protected record NpcEquipmentControl(String field, String label, String slotTexture, String fallbackIcon) {
@@ -94,6 +82,16 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     @Override
     protected List<String> editorFields() {
         return npcFields();
+    }
+
+    @Override
+    protected List<ResourcePanelSection> editorSections(List<String> fields) {
+        return appendRemainingSections(List.of(
+            new ResourcePanelSection("NPC", fields.stream().filter(field -> List.of("displayName", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange").contains(field)).toList()),
+            new ResourcePanelSection("Skin", fields.stream().filter(field -> field.startsWith("skin.")).toList()),
+            new ResourcePanelSection("Interaction", fields.stream().filter(field -> List.of("dialog", "tradeProfile", "lootTable").contains(field)).toList()),
+            new ResourcePanelSection("Hooks", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
+        ), fields);
     }
 
     @Override
@@ -335,7 +333,17 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     protected void renderNpcRealPreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
         if (npcEntityPreview == null) {
-            npcEntityPreview = new NpcEntityPreviewWidget();
+            npcEntityPreview = new EntityPreviewWidget();
+        }
+        npcEntityPreview.setSkinName(jsonPathText("skin.username"));
+        Map<String, Object> tag = npcEntityPreviewTag();
+        String entityType = normalizedNpcEntityType();
+        String displayName = firstFilled(jsonPathText("displayName"), id);
+        boolean baby = npcBaby();
+        if (previewEntity == null || !entityType.equals(previewEntity.id()) || !displayName.equals(previewEntity.name()) || baby != previewEntity.baby() || tag != entityTag) {
+            entityTag = tag;
+            previewEntity = MinecraftGameEntities.of(entityType, displayName, null, null, false, baby, tag);
+            npcEntityPreview.setEntity(previewEntity);
         }
         npcEntityPreview.setPosition(previewX, previewY);
         npcEntityPreview.setSize(previewWidth, previewHeight);
@@ -412,7 +420,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
                 continue;
             }
             String item = jsonPathText(control.field()).trim();
-            MinecraftRenderItem preview = item.isBlank() ? null : ItemIconPreview.resolve(serverId, item).toRenderItem(recipeItemSelectorLabel(item));
+            MinecraftRenderItem preview = equipmentItems.get(control.field().substring("equipment.".length()));
             button.setIcon(npcEquipmentSlotTexture(control));
             button.setItemIcon(preview);
             button.setMessage("");
@@ -425,22 +433,28 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
         return control.label() + " · " + state + "\n" + jsonResourceDescription(control.field(), control.label()) + "\nClick to choose. Right click to clear.";
     }
 
-    protected List<NpcEquipmentControl> npcEquipmentControls() {
-        return List.of(
+    private static final List<NpcEquipmentControl> EQUIPMENT_CONTROLS = List.of(
             new NpcEquipmentControl("equipment.mainHand", "Main Hand", "sword", "item.png"),
             new NpcEquipmentControl("equipment.offHand", "Off Hand", "shield", "item.png"),
             new NpcEquipmentControl("equipment.helmet", "Helmet", "helmet", "armor.png"),
             new NpcEquipmentControl("equipment.chestplate", "Chestplate", "chestplate", "armor.png"),
             new NpcEquipmentControl("equipment.leggings", "Leggings", "leggings", "armor.png"),
             new NpcEquipmentControl("equipment.boots", "Boots", "boots", "armor.png")
-        );
+    );
+
+    protected List<NpcEquipmentControl> npcEquipmentControls() {
+        return EQUIPMENT_CONTROLS;
     }
 
     protected Identifier npcEquipmentSlotTexture(NpcEquipmentControl control) {
         MinecraftGameAssets assets = getGameAssets();
-        synchronized (EQUIPMENT_SLOT_TEXTURES) {
-            return EQUIPMENT_SLOT_TEXTURES.computeIfAbsent(control.slotTexture(), slot -> loadNpcEquipmentSlotTexture(assets, slot, control.fallbackIcon()));
+        long revision = assets != null ? assets.revision() : 0L;
+        if (equipmentAssets != assets || equipmentAssetRevision != revision) {
+            equipmentAssets = assets;
+            equipmentAssetRevision = revision;
+            equipmentTextures.clear();
         }
+        return equipmentTextures.computeIfAbsent(control.slotTexture(), slot -> loadNpcEquipmentSlotTexture(assets, slot, control.fallbackIcon()));
     }
 
     protected Identifier loadNpcEquipmentSlotTexture(MinecraftGameAssets assets, String slot, String fallbackIcon) {
@@ -452,90 +466,62 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
         return id != null ? id : Identifier.icon(fallbackIcon);
     }
 
-    protected void drawNpcEntityPreview(IDrawContext context, int x, int y, int size, int mouseX, int mouseY) {
-        String entityType = normalizedNpcEntityType();
-        String displayName = firstFilled(jsonPathText("displayName"), id);
-        boolean baby = npcBaby();
-        Map<String, Object> tag = npcEntityPreviewTag();
-        float relativeMouseX = mouseX - (x + size / 2.0f);
-        float relativeMouseY = mouseY - (y + size / 2.0f);
-        if ("minecraft:player".equals(entityType)) {
-            context.drawPlayerRelativeMousePreview(MinecraftGameEntities.of("minecraft:player", displayName, null, npcSkinPreview(), false, baby, tag), x, y, 20, size, relativeMouseX, relativeMouseY, false);
-        } else {
-            context.drawEntityRelativeMousePreview(MinecraftGameEntities.of(entityType, displayName, null, null, false, baby, tag), x, y, 20, size, relativeMouseX, relativeMouseY, false);
-        }
-    }
-
     protected boolean npcBaby() {
         String value = firstFilled(jsonPathText("baby"), jsonPathText("isBaby"), jsonPathText("IsBaby"));
         return "true".equalsIgnoreCase(value) || "yes".equalsIgnoreCase(value) || "1".equals(value);
     }
 
-    private Identifier npcSkinPreview() {
-        String username = jsonPathText("skin.username").trim();
-        if (username.isBlank()) {
-            return null;
-        }
-        String key = username.toLowerCase(Locale.ROOT);
-        Identifier cached = SKIN_PREVIEW_CACHE.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        long lastFailure = SKIN_PREVIEW_FAILURES.getOrDefault(key, 0L);
-        if (lastFailure > 0L && System.currentTimeMillis() - lastFailure < SKIN_RETRY_DELAY_MS) {
-            return null;
-        }
-        if (SKIN_PREVIEW_FETCHING.add(key)) {
-            String fetchUsername = username;
-            UiTasks.runBackground(() -> {
-                Identifier skinId = ScreenManager.getInstance().imageAssets().registerRemoteImage("https://mc-heads.net/skin/" + sanitizeSkinName(fetchUsername));
-                ScreenManager.getInstance().execute(() -> {
-                    if (skinId != null) {
-                        Identifier previous = SKIN_PREVIEW_CACHE.put(key, skinId);
-                        if (previous != null && !skinId.equals(previous)) {
-                            ScreenManager.getInstance().imageAssets().releaseImage(previous);
-                        }
-                        SKIN_PREVIEW_FAILURES.remove(key);
-                    } else {
-                        SKIN_PREVIEW_FAILURES.put(key, System.currentTimeMillis());
-                    }
-                    SKIN_PREVIEW_FETCHING.remove(key);
-                });
-            });
-        }
-        return null;
-    }
-
-    private String sanitizeSkinName(String value) {
-        return value == null ? "" : value.trim().replaceAll("[^A-Za-z0-9._-]", "_");
-    }
-
     protected Map<String, Object> npcEntityPreviewTag() {
-        LinkedHashMap<String, Object> tag = new LinkedHashMap<>();
-        LinkedHashMap<String, Object> equipment = new LinkedHashMap<>();
-        putNpcEquipment(equipment, "mainHand", "equipment.mainHand");
-        putNpcEquipment(equipment, "offHand", "equipment.offHand");
-        putNpcEquipment(equipment, "helmet", "equipment.helmet");
-        putNpcEquipment(equipment, "chestplate", "equipment.chestplate");
-        putNpcEquipment(equipment, "leggings", "equipment.leggings");
-        putNpcEquipment(equipment, "boots", "equipment.boots");
-        if (!equipment.isEmpty()) {
-            tag.put("equipment", Map.copyOf(equipment));
+        boolean changed = false;
+        for (NpcEquipmentControl control : npcEquipmentControls()) {
+            String key = control.field().substring("equipment.".length());
+            String item = jsonPathText(control.field()).trim();
+            ItemIconPreview.Projection projection = item.isBlank() ? null : ItemIconPreview.project(serverId, item);
+            if (equipmentProjections.get(key) == projection) continue;
+            changed = true;
+            if (projection == null) {
+                equipmentProjections.remove(key);
+                equipmentItems.remove(key);
+            } else {
+                equipmentProjections.put(key, projection);
+                equipmentItems.put(key, projection.toRenderItem());
+            }
         }
-        String skinUsername = jsonPathText("skin.username").trim();
-        if (!skinUsername.isBlank()) {
-            tag.put("skin", Map.of("username", skinUsername));
-            tag.put("skinUsername", skinUsername);
+        String skinName = jsonPathText("skin.username").trim();
+        if (!skinName.equals(previewSkinName)) changed = true;
+        if (changed) {
+            previewSkinName = skinName;
+            LinkedHashMap<String, Object> tag = new LinkedHashMap<>();
+            if (!equipmentItems.isEmpty()) tag.put("equipment", Map.copyOf(equipmentItems));
+            if (!skinName.isBlank()) {
+                tag.put("skin", Map.of("username", skinName));
+                tag.put("skinUsername", skinName);
+            }
+            previewTag = Map.copyOf(tag);
         }
-        return tag.isEmpty() ? Map.of() : Map.copyOf(tag);
+        return previewTag;
     }
 
-    protected void putNpcEquipment(Map<String, Object> equipment, String key, String field) {
-        String item = jsonPathText(field).trim();
-        if (!item.isBlank()) {
-            MinecraftRenderItem preview = ItemIconPreview.resolve(serverId, item).toRenderItem(recipeItemSelectorLabel(item));
-            equipment.put(key, preview != null ? preview : item);
-        }
+    @Override
+    public void close() {
+        closePreview();
+        super.close();
+    }
+
+    @Override
+    public void closed() {
+        closePreview();
+        super.closed();
+    }
+
+    @Override
+    public void removed() {
+        closePreview();
+        super.removed();
+    }
+
+    private void closePreview() {
+        if (npcEntityPreview != null) npcEntityPreview.close();
     }
 
     protected String normalizedNpcEntityType() {
@@ -553,24 +539,6 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     protected boolean npcPlayerEntityType() {
         return "minecraft:player".equals(normalizedNpcEntityType());
-    }
-
-    protected final class NpcEntityPreviewWidget extends AnimatedWidget {
-        private NpcEntityPreviewWidget() {
-            super(0, 0, 320, 240, "");
-            animateElevation = false;
-            entranceAnimationEnabled = false;
-            enableHoverColors = false;
-            roundedCorners = false;
-        }
-
-        @Override
-        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-            int size = Math.clamp(Math.min(getWidth(), getHeight()) - 48, 64, 220);
-            int entityX = getX() + (getWidth() - size) / 2;
-            int entityY = getY() + (getHeight() - size) / 2;
-            drawNpcEntityPreview(context, entityX, entityY, size, mouseX, mouseY);
-        }
     }
 
     protected List<String> npcFields() {

@@ -3626,10 +3626,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     public void prepareLiveStudioWorkspace() {
-        if (!studioMode || isStudioWorkspaceReady()) {
-            return;
-        }
+        if (!studioMode) return;
         liveStudioWorkspaceRequested = true;
+        if (isStudioWorkspaceReady()) return;
         if (initialized) {
             enterStudioReadyState();
         }
@@ -8524,9 +8523,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 || !Objects.equals(startupIcon.getMessage(), "Loading...\nConnecting To ReSync"))) {
                 setStartupState(StudioStartupState.LOADING, "Loading...\nConnecting To ReSync", "remotely.png", false);
             } else if (connectionState != ReSyncFlowClient.ConnectionState.CONNECTING
-                && (startupState != StudioStartupState.LOADING || startupIcon == null
-                || !Objects.equals(startupIcon.getMessage(), "Loading...\nWaiting For ReSync"))) {
-                setStartupState(StudioStartupState.LOADING, "Loading...\nWaiting For ReSync", "remotely.png", false);
+                && (startupState != StudioStartupState.NOT_SUPPORTED || startupIcon == null)) {
+                setStartupState(StudioStartupState.NOT_SUPPORTED, "ReSync Disconnected\nOpen The Server And Reconnect", "stop.png", false);
             }
             return;
         }
@@ -8605,6 +8603,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private void setStartupState(StudioStartupState state, String message, String iconPath, boolean showSetupButton) {
         startupState = state;
         ensureStartupWidgets();
+        startupCloseButton.setVisible(true);
         if (startupIcon != null) {
             startupIcon.setMessage(message);
             startupIcon.setIcon(iconPath);
@@ -8811,10 +8810,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void enterStudioReadyState() {
         startupState = StudioStartupState.READY;
-        startupIcon = null;
-        startupCloseButton = null;
-        setupReSyncButton = null;
-        welcomeServerButton = null;
+        if (startupIcon != null) startupIcon.setVisible(false);
+        if (startupCloseButton != null) startupCloseButton.setVisible(false);
+        if (setupReSyncButton != null) setupReSyncButton.setVisible(false);
+        if (welcomeServerButton != null) welcomeServerButton.setVisible(false);
         if (!studioChromeBuilt) {
             createHeaderButtons();
             createStudioWorkspaceChrome(!liveStudioFullEditorMode);
@@ -11291,6 +11290,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         lifecycleClosed = true;
         lifecycleTaskGeneration++;
         OPEN_SCREENS.remove(this);
+        if (studioMode) {
+            FlowManager manager = FlowManager.getInstance();
+            if (manager != null) manager.releaseStudioData(serverId);
+        }
         if (serverId != null) {
             CLOSING_LIVE_SCREENS.remove(serverId);
         }

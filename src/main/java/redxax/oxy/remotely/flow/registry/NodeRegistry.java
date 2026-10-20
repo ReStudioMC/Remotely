@@ -24,7 +24,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 public class NodeRegistry {
@@ -63,10 +62,19 @@ public class NodeRegistry {
     private final Map<String, String> serverInvalidationReasons = BrowserSafeState.map();
     private final List<NodeRegistryListener> listeners = BrowserSafeState.list();
 
-    private static NodeRegistry INSTANCE;
+    private static volatile NodeRegistry INSTANCE;
 
     public NodeRegistry() {
-        INSTANCE = this;
+    }
+
+    public void install() {
+        synchronized (NodeRegistry.class) { INSTANCE = this; }
+    }
+
+    public void uninstall() {
+        synchronized (NodeRegistry.class) {
+            if (INSTANCE == this) INSTANCE = null;
+        }
     }
 
     public NodeRegistry(Clock clock) {

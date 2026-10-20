@@ -422,6 +422,7 @@ class AutomationDefinitionDesignerContractTest {
         FlowManager manager = connectedManager(serverId);
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             applyAvailableMetadata(registry, serverId, AutomationDefinitionDraft.TIMER);
             manager.cacheServerCapabilities(serverId, availableCapabilities(AutomationDefinitionDraft.TIMER));
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION,
@@ -691,7 +692,7 @@ class AutomationDefinitionDesignerContractTest {
         String serverId = "designer-scan";
         FlowManager manager = connectedManager(serverId);
         try {
-            new NodeRegistry();
+            new NodeRegistry().install();
             AutomationDefinitionDesignerScreen screen = designer(serverId, AutomationDefinitionDraft.TIMER, null);
 
             prepareAndPublish(screen);
@@ -731,6 +732,7 @@ class AutomationDefinitionDesignerContractTest {
         FlowManager manager = connectedManager(serverId);
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION, List.of("timer"));
             JsonObject timer = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "timer", "", null);
             manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, timer);
@@ -772,6 +774,7 @@ class AutomationDefinitionDesignerContractTest {
         FlowManager manager = connectedManager(serverId);
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             applyAvailableMetadata(registry, serverId, AutomationDefinitionDraft.VARIABLE);
             manager.cacheServerCapabilities(serverId, availableCapabilities(AutomationDefinitionDraft.VARIABLE));
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.VARIABLE_DEFINITION,
@@ -805,7 +808,7 @@ class AutomationDefinitionDesignerContractTest {
         String serverId = "designer-stale-scan";
         FlowManager manager = connectedManager(serverId);
         try {
-            new NodeRegistry();
+            new NodeRegistry().install();
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION, List.of("timer"));
             AutomationDefinitionDesignerScreen screen = designer(serverId, AutomationDefinitionDraft.TIMER, null);
             long generation = prepare(screen);
@@ -829,7 +832,7 @@ class AutomationDefinitionDesignerContractTest {
         String serverId = "designer-stale-lifecycle";
         FlowManager manager = connectedManager(serverId);
         try {
-            new NodeRegistry();
+            new NodeRegistry().install();
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION, List.of("timer"));
             JsonObject timer = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "timer", "", null);
             manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, timer);
@@ -883,7 +886,7 @@ class AutomationDefinitionDesignerContractTest {
         FlowManager manager = connectedManager(serverId);
         DesignerSaveNotifications.SaveTicket ticket = null;
         try {
-            new NodeRegistry();
+            new NodeRegistry().install();
             manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION, List.of("timer"));
             JsonObject authoritative = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "timer",
                 "", null);
@@ -998,6 +1001,7 @@ class AutomationDefinitionDesignerContractTest {
         TestTransport transport = new TestTransport();
         ReSyncFlowClient client = new ReSyncFlowClient(serverId, transport, null);
         FlowManager manager = new FlowManager(null, null);
+        manager.install();
         managers.add(manager);
         Class<?> connection = Class.forName("redxax.oxy.remotely.data.flow.FlowManagerTestConnection");
         Method install = connection.getDeclaredMethod("install", FlowManager.class, String.class,

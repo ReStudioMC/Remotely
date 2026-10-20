@@ -3,33 +3,32 @@ package redxax.oxy.remotely.flow.ui;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.util.Executors;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 
 import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 public final class DesktopReSyncProvisioningAdapter implements ReSyncProvisioningService.Adapter {
     private final DesktopReSyncProvisioningService delegate = new DesktopReSyncProvisioningService();
 
     @Override
     public Async<ReSyncProvisioningService.StartupProbeResult> computeStartupState(String serverId, ServerModels.ClientServerView startupServer, String loaderHint) {
-        try {
+        return read(() -> {
             DesktopReSyncProvisioningService.StartupProbeResult result = delegate.computeStartupState(serverId, startupServer, loaderHint);
-            return Async.completed(new ReSyncProvisioningService.StartupProbeResult(
-                ReSyncProvisioningService.StartupStatus.valueOf(result.status().name()), result.updateAvailable(), result.updateChecked()));
-        } catch (Throwable error) {
-            return Async.failed(error);
-        }
+            return new ReSyncProvisioningService.StartupProbeResult(
+                ReSyncProvisioningService.StartupStatus.valueOf(result.status().name()), result.updateAvailable(), result.updateChecked());
+        });
     }
 
     @Override
     public Async<Boolean> isUpdateAvailable(String serverId, ServerModels.ClientServerView startupServer) {
-        try {
-            return Async.completed(delegate.isReSyncUpdateAvailable(serverId, startupServer));
-        } catch (Throwable error) {
-            return Async.failed(error);
-        }
+        return read(() -> delegate.isReSyncUpdateAvailable(serverId, startupServer));
     }
 
     @Override
@@ -94,11 +93,7 @@ public final class DesktopReSyncProvisioningAdapter implements ReSyncProvisionin
     @Override
     public Async<Optional<ReSyncInstallationStatus>> installationStatus(String serverId,
                                                                         ServerModels.ClientServerView startupServer) {
-        try {
-            return Async.completed(delegate.installationStatus(serverId, startupServer));
-        } catch (Throwable error) {
-            return Async.failed(error);
-        }
+        return read(() -> delegate.installationStatus(serverId, startupServer));
     }
 
     @Override
@@ -111,6 +106,15 @@ public final class DesktopReSyncProvisioningAdapter implements ReSyncProvisionin
     private Instance findInstance(String serverId, ServerModels.ClientServerView startupServer) {
         FlowManager manager = FlowManager.getInstance();
         return manager == null ? null : (Instance) manager.findInstanceByServerId(serverId, startupServer);
+    }
+
+    private <T> Async<T> read(Callable<T> task) {
+        try {
+            return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
+                try { return task.call(); }
+                catch (Exception failure) { throw new CompletionException(failure); }
+            }, Executors.IO));
+        } catch (RuntimeException failure) { return Async.failed(failure); }
     }
 
     private Async<ReSyncProvisioningService.OperationResult> execute(Operation operation) {

@@ -53,6 +53,7 @@ final class StudioCoreCloseTest {
     @Test
     void staleCoreDocumentCannotBeDiscardedForClose() throws Exception {
         FlowManager manager = new FlowManager(null, null);
+        manager.install();
         CoreGraphEditorSession session = new CoreGraphEditorSession(graph());
         Object key = sessionKey(RESOURCE.serverId().canonicalText(), ReSyncResourceType.FLOW, RESOURCE.id());
         Object state = sessionState(session, new FlowManager.ServerConnectionToken(
@@ -312,6 +313,7 @@ final class StudioCoreCloseTest {
 
         private CoreAuthorityManager() {
             super(null, null);
+            install();
         }
 
         @Override

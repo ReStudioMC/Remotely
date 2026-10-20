@@ -67,6 +67,7 @@ class FlowNodeWidgetTypedInteractionTest {
         NodeRegistry registry = NodeRegistry.getInstance();
         if (registry == null) {
             registry = new NodeRegistry();
+            registry.install();
         }
         registry.registerServerDefinition(serverId, new NodeDefinition.Builder(
                 "custom_function:reward", "Reward", NodeDefinition.NodeCategory.FUNCTION)

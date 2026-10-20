@@ -93,6 +93,7 @@ class GraphEditorInputRoutingBehaviorTest {
         RoutingEditor editor = null;
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             assertTrue(registry.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             FlowGraph graph = graph("item-panel-graph");
             editor = new RoutingEditor(graph, serverId);
@@ -268,6 +269,7 @@ class GraphEditorInputRoutingBehaviorTest {
         NodeRegistry previous = NodeRegistry.getInstance();
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             assertTrue(registry.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             FlowGraph graph = graph("field-route");
             graph.setResourceType("test");
@@ -301,7 +303,7 @@ class GraphEditorInputRoutingBehaviorTest {
             assertEquals(0, editor.workspaceDrags.get());
             assertEquals(0, editor.workspaceReleases.get());
 
-            new NodeRegistry();
+            new NodeRegistry().install();
             String before = field.getText();
             assertTrue(editor.textInput(new ReTextInputEvent(editor, editor, 0L, ReModifierState.none(), "x", 'x')));
             assertEquals(before, field.getText());
@@ -327,6 +329,7 @@ class GraphEditorInputRoutingBehaviorTest {
         NodeRegistry previous = NodeRegistry.getInstance();
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             assertTrue(registry.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             FlowGraph graph = graph("dropdown-route");
             graph.setResourceType("test");
@@ -375,6 +378,7 @@ class GraphEditorInputRoutingBehaviorTest {
         NodeRegistry previous = NodeRegistry.getInstance();
         try {
             NodeRegistry registry = new NodeRegistry();
+            registry.install();
             assertTrue(registry.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             FlowGraph graph = graph("production-field-route");
             graph.setResourceType("test");
@@ -396,7 +400,7 @@ class GraphEditorInputRoutingBehaviorTest {
             assertTrue(editor.mouseClicked(leftMouse(editor, ReMouseEvent.Action.PRESSED, click[0], click[1], 0, 0)));
             assertSame(field, editor.focusedWidget());
 
-            new NodeRegistry();
+            new NodeRegistry().install();
             double[] outside = editor.screenPoint(widget.getX() + widget.getWidth() + 300,
                 widget.getY() + widget.getHeight() + 220);
             assertTrue(editor.mouseDragged(leftMouse(editor, ReMouseEvent.Action.DRAGGED,
@@ -406,10 +410,11 @@ class GraphEditorInputRoutingBehaviorTest {
             assertEquals(0, editor.workspaceDrags.get());
 
             NodeRegistry restoredAuthority = new NodeRegistry();
+            restoredAuthority.install();
             assertTrue(restoredAuthority.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             assertTrue(editor.mouseClicked(leftMouse(editor, ReMouseEvent.Action.PRESSED, click[0], click[1], 0, 0)));
             assertSame(field, editor.focusedWidget());
-            new NodeRegistry();
+            new NodeRegistry().install();
             AtomicInteger contextActions = new AtomicInteger();
             ContextMenuWidget menu = editor.openMenu(30, 30, contextActions::incrementAndGet);
             menu.render(new TestDrawContext(), 34, 34, 0F);
@@ -419,10 +424,11 @@ class GraphEditorInputRoutingBehaviorTest {
             assertFalse(field.isFocused());
 
             restoredAuthority = new NodeRegistry();
+            restoredAuthority.install();
             assertTrue(restoredAuthority.applySnapshot(serverId, canonicalSnapshot(serverId, definition)));
             assertTrue(editor.mouseClicked(leftMouse(editor, ReMouseEvent.Action.PRESSED, click[0], click[1], 0, 0)));
             assertSame(field, editor.focusedWidget());
-            new NodeRegistry();
+            new NodeRegistry().install();
             ReKeyEvent save = new ReKeyEvent(editor, editor, 0L,
                 new ReModifierState(false, true, false, false, false, false), ReKeyEvent.Action.PRESSED,
                 ReKey.S, 0, 0, ReKeyLocation.STANDARD, false);

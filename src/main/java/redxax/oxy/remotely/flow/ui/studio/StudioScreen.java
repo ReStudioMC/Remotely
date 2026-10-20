@@ -1,5 +1,11 @@
 package redxax.oxy.remotely.flow.ui.studio;
 
+import redxax.oxy.remotely.agent.ui.AgentSidePanel;
+import redxax.oxy.remotely.agent.ui.AgentFocus;
+import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.packcontent.ServerPackContent;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
+
 import java.time.Duration;
 import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.BrowserSafeState;
@@ -126,6 +132,21 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
     }
 
+    private ServerPackContent.Lease renderScopeLease;
+
+    @Override public void init() {
+        super.init();
+        if (renderScopeLease != null) return;
+        FlowManager manager = FlowManager.getInstance();
+        ApplicationHost application = manager == null ? null : manager.getApplicationHost();
+        String serverId = studioServerId();
+        Object target = manager == null || serverId == null || serverId.isBlank() ? null : manager.getInstanceByServerId(serverId);
+        if (application == null || target == null) return;
+        ServerScreenHost host = application.serverScreenHost(RemotelyClient.INSTANCE);
+        renderScopeLease = ServerPackContent.acquire(host, target, serverId);
+        setMinecraftRenderScope(renderScopeLease.scope());
+    }
+
     protected boolean studioMode;
     protected TabsManager studioTabsManager;
     protected ReSyncContentBrowserWidget studioContentBrowser;
@@ -208,6 +229,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     private static final String AUTOMATION_DOCUMENT_ID = "all";
     protected long nextStudioTabStateRefreshAt;
     protected StudioDocument activeStudioDocument;
+    private AgentSidePanel assistantPanel;
     protected final FlowGraph studioEmptyGraph = new FlowGraph();
     protected boolean syncingStudioTabSelection;
     protected String activeNodeRegistryServerId;
@@ -913,6 +935,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     @Override
     public void tick() {
         super.tick();
+        if (assistantPanel != null) assistantPanel.tick();
         if (studioContentBrowser != null) studioContentBrowser.tick();
         updateStudioTabStates();
         drainCoreOpenIntents();
@@ -1534,6 +1557,15 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void ensureStudioWorkspacePanels(boolean collapseContentBrowser) {
+        if (assistantPanel == null) {
+            FlowManager manager = FlowManager.getInstance();
+            RemotelyClient client = manager == null ? null : manager.getClient();
+            if (client != null && client.getComposition().assistantVisible()) assistantPanel = client.getComposition().assistant(client).mount(this, () ->
+                    new AgentFocus("resync", studioServerId(), "", activeStudioDocument == null ? "" : activeStudioDocument.type(),
+                            activeStudioDocument == null ? "" : activeStudioDocument.id(),
+                            activeStudioDocument == null ? "ReSync Studio" : activeStudioDocument.title()))
+                    .bounds(this::studioPanelTop, () -> studioPanelBottomReserve() + getTotalBottomSidePanelHeight()).renderedByOwner();
+        }
         if (studioContentBrowser == null) {
             createStudioContentBrowser();
         }
@@ -4178,6 +4210,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceKeyPressed(ReKeyEvent event) {
+        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().keyPressed(event)) return true;
         if (collaborationChatInput != null) {
             return false;
         }
@@ -4213,6 +4246,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceTextInput(ReTextInputEvent event) {
+        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().textInput(event)) return true;
         if (collaborationChatInput != null) {
             return false;
         }
@@ -4245,6 +4279,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceMouseScrolled(ReScrollEvent event) {
+        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().mouseScrolled(event)) return true;
         if (studioTabsManager != null && Widget.dispatchMouseScrolled(studioTabsManager, event)) {
             return true;
         }
@@ -4603,6 +4638,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             return;
         }
         header().reset();
+        if (assistantPanel != null) header().addLeft(assistantPanel.toggleButton());
         for (AnimatedWidget button : headerButtons) {
             if (button != null) {
                 button.visible = false;
@@ -4659,6 +4695,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             renderStudioPanel(studioContentBrowser.sidePanel(), context, mouseX, mouseY, delta);
         }
         renderAdditionalStudioPanels(context, mouseX, mouseY, delta);
+        if (assistantPanel != null) renderStudioPanel(assistantPanel.panel(), context, mouseX, mouseY, delta);
         if (activeStudioDocument != null && (activeStudioView() == null || activeStudioViewUsesResourcePanel()) && studioResourceStudioPanel != null) {
             renderStudioPanel(studioResourceStudioPanel, context, mouseX, mouseY, delta);
         }
@@ -4948,6 +4985,10 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     @Override
     public void removed() {
+        setMinecraftRenderScope(null);
+        if (renderScopeLease != null) renderScopeLease.close();
+        renderScopeLease = null;
+        if (assistantPanel != null) { assistantPanel.close(); assistantPanel = null; }
         studioResourceOpenVersion++;
         studioResourceOpenIntents.clear();
         studioResourcePanelResources.clear();
@@ -5015,6 +5056,8 @@ public class StudioScreen extends StudioInfiniteScreen {
                 return;
             }
         }
+        fullEditorHeaderCloseRequested = false;
+        closeFullEditorStudioScreen();
     }
 
     protected boolean shouldRenderStudioContentBrowser() {
@@ -5036,8 +5079,6 @@ public class StudioScreen extends StudioInfiniteScreen {
         for (AnimatedWidget button : header().rightButtons) {
             if (button != null && button.visible) {
                 button.renderHintOverlay(context);
-        fullEditorHeaderCloseRequested = false;
-        closeFullEditorStudioScreen();
             }
         }
     }
@@ -5049,7 +5090,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         int top = 42;
         int bottom = studioContentBrowserAffectsLayout() ? studioContentBrowser.getY() - 8 : height - 8;
         int left = studioContentBrowserWidth() + 12;
-        int right = width - 12 - (studioResourcePanel != null ? studioResourcePanel.layoutWidth(0) : 0);
+        int right = width - 12 - getTotalRightSidePanelWidth();
         int areaWidth = Math.max(20, right - left);
         int areaHeight = Math.max(20, bottom - top);
         ReSyncStudioView view = activeStudioView();
@@ -5078,6 +5119,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void refreshStudioCatalogDocuments() {
+        if (renderScopeLease != null) renderScopeLease.refresh();
         for (StudioDocument document : studioDocuments) {
             if (document.view() instanceof StudioCatalogRefreshView refreshView) {
                 refreshView.onStudioCatalogRefreshed();
