@@ -47,20 +47,29 @@ import java.lang.reflect.Field;
 public class MinecraftApplicationHost extends ReScreenApplicationHost {
     private final Minecraft mc = Minecraft.getInstance();
     private final MinecraftGameAssets gameAssets = new MinecraftNativeGameAssets();
+    private final ITextRenderer textRenderer = new MinecraftTextRendererAdapter();
+    private final ReScreenRuntime runtime = new MinecraftReScreenRuntime();
 
-    public MinecraftApplicationHost() {
-        //#if MC >= 26.3
-        ReInputEventFactory.setNativeMapper(new MinecraftSdlInputMapper());
-        //#else
-        //$$ ReInputEventFactory.setNativeMapper(new GlfwInputMapper());
-        //#endif
+    public void installRuntime() {
+        ReInputEventFactory.setNativeMapper(runtime.nativeInputMapper());
         UiTasks.setUiThreadChecker(mc::isSameThread);
-        ScreenManager.getInstance().installRuntime(new MinecraftReScreenRuntime());
+        ScreenManager.getInstance().installRuntime(runtime);
+        RemotelyClient.tr = TextRenderer.getTr();
+    }
+
+    @Override
+    public void execute(Runnable action) {
+        if (action != null) mc.execute(action);
     }
 
     @Override
     public boolean supportsDesktopIntegrations() {
         return true;
+    }
+
+    @Override
+    public boolean managesPrimaryScreen() {
+        return false;
     }
 
     private long windowHandle() {
@@ -127,7 +136,7 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
 
         @Override
         public ITextRenderer textRenderer() {
-            return TextRenderer.getTr();
+            return textRenderer;
         }
 
         @Override
@@ -244,7 +253,7 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
     @Override
     public void ensureTextRenderer() {
         if (RemotelyClient.tr != null) return;
-        TextRenderer.setTextRendererAdapter(new MinecraftTextRendererAdapter());
+        TextRenderer.setTextRendererAdapter(textRenderer);
         RemotelyClient.tr = TextRenderer.getTr();
     }
 
@@ -270,26 +279,15 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
 
     @Override
     public void openParentScreen(Screen currentScreen, Object parent) {
-        //#if MC >= 26.2
-        if (parent instanceof net.minecraft.client.gui.screens.Screen) {
-            RematrixScreen.closeExplicitly();
-            mc.gui.setScreen(RematrixScreen.consumeRememberedMinecraftScreen((net.minecraft.client.gui.screens.Screen) parent));
-        } else if (parent instanceof Screen) {
-            setScreen((Screen) parent);
-        } else {
-            RematrixScreen.closeExplicitly();
-            mc.gui.setScreen(RematrixScreen.consumeRememberedMinecraftScreen(null));
+        if (parent instanceof Screen screen) {
+            setScreen(screen);
+            return;
         }
+        RematrixScreen.closeExplicitly();
+        //#if MC >= 26.2
+        mc.gui.setScreen(RematrixScreen.consumeRememberedMinecraftScreen(parent));
         //#else
-        //$$ if (parent instanceof net.minecraft.client.gui.screens.Screen) {
-        //$$     RematrixScreen.closeExplicitly();
-        //$$     mc.setScreen(RematrixScreen.consumeRememberedMinecraftScreen((net.minecraft.client.gui.screens.Screen) parent));
-        //$$ } else if (parent instanceof Screen) {
-        //$$     setScreen((Screen) parent);
-        //$$ } else {
-        //$$     RematrixScreen.closeExplicitly();
-        //$$     mc.setScreen(RematrixScreen.consumeRememberedMinecraftScreen(null));
-        //$$ }
+        //$$ mc.setScreen(RematrixScreen.consumeRememberedMinecraftScreen(parent));
         //#endif
     }
 

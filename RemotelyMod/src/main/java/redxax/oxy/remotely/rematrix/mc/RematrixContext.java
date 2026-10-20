@@ -11,10 +11,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
@@ -151,6 +153,10 @@ public final class RematrixContext implements ReContext {
     private static final AtomicInteger PREVIEW_ENTITY_IDS = new AtomicInteger(-1);
     private static final int SELECTION_COLOR = 0xFF0000FF;
     private static final float PLAYER_HEAD_MOUSE_Y_OFFSET = 0.32f;
+    private static final Map<EntityKey, Entity> ENTITY_CACHE = new LinkedHashMap<>(32, 0.75f, true);
+    private static final Map<MinecraftRenderEntity, EntityKey> ENTITY_KEYS = new IdentityHashMap<>();
+    private static final MinecraftPreviewParticles PREVIEW_PARTICLES = new MinecraftPreviewParticles(RematrixContext::releaseTexture);
+    private static Object entityCacheLevel;
 
     static {
         ResourceManager.getInstance().addImageReleaseListener(IMAGE_RELEASE_LISTENER);
@@ -171,8 +177,6 @@ public final class RematrixContext implements ReContext {
     private int nativeScissorDepth;
     private final ReTextureCache textures;
     private final ReTextBridge textBridge;
-    private final Map<MinecraftRenderEntity, Entity> entityCache = Collections.synchronizedMap(new WeakHashMap<>());
-    private Object entityCacheLevel;
     private EntityRenderDispatcher entityRenderDispatcher;
     private Method entityRenderStateExtractor;
     private Method guiEntityRenderer;
@@ -318,7 +322,9 @@ public final class RematrixContext implements ReContext {
         MinecraftRenderEntity renderEntity = adaptRenderPlayer(player);
         Entity playerEntity = adaptEntityInstance(renderEntity, true);
         if (playerEntity == null) return;
+        drawPreviewParticles(renderEntity, x, y, z, size, pitch, true);
         renderEntityUnclipped(playerEntity, x, y, z, size, yaw, pitch);
+        drawPreviewParticles(renderEntity, x, y, z, size, pitch, false);
     }
 
     @Override
@@ -349,7 +355,21 @@ public final class RematrixContext implements ReContext {
         if (playerEntity == null) return;
         int mouseX = Math.round(x + size / 2.0f + relativeMouseX);
         int mouseY = Math.round(y + size / 2.0f + relativeMouseY + playerPreviewHeadMouseYOffset(size));
+        float pitch = (float) Math.atan(-(relativeMouseY + playerPreviewHeadMouseYOffset(size)) / 40.0f) * 20.0f;
+        drawPreviewParticles(renderEntity, x, y, z, size, pitch, true);
         renderEntityUnclipped(playerEntity, x, y, z, size, 0.0f, 0.0f, mouseX, mouseY);
+        drawPreviewParticles(renderEntity, x, y, z, size, pitch, false);
+    }
+
+    private void drawPreviewParticles(MinecraftRenderEntity entity, int x, int y, int z, int size, float pitch, boolean behind) {
+        if (entity.particles() == null || entity.particles().count() == 0) return;
+        matrices.push();
+        try {
+            matrices.translate(0, 0, z);
+            PREVIEW_PARTICLES.draw(this, entity, x, y, size, pitch, behind);
+        } finally {
+            matrices.pop();
+        }
     }
 
     @Override
@@ -539,11 +559,11 @@ public final class RematrixContext implements ReContext {
 
     private MinecraftRenderEntity adaptRenderPlayer(Object player) {
         if (player instanceof MinecraftRenderEntity renderEntity) {
-            return new MinecraftRenderEntity("minecraft:player", renderEntity.name(), renderEntity.texture(), renderEntity.skin(), renderEntity.slim(), renderEntity.baby(), renderEntity.tag());
+            return renderEntity.isPlayer() ? renderEntity : new MinecraftRenderEntity("minecraft:player", renderEntity.name(), renderEntity.texture(), renderEntity.skin(), renderEntity.slim(), renderEntity.baby(), renderEntity.tag(), renderEntity.animation(), renderEntity.particles());
         }
         if (player instanceof MinecraftGameEntity gameEntity) {
             MinecraftRenderEntity renderEntity = gameEntity.asRenderEntity();
-            return new MinecraftRenderEntity("minecraft:player", renderEntity.name(), renderEntity.texture(), renderEntity.skin(), renderEntity.slim(), renderEntity.baby(), renderEntity.tag());
+            return renderEntity.isPlayer() ? renderEntity : new MinecraftRenderEntity("minecraft:player", renderEntity.name(), renderEntity.texture(), renderEntity.skin(), renderEntity.slim(), renderEntity.baby(), renderEntity.tag(), renderEntity.animation(), renderEntity.particles());
         }
         if (player instanceof String name) {
             return MinecraftGameEntities.player(name);
@@ -574,18 +594,19 @@ public final class RematrixContext implements ReContext {
         Minecraft minecraft = Minecraft.getInstance();
         Level level = currentEntityLevel(minecraft);
         if (entityCacheLevel != level) {
-            entityCache.clear();
+            ENTITY_CACHE.clear();
+            ENTITY_KEYS.clear();
             entityCacheLevel = level;
         }
+        EntityKey key = entityKey(renderEntity);
         if (renderEntity.isPlayer()) {
-            return createPlayerEntity(renderEntity);
+            return createPlayerEntity(renderEntity, key);
         }
         if (level == null || renderEntity.id() == null) {
             return null;
         }
-        Entity cached = entityCache.get(renderEntity);
+        Entity cached = ENTITY_CACHE.get(key);
         if (cached != null) {
-            applyRenderEntityData(cached, renderEntity);
             prepareSyntheticPreviewEntity(cached);
             return cached;
         }
@@ -623,10 +644,30 @@ public final class RematrixContext implements ReContext {
             assignPreviewEntityId(entity);
             applyRenderEntityData(entity, renderEntity);
             prepareSyntheticPreviewEntity(entity);
-            entityCache.put(renderEntity, entity);
+            retainEntity(key, entity);
             return entity;
         }
         return null;
+    }
+
+    private EntityKey entityKey(MinecraftRenderEntity entity) {
+        EntityKey key = ENTITY_KEYS.get(entity);
+        long skinRevision = ResourceManager.getInstance().imageRevision(entity.skin());
+        if (key == null || key.skinRevision() != skinRevision) {
+            key = new EntityKey(entity, skinRevision);
+            if (ENTITY_KEYS.size() >= 256) ENTITY_KEYS.clear();
+            ENTITY_KEYS.put(entity, key);
+        }
+        return key;
+    }
+
+    private void retainEntity(EntityKey key, Entity entity) {
+        ENTITY_CACHE.put(key, entity);
+        if (ENTITY_CACHE.size() > 64) {
+            var iterator = ENTITY_CACHE.keySet().iterator();
+            iterator.next();
+            iterator.remove();
+        }
     }
 
     private Level currentEntityLevel(Minecraft minecraft) {
@@ -636,7 +677,7 @@ public final class RematrixContext implements ReContext {
         return minecraft.player != null ? minecraft.player.level() : null;
     }
 
-    private LivingEntity createPlayerEntity(MinecraftRenderEntity renderEntity) {
+    private LivingEntity createPlayerEntity(MinecraftRenderEntity renderEntity, EntityKey key) {
         Minecraft minecraft = Minecraft.getInstance();
         if (isCurrentPlayerRequest(renderEntity)) {
             return minecraft.player;
@@ -644,20 +685,19 @@ public final class RematrixContext implements ReContext {
         if (minecraft.level == null) {
             return minecraft.player;
         }
-        String name = renderEntity.name() != null && !renderEntity.name().isBlank() ? renderEntity.name() : "Player";
-        String skinUsername = previewPlayerSkinUsername(renderEntity);
-        String profileName = skinUsername != null && !skinUsername.isBlank() ? skinUsername : name;
-        UUID uuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + profileName).getBytes(StandardCharsets.UTF_8));
-        Entity cached = entityCache.get(renderEntity);
+        Entity cached = ENTITY_CACHE.get(key);
         if (cached instanceof LivingEntity livingEntity) {
             if (shouldRecreatePlayerEntity(renderEntity, cached)) {
-                entityCache.remove(renderEntity);
+                ENTITY_CACHE.remove(key);
             } else {
-                applyRenderEntityData(livingEntity, renderEntity);
                 prepareSyntheticPreviewEntity(livingEntity);
                 return livingEntity;
             }
         }
+        String name = renderEntity.name() != null && !renderEntity.name().isBlank() ? renderEntity.name() : "Player";
+        String skinUsername = previewPlayerSkinUsername(renderEntity);
+        String profileName = skinUsername != null && !skinUsername.isBlank() ? skinUsername : name;
+        UUID uuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + profileName).getBytes(StandardCharsets.UTF_8));
         //#if MC >= 1.21.1 || MC >= 26.1
         PlayerSkin skin = previewPlayerSkin(renderEntity);
         RemotePlayer player = skin != null ? new PreviewRemotePlayer(minecraft.level, new GameProfile(uuid, profileName), skin) : new RemotePlayer(minecraft.level, new GameProfile(uuid, profileName));
@@ -668,7 +708,7 @@ public final class RematrixContext implements ReContext {
         assignPreviewEntityId(player);
         applyRenderEntityData(player, renderEntity);
         prepareSyntheticPreviewEntity(player);
-        entityCache.put(renderEntity, player);
+        retainEntity(key, player);
         return player;
     }
 
@@ -2523,6 +2563,15 @@ public final class RematrixContext implements ReContext {
             return new ScissorBox((int) entry[0], (int) entry[1], (int) entry[2], (int) entry[3]);
         }
 
+    }
+
+    private record EntityKey(String id, String name, String texture, Object skin, boolean slim, boolean baby, Map<String, Object> tag, long skinRevision, int stamp) {
+        private EntityKey(MinecraftRenderEntity entity, long skinRevision) {
+            this(entity.id(), entity.name(), entity.texture(), entity.skin(), entity.slim(), entity.baby(), entity.tag(), skinRevision,
+                    Objects.hash(entity.id(), entity.name(), entity.texture(), entity.skin(), entity.slim(), entity.baby(), entity.tag(), skinRevision));
+        }
+
+        @Override public int hashCode() { return stamp; }
     }
 
     private record ArmorTrimTag(String material, String pattern) {

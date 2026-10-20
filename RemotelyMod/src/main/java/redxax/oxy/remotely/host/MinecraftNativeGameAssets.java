@@ -9,6 +9,8 @@ import net.minecraft.resources.Identifier;
 //#endif
 import restudio.rescreen.game.AbstractMinecraftGameAssets;
 import restudio.rescreen.game.MinecraftAssetReference;
+import restudio.rescreen.game.MinecraftSpriteLoader;
+import restudio.rescreen.platform.Async;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -27,6 +29,31 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
 
     public static void resourcesReloaded() {
         RESOURCE_REVISION.incrementAndGet();
+    }
+
+    @Override public boolean supportsSprites() { return true; }
+
+    @Override public Async<SpriteImage> loadSprite(MinecraftAssetReference asset, long expectedRevision) {
+        Async<SpriteImage> result = Async.pending();
+        try { minecraft.execute(() -> { try {
+            if (result.isDone()) return;
+            if (asset == null || RESOURCE_REVISION.get() != expectedRevision) { result.complete(null); return; }
+            Object resources = minecraft.getResourceManager();
+            Object identifier = getNativeIdentifier(asset);
+            if (resources == null || identifier == null) { result.complete(null); return; }
+            Async<SpriteImage> loading = MinecraftSpriteLoader.load(expectedRevision, () -> {
+                try (InputStream stream = openStream(resources, identifier)) {
+                    return stream == null ? null : stream.readNBytes(16 * 1024 * 1024 + 1);
+                }
+            }, identifier, () -> RESOURCE_REVISION.get() == expectedRevision && minecraft.getResourceManager() == resources, minecraft::execute);
+            result.onCancel(loading::cancel);
+            loading.whenComplete((image, failure) -> {
+                if (failure != null) result.fail(failure);
+                else if (!result.complete(image) && image != null) image.close();
+            });
+        } catch (RuntimeException failure) { result.fail(failure); }
+        }); } catch (RuntimeException failure) { result.fail(failure); }
+        return result;
     }
 
     @Override

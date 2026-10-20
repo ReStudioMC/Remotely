@@ -2,14 +2,11 @@ package redxax.oxy.remotely.adapters;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.network.chat.FontDescription;
 //#endif
 import net.minecraft.network.chat.Style;
-import net.kyori.adventure.text.TextComponent;
-import net.kyori.adventure.text.format.TextDecoration;
-import net.kyori.adventure.text.minimessage.MiniMessage;
-import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 //#if MC >= 1.21.11 || MC >= 26.1
 import net.minecraft.resources.Identifier;
 //#endif
@@ -20,17 +17,19 @@ import restudio.rescreen.debug.RenderProfiler;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.text.rich.RichText;
+import restudio.rescreen.text.rich.RichSprites;
+import restudio.rescreen.text.rich.RichCapabilities;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class MinecraftTextRendererAdapter implements ITextRenderer {
-    private static final MiniMessage MINI_MESSAGE = MiniMessage.miniMessage();
-    private static final LegacyComponentSerializer LEGACY_TEXT = LegacyComponentSerializer.builder().character('&').hexColors().useUnusualXRepeatedCharacterHexFormat().build();
     private static final int WIDTH_CACHE_LIMIT = 4_096;
     private final Map<WidthKey, Integer> widthCache = new LinkedHashMap<>(256, 0.75f, true);
     private long widthRevision = -1;
     private Object widthFont;
+    private final Map<GlyphKey, FormattedCharSequence> glyphCache = new LinkedHashMap<>(256, 0.75f, true);
 
     public MinecraftTextRendererAdapter() {}
 
@@ -52,65 +51,61 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
     }
 
     public void drawRichText(IDrawContext ctx, String text, int x, int y, int color, boolean shadow) {
-        if (ctx == null || !(RenderProfiler.unwrap(ctx) instanceof MinecraftDrawContextAdapter mcCtx)) return;
-        try {
-            mcCtx.drawStyledText(toNative(richText(text), Style.EMPTY), x, y, color, shadow);
-        } catch (Exception ignored) {
-            mcCtx.drawText(text, x, y, color, shadow);
-        }
+        if (ctx != null) RichText.cached(text).draw(ctx, x, y, color, shadow, RichSprites.NONE);
     }
 
-    private net.kyori.adventure.text.Component richText(String text) {
-        String normalized = text == null ? "" : text.replace('§', '&');
-        if (normalized.indexOf('<') >= 0 && normalized.indexOf('>') >= 0) {
-            try {
-                return MINI_MESSAGE.deserialize(normalized);
-            } catch (Exception ignored) {
+    @Override
+    public RichCapabilities richCapabilities() {
+        return RichCapabilities.STANDARD;
+    }
+
+    @Override
+    public void drawGlyph(IDrawContext context, RichText.Glyph glyph, int x, int y, int color, boolean shadow, Object font) {
+        context.drawStyledText(sequence(glyph, font), x, y, color, shadow);
+    }
+
+    @Override
+    public int getGlyphWidth(RichText.Glyph glyph, Object font) {
+        return Minecraft.getInstance().font.width(sequence(glyph, font));
+    }
+
+    private FormattedCharSequence sequence(RichText.Glyph glyph, Object font) {
+        GlyphKey key = new GlyphKey(glyph.text(), Boolean.TRUE.equals(glyph.style().bold()), Boolean.TRUE.equals(glyph.style().italic()),
+                Boolean.TRUE.equals(glyph.style().underlined()), Boolean.TRUE.equals(glyph.style().strikethrough()), Boolean.TRUE.equals(glyph.style().obfuscated()), font);
+        FormattedCharSequence cached = glyphCache.get(key);
+        if (cached != null) return cached;
+        Style style = Style.EMPTY.withBold(key.bold()).withItalic(key.italic()).withUnderlined(key.underlined())
+                .withStrikethrough(key.strikethrough()).withObfuscated(key.obfuscated());
+        //#if MC >= 1.21.11 || MC >= 26.1
+        if (font instanceof Identifier id) {
+        //#endif
+        //#if MC < 1.21.11 && MC < 26.1
+        //$$ if (font instanceof ResourceLocation id) {
+        //#endif
+            style = style.withFont(
+                //#if MC >= 1.21.9 || MC >= 26.1
+                new FontDescription.Resource(id)
+                //#else
+                //$$ id
+                //#endif
+            );
+        }
+        Style preparedStyle = style;
+        int[] codes = key.text().codePoints().toArray();
+        FormattedCharSequence prepared = sink -> {
+            int offset = 0;
+            for (int code : codes) {
+                if (!sink.accept(offset, preparedStyle, code)) return false;
+                offset += Character.charCount(code);
             }
-        }
-        return LEGACY_TEXT.deserialize(normalized);
-    }
-
-    private Component toNative(net.kyori.adventure.text.Component component, Style inheritedStyle) {
-        Style style = nativeStyle(component, inheritedStyle);
-        net.minecraft.network.chat.MutableComponent nativeComponent = Component.literal(component instanceof TextComponent textComponent ? textComponent.content() : "").setStyle(style);
-        for (net.kyori.adventure.text.Component child : component.children()) {
-            nativeComponent.append(toNative(child, style));
-        }
-        return nativeComponent;
-    }
-
-    private Style nativeStyle(net.kyori.adventure.text.Component component, Style inheritedStyle) {
-        net.kyori.adventure.text.format.Style source = component.style();
-        Style style = source.color() != null ? inheritedStyle.withColor(source.color().value()) : inheritedStyle;
-        style = decoration(source, TextDecoration.BOLD, style, Decoration.BOLD);
-        style = decoration(source, TextDecoration.ITALIC, style, Decoration.ITALIC);
-        style = decoration(source, TextDecoration.UNDERLINED, style, Decoration.UNDERLINED);
-        style = decoration(source, TextDecoration.STRIKETHROUGH, style, Decoration.STRIKETHROUGH);
-        return decoration(source, TextDecoration.OBFUSCATED, style, Decoration.OBFUSCATED);
-    }
-
-    private Style decoration(net.kyori.adventure.text.format.Style source, TextDecoration decoration, Style style, Decoration nativeDecoration) {
-        TextDecoration.State state = source.decoration(decoration);
-        if (state == TextDecoration.State.NOT_SET) {
-            return style;
-        }
-        boolean enabled = state == TextDecoration.State.TRUE;
-        return switch (nativeDecoration) {
-            case BOLD -> style.withBold(enabled);
-            case ITALIC -> style.withItalic(enabled);
-            case UNDERLINED -> style.withUnderlined(enabled);
-            case STRIKETHROUGH -> style.withStrikethrough(enabled);
-            case OBFUSCATED -> style.withObfuscated(enabled);
+            return true;
         };
+        glyphCache.put(key, prepared);
+        if (glyphCache.size() > WIDTH_CACHE_LIMIT) glyphCache.remove(glyphCache.keySet().iterator().next());
+        return prepared;
     }
 
-    private enum Decoration {
-        BOLD,
-        ITALIC,
-        UNDERLINED,
-        STRIKETHROUGH,
-        OBFUSCATED
+    private record GlyphKey(String text, boolean bold, boolean italic, boolean underlined, boolean strikethrough, boolean obfuscated, Object font) {
     }
 
     @Override

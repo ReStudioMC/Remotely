@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.adapters;
 
 import org.jetbrains.annotations.NotNull;
+import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.client.Minecraft;
 import org.joml.Matrix4f;
 import redxax.oxy.remotely.rematrix.ReContext;
 import redxax.oxy.remotely.rematrix.ReScissorStack;
@@ -294,6 +296,20 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     @Override
     public void drawStyledText(Object text, int x, int y, int color, boolean shadow) {
         if (ctx instanceof RematrixContext mc) {
+            if (text instanceof FormattedCharSequence sequence) {
+                boolean shade = ThemeManager.textShadow(shadow);
+                //#if MC >= 26.1
+                mc.getGraphics().text(Minecraft.getInstance().font, sequence, x, y, color, shade);
+                //#endif
+                //#if MC >= 1.20.1 && MC < 26.1
+                //$$ mc.getGraphics().drawString(Minecraft.getInstance().font, sequence, x, y, color, shade);
+                //#endif
+                //#if MC < 1.20.1
+                //$$ if (shade) Minecraft.getInstance().font.drawShadow(mc.getGraphics(), sequence, x, y, color);
+                //$$ else Minecraft.getInstance().font.draw(mc.getGraphics(), sequence, x, y, color);
+                //#endif
+                return;
+            }
             mc.drawStyledText(text, x, y, color, ThemeManager.textShadow(shadow));
         }
     }

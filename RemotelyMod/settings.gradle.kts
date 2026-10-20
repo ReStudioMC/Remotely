@@ -78,8 +78,6 @@ includeBuild("../../Rebase") {
     }
 }
 
-includeBuild("../../Recast")
-
 includeBuild("../../ReProxy/java")
 
 includeBuild("../../ReSync") {

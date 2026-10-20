@@ -487,10 +487,10 @@ public class RematrixScreen extends Screen {
         suspendedMinecraftScreen = screen;
     }
 
-    public static Screen consumeRememberedMinecraftScreen(Screen fallback) {
+    public static Screen consumeRememberedMinecraftScreen(Object fallback) {
         Screen screen = suspendedMinecraftScreen;
         suspendedMinecraftScreen = null;
-        return screen != null ? screen : fallback;
+        return screen != null ? screen : fallback instanceof Screen parent ? parent : null;
     }
 
     private void closeDesktopSuperScreen() {

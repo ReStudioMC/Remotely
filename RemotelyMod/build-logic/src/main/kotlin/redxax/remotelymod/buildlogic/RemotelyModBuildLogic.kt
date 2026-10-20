@@ -37,6 +37,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Properties
 import java.util.UUID
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -351,7 +352,6 @@ private fun Project.configureSharedDependencies() {
     bundled("dev.restudio:remodel:1.0.0")
     bundled("dev.restudio:rebase:1.0-SNAPSHOT")
     bundled("dev.restudio:reproxy-connector:2.0.0")
-    bundled("dev.restudio.recast:recast-bridge:1.0.0-SNAPSHOT")
     bundled("restudio.resync:ReSyncCore:1.3.0")
     bundled("io.github.canary-prism:querz-nbt:6.2.1")
     bundled("net.kyori:adventure-text-minimessage:4.25.0")
@@ -391,8 +391,6 @@ private fun Project.configureSourceRuntimeClasspath() {
         gradle.includedBuild("ReScreen").task(":relocatedJsoup"),
         gradle.includedBuild("Remodel").task(":jar"),
         gradle.includedBuild("Rebase").task(":jar"),
-        gradle.includedBuild("Recast").task(":recast-api:jar"),
-        gradle.includedBuild("Recast").task(":recast-bridge:jar"),
         gradle.includedBuild("ReSync").task(":ReSyncCore:jar")
     )
     val sourceArtifacts = listOf(
@@ -403,8 +401,6 @@ private fun Project.configureSourceRuntimeClasspath() {
         rootProject.file("../../ReScreen/build/relocated-inputs/jsoup-1.15.4.jar"),
         rootProject.file("../../Remodel/build/libs/Remodel-1.0.0.jar"),
         rootProject.file("../../Rebase/build/libs/Rebase-1.0-SNAPSHOT.jar"),
-        rootProject.file("../../Recast/recast-api/build/libs/recast-api-1.0.0-SNAPSHOT.jar"),
-        rootProject.file("../../Recast/recast-bridge/build/libs/recast-bridge-1.0.0-SNAPSHOT.jar"),
         rootProject.file("../../ReSync/ReSyncCore/build/libs/ReSyncCore-1.3.0.jar")
     )
     val sourceRuntimeSnapshot = layout.projectDirectory.dir(".gradle/run-classpath/${UUID.randomUUID()}")
@@ -443,8 +439,6 @@ private fun Project.sourceRuntimeClasspath(sourceOutputs: FileCollection, runtim
                 !path.contains("/ReScreen/build/libs/") &&
                 !path.contains("/Remodel/build/libs/") &&
                 !path.contains("/Rebase/build/libs/") &&
-                !path.contains("/Recast/recast-api/build/libs/") &&
-                !path.contains("/Recast/recast-bridge/build/libs/") &&
                 !path.contains("/ReSync/ReSyncCore/build/libs/")
     }
     return files(sourceOutputs, externalRuntime)
@@ -1033,7 +1027,13 @@ private fun writeZipEntry(output: ZipOutputStream, source: ZipEntry, name: Strin
         return
     }
     val entry = ZipEntry(name)
-    entry.time = source.time
+    entry.time = source.time.takeIf { it >= 0 } ?: 315532800000L
+    if (name.endsWith(".jar", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true)) {
+        entry.method = ZipEntry.STORED
+        entry.size = bytes.size.toLong()
+        entry.compressedSize = entry.size
+        entry.crc = CRC32().apply { update(bytes) }.value
+    }
     output.putNextEntry(entry)
     output.write(bytes)
     output.closeEntry()
