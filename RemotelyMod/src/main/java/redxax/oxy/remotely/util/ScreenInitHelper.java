@@ -6,6 +6,7 @@ import restudio.rescreen.logging.ReLog;
 import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
@@ -17,7 +18,7 @@ import redxax.oxy.remotely.quickserver.QuickServerManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 
-import java.util.ArrayList;
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -27,41 +28,45 @@ import static redxax.oxy.remotely.config.Config.mainMenuStyle;
 
 public class ScreenInitHelper {
 
-    private static final Set<Screen> initializedTitleScreens = Collections.newSetFromMap(new WeakHashMap<>());
-    private static final WeakHashMap<Screen, List<AbstractButton>> titleScreenButtons = new WeakHashMap<>();
+    private static final Set<Screen> initializedScreens = Collections.newSetFromMap(new WeakHashMap<>());
+    private static final WeakHashMap<Screen, List<WeakReference<AbstractButton>>> screenButtons = new WeakHashMap<>();
 
     public static void init(Screen screen, AbstractButton anchorButton) {
         init(screen, anchorButton, false);
     }
 
-    public static void resetTitleScreen(Screen screen) {
-        initializedTitleScreens.remove(screen);
-        List<AbstractButton> buttons = titleScreenButtons.remove(screen);
+    public static void resetMenu(Screen screen) {
+        initializedScreens.remove(screen);
+        List<WeakReference<AbstractButton>> buttons = screenButtons.remove(screen);
         if (buttons == null) return;
-        for (AbstractButton button : buttons) {
-            ((ScreenAccessor) screen).remotely$removeWidget(button);
+        for (WeakReference<AbstractButton> reference : buttons) {
+            AbstractButton button = reference.get();
+            if (button != null) ((ScreenAccessor) screen).remotely$removeWidget(button);
         }
     }
 
-    public static void ensureTitleScreenButtons(Screen screen) {
-        if (!(screen instanceof TitleScreen) || initializedTitleScreens.contains(screen)) return;
+    public static void ensureMenuButtons(Screen screen) {
+        boolean title = screen instanceof TitleScreen;
+        if ((!title && !(screen instanceof PauseScreen)) || initializedScreens.contains(screen)) return;
 
-        String optionsButtonText = I18n.get("menu.options");
+        String optionsButtonText = I18n.get(title ? "menu.options" : "menu.returnToMenu");
+        String disconnectButtonText = I18n.get("menu.disconnect");
         AbstractButton optionsButton = screen.children().stream()
             .filter(child -> child instanceof AbstractButton)
             .map(child -> (AbstractButton) child)
-            .filter(button -> button.getMessage().getString().equals(optionsButtonText))
+            .filter(button -> button.getMessage().getString().equals(optionsButtonText) || !title && button.getMessage().getString().equals(disconnectButtonText))
             .findFirst()
             .orElse(null);
 
         if (optionsButton == null) {
-            ReLog.logger(LogTypes.USER_INTERFACE).source(LogSource.application("Remotely Mod")).component(ScreenInitHelper.class).warn("Could not attach Remotely to the Options screen");
-            initializedTitleScreens.add(screen);
+            ReLog.logger(LogTypes.USER_INTERFACE).source(LogSource.application("Remotely Mod")).component(ScreenInitHelper.class).warn("Could not attach Remotely to this menu");
+            initializedScreens.add(screen);
             return;
         }
 
-        init(screen, optionsButton, true);
-        initializedTitleScreens.add(screen);
+        init(screen, optionsButton, title);
+        if (!title) addQuickServerButton(screen, optionsButton);
+        initializedScreens.add(screen);
     }
 
     public static void init(Screen screen, AbstractButton anchorButton, boolean isTitleScreen) {
@@ -95,9 +100,6 @@ public class ScreenInitHelper {
                 ((ScreenAccessor) screen).remotely$addRenderableWidget(fileExplorerButton);
                 AbstractButton terminalButton = Button.builder(Component.literal("Terminal"), btn -> openMultiTerminalScreen(screen)).bounds(buttonX + smallButtonWidth + largeButtonWidth + gap * 2, buttonY, smallButtonWidth, 20).build();
                 ((ScreenAccessor) screen).remotely$addRenderableWidget(terminalButton);
-                if (isTitleScreen) {
-                    titleScreenButtons.put(screen, new ArrayList<>(List.of(serverButton, fileExplorerButton, terminalButton)));
-                }
                 //#else
                 //$$ AbstractButton serverButton = new Button(buttonX, buttonY, smallButtonWidth, 20, Component.literal("Servers"), btn -> openServerManagerScreen(screen));
                 //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(serverButton);
@@ -106,6 +108,7 @@ public class ScreenInitHelper {
                 //$$ AbstractButton terminalButton = new Button(buttonX + smallButtonWidth + largeButtonWidth + gap * 2, buttonY, smallButtonWidth, 20, Component.literal("Terminal"), btn -> openMultiTerminalScreen(screen));
                 //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(terminalButton);
                 //#endif
+                screenButtons.put(screen, List.of(new WeakReference<>(serverButton), new WeakReference<>(fileExplorerButton), new WeakReference<>(terminalButton)));
             }
             case "Minimal" -> {
                 int spacing = 4;

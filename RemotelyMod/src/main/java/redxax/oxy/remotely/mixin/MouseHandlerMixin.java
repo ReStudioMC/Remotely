@@ -17,6 +17,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.host.MinecraftMouseInput;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReModifierState;
 import restudio.rescreen.platform.input.ReMouseEvent;
@@ -115,6 +116,7 @@ public class MouseHandlerMixin {
 
     @Unique
     private boolean remotely$handlePinnedButton(long window, int button, int action) {
+        if (!InitializationManager.isReady()) return false;
         RematrixScale.ensureConfigured(Minecraft.getInstance());
         double[] cursor = remotely$getCursor(window);
         remotely$rememberMouse(cursor[0], cursor[1]);
@@ -138,6 +140,7 @@ public class MouseHandlerMixin {
 
     @Unique
     private boolean remotely$handlePinnedScroll(long window, double horizontalAmount, double verticalAmount) {
+        if (!InitializationManager.isReady()) return false;
         RematrixScale.ensureConfigured(Minecraft.getInstance());
         double[] cursor = remotely$getCursor(window);
         ScreenManager manager = ScreenManager.getInstance();
@@ -153,6 +156,7 @@ public class MouseHandlerMixin {
 
     @Unique
     private boolean remotely$handlePinnedDrag(long window, double x, double y, double dx, double dy) {
+        if (!InitializationManager.isReady()) return false;
         RematrixScale.ensureConfigured(Minecraft.getInstance());
         if (remotely$pinnedActiveButton < 0) {
             remotely$rememberMouse(x, y);

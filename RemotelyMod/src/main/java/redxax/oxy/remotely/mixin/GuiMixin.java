@@ -24,6 +24,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.adapters.MinecraftDrawContextAdapter;
 import redxax.oxy.remotely.rematrix.mc.RematrixContext;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.Main;
 import restudio.rescreen.ui.core.ScreenManager;
 
@@ -38,6 +39,10 @@ public class GuiMixin {
     //#if MC >= 26.2
     @Inject(method = "extractRenderState", at = @At("TAIL"))
     private void render(DeltaTracker deltaTracker, boolean bl, boolean bl2, CallbackInfo ci) {
+        if (!InitializationManager.isReady()) {
+            InitializationManager.gameRendered();
+            return;
+        }
         ScreenManager screenManager = ScreenManager.getInstance();
         GuiGraphicsExtractor guiGraphics = new GuiGraphicsExtractor(Minecraft.getInstance(), guiRenderState, screenManager.getMouseX(), screenManager.getMouseY());
     //#elseif MC >= 26.1
@@ -53,6 +58,10 @@ public class GuiMixin {
     //$$ private void render(PoseStack guiGraphics, float tickDelta, CallbackInfo ci) {
     //#endif
     //#endif
+        if (!InitializationManager.isReady()) {
+            InitializationManager.gameRendered();
+            return;
+        }
         Minecraft minecraft = Minecraft.getInstance();
         //#if MC >= 26.2
         if (minecraft.gui.screen() != null) return;

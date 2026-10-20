@@ -72,6 +72,10 @@ public class KeyboardMixin {
 
     @Unique
     private boolean remotely$toggleScreen() {
+        if (!InitializationManager.isReady()) {
+            InitializationManager.openServerManager();
+            return true;
+        }
         //#if MC >= 26.2
         if (client.gui.screen() instanceof RematrixScreen) {
             return ReScreenWrapper.toggleScreen();
@@ -79,7 +83,6 @@ public class KeyboardMixin {
         if (ReScreenWrapper.toggleScreen()) {
             return true;
         }
-        InitializationManager.ensureInitialized();
         if (RemotelyClient.INSTANCE == null) {
             return false;
         }
@@ -92,7 +95,6 @@ public class KeyboardMixin {
         //$$ if (ReScreenWrapper.toggleScreen()) {
         //$$     return true;
         //$$ }
-        //$$ InitializationManager.ensureInitialized();
         //$$ if (RemotelyClient.INSTANCE == null) {
         //$$     return false;
         //$$ }
@@ -117,6 +119,10 @@ public class KeyboardMixin {
     @Inject(method = "keyPress", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void onKey(long l, int i, KeyEvent keyEvent, CallbackInfo ci) {
+        if (!InitializationManager.isReady()) {
+            if (remotely$requestStartup(i, keyEvent.key(), keyEvent.modifiers())) ci.cancel();
+            return;
+        }
         if (remotely$shouldToggle(keyEvent.key(), keyEvent.modifiers())) {
             if (i == InputConstants.PRESS) {
                 remotely$toggleDown = remotely$toggleScreen();
@@ -170,6 +176,10 @@ public class KeyboardMixin {
     }
     //#else
     //$$ private void onKey(long l, int i, int j, int k, int m, CallbackInfo ci) {
+    //$$     if (!InitializationManager.isReady()) {
+    //$$         if (remotely$requestStartup(k, i, m)) ci.cancel();
+    //$$         return;
+    //$$     }
     //$$     if (remotely$shouldToggle(i, m)) {
     //$$         if (k == InputConstants.PRESS) {
     //$$             remotely$toggleDown = remotely$toggleScreen();
@@ -214,6 +224,7 @@ public class KeyboardMixin {
 
     @Unique
     private boolean remotely$handlePinnedWindowKey(int action, int key, int scanCode, int modifiers) {
+        if (!InitializationManager.isReady()) return false;
         ScreenManager manager = ScreenManager.getInstance();
         if (action == InputConstants.RELEASE) {
             return manager.keyReleasedPinnedInGame(ReInputEventFactory.keyReleased(this, manager.getDesktopWindowsOverlay(), key, scanCode, modifiers));
@@ -222,6 +233,17 @@ public class KeyboardMixin {
             return manager.keyPressedPinnedInGame(ReInputEventFactory.keyPressed(this, manager.getDesktopWindowsOverlay(), key, scanCode, modifiers, action == InputConstants.REPEAT));
         }
         return false;
+    }
+
+    @Unique
+    private boolean remotely$requestStartup(int action, int key, int modifiers) {
+        if (key != InputConstants.KEY_X || (modifiers & InputConstants.MOD_ALT) == 0
+                || (modifiers & (InputConstants.MOD_SHIFT | InputConstants.MOD_CONTROL)) != 0) return false;
+        if (action == InputConstants.PRESS) {
+            InitializationManager.openServerManager();
+            remotely$skipNextToggleChar();
+        }
+        return true;
     }
 
     @Inject(method = "charTyped", at = @At("HEAD"), cancellable = true)

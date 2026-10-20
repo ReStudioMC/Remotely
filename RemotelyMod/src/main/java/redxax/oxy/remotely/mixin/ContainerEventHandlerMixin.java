@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import redxax.oxy.remotely.host.MinecraftMouseInput;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -31,7 +32,7 @@ public interface ContainerEventHandlerMixin {
 
     @Unique
     private boolean remotely$isScreen() {
-        return this instanceof Screen;
+        return InitializationManager.isReady() && this instanceof Screen;
     }
 
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)

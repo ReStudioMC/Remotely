@@ -44,7 +44,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import redxax.oxy.remotely.adapters.ICustomWidgetHolder;
 import redxax.oxy.remotely.adapters.MinecraftDrawContextAdapter;
-import redxax.oxy.remotely.config.Config;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
@@ -60,8 +59,9 @@ import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.ui.tests.ContainerTestingScreen;
 import redxax.oxy.remotely.ui.tests.WidgetsTestingScreen;
 import redxax.oxy.remotely.util.CursorUtils;
-import redxax.oxy.remotely.util.ScreenInitHelper;
+import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.Main;
+import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -77,6 +77,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static redxax.oxy.remotely.config.Config.enableDebugTools;
+import static redxax.oxy.remotely.config.Config.globalCursorAnimatedColor;
 
 @Mixin(value = Screen.class)
 public abstract class ScreenMixin implements ICustomWidgetHolder {
@@ -170,15 +171,18 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     //#else
     //$$ private void render(PoseStack guiGraphics, int mouseX, int mouseY, float f, CallbackInfo ci) {
     //#endif
-        restudio.rescreen.config.Config.tickTime();
+        if (!InitializationManager.isReady()) {
+            InitializationManager.menuRendered((Screen) (Object) this);
+            return;
+        }
+        Config.tickTime();
         CursorUtils.tick();
-        Config.globalCursorAnimatedColor = CursorUtils.blendColor();
+        globalCursorAnimatedColor = CursorUtils.blendColor();
 
-        ScreenInitHelper.ensureTitleScreenButtons((Screen) (Object) this);
         remotely$updateEditOverlay();
 
         boolean hasWidgets = !remotely$customWidgets.isEmpty();
-        boolean renderCursor = restudio.rescreen.config.Config.customMouse && !(((Object) this) instanceof RematrixScreen);
+        boolean renderCursor = Config.customMouse && !(((Object) this) instanceof RematrixScreen);
 
         boolean renderPinned = !(((Object) this) instanceof RematrixScreen);
 
@@ -818,6 +822,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
 
     @Unique
     private void remotely$handleDebugKeys(int key, int modifiers) {
+        if (!InitializationManager.isReady()) return;
         ReKeyEvent event = ReInputEventFactory.keyPressed(this, null, key, 0, modifiers, false);
         boolean all = event.modifiers().alt() && event.modifiers().shift() && event.modifiers().control();
 
@@ -851,6 +856,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     @Inject(method = "keyPressed", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void keyPressedPinnedInGame(KeyEvent keyEvent, CallbackInfoReturnable<Boolean> cir) {
+        if (!InitializationManager.isReady()) return;
         ScreenManager manager = ScreenManager.getInstance();
         //#if MC >= 26.3
         if (manager.keyPressedPinnedInGame(ReInputEventFactory.keyPressed(this, manager.getDesktopWindowsOverlay(), keyEvent.key(), keyEvent.keycode(), keyEvent.modifiers(), false))) {
@@ -862,6 +868,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     }
     //#else
     //$$ private void keyPressedPinnedInGame(int keyCode, int scanCode, int modifiers, CallbackInfoReturnable<Boolean> cir) {
+    //$$     if (!InitializationManager.isReady()) return;
     //$$     ScreenManager manager = ScreenManager.getInstance();
     //$$     if (manager.keyPressedPinnedInGame(ReInputEventFactory.keyPressed(this, manager.getDesktopWindowsOverlay(), keyCode, scanCode, modifiers, false))) {
     //$$         cir.setReturnValue(true);

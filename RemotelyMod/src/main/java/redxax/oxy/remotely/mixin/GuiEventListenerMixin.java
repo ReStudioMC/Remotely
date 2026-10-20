@@ -9,6 +9,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -18,7 +19,7 @@ public interface GuiEventListenerMixin {
 
     @Unique
     private boolean remotely$isScreen() {
-        return this instanceof Screen;
+        return InitializationManager.isReady() && this instanceof Screen;
     }
 
     @Inject(method = "mouseMoved", at = @At("HEAD"))
