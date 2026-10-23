@@ -1263,6 +1263,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     void dispose() {
+        if (disposed) return;
         disposed = true;
         collaborationEditors = List.of();
         collaborationAvatars.clear();
@@ -1275,6 +1276,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         scheduledDecorationRevision = Long.MIN_VALUE;
         failedProjectMetadataStamp = Long.MIN_VALUE;
         failedDecorationRevision = Long.MIN_VALUE;
+        treeExplorer.dispose();
     }
 
     private void scheduleRebuild(long metadataStamp) {
@@ -1857,6 +1859,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         if (resource == null) {
             return;
         }
+        if (!screen.admitStudioResource(FlowManager.getInstance(), resource.getType(), resource.getId())) return;
         pendingSelectionRestore = BrowserSelectionState.empty();
         selectedResource = resource;
         selectedFolder = null;

@@ -357,12 +357,32 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
         historyRebase.drain();
         dialogDraft.drain();
-        super.renderHandler(context, mouseX, mouseY, delta);
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         if (inspectorStudioPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
-            renderStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        if (inspectorStudioPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
+            paintStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        drawPreviewTooltip(context, mouseX, mouseY);
+        if (inspectorStudioPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
+            renderStudioPanelHints(inspectorStudioPanel, context);
         }
     }
 
@@ -372,7 +392,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         updateLayout(false);
         updateCloseAnimation();
         super.render(context, mouseX, mouseY, delta);
-        drawPreviewTooltip(context, mouseX, mouseY);
     }
 
     @Override
@@ -1324,10 +1343,10 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private void drawWarningButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y) {
-        if (!drawSprite(context, gameAssets, "dialog/warning_button", x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE)) {
-            Render.drawLayeredInnerBorder(context, x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE, 0xFF404040, 0xFF000000);
-            context.drawText("!", x + 8, y + 6, 0xFFFFFF55, true);
-        }
+        MinecraftUiPreviewRenderer.drawSprite(context, gameAssets, "dialog/warning_button", x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE, paint -> {
+            Render.drawLayeredInnerBorder(paint, x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE, 0xFF404040, 0xFF000000);
+            paint.drawText("!", x + 8, y + 6, 0xFFFFFF55, true);
+        });
     }
 
     private int drawBody(IDrawContext context, MinecraftGameAssets gameAssets, JsonObject body, int index, int x, int y, int contentWidth) {
@@ -1660,10 +1679,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
 
     private void drawSlider(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, float percent, String label, boolean hovered) {
         MinecraftUiPreviewRenderer.drawSlider(context, gameAssets, x, y, width, height, percent, label, hovered);
-    }
-
-    private boolean drawSprite(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
-        return MinecraftUiPreviewRenderer.drawSprite(context, gameAssets, sprite, x, y, width, height);
     }
 
     private MinecraftGameAssets getGameAssets() {

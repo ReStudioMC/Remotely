@@ -13,6 +13,7 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
@@ -88,6 +89,10 @@ public final class ItemComponentEditorPanel {
         }
     }
 
+    private final ReScreen screen;
+    private final PaintFragment headerPaint = new PaintFragment();
+    private long preparedFrame = -1;
+    private long paintRevision;
     private final String serverId;
     private final StudioPanel panel;
     private final SidePanel sidePanel;
@@ -117,6 +122,7 @@ public final class ItemComponentEditorPanel {
 
     public ItemComponentEditorPanel(ReScreen screen, String serverId, String id) {
         Objects.requireNonNull(screen, "Component editor screen is required");
+        this.screen = screen;
         this.serverId = serverId == null ? "" : serverId;
         panel = new StudioPanel(screen, id == null || id.isBlank() ? "itemComponentEditor" : id)
             .right().dismissible("Item Components").padding(3).hide();
@@ -187,20 +193,40 @@ public final class ItemComponentEditorPanel {
     }
 
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
+        prepareOwnerPaint(context, mouseX, mouseY, delta);
+        paintPrepared(context, mouseX, mouseY, delta);
+        if (!screen.isRecordingOwner()) renderHints(context);
+    }
+
+    public void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
         if (!isPresenting()) {
             return;
         }
+        long frame = screen.client.frameRevision();
+        if (frame != 0 && preparedFrame == frame) return;
+        preparedFrame = frame;
         if (open) {
             refreshForCatalogPublication();
         }
         panel.layout();
         sidePanel.update();
-        sidePanel.container().render(context, mouseX, mouseY, delta);
-        sidePanel.renderHeader(context, mouseX, mouseY);
-        panel.renderHintOverlay(context);
+        sidePanel.container().advanceOwner(screen, null, context, mouseX, mouseY, delta);
+        headerPaint.prepare(context, ++paintRevision, 0, 0, screen.width, screen.height,
+            paint -> sidePanel.renderHeader(paint, mouseX, mouseY));
         if (!open && sidePanel.getAnimatedWidth() <= 1f) {
             dismissing = false;
+            headerPaint.clear();
         }
+    }
+
+    public void paintPrepared(IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (!isPresenting()) return;
+        sidePanel.container().submitPrepared(context, mouseX, mouseY, delta);
+        context.drawFragment(headerPaint, 0, 0);
+    }
+
+    public void renderHints(IDrawContext context) {
+        if (isPresenting()) panel.renderHintOverlay(context);
     }
 
     private void buildWidgetTree() {

@@ -51,6 +51,7 @@ import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
 import redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
@@ -112,6 +113,8 @@ import static restudio.rescreen.render.TextRenderer.tr;
 
 public class StudioScreen extends StudioInfiniteScreen {
     private static final BrowserWork.Executor STUDIO_RESOURCE_OPENS = BrowserWork.executor();
+    private final PaintFragment studioOverlayPaint = new PaintFragment();
+    private final PaintFragment studioLivePaint = new PaintFragment();
     private final Map<String, CursorPosition> studioCursorPositions = new HashMap<>();
     private String studioCursorDocumentKey;
 
@@ -450,6 +453,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             new Notification("ReSync", "Connection Unavailable", Notification.Type.ERROR);
             return;
         }
+        if (!admitStudioResource(manager, type.typeId(), id)) return;
         ReSyncFlowClient client = manager.ensureFlowClient(serverId);
         if (client != null && manager.withCurrentFlowClientNow(serverId, client,
             current -> current.requestResource(type, id, true))) {
@@ -465,6 +469,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                 if (!pendingStudioResourceRequests.remove(requestKey)) {
                     return;
                 }
+                if (!admitStudioResource(manager, type.typeId(), id)) return;
                 if (resolved != null && error == null
                     && manager.withCurrentFlowClientNow(serverId, resolved,
                         current -> current.requestResource(type, id, true))) {
@@ -960,6 +965,8 @@ public class StudioScreen extends StudioInfiniteScreen {
                 "authorityEpoch", 0L, "revision", -1L, "reason", "invalid_resource_identity");
             return;
         }
+        FlowManager manager = FlowManager.getInstance();
+        if (!admitStudioResource(manager, type, id)) return;
         if (AutomationDefinitionDraft.supports(type)) {
             openDefinition(type, id);
             return;
@@ -967,7 +974,6 @@ public class StudioScreen extends StudioInfiniteScreen {
         ReSyncFlowClient.traceLifecycle(studioServerId(), "studio_open_requested", "serverId", studioServerId(),
             "resourceKey", type + ":" + id, "requestId", "open", "mutationId", null, "generation", -1L,
             "authorityEpoch", 0L, "revision", -1L);
-        FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
             return;
         }
@@ -1779,6 +1785,17 @@ public class StudioScreen extends StudioInfiniteScreen {
         openStudioResource(resource);
     }
 
+    boolean admitStudioResource(FlowManager manager, String type, String id) {
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        if (manager == null || resourceType == null || manager.canOpenResource(studioServerId(), resourceType, id)) return true;
+        ReSyncFlowClient.traceLifecycle(studioServerId(), "studio_open_rejected", "serverId", studioServerId(),
+            "resourceKey", type + ":" + id, "requestId", "open", "mutationId", null, "generation", -1L,
+            "authorityEpoch", 0L, "revision", -1L, "reason", "authoritative_membership_absent");
+        refreshStudioContentBrowser();
+        new Notification("Open Resource", "This Resource Is No Longer Listed. Refreshing Resources.", Notification.Type.ERROR);
+        return false;
+    }
+
     private boolean openStudioResourceSnapshot(String type, String id, String title, boolean fullEditor, boolean replaceExisting) {
         FlowManager manager = FlowManager.getInstance();
         if (manager == null || type == null || type.isBlank() || id == null || id.isBlank()) return false;
@@ -1964,6 +1981,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (manager == null || resource == null) {
             return;
         }
+        if (!admitStudioResource(manager, resource.getType(), resource.getId())) return;
         if (ReSyncResourceDragPayload.FLOW.equals(resource.getType()) || ReSyncResourceDragPayload.FUNCTION.equals(resource.getType()) || ReSyncResourceDragPayload.COMMAND.equals(resource.getType())) {
             ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(resource.getType());
             if (resourceType != null && routeCoreGraphOpen(manager, resourceType, resource.getId(), resource.getDisplayName())) {
@@ -2183,6 +2201,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (manager == null || id == null) {
             return;
         }
+        if (!admitStudioResource(manager, type, id)) return;
         if (fullEditor) {
             collapseStudioContentBrowser();
         }
@@ -4664,6 +4683,32 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void renderStudioOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
+        prepareStudioOverlays(context, mouseX, mouseY, delta);
+        paintStudioOverlays(context);
+        if (!isRecordingOwner()) renderStudioHints(context, mouseX, mouseY, delta);
+    }
+
+    protected void prepareStudioOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
+        studioOverlayPaint.prepare(context, ownerRevision(), 0, 0, width, height,
+            paint -> prepareStudioOverlayOwner(paint, mouseX, mouseY, delta));
+        if (!isOverlayPassDeferred()) {
+            studioLivePaint.prepare(context, ownerRevision(), 0, 0, width, height, paint -> {
+                paint.pushScissorState();
+                paint.clearScissor();
+                try {
+                    renderStudioCollaborationOverlay(paint);
+                } finally {
+                    paint.popScissorState();
+                }
+            });
+        }
+    }
+
+    protected void paintStudioOverlays(IDrawContext context) {
+        context.drawFragment(studioOverlayPaint, 0, 0);
+    }
+
+    private void prepareStudioOverlayOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
         updateStudioPresence(mouseX, mouseY);
         if (studioMode) {
             updateStudioTabStates();
@@ -4709,7 +4754,9 @@ public class StudioScreen extends StudioInfiniteScreen {
         renderStudioResourceDrag(context, mouseX, mouseY, delta);
         renderStudioCollaboration(context);
         renderCollaborationChatInput(context, mouseX, mouseY, delta);
+    }
 
+    protected void renderStudioHints(IDrawContext context, int mouseX, int mouseY, float delta) {
         for (Widget widget : hudWidgets) {
             if (widget instanceof AnimatedWidget animated) {
                 animated.renderHintOverlay(context);
@@ -4724,20 +4771,22 @@ public class StudioScreen extends StudioInfiniteScreen {
                 menu.renderHintOverlay(context);
             }
         }
-        if (!isOverlayPassDeferred()) {
-            Screen viewScreen = activeStudioViewScreen();
-            if (viewScreen != null && viewScreen != this) {
-                viewScreen.renderOverlayPass(context, mouseX, mouseY, delta);
-            }
+        if (assistantPanel != null) renderStudioPanelHints(assistantPanel.panel(), context);
+        if (activeStudioDocument != null && (activeStudioView() == null || activeStudioViewUsesResourcePanel()) && studioResourceStudioPanel != null) {
+            renderStudioPanelHints(studioResourceStudioPanel, context);
         }
         if (!isOverlayPassDeferred()) {
-            context.pushScissorState();
-            context.clearScissor();
-            try {
-                renderStudioCollaborationOverlay(context);
-            } finally {
-                context.popScissorState();
+            ReSyncStudioView view = activeStudioView();
+            if (view instanceof ScreenBackedStudioView screenView && screenView.screen() != this) {
+                screenView.renderOverlays(context, mouseX, mouseY, delta);
+            } else {
+                Screen viewScreen = activeStudioViewScreen();
+                if (viewScreen != null && viewScreen != this) {
+                    client.withRenderingScreen(viewScreen,
+                        () -> viewScreen.renderPreparedOverlays(context, mouseX, mouseY, delta));
+                }
             }
+            context.drawFragment(studioLivePaint, 0, 0);
         }
     }
 
@@ -4985,6 +5034,8 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     @Override
     public void removed() {
+        studioOverlayPaint.clear();
+        studioLivePaint.clear();
         setMinecraftRenderScope(null);
         if (renderScopeLease != null) renderScopeLease.close();
         renderScopeLease = null;

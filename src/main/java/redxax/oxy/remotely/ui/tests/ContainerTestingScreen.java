@@ -70,7 +70,7 @@ public class ContainerTestingScreen extends ReScreen {
         tabs().addTab("Free", freeContainer);
 
         tabsManager.builder().allowReorder(true).allowAdd(true).position(5, 36).size(width - 5, 18).onPlusButtonClicked(() -> tabs().addTab("Tab " + tabsManager.getTabs().size(), createContainer(5, 60, width - 10, height - 5)
-                        .addWidget(new AnimatedButton(0, 0, 100, 20, ("Berger " + tabsManager.getTabs().size()))))).build();
+                        .addWidget(AnimatedButton.createRetained(0, 0, 100, 20, ("Berger " + tabsManager.getTabs().size()))))).build();
         tabsManager.setActiveTab(restrictedContainer);
 
         SearchMode searchMode = new SearchMode(true);

@@ -296,6 +296,8 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         });
     }
 
+    private TooltipLayout previewTooltip;
+
     private record TooltipLayout(String id, JsonObject node, int nodeX, int nodeY, int boxX, int titleY, int boxWidth, int titleHeight, int descriptionY, int descriptionTextY, int descriptionHeight, boolean flippedLeft, List<String> titleLines, List<String> descriptionLines) {
     }
 
@@ -515,12 +517,41 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
         historyRebase.drain();
         treeDraft.drain();
-        super.renderHandler(context, mouseX, mouseY, delta);
+        previewTooltip = null;
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         if (inspectorPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
-            renderStudioPanel(inspectorPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(inspectorPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        if (inspectorPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
+            paintStudioPanel(inspectorPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (previewTooltip != null) {
+            context.pushScissorState();
+            context.clearScissor();
+            try {
+                drawTooltip(context, getGameAssets(), previewTooltip);
+            } finally {
+                context.popScissorState();
+            }
+        }
+        if (inspectorPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
+            renderStudioPanelHints(inspectorPanel, context);
         }
     }
 
@@ -570,7 +601,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (isDraggingNode() && dragTargetNode != null) {
             drawDragTargetConnection(context, layout, contentX, contentY, viewPanX, viewPanY);
         }
-        TooltipLayout tooltipLayout = null;
+        previewTooltip = null;
         boolean mouseInViewport = mouseX > contentX && mouseX < contentX + VIEWPORT_WIDTH && mouseY > contentY && mouseY < contentY + VIEWPORT_HEIGHT;
         for (Map.Entry<String, JsonElement> entry : nodes.entrySet()) {
             JsonObject node = entry.getValue().getAsJsonObject();
@@ -579,7 +610,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             int y = nodeY(layout, entry.getKey(), contentY, viewPanY);
             int frameX = x + FRAME_X;
             if (mouseInViewport && mouseX >= frameX && mouseX <= frameX + NODE_WIDTH && mouseY >= y && mouseY <= y + NODE_HEIGHT) {
-                tooltipLayout = tooltipLayout(layout, entry.getKey(), node, contentX, contentY, viewPanX, viewPanY);
+                previewTooltip = tooltipLayout(layout, entry.getKey(), node, contentX, contentY, viewPanX, viewPanY);
             }
             drawSprite(context, gameAssets, frameSprite(node, entry.getKey().equals(selectedNode)), frameX, y, NODE_WIDTH, NODE_HEIGHT);
             if (entry.getKey().equals(dragTargetNode)) {
@@ -592,12 +623,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             if (hidden) {
                 drawHiddenNodeMarker(context, x + FRAME_X, y);
             }
-        }
-        if (tooltipLayout != null) {
-            context.pushScissorState();
-            context.clearScissor();
-            drawTooltip(context, gameAssets, tooltipLayout);
-            context.popScissorState();
         }
         context.popScissorState();
     }
@@ -3965,10 +3990,10 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void drawAdvancementBackground(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y) {
         MinecraftAssetReference window = gameAssets.asset("minecraft", "textures/gui/advancements/window.png");
-        if (!drawAssetRegion(context, gameAssets, window, x, y, WINDOW_WIDTH, WINDOW_HEIGHT, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, 256, 256)) {
-            context.fill(x, y, x + WINDOW_WIDTH, y + WINDOW_HEIGHT, 0xFFC6C6C6);
-            context.fill(x + VIEWPORT_X, y + VIEWPORT_Y, x + VIEWPORT_X + VIEWPORT_WIDTH, y + VIEWPORT_Y + VIEWPORT_HEIGHT, 0xFF000000);
-        }
+        drawAssetRegion(context, gameAssets, window, x, y, WINDOW_WIDTH, WINDOW_HEIGHT, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, 256, 256, paint -> {
+            paint.fill(x, y, x + WINDOW_WIDTH, y + WINDOW_HEIGHT, 0xFFC6C6C6);
+            paint.fill(x + VIEWPORT_X, y + VIEWPORT_Y, x + VIEWPORT_X + VIEWPORT_WIDTH, y + VIEWPORT_Y + VIEWPORT_HEIGHT, 0xFF000000);
+        });
         context.drawText(windowTitle(), x + 8, y + 6, 0xFF404040, false);
     }
 
@@ -4131,14 +4156,13 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void drawSprite(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
         MinecraftAssetReference reference = gameAssets.asset("minecraft", "textures/gui/sprites/" + sprite + ".png");
-        if (drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, width, height, width, height)) {
-            return;
-        }
-        context.fill(x, y, x + width, y + height, 0xFF1F1F1F);
-        context.fill(x, y, x + width, y + 1, 0xFFFFFFFF);
-        context.fill(x, y + height - 1, x + width, y + height, 0xFF555555);
-        context.fill(x, y, x + 1, y + height, 0xFFFFFFFF);
-        context.fill(x + width - 1, y, x + width, y + height, 0xFF555555);
+        drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, width, height, width, height, paint -> {
+            paint.fill(x, y, x + width, y + height, 0xFF1F1F1F);
+            paint.fill(x, y, x + width, y + 1, 0xFFFFFFFF);
+            paint.fill(x, y + height - 1, x + width, y + height, 0xFF555555);
+            paint.fill(x, y, x + 1, y + height, 0xFFFFFFFF);
+            paint.fill(x + width - 1, y, x + width, y + height, 0xFF555555);
+        });
     }
 
     private void drawSpriteSlice(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
@@ -4171,8 +4195,12 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         return true;
     }
 
-    private boolean drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
-        return MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
+    private void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
+        drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, null);
+    }
+
+    private void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight, Consumer<IDrawContext> fallback) {
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback);
     }
 
     private String frameSprite(JsonObject node, boolean selected) {

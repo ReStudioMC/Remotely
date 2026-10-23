@@ -84,6 +84,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -106,7 +107,7 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
     private long contentCoreGeneration;
     private String contentCoreIssue = "Editor Loading";
     private ContentSave pendingContentSave;
-    private final java.util.Queue<Runnable> contentCoreCompletions = BrowserSafeState.queue();
+    private final Queue<Runnable> contentCoreCompletions = BrowserSafeState.queue();
     private final boolean quickEditMode;
     private final String quickEditSessionId;
     private final List<CustomAbilityBinding> quickEditOriginalAbilities;
@@ -1058,23 +1059,48 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
         for (int index = 0; index < 4; index++) {
             Runnable completion = contentCoreCompletions.poll();
             if (completion == null) break;
             completion.run();
         }
         prepareContentCoreSession(false);
-        super.renderHandler(context, mouseX, mouseY, delta);
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         refreshPendingContentPanel();
         if (contentStudioPanel != null && !isItemComponentEditorOpen()) {
-            renderStudioPanel(contentStudioPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(contentStudioPanel, context, mouseX, mouseY, delta);
         } else if (contentStudioPanel != null) {
             contentStudioPanel.layout();
             contentPanel.update();
         }
         if (attributeDesignerPanel != null) {
-            renderStudioPanel(attributeDesignerPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(attributeDesignerPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        if (contentStudioPanel != null && !isItemComponentEditorOpen()) {
+            paintStudioPanel(contentStudioPanel, context, mouseX, mouseY, delta);
+        }
+        if (attributeDesignerPanel != null) {
+            paintStudioPanel(attributeDesignerPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (contentStudioPanel != null && !isItemComponentEditorOpen()) {
+            renderStudioPanelHints(contentStudioPanel, context);
+        }
+        if (attributeDesignerPanel != null) {
+            renderStudioPanelHints(attributeDesignerPanel, context);
         }
     }
 

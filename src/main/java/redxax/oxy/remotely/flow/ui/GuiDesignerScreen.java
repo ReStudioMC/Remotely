@@ -32,6 +32,7 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.game.MinecraftRenderItem;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
@@ -489,16 +490,40 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
 
+    private final PaintFragment slotIcons = new PaintFragment();
+
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
-        super.renderHandler(context, mouseX, mouseY, delta);
-        for (SlotButton button : slotButtons.values()) {
-            if (button.hasElement()) {
-                drawGuiElementIcon(context, button.getElement(), button.getX(), button.getY(), button.getWidth(), button.getHeight());
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
+        slotIcons.prepare(context, ownerRevision(), 0, 0, width, height, paint -> {
+            for (SlotButton button : slotButtons.values()) {
+                if (button.hasElement()) {
+                    drawGuiElementIcon(paint, button.getElement(), button.getX(), button.getY(), button.getWidth(), button.getHeight());
+                }
             }
-        }
+        });
         if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
-            renderStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        context.drawFragment(slotIcons, 0, 0);
+        if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
+            paintStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
+            renderStudioPanelHints(inspectorStudioPanel, context);
         }
         drawGuiSlotTooltip(context, mouseX, mouseY);
     }
@@ -566,6 +591,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         collaborationLifecycle++;
         historyRebase.close();
         guiDraft.close();
+        slotIcons.clear();
         OPEN_SCREENS.remove(this);
         super.close();
         if (studioCloseHandler != null) {
@@ -589,6 +615,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         collaborationLifecycle++;
         historyRebase.close();
         guiDraft.close();
+        slotIcons.clear();
         OPEN_SCREENS.remove(this);
         super.removed();
     }
@@ -636,9 +663,9 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         MinecraftAssetReference reference = resolveMaterialTexture(element.getVisual());
         int sourceWidth = iconSize;
         int sourceHeight = iconSize;
-        if (!MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, iconX, iconY, iconSize, iconSize, 0, 0, sourceWidth, sourceHeight, sourceWidth, sourceHeight)) {
-            MinecraftUiPreviewRenderer.drawImage(context, gameAssets.getImageId(reference), iconX, iconY, iconSize, iconSize);
-        }
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, iconX, iconY, iconSize, iconSize, 0, 0,
+            sourceWidth, sourceHeight, sourceWidth, sourceHeight,
+            paint -> MinecraftUiPreviewRenderer.drawImage(paint, gameAssets.getImageId(reference), iconX, iconY, iconSize, iconSize));
     }
 
     private void renderGuiHighlights(IDrawContext context) {
@@ -2495,10 +2522,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void drawGuiTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight) {
-        if (MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, 256, 256)) {
-            return;
-        }
-        context.fill(x, y, x + width, y + height, ThemeManager.getColor(ThemeColor.innerBackground));
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, 256, 256,
+            paint -> paint.fill(x, y, x + width, y + height, ThemeManager.getColor(ThemeColor.innerBackground)));
     }
 
     private MinecraftAssetReference resolveMaterialTexture(Visual visual) {

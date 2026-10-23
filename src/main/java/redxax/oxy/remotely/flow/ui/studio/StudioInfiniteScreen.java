@@ -3,6 +3,7 @@ package redxax.oxy.remotely.flow.ui.studio;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReModifierState;
@@ -16,6 +17,8 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -143,21 +146,67 @@ public class StudioInfiniteScreen extends InfiniteScreen {
         }
     }
 
-    protected void renderStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (panel == null) {
-            return;
+    private static final class PanelPaint {
+        final PaintFragment header = new PaintFragment();
+        long frame = -1;
+        long revision;
+    }
+
+    private final Map<SidePanel, PanelPaint> panelPaint = new WeakHashMap<>();
+
+    protected void prepareStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (panel == null) return;
+        PanelPaint paint = panelPaint.computeIfAbsent(panel, ignored -> new PanelPaint());
+        long frame = ScreenManager.getInstance().frameRevision();
+        if (frame == 0 || paint.frame != frame) {
+            paint.frame = frame;
+            panel.update();
+            paint.revision++;
         }
-        panel.update();
-        panel.container().render(context, mouseX, mouseY, delta);
-        panel.renderHeader(context, mouseX, mouseY);
+        panel.container().advanceOwner(this, null, context, mouseX, mouseY, delta);
+        paint.header.prepare(context, paint.revision, 0, 0, width, height, target -> panel.renderHeader(target, mouseX, mouseY));
+    }
+
+    protected void prepareStudioPanel(StudioPanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (panel == null) return;
+        panel.layout();
+        prepareStudioPanel(panel.sidePanel(), context, mouseX, mouseY, delta);
+    }
+
+    protected void paintStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (panel == null) return;
+        panel.container().submitPrepared(context, mouseX, mouseY, delta);
+        PanelPaint paint = panelPaint.get(panel);
+        if (paint != null) context.drawFragment(paint.header, 0, 0);
+    }
+
+    protected void paintStudioPanel(StudioPanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (panel != null) paintStudioPanel(panel.sidePanel(), context, mouseX, mouseY, delta);
+    }
+
+    protected void renderStudioPanelHints(SidePanel panel, IDrawContext context) {
+        if (panel != null && panel.isVisible()) panel.container().renderHintOverlay(context);
+    }
+
+    protected void renderStudioPanelHints(StudioPanel panel, IDrawContext context) {
+        if (panel != null) panel.renderHintOverlay(context);
+    }
+
+    protected void renderStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        prepareStudioPanel(panel, context, mouseX, mouseY, delta);
+        paintStudioPanel(panel, context, mouseX, mouseY, delta);
     }
 
     protected void renderStudioPanel(StudioPanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (panel == null) {
-            return;
-        }
-        panel.layout();
-        renderStudioPanel(panel.sidePanel(), context, mouseX, mouseY, delta);
-        panel.renderHintOverlay(context);
+        prepareStudioPanel(panel, context, mouseX, mouseY, delta);
+        paintStudioPanel(panel, context, mouseX, mouseY, delta);
+        if (!isRecordingOwner()) renderStudioPanelHints(panel, context);
+    }
+
+    @Override
+    public void removed() {
+        for (PanelPaint paint : panelPaint.values()) paint.header.clear();
+        panelPaint.clear();
+        super.removed();
     }
 }

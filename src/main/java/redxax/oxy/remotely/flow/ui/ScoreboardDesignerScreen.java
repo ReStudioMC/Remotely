@@ -350,10 +350,29 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
-        super.renderHandler(context, mouseX, mouseY, delta);
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
-            renderStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+            prepareStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
+            paintStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (inspectorStudioPanel != null && inspectorPanel != null && (inspectorPanel.isVisible() || inspectorPanel.getAnimatedWidth() > 1f)) {
+            renderStudioPanelHints(inspectorStudioPanel, context);
         }
     }
 

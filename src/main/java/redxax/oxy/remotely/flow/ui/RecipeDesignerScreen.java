@@ -446,8 +446,11 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         recipePreviewY = viewY;
         recipePreviewScale = scale;
         recipePreviewLayout = layout;
-        if (reference == null || !MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight, 0, 0, textureWidth, textureHeight, 256, 256)) {
+        if (reference == null) {
             drawRecipeFallbackPanel(context, layout, viewX, viewY, viewWidth, viewHeight, muted, scale);
+        } else {
+            MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight, 0, 0, textureWidth, textureHeight, 256, 256,
+                paint -> drawRecipeFallbackPanel(paint, layout, viewX, viewY, viewWidth, viewHeight, muted, scale));
         }
         drawRecipeSlotHighlights(context, recipeType, layout, viewX, viewY, scale);
         drawRecipeStationItems(context, recipeType, layout, viewX, viewY, scale);

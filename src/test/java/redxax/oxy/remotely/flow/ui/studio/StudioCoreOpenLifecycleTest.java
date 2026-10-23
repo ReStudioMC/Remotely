@@ -40,6 +40,7 @@ final class StudioCoreOpenLifecycleTest {
     void setUp() {
         ThemeManager.initBrowserDefaults();
         manager = new CoreAuthorityManager();
+        manager.install();
     }
 
     @AfterEach

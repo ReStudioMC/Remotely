@@ -47,6 +47,7 @@ import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.Render;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
@@ -363,6 +364,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private PopupWidget inspectorPopup;
     private Screen inspectorPopupOwner;
     private final PinHintState pinHint = new PinHintState();
+    private boolean[] inputPinHovered = new boolean[0];
+    private boolean[] outputPinHovered = new boolean[0];
     private int childLayoutLeftColumnWidth;
     private int childLayoutRightColumnWidth;
 
@@ -3803,8 +3806,74 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     @Override
-    protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
+    protected void prepareContent(int mouseX, int mouseY) {
+        super.prepareContent(mouseX, mouseY);
+        ensureChildLayout();
+        if (inputPinHovered.length != inputPinLayouts.size()) inputPinHovered = new boolean[inputPinLayouts.size()];
+        if (outputPinHovered.length != outputPinLayouts.size()) outputPinHovered = new boolean[outputPinLayouts.size()];
+        beginPinHintFrame();
+        for (int index = 0; index < inputPinLayouts.size(); index++) {
+            InputPinLayout layout = inputPinLayouts.get(index);
+            inputPinHovered[index] = definition != null && observePinHint(layout.pin(), layout.description(), layout.label(),
+                layout.textX(), layout.textY(), layout.labelWidth(), mouseX, mouseY);
+        }
+        for (int index = 0; index < outputPinLayouts.size(); index++) {
+            OutputPinLayout layout = outputPinLayouts.get(index);
+            outputPinHovered[index] = definition != null && layout.showLabel()
+                && observePinHint(layout.pin(), layout.description(), layout.label(), layout.labelX(), layout.textY(),
+                    layout.labelWidth(), mouseX, mouseY);
+        }
+        completePinHintFrame();
+    }
+
+    @Override
+    protected void advanceContent(int mouseX, int mouseY) {
+        super.advanceContent(mouseX, mouseY);
+        float target = pinHint.hovered ? 1f : 0f;
+        pinHint.progress = pinHintProgress(target);
+        if (Math.abs(target - pinHint.progress) > 0.001f) FrameSchedule.animate();
+    }
+
+    @Override
+    protected void prepareChildren(IDrawContext context, int mouseX, int mouseY, float delta) {
+        renderDecoration(context, (paint, alpha) -> prepareNodeChildren(paint, mouseX, mouseY));
+    }
+
+    private void prepareNodeChildren(IDrawContext context, int mouseX, int mouseY) {
         hintOverlayCandidate = null;
+        if (paramButton != null) prepareNodeChild(paramButton, context, mouseX, mouseY);
+        if (openFunctionButton.visible) prepareNodeChild(openFunctionButton, context, mouseX, mouseY);
+        if (inspectorButton != null && inspectorButton.visible) prepareNodeChild(inspectorButton, context, mouseX, mouseY);
+        if (closeButton.visible) prepareNodeChild(closeButton, context, mouseX, mouseY);
+        if (definition == null) return;
+        context.pushScissorState();
+        context.enableScissor(getX(), getY() + TITLE_HEIGHT + 1, getX() + getWidth(), getY() + getHeight());
+        try {
+            for (int index = visibleInputs.size() - 1; index >= 0; index--) {
+                Widget widget = inputWidgets.get(pinId(visibleInputs.get(index)));
+                if (widget != null) prepareNodeChild(widget, context, mouseX, mouseY);
+            }
+            for (int index = visibleOutputs.size() - 1; index >= 0; index--) {
+                AnimatedButton widget = getBranchWidget(pinId(visibleOutputs.get(index)));
+                if (widget != null) prepareNodeChild(widget, context, mouseX, mouseY);
+            }
+            if (addBranchButton != null && addBranchButton.visible) prepareNodeChild(addBranchButton, context, mouseX, mouseY);
+            for (AnimatedButton widget : addInputButtons.values()) {
+                if (widget.visible) prepareNodeChild(widget, context, mouseX, mouseY - Math.round(currentElevationOffset));
+            }
+        } finally {
+            context.disableScissor();
+            context.popScissorState();
+        }
+    }
+
+    private void prepareNodeChild(Widget widget, IDrawContext context, int mouseX, int mouseY) {
+        widget.advanceOwner(paintOwner(), this, context, mouseX, mouseY, 0f);
+        trackHintOverlayCandidate(widget);
+    }
+
+    @Override
+    protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
         int headerBg = ThemeManager.getColor(ThemeColor.inClickableBackground);
         int headerText = ThemeManager.getColor(ThemeColor.text);
         int labelText = ThemeManager.getColor(ThemeColor.textDark);
@@ -3814,23 +3883,17 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         ctx.fill(getX(), getY() + TITLE_HEIGHT, getWidth() + getX(), getY() + TITLE_HEIGHT + 1, this.borderColor);
         ctx.drawText(nodeTitle(), getX() + 4, getY() + TITLE_STYLE.textYOffset(), headerText, shadow);
 
-        ensureChildLayout();
-        beginPinHintFrame();
         if (paramButton != null) {
-            paramButton.render(ctx, mouseX, mouseY, 0);
-            trackHintOverlayCandidate(paramButton);
+            paramButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
         if (openFunctionButton.visible) {
-            openFunctionButton.render(ctx, mouseX, mouseY, 0);
-            trackHintOverlayCandidate(openFunctionButton);
+            openFunctionButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
         if (inspectorButton != null && inspectorButton.visible) {
-            inspectorButton.render(ctx, mouseX, mouseY, 0);
-            trackHintOverlayCandidate(inspectorButton);
+            inspectorButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
         if (closeButton.visible) {
-            closeButton.render(ctx, mouseX, mouseY, 0);
-            trackHintOverlayCandidate(closeButton);
+            closeButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
 
         ctx.pushScissorState();
@@ -3841,7 +3904,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             int textX = getX() + PADDING;
             int textY = getY() + TITLE_HEIGHT + PADDING + 2;
             ctx.drawText(text, textX, textY, labelText, shadow);
-            completePinHintFrame();
             ctx.disableScissor();
             ctx.popScissorState();
             return;
@@ -3849,63 +3911,57 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
         drawPassthroughGuides(ctx);
 
-        for (InputPinLayout layout : inputPinLayouts) {
+        for (int index = 0; index < inputPinLayouts.size(); index++) {
+            InputPinLayout layout = inputPinLayouts.get(index);
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
-            boolean pinHovered = observePinHint(layout.pin(), layout.description(), layout.label(), layout.textX(), layout.textY(),
-                layout.labelWidth(), mouseX, mouseY);
-            ctx.drawText(layout.label(), layout.textX(), layout.textY(), pinLabelColor(pinHovered, labelText, headerText), shadow);
+            ctx.drawText(layout.label(), layout.textX(), layout.textY(), pinLabelColor(inputPinHovered[index], labelText, headerText), shadow);
         }
 
-        for (OutputPinLayout layout : outputPinLayouts) {
+        for (int index = 0; index < outputPinLayouts.size(); index++) {
+            OutputPinLayout layout = outputPinLayouts.get(index);
             if (layout.showLabel()) {
-                boolean pinHovered = observePinHint(layout.pin(), layout.description(), layout.label(), layout.labelX(), layout.textY(),
-                    layout.labelWidth(), mouseX, mouseY);
-                ctx.drawText(layout.label(), layout.labelX(), layout.textY(), pinLabelColor(pinHovered, labelText, headerText), shadow);
+                ctx.drawText(layout.label(), layout.labelX(), layout.textY(), pinLabelColor(outputPinHovered[index], labelText, headerText), shadow);
             }
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
         }
-        completePinHintFrame();
 
         for (int i = visibleInputs.size() - 1; i >= 0; i--) {
             NodeDefinition.PinDefinition input = visibleInputs.get(i);
             Widget inputWidget = inputWidgets.get(pinId(input));
             if (inputWidget != null) {
-                inputWidget.render(ctx, mouseX, mouseY, 0);
-                trackHintOverlayCandidate(inputWidget);
+                inputWidget.submitPrepared(ctx, mouseX, mouseY, 0);
             }
         }
 
         for (int i = visibleOutputs.size() - 1; i >= 0; i--) {
             NodeDefinition.PinDefinition output = visibleOutputs.get(i);
-            AnimatedButton branchWidget = getBranchWidget(pinId(output));
+            AnimatedButton branchWidget = branchWidgetsByOutput.get(pinId(output));
             if (branchWidget != null) {
-                branchWidget.render(ctx, mouseX, mouseY, 0);
-                trackHintOverlayCandidate(branchWidget);
+                branchWidget.submitPrepared(ctx, mouseX, mouseY, 0);
             }
         }
 
         if (addBranchButton != null && addBranchButton.visible) {
-            addBranchButton.render(ctx, mouseX, mouseY, 0);
-            trackHintOverlayCandidate(addBranchButton);
+            addBranchButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
         for (AnimatedButton button : addInputButtons.values()) {
             if (button.visible) {
-                button.render(ctx, mouseX, mouseY - Math.round(currentElevationOffset), 0);
-                trackHintOverlayCandidate(button);
+                button.submitPrepared(ctx, mouseX, mouseY - Math.round(currentElevationOffset), 0);
             }
         }
 
         ctx.disableScissor();
         ctx.popScissorState();
-        renderExpandedDropdownOverlays(ctx, mouseX, mouseY);
     }
 
-    private void renderExpandedDropdownOverlays(IDrawContext ctx, int mouseX, int mouseY) {
-        for (Widget widget : inputWidgets.values()) {
-            if (widget instanceof DropDownWidget<?> dropdown && dropdown.isDropdownVisible() && widget.isVisible()) {
-                dropdown.renderScreenOverlay(ctx, mouseX, mouseY, 0);
+    public void renderExpandedDropdownOverlays(IDrawContext context, int mouseX, int mouseY) {
+        renderDecoration(context, (paint, alpha) -> {
+            for (Widget widget : inputWidgets.values()) {
+                if (widget instanceof DropDownWidget<?> dropdown && dropdown.isDropdownVisible() && widget.isVisible()) {
+                    dropdown.renderScreenOverlay(paint, mouseX, mouseY, 0);
+                }
             }
-        }
+        });
     }
 
     @Override
@@ -3979,7 +4035,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             setHint(description);
         }
         pinHint.owned = true;
-        pinHint.progress = pinHintProgress(1f);
         return true;
     }
 
@@ -3989,7 +4044,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 setHint("");
                 pinHint.owned = false;
             }
-            pinHint.progress = pinHintProgress(0f);
         }
         if (!pinHint.hovered && pinHint.progress <= 0.001f) {
             pinHint.pin = null;
@@ -4094,15 +4148,15 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 continue;
             }
             String inputPin = passthroughInputPin(pinId(output));
-            double[] input = getPinBounds(inputPin, true);
-            double[] outputBounds = getPinBounds(pinId(output), false);
+            PinBounds input = inputPinBounds.get(inputPin);
+            PinBounds outputBounds = outputPinBounds.get(pinId(output));
             if (input == null || outputBounds == null) {
                 continue;
             }
-            int x1 = (int) (input[0] + input[2]);
-            int y1 = (int) (input[1] + input[3] / 2);
-            int x2 = (int) outputBounds[0];
-            int y2 = (int) (outputBounds[1] + outputBounds[3] / 2);
+            int x1 = input.x() + PIN_BUTTON_SIZE;
+            int y1 = input.y() + PIN_BUTTON_SIZE / 2;
+            int x2 = outputBounds.x();
+            int y2 = outputBounds.y() + PIN_BUTTON_SIZE / 2;
             int midX = getX() + getWidth() / 2;
             int fill = getPinColor(output.getDataType());
             int border = ThemeManager.getColor(ThemeColor.innerBorder);

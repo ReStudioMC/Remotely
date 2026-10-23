@@ -1507,10 +1507,29 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
-        super.renderHandler(context, mouseX, mouseY, delta);
-        if (componentEditor != null && componentEditor.isOpen()) {
-            componentEditor.render(context, mouseX, mouseY, delta);
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        super.prepareOwnerPaint(context, mouseX, mouseY, delta);
+        if (componentEditor != null && componentEditor.isPresenting()) {
+            componentEditor.prepareOwnerPaint(context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        super.paintScene(context, delta);
+        if (componentEditor != null && componentEditor.isPresenting()) {
+            componentEditor.paintPrepared(context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (componentEditor != null && componentEditor.isPresenting()) {
+            componentEditor.renderHints(context);
         }
     }
 

@@ -3,7 +3,6 @@ package redxax.oxy.remotely.flow.ui.studio;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
-import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import redxax.oxy.remotely.flow.ui.StudioCloseHandledScreen;
 import restudio.resync.flow.contract.EditorError;
 import restudio.resync.flow.workspace.WorkspacePatch;
@@ -13,6 +12,7 @@ import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.platform.input.ReTextInputEvent;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
@@ -27,6 +27,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     private final boolean fullEditor;
     private boolean initialized;
     private boolean exposingHeaderButtons;
+    private List<AnimatedWidget> preparedHeaders = List.of();
     private int appliedWidth = Integer.MIN_VALUE;
     private int appliedHeight = Integer.MIN_VALUE;
 
@@ -212,6 +213,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void deselected() {
+        host.unlinkPaint(this);
         clearFocus();
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
             lifecycleScreen.studioDocumentDeselected();
@@ -228,6 +230,8 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void closed() {
+        host.unlinkPaint(this);
+        preparedHeaders = List.of();
         clearFocus();
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
             lifecycleScreen.studioDocumentClosed();
@@ -237,9 +241,6 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void tick() {
-        if (initialized && !(screen instanceof GraphEditorScreen)) {
-            screen.tick();
-        }
     }
 
     @Override
@@ -317,10 +318,36 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         appliedHeight = height;
     }
 
+    public void advanceOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
+        host.linkPaint(this, screen, context.visibleBounds(), preparedHeaders, true);
+        try {
+            withScreenScope(() -> {
+                init();
+                preparedHeaders = exposingHeaderButtons ? headerButtons() : List.of();
+                host.linkPaint(this, screen, context.visibleBounds(), preparedHeaders, true);
+                withPresentation(() -> screen.advanceOwner(context, mouseX, mouseY, delta, true));
+            });
+        } catch (RuntimeException | Error failure) {
+            host.unlinkPaint(this);
+            throw failure;
+        }
+    }
+
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        init();
-        List<AnimatedWidget> exposedHeaders = exposingHeaderButtons ? headerButtons() : List.of();
+        if (initialized) screen.paintPreview(context);
+    }
+
+    public void renderHints(IDrawContext context) {
+        if (initialized) withPresentation(() -> screen.renderPreparedHints(context));
+    }
+
+    public void renderOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (initialized) withPresentation(() -> screen.renderPreparedOverlays(context, mouseX, mouseY, delta));
+    }
+
+    private void withPresentation(Runnable action) {
+        List<AnimatedWidget> exposedHeaders = preparedHeaders;
         List<Boolean> visibility = new ArrayList<>();
         for (AnimatedWidget widget : exposedHeaders) {
             visibility.add(widget.visible);
@@ -329,12 +356,22 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         boolean deferred = screen.isOverlayPassDeferred();
         screen.setOverlayPassDeferred(true);
         try {
-            screen.renderHandler(context, mouseX, mouseY, delta);
+            withScreenScope(action);
         } finally {
             screen.setOverlayPassDeferred(deferred);
             for (int i = 0; i < exposedHeaders.size(); i++) {
                 exposedHeaders.get(i).visible = visibility.get(i);
             }
+        }
+    }
+
+    private void withScreenScope(Runnable action) {
+        Screen previous = ScreenManager.currentScreen;
+        ScreenManager.currentScreen = screen;
+        try {
+            ScreenManager.getInstance().withRenderingScreen(screen, action);
+        } finally {
+            if (ScreenManager.currentScreen == screen) ScreenManager.currentScreen = previous;
         }
     }
 

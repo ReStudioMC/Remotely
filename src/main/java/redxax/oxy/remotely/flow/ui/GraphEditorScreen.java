@@ -133,9 +133,9 @@ import restudio.rescreen.platform.FadeMask;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
-import restudio.rescreen.platform.input.ReLifecycleEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
@@ -263,6 +263,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private long graphRenderFailureVersion = -1L;
     private FlowGraph graphRenderFailureGraph;
     private boolean graphRenderMutationPending;
+    private final PaintFragment graphPaint = new PaintFragment();
+    private List<FlowNodeWidget> preparedGraphNodes = List.of();
+    private ReSyncStudioView preparedStudioView;
+    private boolean preparedStartup;
+    private boolean preparedGraph;
+    private float preparedGraphDelta;
     private GraphRenderIndex graphRenderIndex;
     private final BrowserSafeState.ReferenceValue<GraphRenderBuildResult> graphRenderBuildResult = new BrowserSafeState.ReferenceValue<>();
     private final BrowserSafeState.ReferenceValue<GraphRenderTopologyPointer> graphRenderPendingBuild = new BrowserSafeState.ReferenceValue<>();
@@ -11238,6 +11244,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     public void removed() {
+        graphPaint.clear();
+        preparedGraphNodes = List.of();
+        preparedStudioView = null;
         runCleanup(this::closeItemComponentEditor, this::closeLifecycle, this::cleanupCoreWidgetTopology, super::removed);
     }
 
@@ -15097,11 +15106,67 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     @Override
-    public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
+    protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        graphPaint.prepare(context, ownerRevision(), 0, 0, width, height,
+            paint -> prepareGraphOwner(paint, mouseX, mouseY, delta));
+    }
+
+    @Override
+    protected void advanceScene(IDrawContext context, int mouseX, int mouseY, float delta) {
+    }
+
+    @Override
+    protected boolean cachesScenePaint() { return false; }
+
+    @Override
+    protected void paintScene(IDrawContext context, float delta) {
+        context.drawFragment(graphPaint, 0, 0);
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        if (preparedStartup) {
+            renderStartupHintOverlays(context);
+            return;
+        }
+        if (preparedStudioView instanceof ScreenBackedStudioView screenView) {
+            screenView.renderHints(context);
+        }
+        if (preparedGraph) {
+            context.getMatrices().push();
+            try {
+                context.getMatrices().translate(graphOffset(width / 2.0, panX, zoomLevel), graphOffset(height / 2.0, panY, zoomLevel), 0);
+                context.getMatrices().scale(zoomLevel, zoomLevel, 1f);
+                IDrawContext worldContext = createWorldDrawContext(context);
+                double[] worldMouse = screenToWorld(mouseX, mouseY);
+                for (FlowNodeWidget widget : preparedGraphNodes) {
+                    widget.renderExpandedDropdownOverlays(worldContext, (int) worldMouse[0], (int) worldMouse[1]);
+                }
+            } finally {
+                context.getMatrices().pop();
+            }
+            float hintOffsetX = graphOffset(width / 2.0, panX, zoomLevel);
+            float hintOffsetY = graphOffset(height / 2.0, panY, zoomLevel);
+            for (FlowNodeWidget widget : preparedGraphNodes) {
+                widget.renderHintOverlay(context, hintOffsetX, hintOffsetY, zoomLevel);
+            }
+        }
+        renderStudioHints(context, mouseX, mouseY, preparedGraphDelta);
+        if (activeStudioDocument != null && preparedStudioView == null && paletteStudioPanel != null) {
+            renderStudioPanelHints(paletteStudioPanel, context);
+        }
+        if (itemComponentEditor != null && itemComponentEditor.isPresenting()) {
+            itemComponentEditor.renderHints(context);
+        }
+    }
+
+    private void prepareGraphOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
         long frameStartedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
-        lifecycle(new ReLifecycleEvent(this, this, System.nanoTime(), ScreenManager.getInstance().inputState().modifiers(),
-            ReLifecycleEvent.Action.TICK, width, height));
-        updateTransforms(delta);
+        preparedStartup = false;
+        preparedGraph = false;
+        preparedGraphNodes = List.of();
+        preparedStudioView = null;
+        preparedGraphDelta = delta;
         syncWorkspace(mouseX, mouseY, delta);
         if (delegatedWorkspaceAwareness == null) {
             prepareWorkspaceCollaborationView();
@@ -15123,12 +15188,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
 
         if (studioMode && startupState != StudioStartupState.READY) {
+            preparedStartup = true;
             renderStartupSurface(context, mouseX, mouseY, delta);
             return;
         }
 
         if (activeView != null) {
+            preparedStudioView = activeView;
             activeView.resize(width, studioEditorHeight());
+            if (activeView instanceof ScreenBackedStudioView screenView) {
+                screenView.advanceOwner(context, mouseX, mouseY, delta);
+            }
             activeView.render(context, mouseX, mouseY, delta);
             boolean nestedGraph = activeView instanceof ScreenBackedStudioView screenView && screenView.screen() instanceof GraphEditorScreen;
             if (nestedGraph) {
@@ -15167,6 +15237,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         flushGraphRenderGeometry();
         WorldBounds renderBounds = graphViewportBounds();
         List<FlowNodeWidget> visibleNodes = visibleGraphNodes(renderBounds);
+        preparedGraph = true;
+        preparedGraphNodes = visibleNodes;
         long visibilityFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         if (ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG && graph != null) {
             long revision = graph.getResourceRevision();
@@ -15223,7 +15295,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             int previousHeight = flowNodeWidget.getHeight();
             worldContext.getMatrices().push();
             try {
-                worldContext.beginLayer();
+                PaintFragment.drawNative(worldContext, new PaintFragment.NativeDraw.Layer(false, null, null));
                 flowNodeWidget.render(worldContext, worldMouseX, worldMouseY, delta);
             } finally {
                 worldContext.getMatrices().pop();
@@ -15236,12 +15308,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         renderDebugNodeOverlay(worldContext);
         long nodesFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         context.getMatrices().pop();
-        float hintOffsetX = graphOffset(width / 2.0, panX, zoomLevel);
-        float hintOffsetY = graphOffset(height / 2.0, panY, zoomLevel);
-        for (FlowNodeWidget flowNodeWidget : visibleNodes) {
-            flowNodeWidget.renderHintOverlay(context, hintOffsetX, hintOffsetY, zoomLevel);
-        }
-
         renderCoreWidgetPublicationFailure(context);
         renderWorkspaceSelectors(context);
         renderWireCompatibilityPreview(context, worldMouseX, worldMouseY);
@@ -15666,7 +15732,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (welcomeServerButton != null && welcomeServerButton.isVisible()) {
             welcomeServerButton.render(context, mouseX, mouseY, delta);
         }
-        renderStartupHintOverlays(context);
     }
 
     private void renderStartupHintOverlays(IDrawContext context) {
@@ -15687,7 +15752,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             renderStudioPanel(paletteStudioPanel, context, mouseX, mouseY, delta);
         }
         if (itemComponentEditor != null && itemComponentEditor.isPresenting()) {
-            itemComponentEditor.render(context, mouseX, mouseY, delta);
+            itemComponentEditor.prepareOwnerPaint(context, mouseX, mouseY, delta);
+            itemComponentEditor.paintPrepared(context, mouseX, mouseY, delta);
         }
     }
 
@@ -21049,10 +21115,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void drawMinecraftTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, Identifier fallbackId, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
-        if (MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight)) {
-            return;
-        }
-        MinecraftUiPreviewRenderer.drawImage(context, fallbackId, x, y, width, height);
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v,
+            regionWidth, regionHeight, textureWidth, textureHeight,
+            paint -> MinecraftUiPreviewRenderer.drawImage(paint, fallbackId, x, y, width, height));
     }
 
     private Long parseNullableLong(String value) {
