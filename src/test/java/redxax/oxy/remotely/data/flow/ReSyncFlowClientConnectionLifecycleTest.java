@@ -37,6 +37,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -450,13 +451,14 @@ class ReSyncFlowClientConnectionLifecycleTest {
     }
 
     @Test
-    void playerSnapshotWithoutWatchedPlayersFollowsSubscriptionOnEveryConnection() throws Exception {
+    void playerSnapshotFollowsProtocolSubscriptionOnEveryConnection() throws Exception {
         TestTransport transport = new TestTransport();
         ReSyncFlowClient client = new ReSyncFlowClient(TEST_SERVER.canonicalText(), transport, null);
         AtomicInteger connections = new AtomicInteger();
         CountDownLatch disconnected = new CountDownLatch(1);
         client.setConnectionListener(() -> {
             client.requestPlayerTrackingSnapshot();
+            client.requestPlayerControlCapabilities();
             connections.incrementAndGet();
         });
         client.setDisconnectListener(disconnected::countDown);
@@ -471,7 +473,14 @@ class ReSyncFlowClientConnectionLifecycleTest {
                     Thread.onSpinWait();
                 }
                 assertEquals(connection, connections.get());
-                assertTrue(fieldSet(client, "watchedPlayers").isEmpty());
+                assertTrue(fieldMap(client, "watchedPlayers").isEmpty());
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+                while (System.nanoTime() < deadline && transport.sentFrames().stream().skip(offset)
+                    .noneMatch(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+                        && frame.channel() == ReSyncProtocolContract.CHANNEL_PLAYER_TRACKING_ID
+                        && new String(frame.payload(), StandardCharsets.UTF_8).contains("\"action\":\"snapshot\""))) {
+                    Thread.sleep(1L);
+                }
                 List<ReSyncDecodedFrame> frames = transport.sentFrames();
                 int subscription = -1;
                 int snapshot = -1;
@@ -499,7 +508,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
     }
 
     @Test
-    void startupSubscriptionsPrecedeRetainedDataAfterReconnect() throws Exception {
+    void startupSubscriptionsPrecedeTheirChannelDataAfterReconnect() throws Exception {
         TestTransport transport = new TestTransport();
         ReSyncFlowClient client = new ReSyncFlowClient(TEST_SERVER.canonicalText(), transport, null);
         CountDownLatch firstConnected = new CountDownLatch(1);
@@ -569,6 +578,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
         });
         client.setDisconnectListener(disconnected::countDown);
 
+        client.retainStudioData();
         try {
             client.connect().join();
             assertTrue(transport.awaitHandshakeRequests(1, 2, TimeUnit.SECONDS));
@@ -596,6 +606,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
         CountDownLatch connected = new CountDownLatch(1);
         client.setConnectionListener(connected::countDown);
 
+        client.retainStudioData();
         try {
             client.connect().join();
             transport.receive(handshakeFrame());
@@ -815,14 +826,13 @@ class ReSyncFlowClientConnectionLifecycleTest {
 
     @SuppressWarnings("unchecked")
     private static void addWatchedPlayer(ReSyncFlowClient client) throws Exception {
-        Field field = ReSyncFlowClient.class.getDeclaredField("watchedPlayers");
-        field.setAccessible(true);
-        ((Set<UUID>) field.get(client)).add(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"));
+        client.watchPlayer(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"));
     }
 
     private static void assertStartupSubscriptionsPrecedeData(TestTransport transport, int offset) {
         List<ReSyncDecodedFrame> frames = transport.sentFrames();
         List<String> subscriptions = new ArrayList<>();
+        Set<Short> subscribedChannels = new HashSet<>();
         int firstData = -1;
         int playerSubscription = -1;
         int playerWatch = -1;
@@ -833,6 +843,15 @@ class ReSyncFlowClientConnectionLifecycleTest {
             if (frame.messageType() == ReSyncProtocolContract.MESSAGE_SUBSCRIBE) {
                 String channel = subscriptionChannel(frame.payload());
                 subscriptions.add(channel);
+                short numeric = switch (channel) {
+                    case "flow" -> ReSyncProtocolContract.CHANNEL_FLOW_ID;
+                    case "world_management" -> ReSyncProtocolContract.CHANNEL_WORLD_MANAGEMENT_ID;
+                    case "worldgen" -> ReSyncProtocolContract.CHANNEL_WORLDGEN_ID;
+                    case "player_tracking" -> ReSyncProtocolContract.CHANNEL_PLAYER_TRACKING_ID;
+                    case "plugin:test" -> PLUGIN_CHANNEL_ID;
+                    default -> -1;
+                };
+                subscribedChannels.add(numeric);
                 if ("player_tracking".equals(channel)) {
                     playerSubscription = i;
                 }
@@ -840,6 +859,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
                     pluginSubscription = i;
                 }
             } else if (frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA) {
+                assertTrue(subscribedChannels.contains(frame.channel()), "Data preceded its channel subscription");
                 if (firstData < 0) {
                     firstData = i;
                 }
@@ -858,13 +878,8 @@ class ReSyncFlowClientConnectionLifecycleTest {
         assertTrue(subscriptions.contains("player_tracking"));
         assertTrue(subscriptions.contains("plugin:test"));
         assertTrue(firstData >= 0);
-        for (int i = offset; i < frames.size(); i++) {
-            if (frames.get(i).messageType() == ReSyncProtocolContract.MESSAGE_SUBSCRIBE) {
-                assertTrue(i < firstData);
-            }
-        }
         assertTrue(playerSubscription >= 0 && playerSubscription < firstData);
-        assertTrue(pluginSubscription >= 0 && pluginSubscription < firstData);
+        assertTrue(pluginSubscription >= 0);
         assertTrue(playerWatch >= 0 && playerSubscription < playerWatch);
         assertTrue(pluginData >= 0 && pluginSubscription < pluginData);
     }

@@ -2,11 +2,16 @@ package redxax.oxy.remotely.data.flow;
 
 import restudio.resync.flow.identity.ServerId;
 
+import java.time.Duration;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public interface ReSyncFrameTransport {
+    default Duration responseWaitBudget() {
+        return Duration.ZERO;
+    }
+
     default void renewSession(String ticket) {
     }
 
@@ -201,6 +206,10 @@ public interface ReSyncFrameTransport {
 
     default void setFrameAdmissionHandler(Predicate<byte[]> handler) {
         setFrameHandler(frame -> handler.test(frame));
+    }
+
+    default boolean retainsRejectedFrames() {
+        return false;
     }
 
     void setCloseHandler(Runnable handler);

@@ -28,6 +28,8 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import redxax.oxy.remotely.util.BrowserWork;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -38,7 +40,6 @@ import java.util.Optional;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -106,17 +107,24 @@ final class FlowManagerCoreQueryPerformanceTest {
         try (Fixture fixture = new Fixture()) {
             fixture.session.setNodePosition(NODE, 12.0, 24.0);
             ReSyncCatalogAuthoringProjection.Snapshot original = fixture.client.catalogAuthoringProjection().active().orElseThrow();
-            publish(fixture.client, publication(Map.of("changed", true)), 2L);
+            ReSyncCatalogPublicationProjection.Snapshot originalNodes = fixture.client.catalogPublicationProjection().active().orElseThrow();
+            publish(fixture.client, publication(new CatalogBinding(55L, "6".repeat(64), "7".repeat(64)), Map.of("changed", true)), 2L);
             ReSyncCatalogAuthoringProjection.Snapshot replacement = fixture.client.catalogAuthoringProjection().active().orElseThrow();
+            ReSyncCatalogPublicationProjection.Snapshot replacementNodes = fixture.client.catalogPublicationProjection().active().orElseThrow();
 
             assertFalse(fixture.current());
             assertTrue(fixture.dirty());
             assertSame(fixture.session, fixture.storedSession());
 
             fixture.client.catalogAuthoringProjection().restorePrepared(original);
+            fixture.client.catalogPublicationProjection().restorePrepared(originalNodes, originalNodes.publication().key());
+            load(fixture.manager, fixture.client, fixture.graph);
             assertTrue(fixture.current());
             fixture.client.publicationReads = 0;
-            fixture.client.rollover = () -> fixture.client.catalogAuthoringProjection().restorePrepared(replacement);
+            fixture.client.rollover = () -> {
+                fixture.client.catalogAuthoringProjection().restorePrepared(replacement);
+                fixture.client.catalogPublicationProjection().restorePrepared(replacementNodes, replacementNodes.publication().key());
+            };
             fixture.client.rolloverRead = 3;
 
             assertFalse(fixture.current());
@@ -252,10 +260,14 @@ final class FlowManagerCoreQueryPerformanceTest {
     }
 
     private static CatalogAuthoringPublication publication(Map<String, ?> unknown) {
+        return publication(BINDING, unknown);
+    }
+
+    private static CatalogAuthoringPublication publication(CatalogBinding binding, Map<String, ?> unknown) {
         List<CatalogAuthoringPublication.SectionProjection> sections = List.of(
             section(CatalogAuthoringPublication.Section.TYPES), section(CatalogAuthoringPublication.Section.EDITORS),
             section(CatalogAuthoringPublication.Section.PREVIEWS), section(CatalogAuthoringPublication.Section.CAPABILITIES));
-        return new CatalogAuthoringPublication(BINDING, new CatalogVersion(1, 0), CatalogProjectionVersion.current(),
+        return new CatalogAuthoringPublication(binding, new CatalogVersion(1, 0), CatalogProjectionVersion.current(),
             sections, Set.of(), unknown);
     }
 
@@ -264,9 +276,9 @@ final class FlowManagerCoreQueryPerformanceTest {
     }
 
     private static void publish(TestClient client, CatalogAuthoringPublication authoring, long revision) {
-        CatalogCacheKey key = new CatalogCacheKey(SERVER, BINDING, CatalogProjectionVersion.current());
+        CatalogCacheKey key = new CatalogCacheKey(SERVER, authoring.binding(), CatalogProjectionVersion.current());
         CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL, key,
-            BINDING, revision, List.of(), authoring, Map.of());
+            authoring.binding(), revision, List.of(), authoring, Map.of());
         CatalogCachePublicationCodec codec = new CatalogCachePublicationCodec();
         ReSyncCatalogPublicationReceiptHandler handler = new ReSyncCatalogPublicationReceiptHandler(SERVER,
             "core-query-performance", client.catalogPublicationProjection(), client.catalogAuthoringProjection(), null);
@@ -371,7 +383,7 @@ final class FlowManagerCoreQueryPerformanceTest {
             assertTrue(manager.requestCoreGraphHydration(SERVER.canonicalText(), ReSyncResourceType.COMMAND, RESOURCE.id()));
             Field field = FlowManager.class.getDeclaredField("projectMetadataHydrations");
             field.setAccessible(true);
-            ((ThreadPoolExecutor) field.get(manager)).submit(() -> {}).get(3L, TimeUnit.SECONDS);
+            JvmAsyncBridge.toFuture(((BrowserWork.Executor) field.get(manager)).submit(() -> {})).get(3L, TimeUnit.SECONDS);
             session = manager.peekCoreGraphEditorSession(SERVER.canonicalText(),
                 ReSyncResourceType.COMMAND, RESOURCE.id()).orElseThrow();
         }

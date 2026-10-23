@@ -4,19 +4,44 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.TypeAdapter;
 import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import com.google.gson.stream.JsonWriter;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.data.FlowDataTypeAdapter;
 import redxax.oxy.remotely.flow.registry.NodeDefinition;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
+import restudio.rebase.platform.jvm.NativeFileAttributes;
+import restudio.rebase.util.DurableDocument;
+import restudio.rebase.util.DurableFiles;
+import restudio.rebase.util.SystemUtils;
+import restudio.resync.flow.canonical.CanonicalLimits;
 
 import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
+import java.io.StringReader;
+import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.DirectoryStream;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 public final class DesktopReSyncStorage implements ReSyncStorage {
     private static final Gson GSON = new GsonBuilder()
@@ -34,10 +59,28 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         })
         .create();
     private static final Map<String, DesktopReSyncStorage> INTERN = new HashMap<>();
+    private static final int JOURNAL_LIMIT = 16777216;
+    private static final int BODY_LIMIT = 1048576;
     private final Path path;
+    private final Map<Path, DurableDocument> documents = new LinkedHashMap<>(16, 0.75f, true);
+    private boolean directoriesReady;
+    private boolean legacyChecked;
+    private ReadStamp legacyStamp;
+    private boolean legacyJournal;
+    private ReadStamp textStamp;
+    private WeakReference<String> text = new WeakReference<>(null);
+    private String pinnedText;
+    private int readers;
+
+    private record Stamp(Object key, long bytes, Object modified, Object created, Object changed, Object owner) { }
+    private record ReadStamp(Stamp file, Stamp parent) { }
+    private record Security(Object owner, Object group, Object permissions) { }
+    private record ParentStamp(Object key, Object created, Object owner) { }
+    private record BodyStamp(String key, Stamp stamp) { }
+    private record MutationStamp(Path source, ParentStamp parent, Stamp journal, Stamp legacy, List<BodyStamp> bodies) { }
 
     private DesktopReSyncStorage(Path path) {
-        this.path = path;
+        this.path = path.toAbsolutePath().normalize();
     }
 
     public static ReSyncStorage fromKey(Object key) {
@@ -60,46 +103,448 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         return path;
     }
 
+    private Path file(String key) {
+        if (MUTATION_RECOVERY_KEY.equals(key)) return path.resolveSibling(path.getFileName() + ".mutation-recovery-v1");
+        if (key != null && key.startsWith(MUTATION_BODY_PREFIX)) {
+            String id = key.substring(MUTATION_BODY_PREFIX.length());
+            if (!UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("Retained Mutation Identity Is Invalid");
+            return path.resolveSibling(path.getFileName() + "." + MUTATION_BODY_PREFIX + id);
+        }
+        return path;
+    }
+
+    private int limit(String key) {
+        if (MUTATION_RECOVERY_KEY.equals(key)) return JOURNAL_LIMIT;
+        if (key != null && key.startsWith(MUTATION_BODY_PREFIX)) return BODY_LIMIT;
+        return CanonicalLimits.catalog().inputBytes();
+    }
+
+    private DurableDocument document(String key) throws IOException {
+        Path target = file(key);
+        DurableDocument document = documents.get(target);
+        if (document != null) return document;
+        if (documents.size() >= 512) {
+            var entries = documents.entrySet().iterator();
+            while (entries.hasNext()) {
+                if (entries.next().getValue().settled()) {
+                    entries.remove();
+                    break;
+                }
+            }
+            if (documents.size() >= 512) throw new IOException("Resource Recovery Storage Is Busy");
+        }
+        document = new DurableDocument(target, Math.multiplyExact(limit(key), 3));
+        documents.put(target, document);
+        return document;
+    }
+
+    private void invalidateReads() {
+        legacyChecked = false;
+        legacyStamp = null;
+        textStamp = null;
+        text.clear();
+        pinnedText = null;
+    }
+
     @Override
-    public String read(String key) {
+    public synchronized void retainReadResidency() {
+        readers = Math.incrementExact(readers);
+    }
+
+    @Override
+    public synchronized void releaseReadResidency() {
+        if (readers > 0) readers--;
+        if (readers == 0) invalidateReads();
+    }
+
+    private void recover(DurableDocument document) throws IOException {
         try {
-            return Files.isRegularFile(path) ? Files.readString(path) : null;
+            if (!document.settled()) invalidateReads();
+            document.recover();
+            if (!document.settled()) invalidateReads();
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw failure;
+        }
+    }
+
+    private void admitText(ReadStamp stamp, String value) {
+        textStamp = stamp;
+        text = new WeakReference<>(value);
+        pinnedText = readers > 0 ? value : null;
+    }
+
+    private String readDocument(String key) throws IOException {
+        try {
+            requireAccess();
+            Path target = file(key);
+            DurableDocument document = document(key);
+            recover(document);
+            ReadStamp before = readStamp(target);
+            boolean payload = target.equals(path);
+            String resident = pinnedText != null ? pinnedText : text.get();
+            if (payload && document.settled() && trustworthy(before) && before.equals(textStamp) && resident != null) {
+                requireAccess();
+                if (!before.equals(readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
+                if (readers > 0) pinnedText = resident;
+                return resident;
+            }
+            if (payload) invalidateReads();
+            byte[] bytes = document.read();
+            if (!Objects.equals(before, readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
+            if (bytes == null) return null;
+            if (bytes.length > Math.multiplyExact(limit(key), 3)) throw new IOException("Resource Recovery Storage Is Too Large");
+            CharBuffer characters = CharBuffer.allocate(Math.min(bytes.length, limit(key) + 1));
+            CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+            CoderResult decoded = decoder.decode(ByteBuffer.wrap(bytes), characters, true);
+            if (decoded.isError()) decoded.throwException();
+            if (decoded.isOverflow() || characters.position() > limit(key)) throw new IOException("Resource Recovery Storage Is Too Large");
+            CoderResult flushed = decoder.flush(characters);
+            if (flushed.isError()) flushed.throwException();
+            if (flushed.isOverflow() || characters.position() > limit(key)) throw new IOException("Resource Recovery Storage Is Too Large");
+            String value = characters.flip().toString();
+            requireAccess();
+            if (!Objects.equals(before, readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
+            if (payload && document.settled() && trustworthy(before)) admitText(before, value);
+            return value;
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw failure;
+        }
+    }
+
+    @Override
+    public synchronized String read(String key) {
+        try {
+            return readDocument(key);
         } catch (Exception ignored) {
+            if (MUTATION_RECOVERY_KEY.equals(key) || key != null && key.startsWith(MUTATION_BODY_PREFIX)) throw new IllegalStateException("Resource Recovery Storage Could Not Be Read", ignored);
             return null;
         }
     }
 
     @Override
-    public void write(String key, String value) {
-        Path temporary = null;
+    public synchronized void write(String key, String value) {
         try {
-            Path parent = path.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
-            temporary = path.resolveSibling(path.getFileName() + ".tmp");
-            Files.writeString(temporary, value == null ? "" : value);
-            try {
-                Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException exception) {
-                Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
-            }
+            if ("payload".equals(key) && readLegacyMutationJournal() != null) throw new IOException("Original Resource Recovery Storage Must Be Migrated Before Catalog Replacement");
+            writeDocument(key, value);
         } catch (Exception ignored) {
-            if (temporary != null) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (Exception ignoredCleanup) {
+            invalidateReads();
+            throw new IllegalStateException("ReSync Cache Could Not Be Stored", ignored);
+        }
+    }
+
+    private void writeDocument(String key, String value) throws IOException {
+        writeDocument(key, value, () -> { });
+    }
+
+    private void ensureDirectories() throws IOException {
+        if (directoriesReady) return;
+        DurableFiles.directories(path.getParent(), directory -> {
+            if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
+            }
+        });
+        directoriesReady = true;
+    }
+
+    private void writeDocument(String key, String value, DurableDocument.Guard guard) throws IOException {
+        try {
+            requireAccess();
+            String valueText = value == null ? "" : value;
+            if (valueText.length() > limit(key)) throw new IOException("Resource Recovery Storage Is Too Large");
+            ensureDirectories();
+            Path target = file(key);
+            DurableDocument document = document(key);
+            recover(document);
+            ReadStamp before = readStamp(target);
+            boolean known = target.equals(path) && legacyChecked && before.equals(legacyStamp)
+                && valueText.equals(pinnedText != null ? pinnedText : text.get());
+            boolean journal = known && legacyJournal;
+            invalidateReads();
+            ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(valueText));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
+            document.write(bytes, () -> {
+                requireAccess();
+                guard.require();
+                ReadStamp current = readStamp(target);
+                if (!sameParent(before, current) || !Objects.equals(before.file(), current.file())) {
+                    throw new IOException("Resource Recovery Storage Changed Before Replacement");
+                }
+            });
+            ReadStamp committed = readStamp(target);
+            if (!sameParent(before, committed)) throw new IOException("Resource Recovery Storage Parent Changed");
+            byte[] actual = document.read();
+            if (!Arrays.equals(bytes, actual) || !committed.equals(readStamp(target))) {
+                throw new IOException("Resource Recovery Storage Changed During Admission");
+            }
+            requireAccess();
+            if (target.equals(path) && document.settled() && trustworthy(committed)) {
+                boolean classified = known;
+                if (!known) {
+                    try {
+                        journal = classify(valueText);
+                        classified = true;
+                    } catch (IOException | RuntimeException invalid) {
+                        classified = false;
+                    }
+                }
+                if (!committed.equals(readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
+                admitText(committed, valueText);
+                if (classified) {
+                    legacyStamp = committed;
+                    legacyJournal = journal;
+                    legacyChecked = true;
                 }
             }
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw failure;
         }
     }
 
     @Override
-    public void remove(String key) {
+    public synchronized String readLegacyMutationJournal() {
         try {
-            Files.deleteIfExists(path);
+            requireAccess();
+            DurableDocument document = document("payload");
+            recover(document);
+            ReadStamp observed = readStamp(path);
+            if (legacyChecked && document.settled() && trustworthy(observed) && observed.equals(legacyStamp)) {
+                if (!legacyJournal) {
+                    if (!observed.equals(readStamp(path))) throw new IOException("Legacy Resource Recovery Storage Changed During Admission");
+                    return null;
+                }
+                String value = readDocument("payload");
+                if (!observed.equals(readStamp(path))) throw new IOException("Legacy Resource Recovery Storage Changed During Admission");
+                return value;
+            }
+            invalidateReads();
+            String text = readDocument("payload");
+            boolean journal = classify(text);
+            if (!Objects.equals(observed, readStamp(path))) throw new IOException("Legacy Resource Recovery Storage Changed During Admission");
+            legacyStamp = observed;
+            legacyJournal = journal;
+            legacyChecked = document.settled() && trustworthy(observed);
+            return journal ? text : null;
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw new IllegalStateException("Original Resource Recovery Storage Could Not Be Read", failure);
+        }
+    }
+
+    private static boolean classify(String text) throws IOException {
+        boolean journal = false;
+        boolean catalog = false;
+        if (text != null && !text.isBlank()) {
+            try (JsonReader reader = new JsonReader(new StringReader(text))) {
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String key = reader.nextName();
+                    if (key.equals("version") || key.equals("mutations")) journal = true;
+                    if (key.equals("schemaVersion") || key.equals("servers")) catalog = true;
+                    reader.skipValue();
+                }
+                reader.endObject();
+                if (reader.peek() != JsonToken.END_DOCUMENT || journal && catalog) throw new IOException("Legacy Resource Recovery Storage Is Ambiguous");
+            } catch (IOException | RuntimeException failure) {
+                if (journal || !catalog) throw new IOException("Legacy Resource Recovery Storage Is Invalid", failure);
+            }
+        }
+        return journal;
+    }
+
+    @Override
+    public synchronized void requireMutationStamp(Object expected, Set<String> bodies) {
+        try {
+            requireAccess();
+            if (!Objects.equals(expected, mutationStamp(bodies))) throw new IllegalStateException("Resource Recovery Storage Changed");
+        } catch (RuntimeException failure) {
+            invalidateReads();
+            throw failure;
+        }
+    }
+
+    @Override
+    public synchronized void retireLegacyMutationJournal(String original) {
+        retireLegacyMutationJournal(original, mutationStamp(Set.of()), Set.of());
+    }
+
+    @Override
+    public synchronized void retireLegacyMutationJournal(String original, Object expected, Set<String> bodies) {
+        requireMutationStamp(expected, bodies);
+        if (original == null || !original.equals(readLegacyMutationJournal())) {
+            invalidateReads();
+            throw new IllegalStateException("Original Resource Recovery Storage Changed");
+        }
+        try {
+            writeDocument("payload", "", () -> requireMutationStamp(expected, bodies));
+        } catch (IOException failure) {
+            throw new IllegalStateException("Original Resource Recovery Storage Could Not Be Retired", failure);
+        }
+    }
+
+    @Override
+    public synchronized Object mutationStamp(Set<String> bodies) {
+        if (bodies.size() > 256) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+        try {
+            ensureDirectories();
+            Path parent = path.getParent();
+            BasicFileAttributes attributes = NativeFileAttributes.read(parent);
+            if (!attributes.isDirectory() || attributes.fileKey() == null || !parent.equals(parent.toRealPath())) {
+                throw new IOException("Resource Recovery Storage Parent Changed");
+            }
+            ParentStamp anchor = new ParentStamp(attributes.fileKey(), attributes.creationTime(), owner(parent));
+            Stamp journal = mutationDocumentStamp(MUTATION_RECOVERY_KEY);
+            Stamp legacy = mutationDocumentStamp("payload");
+            List<BodyStamp> entries = new ArrayList<>(bodies.size());
+            for (String body : bodies.stream().sorted().toList()) {
+                if (!body.startsWith(MUTATION_BODY_PREFIX)) throw new IOException("Resource Recovery Storage Body Is Invalid");
+                entries.add(new BodyStamp(body, mutationDocumentStamp(body)));
+            }
+            BasicFileAttributes after = NativeFileAttributes.read(parent);
+            if (!anchor.equals(new ParentStamp(after.fileKey(), after.creationTime(), owner(parent)))
+                    || !parent.equals(parent.toRealPath())) throw new IOException("Resource Recovery Storage Parent Changed");
+            return new MutationStamp(path, anchor, journal, legacy, List.copyOf(entries));
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw new IllegalStateException("Resource Recovery Storage Could Not Be Observed", failure);
+        }
+    }
+
+    private Stamp mutationDocumentStamp(String key) throws IOException {
+        DurableDocument document = document(key);
+        recover(document);
+        if (!document.settled()) throw new IOException("Resource Recovery Storage Publication Is Unsettled");
+        Stamp value = stamp(file(key));
+        if (value != null && (value.changed() == null || value.bytes() > Math.multiplyExact(limit(key), 3))) {
+            throw new IOException("Resource Recovery Storage Evidence Is Unavailable");
+        }
+        return value;
+    }
+
+    @Override
+    public synchronized Object replaceMutationJournal(String value, Object expected, Set<String> observed, Set<String> retained) {
+        if (!(expected instanceof MutationStamp before) || !observed.containsAll(retained)) {
+            throw new IllegalStateException("Resource Recovery Storage Evidence Is Invalid");
+        }
+        try {
+            writeDocument(MUTATION_RECOVERY_KEY, value, () -> requireMutationStamp(expected, observed));
+            MutationStamp after = (MutationStamp) mutationStamp(observed);
+            if (!before.source().equals(after.source()) || !before.parent().equals(after.parent())
+                    || !Objects.equals(before.legacy(), after.legacy()) || !before.bodies().equals(after.bodies())) {
+                throw new IOException("Resource Recovery Storage Changed During Replacement");
+            }
+            return new MutationStamp(after.source(), after.parent(), after.journal(), after.legacy(),
+                after.bodies().stream().filter(body -> retained.contains(body.key())).toList());
+        } catch (IOException | RuntimeException failure) {
+            invalidateReads();
+            throw new IllegalStateException("Resource Recovery Storage Could Not Be Replaced", failure);
+        }
+    }
+
+    private static boolean trustworthy(ReadStamp value) {
+        return value != null && value.parent() != null && value.parent().changed() != null
+            && (value.file() == null || value.file().changed() != null);
+    }
+
+    private static boolean sameParent(ReadStamp before, ReadStamp after) {
+        Stamp left = before.parent();
+        Stamp right = after.parent();
+        return left != null && right != null && left.key().equals(right.key())
+            && left.created().equals(right.created()) && left.owner().equals(right.owner());
+    }
+
+    private static ReadStamp readStamp(Path target) throws IOException {
+        Path parent = target.getParent();
+        Stamp before = nativeStamp(parent, true);
+        if (before != null && !parent.equals(parent.toRealPath())) throw new IOException("Resource Recovery Storage Parent Changed");
+        Stamp file = stamp(target);
+        Stamp after = nativeStamp(parent, true);
+        if (!Objects.equals(before, after)) throw new IOException("Resource Recovery Storage Parent Changed");
+        return new ReadStamp(file, after);
+    }
+
+    private static Object owner(Path target) throws IOException {
+        if (SystemUtils.isWindows()) return NativeFileAttributes.windowsSecurity(target);
+        if (target.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            Map<String, Object> attributes = Files.readAttributes(target, "unix:uid,gid,mode", LinkOption.NOFOLLOW_LINKS);
+            return new Security(attributes.get("uid"), attributes.get("gid"), attributes.get("mode"));
+        }
+        if (target.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            PosixFileAttributes attributes = Files.readAttributes(target, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return new Security(attributes.owner(), attributes.group(), Set.copyOf(attributes.permissions()));
+        }
+        throw new IOException("Resource Recovery Storage Security Is Unavailable");
+    }
+
+    private static Stamp stamp(Path target) throws IOException {
+        return nativeStamp(target, false);
+    }
+
+    private static Stamp nativeStamp(Path target, boolean directory) throws IOException {
+        try {
+            BasicFileAttributes value = NativeFileAttributes.read(target);
+            if ((directory ? !value.isDirectory() : !value.isRegularFile()) || value.isSymbolicLink() || value.fileKey() == null) throw new IOException("Resource Recovery Storage Identity Is Invalid");
+            if (!target.getParent().equals(target.getParent().toRealPath())) throw new IOException("Resource Recovery Storage Parent Changed");
+            Object changed = NativeFileAttributes.changed(value);
+            if (changed == null && target.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+                changed = Files.getAttribute(target, "unix:ctime", LinkOption.NOFOLLOW_LINKS);
+            }
+            return new Stamp(value.fileKey(), value.size(), value.lastModifiedTime(), value.creationTime(), changed, owner(target));
+        } catch (NoSuchFileException absent) {
+            return null;
+        }
+    }
+
+    @Override
+    public synchronized void remove(String key) {
+        try {
+            invalidateReads();
+            document(key).remove();
+        } catch (Exception ignored) {
+            if (MUTATION_RECOVERY_KEY.equals(key)) throw new IllegalStateException("Resource Recovery Storage Could Not Be Removed", ignored);
+        }
+    }
+
+    @Override
+    public synchronized void compactMutationBodies(Set<String> retained) {
+        compactMutationBodies(retained, mutationStamp(retained), retained);
+    }
+
+    @Override
+    public synchronized void compactMutationBodies(Set<String> retained, Object expected, Set<String> observed) {
+        invalidateReads();
+        requireMutationStamp(expected, observed);
+        Path parent = path.getParent();
+        if (parent == null || !Files.isDirectory(parent)) return;
+        String prefix = path.getFileName() + ".";
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(parent, path.getFileName() + "." + MUTATION_BODY_PREFIX + "*")) {
+            int scanned = 0;
+            for (Path entry : entries) {
+                if (++scanned > 512) break;
+                String key = entry.getFileName().toString().substring(prefix.length());
+                try {
+                    if (key.endsWith(".tmp")) {
+                        Path original = file(key.substring(0, key.length() - 4));
+                        if (entry.equals(original.resolveSibling(original.getFileName() + ".tmp"))) {
+                            DurableFiles.Intent removal = DurableFiles.remove(entry);
+                            requireMutationStamp(expected, observed);
+                            DurableFiles.publish(removal);
+                            DurableFiles.cleanup(removal);
+                        }
+                    } else if (!retained.contains(key) && entry.equals(file(key))) {
+                        document(key).remove(() -> requireMutationStamp(expected, observed));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         } catch (Exception ignored) {
         }
+        requireMutationStamp(expected, observed);
     }
 
     @Override

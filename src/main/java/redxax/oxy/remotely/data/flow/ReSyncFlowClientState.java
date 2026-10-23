@@ -1,7 +1,6 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonObject;
-import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
 import redxax.oxy.remotely.data.flow.world.WorldChannelMessage;
 import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.oxy.remotely.flow.data.FlowGraph;
@@ -13,9 +12,6 @@ import java.util.List;
 import java.util.Map;
 
 public interface ReSyncFlowClientState {
-    default void onPlayerTrackingUpdate(String serverId, PlayerTrackingUpdate update) {
-    }
-
     default void onWorldManagementMessage(String serverId, WorldChannelMessage message) {
     }
 

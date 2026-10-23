@@ -2,7 +2,6 @@ package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
-import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
 import redxax.oxy.remotely.data.flow.world.WorldChannelMessage;
 import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.oxy.remotely.flow.data.CustomContentGraphAdapter;
@@ -37,11 +36,6 @@ public final class DesktopReSyncFlowClientState implements ReSyncFlowClientState
     public DesktopReSyncFlowClientState(FlowManager manager, ReSyncLuckPermsHolder luckPerms) {
         this.manager = manager;
         this.luckPerms = luckPerms;
-    }
-
-    @Override
-    public void onPlayerTrackingUpdate(String serverId, PlayerTrackingUpdate update) {
-        manager.applyPlayerTrackingUpdate(serverId, update);
     }
 
     @Override

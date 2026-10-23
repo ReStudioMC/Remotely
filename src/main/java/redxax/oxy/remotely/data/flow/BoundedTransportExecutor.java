@@ -13,6 +13,9 @@ import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 final class BoundedTransportExecutor {
+    private static final int DRAIN_LIMIT = 32;
+    private static final long DRAIN_NANOS = 4_000_000L;
+
     enum Priority {
         REPLACEABLE,
         STANDARD,
@@ -33,6 +36,8 @@ final class BoundedTransportExecutor {
     private boolean shutdown;
     private boolean terminated;
     private boolean draining;
+    private boolean scheduling;
+    private Drain scheduled;
 
     BoundedTransportExecutor(String threadName, int maxCount, long maxBytes, IntSupplier generation) {
         if (maxCount < 1 || maxBytes < 1L) {
@@ -52,6 +57,20 @@ final class BoundedTransportExecutor {
 
     boolean offer(int expectedGeneration, long bytes, Priority priority, String coalesceKey,
                   Supplier<Runnable> taskFactory) {
+        return offer(expectedGeneration, bytes, priority, coalesceKey, taskFactory, true);
+    }
+
+    boolean tryOffer(int expectedGeneration, long bytes, Priority priority, String coalesceKey, Runnable task) {
+        return tryOffer(expectedGeneration, bytes, priority, coalesceKey, () -> task);
+    }
+
+    boolean tryOffer(int expectedGeneration, long bytes, Priority priority, String coalesceKey,
+                     Supplier<Runnable> taskFactory) {
+        return offer(expectedGeneration, bytes, priority, coalesceKey, taskFactory, false);
+    }
+
+    private boolean offer(int expectedGeneration, long bytes, Priority priority, String coalesceKey,
+                          Supplier<Runnable> taskFactory, boolean waitForCapacity) {
         Objects.requireNonNull(priority, "Transport work priority is required");
         Objects.requireNonNull(taskFactory, "Transport work factory is required");
         long retainedBytes = Math.max(1L, bytes);
@@ -67,7 +86,7 @@ final class BoundedTransportExecutor {
                 while (true) {
                     List<Work> removals = plannedRemovals(priority, coalesceKey, retainedBytes);
                     if (removals == null) {
-                        if (priority == Priority.LOSSLESS || priority == Priority.TERMINAL) {
+                        if (waitForCapacity && (priority == Priority.LOSSLESS || priority == Priority.TERMINAL)) {
                             try {
                                 lock.wait();
                             } catch (InterruptedException exception) {
@@ -86,10 +105,11 @@ final class BoundedTransportExecutor {
                     }
                     add(new Work(expectedGeneration, retainedBytes, priority, coalesceKey, task));
                     lock.notifyAll();
-                    scheduleDrainLocked();
-                    return true;
+                    break;
                 }
             }
+            scheduleDrain();
+            return true;
         } finally {
             if (interrupted) {
                 TaskIdentities.access.interrupt();
@@ -119,21 +139,25 @@ final class BoundedTransportExecutor {
         synchronized (lock) {
             shutdown = true;
             lock.notifyAll();
-            scheduleDrainLocked();
         }
+        scheduleDrain();
     }
 
     public List<Runnable> shutdownNow() {
+        List<Runnable> pending;
         synchronized (lock) {
             shutdown = true;
-            List<Runnable> pending = queue.stream().map(Work::task).toList();
+            pending = new ArrayList<>(queue.stream().map(Work::task).toList());
             queue.clear();
             replaceable.clear();
             queuedBytes = 0L;
+            scheduled = null;
+            if (!draining) {
+                terminated = true;
+            }
             lock.notifyAll();
-            scheduleDrainLocked();
-            return new ArrayList<>(pending);
         }
+        return pending;
     }
 
     public boolean isShutdown() {
@@ -162,60 +186,98 @@ final class BoundedTransportExecutor {
         }
     }
 
-    private void scheduleDrainLocked() {
-        if (draining || terminated) {
-            return;
+    private void scheduleDrain() {
+        synchronized (lock) {
+            if (scheduling) {
+                return;
+            }
+            scheduling = true;
         }
-        draining = true;
-        BrowserWork.execute(this::drain);
-    }
-
-    private void drain() {
         while (true) {
-            Work work;
+            Drain next;
             synchronized (lock) {
-                if (queue.isEmpty()) {
-                    draining = false;
-                    if (shutdown) {
+                if (draining || scheduled != null || queue.isEmpty() || terminated) {
+                    scheduling = false;
+                    if (shutdown && !draining && queue.isEmpty()) {
                         terminated = true;
                     }
                     lock.notifyAll();
                     return;
                 }
-                work = queue.removeFirst();
-                queuedBytes -= work.bytes();
-                if (work.coalesceKey() != null) {
-                    replaceable.remove(work.coalesceKey(), work);
-                }
-                lock.notifyAll();
-            }
-            if (work.expectedGeneration() >= 0 && work.expectedGeneration() != generation.getAsInt()) {
-                continue;
+                next = new Drain();
+                scheduled = next;
             }
             try {
-                work.task().run();
-            } catch (RuntimeException | Error ignored) {
+                BrowserWork.execute(() -> drain(next));
+            } catch (RuntimeException | Error failure) {
+                drain(next);
             }
         }
     }
 
-    private boolean fits(int count, long bytes, Priority priority) {
+    private void drain(Drain next) {
+        synchronized (lock) {
+            if (scheduled != next) {
+                return;
+            }
+            scheduled = null;
+            draining = true;
+        }
+        long started = System.nanoTime();
+        try {
+            for (int count = 0; count < DRAIN_LIMIT; count++) {
+                if (count > 0 && System.nanoTime() - started >= DRAIN_NANOS) {
+                    return;
+                }
+                Work work;
+                synchronized (lock) {
+                    if (queue.isEmpty()) {
+                        return;
+                    }
+                    work = queue.removeFirst();
+                    queuedBytes -= work.bytes();
+                    if (work.coalesceKey() != null) {
+                        replaceable.remove(work.coalesceKey(), work);
+                    }
+                    lock.notifyAll();
+                }
+                try {
+                    if (work.expectedGeneration() >= 0 && work.expectedGeneration() != generation.getAsInt()) {
+                        continue;
+                    }
+                    work.task().run();
+                } catch (RuntimeException | Error ignored) {
+                }
+            }
+        } finally {
+            synchronized (lock) {
+                draining = false;
+                if (shutdown && queue.isEmpty()) {
+                    terminated = true;
+                }
+                lock.notifyAll();
+            }
+            scheduleDrain();
+        }
+    }
+
+    private boolean fits(int count, long bytes, long incomingBytes, Priority priority) {
         int countLimit = priority == Priority.TERMINAL ? maxCount : maxCount - terminalReserveCount;
         long byteLimit = priority == Priority.TERMINAL ? maxBytes : maxBytes - terminalReserveBytes;
-        return count < countLimit && bytes <= byteLimit;
+        return count < countLimit && incomingBytes <= byteLimit && bytes <= byteLimit - incomingBytes;
     }
 
     private List<Work> plannedRemovals(Priority priority, String coalesceKey, long incomingBytes) {
         List<Work> removals = new ArrayList<>();
         Work replaced = priority == Priority.REPLACEABLE && coalesceKey != null ? replaceable.get(coalesceKey) : null;
         int projectedCount = queue.size();
-        long projectedBytes = queuedBytes + incomingBytes;
+        long projectedBytes = queuedBytes;
         if (replaced != null) {
             removals.add(replaced);
             projectedCount--;
             projectedBytes -= replaced.bytes();
         }
-        if (fits(projectedCount, projectedBytes, priority)) {
+        if (fits(projectedCount, projectedBytes, incomingBytes, priority)) {
             return removals;
         }
         for (Work work : queue) {
@@ -223,7 +285,7 @@ final class BoundedTransportExecutor {
                 removals.add(work);
                 projectedCount--;
                 projectedBytes -= work.bytes();
-                if (fits(projectedCount, projectedBytes, priority)) {
+                if (fits(projectedCount, projectedBytes, incomingBytes, priority)) {
                     return removals;
                 }
             }
@@ -247,6 +309,9 @@ final class BoundedTransportExecutor {
         if (work.coalesceKey() != null) {
             replaceable.remove(work.coalesceKey(), work);
         }
+    }
+
+    private static final class Drain {
     }
 
     private record Work(int expectedGeneration, long bytes, Priority priority, String coalesceKey, Runnable task) {

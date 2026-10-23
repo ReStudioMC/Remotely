@@ -19,7 +19,6 @@ import redxax.oxy.remotely.RemotelyClient;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
-import restudio.resync.flow.cache.CatalogAuthoringPublicationCodec;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
@@ -228,6 +227,13 @@ class GenericCoreGraphRequestTest {
             assertEquals(ResourceOperationKind.LOAD, loadBinding.operation());
             assertEquals("load-flow", loadBinding.resource().id());
             assertEquals(0L, loadBinding.expectedRevision());
+            for (int index = 0; index < 20; index++) client.requestFlow("load-flow", false);
+            assertEquals(1L, transport.frames().stream()
+                .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE)
+                .map(frame -> CODEC.decodeBytes(frame.payload()))
+                .filter(envelope -> envelope.body() instanceof ProtocolBody.ResourceRequest body
+                    && body.operation().kind() == ResourceOperationKind.LOAD
+                    && load.resource().equals(envelope.resource())).count());
 
             client.requestFlowList();
             ProtocolEnvelope<Map<String, Object>> list = transport.requestEnvelope(ResourceOperationKind.LIST, null, null);
@@ -601,23 +607,11 @@ class GenericCoreGraphRequestTest {
                     new CatalogVersion(1, 0), CatalogProjectionVersion.current(), sections, Set.of());
                 CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,
                     key, BINDING, 1L, List.of(), authoring, Map.of());
-                Field publicationField = ReSyncFlowClient.class.getDeclaredField("catalogPublicationProjection");
-                publicationField.setAccessible(true);
-                ReSyncCatalogPublicationProjection publicationProjection =
-                    (ReSyncCatalogPublicationProjection) publicationField.get(client);
-                publicationProjection.acknowledgeActiveKey(key);
-                assertTrue(publicationProjection.apply(publication,
-                    new CatalogCachePublicationCodec().encodeBytes(publication)));
-                Field authoringField = ReSyncFlowClient.class.getDeclaredField("catalogAuthoringProjection");
-                authoringField.setAccessible(true);
-                ReSyncCatalogAuthoringProjection authoringProjection =
-                    (ReSyncCatalogAuthoringProjection) authoringField.get(client);
-                assertTrue(authoringProjection.apply(key, 1L, authoring,
-                    new CatalogAuthoringPublicationCodec().encodeBytes(authoring)));
-                Field authority = ReSyncFlowClient.class.getDeclaredField("catalogAuthority");
-                authority.setAccessible(true);
-                authority.set(client, ReSyncFlowClient.CatalogAuthority.TYPED_PUBLICATION);
+                Method receive = ReSyncFlowClient.class.getDeclaredMethod("handleCatalogPublication", ByteBuffer.class);
+                receive.setAccessible(true);
+                receive.invoke(client, ByteBuffer.wrap(new CatalogCachePublicationCodec().encodeBytes(publication)));
             }
+            await(client::catalogAuthorityAllowsTypedMutation);
         } catch (ReflectiveOperationException exception) {
             throw new AssertionError(exception);
         }

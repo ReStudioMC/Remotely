@@ -21,10 +21,12 @@ import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.resync.diagnostics.DiagnosticEvent;
 import restudio.resync.diagnostics.DiagnosticSink;
 import redxax.oxy.remotely.flow.data.GuiDefinition;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
+import restudio.resync.contract.canonical.CanonicalDigests;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCacheOpaque;
 import restudio.resync.flow.cache.CatalogCachePublication;
@@ -36,12 +38,17 @@ import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.identity.OperationId;
+import restudio.resync.flow.identity.ResourceTypeId;
+import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;
 import restudio.resync.flow.protocol.ResourceListRequest;
+import restudio.resync.flow.protocol.ResourceDocument;
+import restudio.resync.flow.protocol.ResourcePage;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import redxax.oxy.remotely.flow.sync.NodeRegistryRequest;
@@ -52,6 +59,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -704,9 +712,6 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             pendingTypedResourceRequests.setAccessible(true);
             assertTrue(((Map<?, ?>) pendingTypedResourceRequests.get(client)).isEmpty());
 
-            Field pendingSends = ReSyncFlowClient.class.getDeclaredField("pendingSends");
-            pendingSends.setAccessible(true);
-            assertFalse(((Set<?>) pendingSends.get(client)).isEmpty());
             assertEquals(0L, transport.sentFrames.stream()
                 .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE).count());
 
@@ -728,6 +733,146 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             assertTrue(((Map<?, ?>) pendingTypedResourceRequests.get(client)).isEmpty());
         } finally {
             client.shutdown();
+        }
+    }
+
+    @Test
+    void warmCatalogWaitsForSessionReceiptBeforeCoalescedResourceLists(@TempDir Path directory) throws Exception {
+        ServerId server = new ServerId(UUID.randomUUID());
+        CatalogCachePublication publication = publication(server);
+        CapturingTransport transport = new CapturingTransport(server);
+        transport.blockAppliedReceipt = true;
+        ReSyncCatalogPublicationCache cache = isolatedCache(directory, "delayed-lists");
+        seedCatalogPublication(cache, publication);
+        ReSyncFlowClient client = new ReSyncFlowClient(server.canonicalText(), transport, null, cache);
+        CatalogVersion version = new CatalogVersion(1, 2);
+        JsonObject capabilities = new Gson().fromJson(genericReadCapabilities(server, version), JsonObject.class);
+        capabilities.addProperty("catalogPublicationKey", publication.key().canonicalText());
+        try {
+            client.connect().join();
+            assertHydratedPublicationEventually(client, publication);
+            transport.receive(handshakeResponse(capabilities.toString()));
+            ReSyncDecodedFrame subscription = transport.sentFrames.stream()
+                .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_SUBSCRIBE)
+                .filter(frame -> {
+                    ByteBuffer payload = ByteBuffer.wrap(frame.payload());
+                    byte[] channel = new byte[payload.getInt()];
+                    payload.get(channel);
+                    return "flow".equals(new String(channel, StandardCharsets.UTF_8));
+                }).findFirst().orElseThrow();
+            ByteBuffer payload = ByteBuffer.wrap(subscription.payload());
+            payload.position(4 + payload.getInt());
+            byte[] data = new byte[payload.getInt()];
+            payload.get(data);
+            JsonObject offer = new Gson().fromJson(new String(data, StandardCharsets.UTF_8), JsonObject.class).getAsJsonObject("catalogCache");
+            assertEquals(publication.key().canonicalText(), offer.get("key").getAsString());
+            assertEquals(publication.revision(), offer.get("revision").getAsLong());
+            client.requestFlowList();
+            client.requestResourceList(ReSyncResourceType.GUI);
+            client.requestResourceList(ReSyncResourceType.GUI);
+            assertFalse(transport.sentFrames.stream().anyMatch(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE));
+            CatalogCachePublication resumed = new CatalogCachePublication(CatalogCachePublication.Kind.DELTA,
+                publication.key(), publication.revision() + 1, List.of());
+            transport.receiveCatalogPublication(new CatalogCachePublicationCodec().encodeBytes(resumed));
+            assertPublicationEventually(client, resumed);
+            assertEquals(publication.entries().getFirst(), client.catalogPublicationProjection().active().orElseThrow()
+                .entries().get(publication.entries().getFirst().definitionKey()));
+            assertFalse(transport.sentFrames.stream().anyMatch(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE));
+            transport.blockAppliedReceipt = false;
+            transport.sendReadyHandler.run();
+            List<ProtocolEnvelope<Map<String, Object>>> requests = awaitGenericReadRequests(transport);
+            assertEquals(2, requests.size());
+            assertNegotiatedRead(requests, version, ResourceOperationKind.LIST, "flow", null);
+            assertNegotiatedRead(requests, version, ResourceOperationKind.LIST, "gui", null);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    @Test
+    void failedCatalogStorageStillPublishesLiveResourceMembership() throws Exception {
+        ServerId server = new ServerId(UUID.randomUUID());
+        CatalogCachePublication publication = publication(server);
+        CapturingTransport transport = new CapturingTransport(server);
+        transport.holdAppliedDelivery = true;
+        Probe probe = new Probe();
+        ReSyncStorage storage = new ReSyncStorage() {
+            @Override public String read(String key) { return null; }
+            @Override public void write(String key, String value) { throw new IllegalStateException("QuotaExceededError"); }
+            @Override public void remove(String key) { }
+        };
+        ReSyncCatalogPublicationDecoder decoder = new ReSyncCatalogPublicationDecoder() {
+            @Override public void decode(byte[] bytes, Callback callback) {
+                callback.part(0, 1, bytes);
+                callback.completed(CanonicalDigests.sha256(bytes));
+            }
+            @Override public void cancelPending() { }
+            @Override public void close() { }
+        };
+        ReSyncFlowClient client = new ReSyncFlowClient(decoder, server.canonicalText(), transport, probe,
+            new ReSyncCatalogPublicationCache(storage));
+        JsonObject capabilities = new Gson().fromJson(genericReadCapabilities(server, new CatalogVersion(1, 1)), JsonObject.class);
+        capabilities.addProperty("catalogPublicationKey", publication.key().canonicalText());
+        try {
+            FlowManagerTestConnection.installCurrent(probe.manager, server.canonicalText(), client, transport);
+            client.connect().join();
+            transport.receive(handshakeResponse(capabilities.toString()));
+            client.requestResourceList(ReSyncResourceType.CHAT);
+            transport.blockWorldData = true;
+            client.sendWorldAction(new HashMap<>(Map.of("action", "list")));
+            transport.receiveCatalogPublication(new CatalogCachePublicationCodec().encodeBytes(publication));
+            long receiptDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (transport.appliedDelivery.get() == null && System.nanoTime() < receiptDeadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+            }
+            assertTrue(transport.appliedDelivery.get() != null);
+            assertFalse(client.isCatalogReady());
+            assertFalse(client.catalogAuthorityAllowsTypedMutation());
+            assertTrue(transport.sentFrames.stream().noneMatch(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE), "Relay queue admission must not establish catalog delivery");
+            transport.appliedDelivery.getAndSet(null).accept(ReSyncFrameTransport.SendReceipt.immediate(System.nanoTime(), 1));
+            transport.blockWorldData = false;
+            transport.sendReadyHandler.run();
+            ProtocolEnvelope<Map<String, Object>> request = awaitGenericReadRequests(transport).stream()
+                .filter(envelope -> envelope.body() instanceof ProtocolBody.ResourceRequest body
+                    && body.operation() instanceof ResourceListRequest list && "chat".equals(list.type().id().value()))
+                .findFirst().orElseThrow(() -> new AssertionError("A failed catalog cache write stranded the live LIST request"));
+            OwnerId owner = new OwnerId("restudio.resync");
+            ServerResourceLocator resource = new ServerResourceLocator(server, ContractRef.of(owner, ResourceTypeId.of("chat")), "host-chat");
+            ResourceDocument<Map<String, Object>> document = ResourceDocument.live(resource, 1L, UUID.randomUUID(),
+                ResourcePayloadCodecs.json().canonicalize(Map.of("id", "host-chat", "name", "Host Chat")), "Host");
+            ProtocolEnvelope<Map<String, Object>> response = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
+                request.contractVersion(), UUID.randomUUID(), request.requestId(), request.correlationId(), request.traceId(),
+                server, null, 0L, request.authorityEpoch(), null, ContractRef.of(owner, OperationId.of("resource.list")),
+                request.capabilities(), ContractRef.of(owner, ResourceTypeId.of("resource.page")), null, null, false,
+                null, null, null, null, null, 1L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
+                new ProtocolBody.ResourcePageResponse(ResourceOperationKind.LIST, new ResourcePage<>(List.of(document), null, true)));
+            transport.frameHandler.accept(new ReSyncFrameCodec().encode(ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE,
+                new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json()).encodeBytes(response), (short) 0, 3));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (System.nanoTime() < deadline && !client.isResourceListAuthoritative(ReSyncResourceType.CHAT)) {
+                ScreenManager.getInstance().processTasks();
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+            }
+            ScreenManager.getInstance().processTasks();
+            assertTrue(client.isResourceListAuthoritative(ReSyncResourceType.CHAT));
+            assertTrue(client.isCatalogReady());
+            assertTrue(client.catalogAuthorityAllowsTypedMutation());
+            assertTrue(probe.manager.getProjectResources(server.canonicalText()).stream()
+                .anyMatch(value -> "chat".equals(value.getType()) && "host-chat".equals(value.getId())));
+            UUID player = UUID.randomUUID();
+            String roster = "{\"type\":\"roster\",\"dossiers\":[{\"playerId\":\"" + player
+                + "\",\"playerName\":\"Host Player\",\"online\":true}]}";
+            transport.frameHandler.accept(new ReSyncFrameCodec().encode(ReSyncProtocolContract.MESSAGE_DATA,
+                roster.getBytes(StandardCharsets.UTF_8), ReSyncProtocolContract.CHANNEL_PLAYER_TRACKING_ID, 4));
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (System.nanoTime() < deadline && probe.manager.getPlayerDossier(server.canonicalText(), player) == null) {
+                ScreenManager.getInstance().processTasks();
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
+            }
+            assertEquals("Host Player", probe.manager.getPlayerDossier(server.canonicalText(), player).getPlayerName());
+        } finally {
+            client.shutdown();
+            probe.close();
         }
     }
 
@@ -1090,7 +1235,8 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             try {
                 manager.shutdown();
             } finally {
-                getComposition().serverSettingsRegistryStorageSnapshot().restore();
+                var storage = getComposition().serverSettingsRegistryStorageSnapshot();
+                if (storage != null) storage.restore();
                 TestHost host = (TestHost) getHost();
                 ApplicationHostRegistry.install(host.previousHost);
                 RemotelyClient.INSTANCE = host.previousClient;
@@ -1120,6 +1266,11 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
         private final ServerId peerServerId;
         private Consumer<byte[]> frameHandler;
         private Runnable closeHandler;
+        private Runnable sendReadyHandler;
+        private volatile boolean blockAppliedReceipt;
+        private volatile boolean holdAppliedDelivery;
+        private volatile boolean blockWorldData;
+        private final AtomicReference<Consumer<SendResult>> appliedDelivery = new AtomicReference<>();
         private volatile boolean open = true;
 
         private CapturingTransport() {
@@ -1138,6 +1289,29 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
         @Override
         public void setCloseHandler(Runnable handler) {
             closeHandler = handler;
+        }
+
+        @Override
+        public void setSendReadyHandler(Runnable handler) {
+            sendReadyHandler = handler;
+        }
+
+        @Override
+        public SendAdmission admitSend(byte[] frame, Consumer<SendResult> resultHandler) {
+            ReSyncDecodedFrame decoded = new ReSyncFrameCodec().decode(frame, null);
+            if (blockWorldData && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+                && decoded.channel() == ReSyncProtocolContract.CHANNEL_WORLD_MANAGEMENT_ID) return SendAdmission.QUEUE_FULL;
+            if (blockAppliedReceipt && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+                && decoded.payload().length > 0
+                && decoded.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED) return SendAdmission.QUEUE_FULL;
+            if (holdAppliedDelivery && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+                && decoded.payload().length > 0
+                && decoded.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED) {
+                send(frame);
+                appliedDelivery.set(result -> { if (resultHandler != null) resultHandler.accept(result); });
+                return SendAdmission.ACCEPTED;
+            }
+            return ReSyncFrameTransport.super.admitSend(frame, resultHandler);
         }
 
         @Override

@@ -1,8 +1,15 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.util.Notification;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -15,6 +22,26 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncFlowClientJobRetentionTest {
+
+    @Test
+    void failedJobsInConnectionSnapshotDoNotRaiseNewNotifications() throws Exception {
+        ClientFixture fixture = client();
+        try {
+            ScreenManager.getInstance().processTasks();
+            int before = Notification.getActiveNotifications().length;
+            JsonArray history = new JsonArray();
+            history.add(job("old-failure", "failed"));
+            JsonObject snapshot = new JsonObject();
+            snapshot.addProperty("action", "jobSnapshot");
+            snapshot.add("data", history);
+            track(fixture.client(), snapshot);
+            ScreenManager.getInstance().processTasks();
+            assertTrue(jobs(fixture.client()).containsKey("old-failure"));
+            assertEquals(before, Notification.getActiveNotifications().length);
+        } finally {
+            fixture.shutdown();
+        }
+    }
 
     @Test
     void activeJobsSurviveTerminalAgePruning() throws Exception {
@@ -134,7 +161,7 @@ class ReSyncFlowClientJobRetentionTest {
         private final FlowManager manager;
 
         private Probe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).build());
             manager = new FlowManager(this, null) {
                 @Override
                 public ServerConnectionToken captureServerConnectionToken(String serverId, ReSyncFlowClient source) {
@@ -145,6 +172,13 @@ class ReSyncFlowClientJobRetentionTest {
                 public boolean isCurrentServerConnection(ServerConnectionToken token) {
                     return token != null && token.source() != null && token.generation() == 1L;
                 }
+
+                @Override
+                public boolean runIfCurrentServerConnection(ServerConnectionToken token, Runnable action) {
+                    if (!isCurrentServerConnection(token)) return false;
+                    action.run();
+                    return true;
+                }
             };
         }
 
@@ -152,6 +186,20 @@ class ReSyncFlowClientJobRetentionTest {
         public FlowManager getFlowManager() {
             return manager;
         }
+    }
+
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return MinecraftGameAssets.EMPTY; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
     }
 
     private static final class OpenTransport implements ReSyncFrameTransport {

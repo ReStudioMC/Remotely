@@ -57,6 +57,8 @@ import redxax.oxy.remotely.flow.ui.TabDesignerScreen;
 import redxax.oxy.remotely.flow.ui.TradeDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ReSyncResourceDropCapabilities;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
+import redxax.oxy.remotely.data.flow.player.PlayerDossier;
+import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
 import redxax.oxy.remotely.data.flow.player.PlayerStreamStatus;
@@ -189,6 +191,12 @@ public class ReSyncFlowClient {
         DISCONNECTED,
         CONNECTING,
         CONNECTED
+    }
+
+    public enum PlayerControlAvailability {
+        WAITING,
+        UNSUPPORTED,
+        AVAILABLE
     }
 
     public enum HandshakeStage {
@@ -579,10 +587,68 @@ public class ReSyncFlowClient {
     private final BrowserSafeState.IntegerValue transportFailureGeneration = new BrowserSafeState.IntegerValue(-1);
     private final BrowserSafeState.IntegerValue playerControlSequence = new BrowserSafeState.IntegerValue();
     private final Map<String, Async<JsonObject>> pendingPlayerControlRequests = BrowserSafeState.map();
-    private volatile JsonObject playerControlCapabilities;
+    private volatile PlayerControlSnapshot playerControlCapabilities;
+    private record PlayerControlSnapshot(ConnectionSource source, JsonObject document, boolean operationsKnown,
+                                         Set<String> operations) {
+        private static PlayerControlSnapshot read(ConnectionSource source, JsonObject document) {
+            boolean known = document.has("operations") && document.get("operations").isJsonArray();
+            Set<String> operations = new HashSet<>();
+            if (known) {
+                for (JsonElement operation : document.getAsJsonArray("operations")) {
+                    if (operation.isJsonPrimitive() && operation.getAsJsonPrimitive().isString()) {
+                        operations.add(operation.getAsString());
+                    }
+                }
+            }
+            return new PlayerControlSnapshot(source, document, known, Set.copyOf(operations));
+        }
+    }
     private volatile PlayerStreamState playerStream = new PlayerStreamState(-1, PlayerStreamStatus.EMPTY);
 
     private record PlayerStreamState(int generation, PlayerStreamStatus status) {}
+    private PlayerLiveState playerLive;
+    private volatile PlayerClock playerClock = PlayerClock.EMPTY;
+    private PlayerClockProbe playerClockProbe;
+    private TaskScheduler.ScheduledTask playerClockTask;
+    private ConnectionSource playerClockSource;
+    private long playerClockEpoch;
+    private volatile boolean playerTrackingActive;
+
+    private static final class PlayerLiveState {
+        private final ConnectionSource source;
+        private final String streamId;
+        private final Set<String> resyncPlayers = new HashSet<>();
+        private long sequence;
+        private long rejected;
+
+        private PlayerLiveState(ConnectionSource source, String streamId) {
+            this.source = source;
+            this.streamId = streamId;
+        }
+    }
+
+    private record PlayerClock(ConnectionSource source, String streamId, long serverAtAnchor, long anchorNanos,
+                               long rttMillis, long uncertainty, long offsetMillis) {
+        private static final PlayerClock EMPTY = new PlayerClock(null, "", 0, 0, 0, -1, 0);
+
+        private boolean current(ConnectionSource expected, String stream, long now) {
+            return source == expected && streamId.equals(stream) && uncertainty >= 0 && now >= anchorNanos
+                && now - anchorNanos < 30_000_000_000L;
+        }
+
+        private long serverTime(long now) { return serverAtAnchor + Math.max(0, now - anchorNanos) / 1_000_000L; }
+    }
+
+    private record PlayerClockProbe(ConnectionSource source, String streamId, String nonce, long sentNanos) {}
+
+    private static final class PlayerLiveApplication {
+        private final String streamId;
+        private final Set<String> failedPlayers = new HashSet<>();
+        private final Set<String> fullPlayers = new HashSet<>();
+        private boolean applied = true;
+
+        private PlayerLiveApplication(String streamId) { this.streamId = streamId; }
+    }
     private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
     private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
     private volatile AutoCloseable studioDataWatch;
@@ -593,6 +659,7 @@ public class ReSyncFlowClient {
     private final Map<ReSyncResourceType, PendingLegacyListRequest> pendingResourceListRequests = BrowserSafeState.map();
     private final BrowserSafeState.IntegerValue resourceListRequestSequence = new BrowserSafeState.IntegerValue();
     private final Object resourceListRequestLock = new Object();
+    private final Set<ReSyncResourceType> deferredResourceLists = BrowserSafeState.set();
     private final Set<String> pendingOptionCatalogRequests = BrowserSafeState.set();
     private static final int MAX_RETAINED_TERMINAL_JOBS = 512;
     private static final int MAX_RETAINED_TERMINAL_NOTIFICATIONS = 1024;
@@ -606,6 +673,7 @@ public class ReSyncFlowClient {
     private static final long CORE_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS = 2L;
     private static final long TYPED_RESOURCE_RESPONSE_TIMEOUT_SECONDS = 15L;
     private static final int MAX_TYPED_MUTATION_RECOVERY_REPLAYS = 3;
+    private static final int MAX_STORED_MUTATION_RECOVERY_ATTEMPTS = 3;
     private static final long TYPED_MUTATION_RECOVERY_DELAY_SECONDS = 2L;
     private static final int MAX_CORE_SAVE_SESSION_SETTLEMENT_ATTEMPTS = 3;
     private static final long CORE_SAVE_SESSION_SETTLEMENT_RETRY_SECONDS = 1L;
@@ -616,6 +684,15 @@ public class ReSyncFlowClient {
     private static final long MAX_PENDING_TRIGGER_UPDATE_BYTES = 16L * 1024L * 1024L;
     private static final int RESERVED_CREATION_TRIGGER_UPDATE_COUNT = 8;
     private static final long RESERVED_CREATION_TRIGGER_UPDATE_BYTES = 4L * 1024L * 1024L;
+    private final Map<UUID, Async<Void>> mutationStores = BrowserSafeState.map();
+    private final Set<UUID> mutationStoreContinuations = BrowserSafeState.set();
+    private final Set<UUID> mutationResponseSettlements = BrowserSafeState.set();
+    private final Map<UUID, MutationDispatch> mutationDispatches = BrowserSafeState.map();
+    private final Map<UUID, EncodedRequest> storedMutationRequests = BrowserSafeState.map();
+    private final Map<UUID, ReSyncCatalogPublicationCache.RetainedMutation> storedMutationIntents = BrowserSafeState.map();
+    private final Map<UUID, TypedSaveDraft> typedSaveDrafts = BrowserSafeState.map();
+    private final Map<UUID, StoredMutationQuery> mutationStatusQueries = new LinkedHashMap<>();
+    private boolean drainingMutationStatusQueries;
     private final Map<String, JsonObject> jobs = BrowserSafeState.map();
     private final Set<String> terminalJobNotifications = BrowserSafeState.set();
     private final Object jobRetentionLock = new Object();
@@ -641,6 +718,7 @@ public class ReSyncFlowClient {
     private TypedInteractionState residentTypedInteraction;
     private volatile String typedInteractionDiagnostic = "";
     private final ReSyncCatalogPublicationReceiptHandler catalogPublicationReceiptHandler;
+    private CatalogReceiptSend catalogReceiptSend;
     private final ReSyncCatalogPublicationReceiptOutbox catalogPublicationReceiptOutbox =
         new ReSyncCatalogPublicationReceiptOutbox();
     private final CatalogPublicationChunkPacket.Reassembler catalogPublicationChunkReassembler =
@@ -657,6 +735,7 @@ public class ReSyncFlowClient {
     private final Object coreOptionDispatchLock = new Object();
     private final Object catalogLifecycleLock = new Object();
     private CatalogAcquisition catalogAcquisition;
+    private volatile SessionCatalogPublication sessionCatalogPublication;
     private CatalogDemand pendingCatalogDemand;
     private TaskScheduler.ScheduledTask catalogAcquisitionTimeout;
     private long catalogAcquisitionSequence;
@@ -678,7 +757,7 @@ public class ReSyncFlowClient {
     private volatile CatalogVersion genericResourceContractVersion;
     private volatile SessionCapabilities sessionCapabilities;
 
-    private record SessionCapabilities(int generation, JsonObject value) {
+    private record SessionCapabilities(int generation, JsonObject value, Set<String> worlds) {
     }
     private volatile boolean legacyCompatibilityProven;
     private volatile boolean catalogPublicationConfirmed;
@@ -721,8 +800,18 @@ public class ReSyncFlowClient {
     private final ThreadLocal<Boolean> inConnectionEvent = ThreadLocal.withInitial(() -> false);
     private final ThreadLocal<Boolean> inConnectionCallback = ThreadLocal.withInitial(() -> false);
     private TaskScheduler.ScheduledTask heartbeatTask;
-    private TaskScheduler.ScheduledTask reconnectTask;
-    private int reconnectGeneration = -1;
+    private final Object reconnectLock = new Object();
+    private ReconnectAttempt reconnectAttempt;
+
+    private static final class ReconnectAttempt {
+        private final int generation;
+        private TaskScheduler.ScheduledTask task;
+
+        private ReconnectAttempt(int generation) {
+            this.generation = generation;
+        }
+    }
+
     private final BrowserSafeState.IntegerValue consecutiveReconnectFailures = new BrowserSafeState.IntegerValue();
     private final BrowserSafeState.BooleanValue frameOpeningFailureHandled = new BrowserSafeState.BooleanValue();
     private final BrowserSafeState.BooleanValue terminalFrameDisconnectPublished = new BrowserSafeState.BooleanValue();
@@ -916,9 +1005,18 @@ public class ReSyncFlowClient {
                             ReSyncFlowClientContext context, TaskScheduler scheduler, Clock clock,
                             ReSyncIdentityProvider identityProvider, ReSyncCredentialProvider credentialProvider,
                             boolean ownsScheduler, ReSyncCatalogPublicationDecoder catalogPublicationDecoder) {
+        this(serverId, frameTransport, apiKey, context, scheduler, clock, identityProvider, credentialProvider,
+            ownsScheduler, catalogPublicationDecoder, catalogCache(context));
+    }
+
+    public ReSyncFlowClient(String serverId, ReSyncFrameTransport frameTransport, String apiKey,
+                            ReSyncFlowClientContext context, TaskScheduler scheduler, Clock clock,
+                            ReSyncIdentityProvider identityProvider, ReSyncCredentialProvider credentialProvider,
+                            boolean ownsScheduler, ReSyncCatalogPublicationDecoder catalogPublicationDecoder,
+                            ReSyncCatalogPublicationCache catalogPublicationCache) {
         this(serverId, null, null, handshakeCredential(credentialProvider, serverId, null, apiKey), hostClient(),
             Objects.requireNonNull(frameTransport, "Frame transport is required"),
-            catalogCache(context), identityProvider, luckPermsProvider(context), catalogPublicationDecoder, scheduler, ownsScheduler);
+            Objects.requireNonNull(catalogPublicationCache), identityProvider, luckPermsProvider(context), catalogPublicationDecoder, scheduler, ownsScheduler);
     }
 
     public ReSyncFlowClient(String serverId, RemotelyServerApi apiClient, String directWsUrl, String directApiKey,
@@ -986,6 +1084,11 @@ public class ReSyncFlowClient {
         Async<?> previous = catalogCacheHydration.getAndSet(load);
         if (previous != null && previous != load) {
             previous.cancel();
+        }
+        if (shutdownRequested) {
+            catalogCacheHydration.compareAndSet(load, null);
+            load.cancel();
+            return;
         }
         catalogPublicationCache.continueAsync(load,
             () -> request == catalogCacheHydrationRequest.get() && catalogCacheHydration.get() == load
@@ -1154,9 +1257,14 @@ public class ReSyncFlowClient {
 
     public AutoCloseable watchPlayerTracking() {
         if (shutdownRequested) return () -> {};
-        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CHANNEL, "player_tracking"),
-            () -> subscribeChannel("player_tracking", "{\"mode\":\"scoped\",\"streamVersion\":1,\"batchVersion\":1,\"diagnosticsVersion\":1,\"roster\":false}"),
-            () -> unsubscribeChannel("player_tracking"));
+        return subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CONTROL_CHANNEL, "player_tracking"),
+            () -> {
+                playerTrackingActive = true;
+                subscribeChannel("player_tracking", "{\"mode\":\"scoped\",\"streamVersion\":1,\"batchVersion\":1,\"liveVersion\":1,\"diagnosticsVersion\":1,\"roster\":false}");
+            }, () -> {
+                playerTrackingActive = false;
+                unsubscribeChannel("player_tracking");
+            });
     }
 
     public AutoCloseable watchPlayerResource(ReSyncSubscriptions.Resource resource, String id, Runnable activate, Runnable deactivate) {
@@ -1227,6 +1335,7 @@ public class ReSyncFlowClient {
             subscriptions.acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.CONTROL_CHANNEL, channel),
                 () -> subscribeChannel(channel, "flow".equals(channel) ? "" : "{\"mode\":\"control\"}"), () -> {});
         }
+        watchPlayerTracking();
     }
 
     private void subscribeChannel(String channelId, String data) {
@@ -1237,12 +1346,29 @@ public class ReSyncFlowClient {
         synchronized (outboundLock) {
             startup = startupSubscriptionGeneration == generation;
         }
-        boolean accepted = startup ? sendStartupSubscribe(channelId, data, generation) : sendSubscribe(channelId, data, generation);
+        String subscriptionData = "flow".equals(channelId) ? catalogSubscriptionData() : data;
+        boolean accepted = startup ? sendStartupSubscribe(channelId, subscriptionData, generation)
+            : sendSubscribe(channelId, subscriptionData, generation);
         if (!accepted) throw new IllegalStateException("ReSync Subscription Was Rejected");
     }
 
+    private String catalogSubscriptionData() {
+        synchronized (catalogLifecycleLock) {
+            ReSyncCatalogPublicationProjection.Snapshot snapshot = catalogPublicationProjection.active().orElse(null);
+            if (snapshot == null || !hasTypedCatalogPublicationKey(resourceCapabilities())
+                || catalogPublicationProjection.identityDiagnostic().isPresent()
+                || catalogPublicationProjection.acknowledgedKey().filter(snapshot.publication().key()::equals).isEmpty()) return "";
+            JsonObject offer = new JsonObject();
+            offer.addProperty("key", snapshot.publication().key().canonicalText());
+            offer.addProperty("revision", snapshot.publication().revision());
+            JsonObject data = new JsonObject();
+            data.add("catalogCache", offer);
+            return data.toString();
+        }
+    }
+
     private void unsubscribeChannel(String channelId) {
-        if (!isConnectedState()) return;
+        if ("player_tracking".equals(channelId) ? !isPlayerTrackingConnected() : !isConnectedState()) return;
         byte[] channelBytes = channelId.getBytes(StandardCharsets.UTF_8);
         ByteBuffer buffer = ByteBuffer.allocate(4 + channelBytes.length);
         buffer.putInt(channelBytes.length);
@@ -1835,6 +1961,11 @@ public class ReSyncFlowClient {
             cancelPendingSend(pending.requestId().toString());
             activeCoreListCorrelations.remove(new CoreListKey(pending.type(), pending.query()), call.correlationId);
         }
+        for (PendingTypedResourceRequest pending : List.copyOf(pendingTypedResourceRequests.values())) {
+            if (!call.correlationId.equals(pending.correlationId())) continue;
+            removePendingTypedResourceRequest(pending);
+            cancelPendingSend(pending.requestId().toString());
+        }
         for (Map.Entry<UUID, RetainedCoreTransportMutation> entry : List.copyOf(retainedCoreTransportMutations.entrySet())) {
             if (call.correlationId.equals(entry.getValue().pending().correlationId())) retainedCoreTransportMutations.remove(entry.getKey(), entry.getValue());
         }
@@ -1878,7 +2009,8 @@ public class ReSyncFlowClient {
         private boolean current() {
             try {
                 return !shutdownRequested && admission.getAsBoolean() && isConnectionReadyGeneration(generation)
-                    && ReSyncFlowClient.this.authorityEpoch() == authorityEpoch;
+                    && ReSyncFlowClient.this.authorityEpoch() == authorityEpoch
+                    && Objects.equals(contractVersion, genericResourceContractVersion);
             } catch (RuntimeException failure) {
                 return false;
             }
@@ -2104,7 +2236,8 @@ public class ReSyncFlowClient {
     }
 
     public boolean catalogAuthorityAllowsTypedMutation() {
-        return catalogAuthorityAllowsTypedMutation(catalogAuthority);
+        return catalogAuthorityAllowsTypedMutation(catalogAuthority)
+            && (!isConnected() || !hasTypedCatalogPublicationKey(resourceCapabilities()) || sessionCatalogReady());
     }
 
     public boolean isCatalogReady() {
@@ -2120,6 +2253,11 @@ public class ReSyncFlowClient {
 
     public Optional<String> catalogAuthorityDiagnostic() {
         return Optional.ofNullable(catalogAuthorityDiagnostic);
+    }
+
+    public boolean hasWorld(String name) {
+        SessionCapabilities current = sessionCapabilities;
+        return name != null && current != null && isConnectionReadyGeneration(current.generation()) && current.worlds().contains(name);
     }
 
     public String catalogAuthorityDebugState() {
@@ -2779,6 +2917,9 @@ public class ReSyncFlowClient {
 
     private void observeFrameTransportCloseReason(String reason) {
         String text = reason == null ? "" : reason;
+        if (!text.isBlank() && frameTransport != null && frameTransport.state() == ReSyncFrameTransport.State.FAILED) {
+            logger().operation("Connect").with("reason", boundedCoreDiagnostic(text)).warn("ReSync Relay Failed");
+        }
         if (text.contains("Ticket Expired") || text.contains("Access Denied") || text.contains("Unauthorized")
             || text.contains("Invalid API key") || text.contains("Invalid client id") || text.contains("No Permission")) {
             connectionFailure.set(ConnectionFailure.ACCESS_DENIED);
@@ -2972,7 +3113,13 @@ public class ReSyncFlowClient {
     private boolean sendFrame(int messageType, byte[] payload, short channel, boolean retainWhenOrdered,
                               int expectedGeneration, boolean startupSubscription,
                               Consumer<ReSyncFrameTransport.SendResult> resultHandler) {
-        if (shutdownRequested) {
+        return sendFrame(messageType, payload, channel, retainWhenOrdered, expectedGeneration, startupSubscription, resultHandler, null);
+    }
+
+    private boolean sendFrame(int messageType, byte[] payload, short channel, boolean retainWhenOrdered,
+                              int expectedGeneration, boolean startupSubscription,
+                              Consumer<ReSyncFrameTransport.SendResult> resultHandler, MutationDispatch dispatch) {
+        if (shutdownRequested || dispatch != null && !currentMutationClient()) {
             return failPendingSend();
         }
         byte[] outboundPayload = payload == null ? new byte[0] : payload;
@@ -3017,7 +3164,16 @@ public class ReSyncFlowClient {
                         scheduleTransportFailure(generation, "frame_transport_closed");
                         return failPendingSend();
                     }
+                    boolean firstAttempt = false;
+                    if (dispatch != null) synchronized (dispatch) {
+                        if (dispatch.retired) return false;
+                        firstAttempt = !dispatch.possible;
+                        dispatch.possible = true;
+                    }
                     ReSyncFrameTransport.SendAdmission admission = frameTransport.admitSend(frame, resultHandler);
+                    if (firstAttempt && admission != ReSyncFrameTransport.SendAdmission.ACCEPTED && admission != ReSyncFrameTransport.SendAdmission.FAILED) {
+                        synchronized (dispatch) { dispatch.possible = false; }
+                    }
                     if (admission == ReSyncFrameTransport.SendAdmission.QUEUE_FULL) {
                         if (retainWhenOrdered && messageType != 0 && pendingSendThread != TaskIdentities.access.current()) {
                             if (!enqueueOrderedFrame(messageType, outboundPayload, channel, expectedGeneration, generation,
@@ -3048,6 +3204,10 @@ public class ReSyncFlowClient {
                     return failPendingSend();
                 }
                 long enqueuedAtNanos = System.nanoTime();
+                if (dispatch != null) synchronized (dispatch) {
+                    if (dispatch.retired) return false;
+                    dispatch.possible = true;
+                }
                 ReSyncDirectSockets.connector.send(client, frame);
                 sequenceCounter++;
                 if (pendingSendThread == TaskIdentities.access.current()) {
@@ -3097,7 +3257,8 @@ public class ReSyncFlowClient {
 
     private void resumePendingSends(int generation) {
         synchronized (outboundLock) {
-            if (!isConnectionReadyGeneration(generation) || pendingSends.isEmpty()) return;
+            if (!isConnectionReadyGeneration(generation)
+                || pendingSends.isEmpty() && catalogPublicationReceiptOutbox.size() == 0) return;
             schedulePendingFlush();
         }
     }
@@ -3410,7 +3571,7 @@ public class ReSyncFlowClient {
         InboundAdmission admission = inboundAdmission(frame, generation);
         BoundedTransportExecutor.Priority priority = admission.priority() == BoundedTransportExecutor.Priority.CRITICAL
             ? BoundedTransportExecutor.Priority.LOSSLESS : admission.priority();
-        boolean admitted = connectionEvents.offer(generation, Math.max(1, retainedBytes), priority,
+        boolean admitted = connectionEvents.tryOffer(generation, Math.max(1, retainedBytes), priority,
             admission.coalesceKey(), () -> {
                 byte[] retained = new byte[retainedBytes];
                 frame.get(retained);
@@ -3423,7 +3584,8 @@ public class ReSyncFlowClient {
                     }
                 };
             });
-        if (!admitted && priority != BoundedTransportExecutor.Priority.REPLACEABLE) {
+        if (!admitted && priority != BoundedTransportExecutor.Priority.REPLACEABLE
+                && (frameTransport == null || !frameTransport.retainsRejectedFrames()) && connectionSource(generation) == source) {
             scheduleTransportFailure(generation, "inbound_admission");
         }
         return admitted;
@@ -3645,6 +3807,14 @@ public class ReSyncFlowClient {
         if (generation >= 0 && !isConnectionReadyGeneration(generation)) {
             return;
         }
+        ReSyncCatalogPublicationCache.RetainedMutation retained = matchingStoredMutationResponse(envelope, generation);
+        PendingCoreGraphRequest core = retained == null ? null : retainedCoreRequest(retained.requestId());
+        PendingTypedResourceRequest typed = retained == null ? null : retainedTypedRequest(retained.requestId());
+        handleDecodedProtocolEnvelope(envelope, generation);
+        if (retained != null) settleStoredMutationResponse(retained, envelope, generation, core, typed);
+    }
+
+    private void handleDecodedProtocolEnvelope(ProtocolEnvelope<Map<String, Object>> envelope, int generation) {
         CoreResourceCall directCall = coreResourceCall(envelope.correlationId());
         if (directCall != null && ResourceAuthoringQuery.OPERATION.equals(envelope.operation())) {
             boolean matches = directCall.requestId.equals(envelope.requestId()) && directCall.traceId.equals(envelope.traceId())
@@ -3665,7 +3835,13 @@ public class ReSyncFlowClient {
             return;
         }
         if (directCall != null && isRejectedProtocolEnvelope(envelope)) {
-            finishCoreResourceCall(directCall, null, new IllegalStateException("The server rejected the typed resource request"));
+            PendingCoreGraphRequest core = pendingCoreGraphRequests.get(directCall.requestId);
+            PendingTypedResourceRequest typed = pendingTypedResourceRequests.get(directCall.requestId);
+            boolean matches = directCall.current() && directCall.generation == generation
+                && directCall.authorityEpoch == envelope.authorityEpoch() && matchesServer(envelope)
+                && (core != null && core.matchesRejection(envelope) || typed != null && typed.matchesRejection(envelope));
+            finishCoreResourceCall(directCall, null, new IllegalStateException(matches
+                ? "The server rejected the typed resource request" : "The rejected resource response did not match its request"));
             return;
         }
         if (envelope.body() instanceof ProtocolBody.OptionInvalidationEvent event) {
@@ -3858,6 +4034,16 @@ public class ReSyncFlowClient {
                         admission, pending != null && pending.mutation(), null, pending, projectionFence,
                     projectionDiagnostic);
                 }
+            } else if (pending.mutation() && (pending.operation() == ResourceOperationKind.CREATE
+                || pending.operation() == ResourceOperationKind.SAVE)) {
+                FlowManager.ResourceSaveSettlement settlement = settleRetainedTypedSave(pending, document,
+                    generation, envelope.authorityEpoch());
+                if (!settlement.accepted()) {
+                    scheduleTypedDocumentReplay(envelope, generation, "save_settlement_retry");
+                    return;
+                }
+                projectionDiagnostic.currentAtFinish = settlement.currentAtFinish();
+                projectionDiagnostic.saveGeneration = settlement.generation();
             } else if (pending.operation() == ResourceOperationKind.LOAD && pending.openWhenReceived()) {
                 consumeTypedOpenIntent(pending, type, resource.id());
             }
@@ -3894,7 +4080,11 @@ public class ReSyncFlowClient {
         if (pending != null && pending.operation() == ResourceOperationKind.DELETE
             && envelope.kind() == ProtocolEnvelope.Kind.ACK && document.deleted()
             && pending.mutationId() != null && pending.mutationId().equals(document.mutationId())) {
-            manager.acknowledgeResourceDelete(serverId, type, resource.id());
+            if (!settleDeleteReceipt(resource, pending.requestId(), pending.mutationId(), pending.expectedRevision(),
+                document.revision(), document.payloadHash(), document.deleted(), generation, envelope.authorityEpoch())) {
+                scheduleTypedDocumentReplay(envelope, generation, "delete_settlement_retry");
+                return;
+            }
         }
         long savedRevision = document.revision();
         String savedHash = document.payloadHash().canonicalText();
@@ -3931,14 +4121,21 @@ public class ReSyncFlowClient {
         }
         FlowManager.ServerConnectionToken projectionToken = saveFence != null
             ? saveFence.connectionToken() : captureUiToken(manager);
-        executeCurrentServerUi(manager, projectionToken, () -> {
-            GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), resource.id());
-            GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
-            if (studioScreen != null) {
-                studioScreen.markStudioDocumentSaved(type.typeId(), resource.id(), completedSave != null ? completedSave.sequence() : 0L,
-                    savedRevision, savedHash);
-            }
-        });
+        if (completedSave != null && completedSave.shouldUpdateResourceState() && projectionDiagnostic.currentAtFinish()) {
+            long savedGeneration = projectionDiagnostic.saveGeneration;
+            executeCurrentServerUi(manager, projectionToken, () -> {
+                if (!typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch())
+                    || savedGeneration >= 0L && manager.resourceSaveGeneration(serverId, type, resource.id()) != savedGeneration
+                    || !exactAuthoritativeResourceDocument(type, document, envelope.authorityEpoch())) return;
+                GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), resource.id());
+                GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
+                if (studioScreen != null) {
+                    studioScreen.markStudioDocumentSaved(type.typeId(), resource.id(), completedSave.sequence(),
+                        savedRevision, savedHash);
+                }
+            });
+        }
+        finishCoreResourceCall(coreResourceCall(envelope.correlationId()), envelope, null);
     }
 
     @SuppressWarnings("unchecked")
@@ -5150,6 +5347,7 @@ public class ReSyncFlowClient {
         if (envelope.requestId() != null) {
             PendingTypedResourceRequest pending = pendingTypedResourceRequests.get(envelope.requestId());
             if (pending != null) {
+                if (pending.mutation() && envelope.kind() == ProtocolEnvelope.Kind.EVENT) return null;
                 return pending.matches(envelope, document, resource, type) ? pending : null;
             }
             if (envelope.kind() != ProtocolEnvelope.Kind.EVENT) {
@@ -5160,7 +5358,7 @@ public class ReSyncFlowClient {
             return null;
         }
         for (PendingTypedResourceRequest pending : pendingTypedResourceRequests.values()) {
-            if (pending.matchesEvent(envelope, document, resource, type)) {
+            if (!pending.mutation() && pending.matchesEvent(envelope, document, resource, type)) {
                 return pending;
             }
         }
@@ -5181,17 +5379,25 @@ public class ReSyncFlowClient {
         boolean projectionFenceCurrent = generation < 0
             || typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch());
         if (document != null) {
+            ReSyncResourceRevisionReconciler.ResourceResult head = resourceRevisionReconciler.get(serverId,
+                type.typeId(), resource.id());
+            boolean newerHead = head != null && head.authorityEpoch() == envelope.authorityEpoch()
+                && head.revision() > document.revision();
             GenericResourceProjectionOutcome projection = applyTypedResourceDocument(type, document,
                 envelope.authorityEpoch(), false, false, generation);
             if (projection == GenericResourceProjectionOutcome.RETRY) {
                 logger().operation("Resource Synchronization").warn("Deferred conflicting generic resource after projection failure");
                 return;
             }
-            if (projection != GenericResourceProjectionOutcome.APPLIED) {
+            if (projection != GenericResourceProjectionOutcome.APPLIED && !newerHead
+                && !exactAuthoritativeResourceDocument(type, document, envelope.authorityEpoch())) {
                 return;
             }
             projectionFenceCurrent = generation < 0
                 || typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch());
+            if (newerHead) {
+                document = null;
+            }
         }
         if (manager != null && type == ReSyncResourceType.PROJECT_METADATA && pending.mutation()
             && (pending.operation() == ResourceOperationKind.CREATE || pending.operation() == ResourceOperationKind.SAVE)
@@ -5211,11 +5417,11 @@ public class ReSyncFlowClient {
         if (rebasedCreation) {
             return;
         }
-        if (document != null && !projectionFenceCurrent) {
+        if (!projectionFenceCurrent) {
             return;
         }
         String message = "The resource changed before the update completed.";
-        if (document == null) {
+        if (envelope.body() instanceof ProtocolBody.ConflictResponse conflict && conflict.current() == null) {
             message = "The resource update was rejected by ReSync.";
         }
         failTypedResourceRequest(pending, message);
@@ -5293,6 +5499,12 @@ public class ReSyncFlowClient {
                                                                          ResourceDocument<Map<String, Object>> document,
                                                                          long authorityEpoch, boolean markSaved,
                                                                          boolean applyActivationState, int generation) {
+        return applyTypedResourceDocument(type, document, authorityEpoch, markSaved, applyActivationState, generation, null);
+    }
+
+    private GenericResourceProjectionOutcome applyTypedResourceDocument(ReSyncResourceType type,
+        ResourceDocument<Map<String, Object>> document, long authorityEpoch, boolean markSaved,
+        boolean applyActivationState, int generation, PendingTypedResourceRequest pending) {
         ReSyncResourceRevisionReconciler.Admission admission = null;
         try {
             if (generation >= 0 && !typedResourceDocumentFenceCurrent(generation, authorityEpoch)) {
@@ -5341,7 +5553,7 @@ public class ReSyncFlowClient {
             BooleanSupplier projectionFence = generation >= 0
                 ? () -> typedResourceDocumentFenceCurrent(generation, authorityEpoch) : () -> true;
             return projectGenericResource(manager, type, document.resource().id(), item, document.deleted(), admission,
-                markSaved, applyActivationState ? document.activationState() == ResourceActivationState.ACTIVE : null, null,
+                markSaved, applyActivationState ? document.activationState() == ResourceActivationState.ACTIVE : null, pending,
                 projectionFence);
         } catch (RuntimeException exception) {
             if (admission != null && admission.accepted()) {
@@ -5384,9 +5596,16 @@ public class ReSyncFlowClient {
                                                                      PendingTypedResourceRequest pending,
                                                                      BooleanSupplier projectionFence,
                                                                      ProjectionRetryDiagnostic diagnostic) {
-        if (preparedProjectMetadataSave(type, markSaved, pending)) {
-            return projectPreparedProjectMetadataSave(manager, type, resourceId, item, admission, pending,
-                projectionFence, diagnostic);
+        boolean typedSave = markSaved && pending != null && !type.isGraph()
+            && (pending.operation() == ResourceOperationKind.CREATE || pending.operation() == ResourceOperationKind.SAVE);
+        TypedSaveDraft draft = pending != null && !type.isGraph()
+            && (pending.operation() == ResourceOperationKind.CREATE || pending.operation() == ResourceOperationKind.SAVE)
+            ? typedSaveDraft(pending) : pending != null ? pending.recoveryDraft() : null;
+        if (draft != null && (typedSaveDrafts.get(draft.mutationId()) != draft || draft.type() != type
+            || !draft.resource().equals(resourceLocator(type, resourceId)))) draft = null;
+        if (typedSave && draft == null) {
+            resourceRevisionReconciler.rollback(admission);
+            return projectionRetry(diagnostic, ProjectionRetryReason.SAVE_CAS);
         }
         FlowManager.ResourceProjectionSnapshot snapshot = null;
         FlowManager.ResourceProjectionLease projectionLease = null;
@@ -5394,7 +5613,7 @@ public class ReSyncFlowClient {
             ? resourceRevisionWatermarks.get(resourceRevisionKey(type, resourceId)) : null;
         boolean openIntentBefore = pendingOpenResources.get(type).contains(resourceId);
         boolean removedMetadata = false;
-        long draftVersion = pending != null && pending.mutation()
+        long draftVersion = draft != null ? Math.max(0L, draft.version()) : pending != null && pending.mutation()
             ? resourceSaveDraftVersion(saveRequestId(pending)) : -1L;
         try {
             if (projectionFence == null || !projectionFence.getAsBoolean()) {
@@ -5424,7 +5643,19 @@ public class ReSyncFlowClient {
                     restorePendingOpenIntent(type, resourceId, openIntentBefore);
                     return projectionRetry(diagnostic, ProjectionRetryReason.CACHE_CAS);
                 }
-                if (markSaved) {
+                if (typedSave) {
+                    FlowManager.ResourceSaveSettlement settlement = settleTypedSaveDraft(draft, projectionFence, projectionLease);
+                    if (!settlement.accepted()) {
+                        manager.restoreResourceProjection(snapshot, projectionLease);
+                        resourceRevisionReconciler.rollback(admission);
+                        restorePendingOpenIntent(type, resourceId, openIntentBefore);
+                        return projectionRetry(diagnostic, ProjectionRetryReason.SAVE_CAS);
+                    }
+                    if (diagnostic != null) {
+                        diagnostic.currentAtFinish = settlement.currentAtFinish();
+                        diagnostic.saveGeneration = settlement.generation();
+                    }
+                } else if (markSaved) {
                     if (!manager.markResourceSavedAuthoritative(serverId, type, resourceId, draftVersion,
                         admission.incoming().revision(), admission.incoming().payloadHash(), projectionLease)) {
                         manager.restoreResourceProjection(snapshot, projectionLease);
@@ -5508,63 +5739,14 @@ public class ReSyncFlowClient {
             return diagnostic;
         }
         String requestId = saveRequestId(pending);
-        diagnostic.draftVersion = resourceSaveDraftVersion(requestId);
+        TypedSaveDraft draft = typedSaveDraft(pending);
+        diagnostic.draftVersion = draft != null ? draft.version() : resourceSaveDraftVersion(requestId);
+        if (draft != null) diagnostic.saveGeneration = draft.generation();
         ResourceSavePreparation preparation = resourceSavePreparation(requestId);
         if (preparation != null) {
             diagnostic.saveGeneration = preparation.draftGeneration();
         }
         return diagnostic;
-    }
-
-    private boolean preparedProjectMetadataSave(ReSyncResourceType type, boolean markSaved,
-                                                PendingTypedResourceRequest pending) {
-        if (!markSaved || type != ReSyncResourceType.PROJECT_METADATA || pending == null || !pending.mutation()
-            || (pending.operation() != ResourceOperationKind.CREATE && pending.operation() != ResourceOperationKind.SAVE)) {
-            return false;
-        }
-        ResourceSavePreparation preparation = resourceSavePreparation(saveRequestId(pending));
-        return preparation != null && preparation.lease() != null && preparation.draftGeneration() >= 0L;
-    }
-
-    private GenericResourceProjectionOutcome projectPreparedProjectMetadataSave(
-        FlowManager manager, ReSyncResourceType type, String resourceId, Object item,
-        ReSyncResourceRevisionReconciler.Admission admission, PendingTypedResourceRequest pending,
-        BooleanSupplier projectionFence, ProjectionRetryDiagnostic diagnostic) {
-        if (manager == null) {
-            resourceRevisionReconciler.rollback(admission);
-            return projectionRetry(diagnostic, ProjectionRetryReason.FLOW_UNAVAILABLE);
-        }
-        if (projectionFence == null || !projectionFence.getAsBoolean()) {
-            resourceRevisionReconciler.rollback(admission);
-            return projectionRetry(diagnostic, ProjectionRetryReason.FENCE_CHANGED);
-        }
-        ResourceSavePreparation preparation = resourceSavePreparation(saveRequestId(pending));
-        if (preparation == null || preparation.lease() == null || preparation.draftGeneration() < 0L) {
-            resourceRevisionReconciler.rollback(admission);
-            return projectionRetry(diagnostic, ProjectionRetryReason.SAVE_CAS);
-        }
-        FlowManager.ResourceSaveSettlement settlement = manager.markPreparedResourceSavedAuthoritative(serverId, type,
-            resourceId, admission.incoming().revision(), admission.incoming().payloadHash(), item, preparation.lease(),
-            preparation.draftGeneration(), preparation.draftPayloadHash());
-        if (!settlement.accepted()) {
-            resourceRevisionReconciler.rollback(admission);
-            return projectionRetry(diagnostic, ProjectionRetryReason.SAVE_CAS);
-        }
-        if (diagnostic != null) {
-            diagnostic.currentAtFinish = settlement.currentAtFinish();
-        }
-        ReSyncResourceRevisionReconciler.Decision decision = resourceRevisionReconciler.commit(admission);
-        if (!decision.accepted() && decision.outcome() != ReSyncResourceRevisionReconciler.Outcome.DUPLICATE) {
-            return projectionRetry(diagnostic, ProjectionRetryReason.COMMIT);
-        }
-        recordResourceRevision(type, resourceId, admission.incoming().revision());
-        try {
-            manager.notifyResourceDataReceivedAfterCommit(serverId, type, item);
-            consumeTypedOpenIntent(pending, type, resourceId);
-        } catch (RuntimeException exception) {
-            logger().operation("Resource Synchronization").warn("Could not deliver a committed resource projection");
-        }
-        return GenericResourceProjectionOutcome.APPLIED;
     }
 
     private GenericResourceProjectionOutcome projectionRetry(ProjectionRetryDiagnostic diagnostic,
@@ -5962,8 +6144,14 @@ public class ReSyncFlowClient {
                 return;
             }
         }
+        finishCoreResourceCall(coreResourceCall(pending.correlationId()), null, new IllegalStateException(message));
+        if (pending.mutation()) discardUnsentMutation(pending.mutationId());
+        if (pending.mutation() && !storedMutationIntents.containsKey(pending.mutationId())) {
+            typedSaveDrafts.remove(pending.mutationId());
+        }
         cancelPendingSend(pending.requestId().toString());
         clearTypedResourceListState(pending);
+        retainResourceListDemand(pending.type(), pending.operation(), pending.query(), retryable);
         if (!retainOpenIntent) {
             removeOpenIntent(pending);
         }
@@ -5992,7 +6180,10 @@ public class ReSyncFlowClient {
         }
         if (pending.operation() == ResourceOperationKind.DELETE) {
             if (manager != null) {
-                manager.failResourceDelete(serverId, pending.type(), pending.resource().id(), reason);
+                manager.failResourceDelete(serverId, pending.type(), pending.resource().id(), this,
+                    pending.requestId(), pending.mutationId(), reason,
+                    () -> isConnectionReadyGeneration(pending.transportGeneration()) && currentMutationClient()
+                        && authoritativeResourceRevision(pending.type(), pending.resource().id()) <= pending.expectedRevision());
             }
             return;
         }
@@ -6660,11 +6851,8 @@ public class ReSyncFlowClient {
             if (aggregatePrimaryResponses.contains(pending.requestId())) aggregatePrimarySettlements.add(pending.requestId());
         }
         if (authoritativeCoreGraphDeleteAck(envelope, pending, projection, document, result)) {
-            FlowManager manager = client != null ? client.getFlowManager() : null;
-            if (manager != null) {
-                manager.acknowledgeResourceDelete(serverId, pending.type(), pending.resource().id());
-                manager.observeResourceDeleteTombstone(serverId, pending.type(), pending.resource().id());
-            }
+            settleDeleteReceipt(pending.resource(), pending.requestId(), pending.mutationId(), pending.expectedRevision(),
+                document.revision(), document.payloadHash(), document.deleted(), generation, envelope.authorityEpoch());
         }
         for (CoreGraphMutationListener listener : coreGraphMutationListeners) {
             submitCurrentConnectionCallback(() -> listener.onResult(result));
@@ -6737,6 +6925,20 @@ public class ReSyncFlowClient {
             || saveFence == null || !currentResourceSaveFence(saveFence)) {
             return false;
         }
+        ReSyncCatalogPublicationCache.RetainedMutation retained = storedMutationIntents.get(pending.mutationId());
+        if (retained != null && !pendingAggregateCreateReplays.containsKey(pending.requestId())) {
+            settleStoredMutation(retained, saveFence.transportGeneration(), saveFence.authorityEpoch(), retained.catalogKey()).whenComplete((ignored, failure) -> {
+                if (failure == null) finishCoreGraphSaveSettlement(pending, result, document, saveFence, editorUpdated);
+            });
+            return true;
+        }
+        return finishCoreGraphSaveSettlement(pending, result, document, saveFence, editorUpdated);
+    }
+
+    private boolean finishCoreGraphSaveSettlement(PendingCoreGraphRequest pending, CoreGraphMutationResult result,
+                                                 ResourceDocument<Map<String, Object>> document,
+                                                 ResourceSaveFence saveFence, boolean editorUpdated) {
+        if (!currentResourceSaveFence(saveFence)) return false;
         ReSyncResourceType type = pending.type();
         String id = pending.resource().id();
         String mutationId = pending.mutationId().toString();
@@ -6762,6 +6964,10 @@ public class ReSyncFlowClient {
         if (editorUpdated && target != null && target.shouldUpdateResourceState()) {
             String acknowledgedMutationId = document.mutationId().toString();
             executeCurrentServerUi(manager, saveFence.connectionToken(), () -> {
+                GraphResourceState head = resourceRevisionReconciler.graphState(pending.resource()).orElse(null);
+                if (!currentResourceSaveFence(saveFence) || head == null || head.deleted()
+                    || head.revision() != document.revision() || !head.mutationId().equals(document.mutationId())
+                    || !head.protocolHash().equals(document.payloadHash())) return;
                 GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), id);
                 GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
                 if (studioScreen != null) {
@@ -7824,11 +8030,14 @@ public class ReSyncFlowClient {
             return;
         }
         logger().operation("Handshake").with("worldCount", worldCount).debug("ReSync worlds received");
+        Set<String> negotiatedWorlds = new HashSet<>();
         for (int i = 0; i < worldCount; i++) {
-            if (readSizedString(buffer) == null) {
+            String world = readSizedString(buffer);
+            if (world == null) {
                 protocolError("Invalid handshake world entry");
                 return;
             }
+            negotiatedWorlds.add(world);
         }
         if (buffer.remaining() >= 4) {
             int tileSizeCount = buffer.getInt();
@@ -7932,7 +8141,7 @@ public class ReSyncFlowClient {
             if (!isConnectionReadyGeneration(generation)) {
                 return;
             }
-            sessionCapabilities = new SessionCapabilities(generation, negotiatedCapabilities);
+            sessionCapabilities = new SessionCapabilities(generation, negotiatedCapabilities, Set.copyOf(negotiatedWorlds));
         }
         if (receivedServerCapabilities) {
             setCatalogAuthoringAdvertised(catalogAuthoringAdvertisedByServer);
@@ -8189,35 +8398,43 @@ public class ReSyncFlowClient {
     }
 
     private void reestablishSession(int generation) {
-        if (studioDataWatch == null) return;
+        boolean hydrate;
         synchronized (outboundLock) {
-            boolean publicationHydration = catalogAuthority == CatalogAuthority.TYPED_PUBLICATION;
-            if (!isConnectionReadyGeneration(generation)
-                || sessionHydrationGeneration.get() == generation
-                && (!publicationHydration || sessionPublicationHydrationGeneration.get() == generation)
-                || completedStartupGeneration != generation || !sessionHydrationReady()) {
-                return;
-            }
-            sessionHydrationGeneration.set(generation);
-            if (publicationHydration) {
-                sessionPublicationHydrationGeneration.set(generation);
+            if (!isConnectionReadyGeneration(generation) || completedStartupGeneration != generation || !resourceListsReady()) return;
+            boolean publication = catalogAuthority == CatalogAuthority.TYPED_PUBLICATION;
+            hydrate = studioDataWatch != null && sessionHydrationReady() && (sessionHydrationGeneration.get() != generation
+                    || publication && sessionPublicationHydrationGeneration.get() != generation);
+            if (hydrate) {
+                sessionHydrationGeneration.set(generation);
+                if (publication) sessionPublicationHydrationGeneration.set(generation);
             }
         }
-        logger().operation("Resource Hydration").info("Re-establishing typed resource lists: generation=" + generation
-            + ",authority=" + catalogAuthority + ",catalogReady=" + typedMutationAuthorityReady());
-        for (ReSyncResourceType type : ReSyncResourceType.values()) {
-            if (!isConnectionReadyGeneration(generation)) {
-                return;
-            }
-            if (isProtocolResourceType(type)) {
-                requestResourceList(type);
-            }
+        if (hydrate) {
+            logger().operation("Resource Hydration").info("Re-establishing typed resource lists: generation=" + generation
+                + ",authority=" + catalogAuthority + ",catalogReady=" + typedMutationAuthorityReady());
         }
+        List<ReSyncResourceType> requested = hydrate ? List.of(ReSyncResourceType.values()) : List.copyOf(deferredResourceLists);
+        for (ReSyncResourceType type : requested) {
+            if (!isConnectionReadyGeneration(generation)) return;
+            if (isProtocolResourceType(type)) requestResourceList(type);
+        }
+    }
+
+    private boolean resourceListsReady() {
+        return isConnected() && (!hasTypedCatalogPublicationKey(resourceCapabilities()) || sessionHydrationReady());
     }
 
     private boolean sessionHydrationReady() {
         return legacyReadCompatibilityAllowed()
-            || catalogAuthority == CatalogAuthority.TYPED_PUBLICATION && typedMutationAuthorityReady();
+            || catalogAuthority == CatalogAuthority.TYPED_PUBLICATION && typedMutationAuthorityReady()
+                && (!hasTypedCatalogPublicationKey(resourceCapabilities()) || sessionCatalogReady());
+    }
+
+    private boolean sessionCatalogReady() {
+        SessionCatalogPublication publication = sessionCatalogPublication;
+        return publication != null && publication.acknowledged() && publication.generation() == activeTransportGeneration
+            && publication.authorityEpoch() == handshakeAuthorityEpoch
+            && catalogPublicationProjection.active().orElse(null) == publication.snapshot();
     }
 
     private void refreshRetainedStudio(int generation) {
@@ -8231,6 +8448,7 @@ public class ReSyncFlowClient {
     }
 
     private void resetResourceListProjection(int generation) {
+        sessionCatalogPublication = null;
         authoritativeResourceListTypes.clear();
         authoritativeResourceListGeneration.set(generation);
         sessionHydrationGeneration.set(-1);
@@ -8740,6 +8958,7 @@ public class ReSyncFlowClient {
     }
 
     boolean authenticateGeneration(int generation) {
+        TaskScheduler.ScheduledTask reconnect;
         synchronized (outboundLock) {
             boolean active = isActiveGeneration(generation);
             boolean sourcePresent = connectionSource != null;
@@ -8771,11 +8990,12 @@ public class ReSyncFlowClient {
             consecutiveReconnectFailures.set(0);
             frameOpeningFailureHandled.set(false);
             terminalFrameDisconnectPublished.set(false);
-            cancelReconnectTask();
+            reconnect = detachReconnectTask(generation);
             startupSubscriptionGeneration = generation;
             observeHandshakeStage(generation, HandshakeStage.AUTHENTICATED, "startup_subscriptions_pending");
-            return true;
         }
+        if (reconnect != null) reconnect.cancel();
+        return true;
     }
 
     boolean claimConnectTimeout(int generation) {
@@ -8816,6 +9036,8 @@ public class ReSyncFlowClient {
             }
             activeTransportGeneration = -1;
             startupSubscriptionGeneration = -1;
+            catalogReceiptSend = null;
+            catalogPublicationReceiptOutbox.clear();
             if (pendingStartupCompletionGeneration == generation) {
                 pendingStartupCompletionGeneration = -1;
             }
@@ -8843,6 +9065,7 @@ public class ReSyncFlowClient {
         }
         if (retirement.retired()) {
             subscriptions.disconnected(generation);
+            retireStoredMutationQueries(generation);
             retireResourceSavesWithoutDispatch();
         }
         return retirement;
@@ -9144,6 +9367,8 @@ public class ReSyncFlowClient {
                     long followUp = currentCatalogAcquisitionLocked(catalogAcquisition)
                         ? catalogAcquisition.followUpSequence : 0L;
                     boolean followUpFull = followUp > 0L && catalogAcquisition.followUpFull;
+                    sessionCatalogPublication = null;
+                    sessionPublicationHydrationGeneration.set(-1);
                     catalogAcquisition = new CatalogAcquisition(++catalogAcquisitionSequence, generation,
                         handshakeAuthorityEpoch, new CatalogDemand(++catalogDemandSequence, true, 0L),
                         catalogAcquisitionNanos());
@@ -9402,6 +9627,7 @@ public class ReSyncFlowClient {
                                             PreparedCatalogPublication prepared) {
         ReSyncCatalogPublicationReceiptOutbox.Reservation reservation = null;
         List<PendingCoreOptionRequest> retiredOptionRequests = List.of();
+        Async<ReSyncCatalogPublicationReceiptHandler.CachePersistence> durableCacheCompletion = null;
         boolean applied = false;
         boolean rejected = false;
         boolean outboxFull = false;
@@ -9435,6 +9661,7 @@ public class ReSyncFlowClient {
                     catalogPublicationReceiptOutbox.stageTerminal(prepared.publication().key(),
                         prepared.publication().revision(), prepared.identity(),
                         ReSyncCatalogPublicationReceiptOutbox.Terminal.APPLIED, "");
+                    durableCacheCompletion = catalogPublicationReceiptHandler.cachePersistenceCompletion();
                     ReSyncCatalogAuthoringProjection.Snapshot installedAuthoring = activeAuthoringSnapshot()
                         .orElse(null);
                     if (installedAuthoring != null) {
@@ -9450,6 +9677,8 @@ public class ReSyncFlowClient {
                     if (optionAuthorityChanged) {
                         coreOptionInvalidationSequences.clear();
                     }
+                    sessionCatalogPublication = new SessionCatalogPublication(admission.generation(), admission.authorityEpoch(),
+                        prepared.application().node().candidate(), prepared.identity(), false);
                     catalogPublicationConfirmed = true;
                     catalogAuthority = CatalogAuthority.TYPED_PUBLICATION;
                     catalogAuthorityDiagnostic = "";
@@ -9471,6 +9700,14 @@ public class ReSyncFlowClient {
                 }
             }
         }
+        if (durableCacheCompletion != null) durableCacheCompletion.whenComplete((persistence, failure) -> {
+            boolean stored = failure == null && persistence != null
+                && persistence.status() == ReSyncCatalogPublicationReceiptHandler.PersistenceStatus.STORED
+                && prepared.publication().key().equals(persistence.key()) && prepared.publication().revision() == persistence.revision();
+            if (!stored && currentCatalogTransport(admission)) {
+                logger().operation("Catalog Cache").warn("The resource catalog could not be saved for reconnect. The live catalog remains available.");
+            }
+        });
         cancelRetiredCoreOptionRequests(retiredOptionRequests);
         if (outboxFull) {
             retryCurrentCatalogAcquisition(admission, "CATALOG_PUBLICATION.RECEIPT_OUTBOX_FULL");
@@ -9545,6 +9782,8 @@ public class ReSyncFlowClient {
     }
 
     private void markCatalogReconciliationLocked(String diagnostic) {
+        sessionCatalogPublication = null;
+        sessionPublicationHydrationGeneration.set(-1);
         typedCatalogAuthorityAdvertised = true;
         legacyCompatibilityProven = false;
         catalogPublicationConfirmed = false;
@@ -10090,36 +10329,85 @@ public class ReSyncFlowClient {
     }
 
     private void drainCatalogPublicationReceiptOutbox(int generation) {
-        if (generation < 0 || !isConnectionReadyGeneration(generation)) {
-            return;
+        CatalogReceiptSend delivery;
+        byte[] payload;
+        synchronized (outboundLock) {
+            if (generation < 0 || !isConnectionReadyGeneration(generation) || catalogReceiptSend != null) return;
+            List<ReSyncCatalogPublicationReceiptOutbox.Pending> pending = catalogPublicationReceiptOutbox.pending();
+            if (pending.isEmpty()) return;
+            ReSyncCatalogPublicationReceiptOutbox.Pending receipt = pending.getFirst();
+            boolean terminal = receipt.receivedDelivered();
+            if (terminal && receipt.terminal() == null) return;
+            payload = !terminal ? CatalogPublicationReceiptPacket.encodeClientReceived(receipt.key(), receipt.revision())
+                : receipt.terminal() == ReSyncCatalogPublicationReceiptOutbox.Terminal.APPLIED
+                    ? CatalogPublicationReceiptPacket.encodeCacheApplied(receipt.key(), receipt.revision())
+                    : CatalogPublicationReceiptPacket.encodeCacheRejected(receipt.key(), receipt.revision(), receipt.diagnosticCode());
+            delivery = new CatalogReceiptSend(generation, receipt, terminal);
+            catalogReceiptSend = delivery;
         }
-        for (ReSyncCatalogPublicationReceiptOutbox.Pending pending : catalogPublicationReceiptOutbox.pending()) {
-            boolean receivedDelivered = pending.receivedDelivered();
-            if (!receivedDelivered) {
-                byte[] payload = CatalogPublicationReceiptPacket.encodeClientReceived(pending.key(), pending.revision());
-                if (!sendCatalogPublicationReceiptFrame(generation, payload)) {
-                    return;
-                }
-                catalogPublicationReceiptOutbox.markReceivedDelivered(pending);
-                receivedDelivered = true;
+        ConnectionSource source = connectionSource(generation);
+        boolean accepted = sendCatalogPublicationReceiptFrame(generation, payload, result -> {
+            if (!submitConnectionEvent(source, () -> completeCatalogReceiptSend(delivery, result))) {
+                scheduleTransportFailure(generation, "catalog_receipt_callback_rejected");
             }
-            if (pending.terminal() == null || !receivedDelivered) {
-                continue;
-            }
-            byte[] payload = pending.terminal() == ReSyncCatalogPublicationReceiptOutbox.Terminal.APPLIED
-                ? CatalogPublicationReceiptPacket.encodeCacheApplied(pending.key(), pending.revision())
-                : CatalogPublicationReceiptPacket.encodeCacheRejected(pending.key(), pending.revision(), pending.diagnosticCode());
-            if (!sendCatalogPublicationReceiptFrame(generation, payload)) {
-                return;
-            }
-            catalogPublicationReceiptOutbox.markTerminalDelivered(pending);
+        });
+        if (!accepted) synchronized (outboundLock) {
+            if (catalogReceiptSend == delivery) catalogReceiptSend = null;
         }
     }
 
-    private boolean sendCatalogPublicationReceiptFrame(int generation, byte[] payload) {
+    private void completeCatalogReceiptSend(CatalogReceiptSend delivery, ReSyncFrameTransport.SendResult result) {
+        boolean acknowledged = false;
+        synchronized (outboundLock) {
+            if (catalogReceiptSend != delivery || !isConnectionReadyGeneration(delivery.generation())) return;
+            catalogReceiptSend = null;
+            if (result == null || !result.delivered()) {
+                scheduleTransportFailure(delivery.generation(), "catalog_receipt_delivery_failed");
+                return;
+            }
+            if (delivery.terminal()) {
+                catalogPublicationReceiptOutbox.markTerminalDelivered(delivery.receipt());
+                if (delivery.receipt().terminal() == ReSyncCatalogPublicationReceiptOutbox.Terminal.APPLIED) {
+                    acknowledged = acknowledgeSessionCatalogPublication(delivery.generation(), delivery.receipt());
+                }
+            } else {
+                catalogPublicationReceiptOutbox.markReceivedDelivered(delivery.receipt());
+            }
+        }
+        if (acknowledged) {
+            logger().operation("Catalog Publication").info("Catalog acknowledgement sent: server=" + serverId
+                + ",client=" + stableClientId + ",generation=" + delivery.generation() + ",revision=" + delivery.receipt().revision());
+            notifyCatalogAuthorityUpdated();
+        }
+        drainCatalogPublicationReceiptOutbox(delivery.generation());
+    }
+
+    private record CatalogReceiptSend(int generation, ReSyncCatalogPublicationReceiptOutbox.Pending receipt, boolean terminal) {}
+
+    private boolean acknowledgeSessionCatalogPublication(int generation, ReSyncCatalogPublicationReceiptOutbox.Pending pending) {
+        synchronized (catalogLifecycleLock) {
+            SessionCatalogPublication publication = sessionCatalogPublication;
+            if (publication == null || publication.acknowledged() || publication.generation() != generation
+                || generation != activeTransportGeneration || !isConnectionReadyGeneration(generation)
+                || publication.authorityEpoch() != handshakeAuthorityEpoch
+                || catalogPublicationProjection.active().orElse(null) != publication.snapshot()
+                || !publication.snapshot().publication().key().equals(pending.key())
+                || publication.snapshot().publication().revision() != pending.revision()
+                || !publication.identity().equals(pending.identity())) return false;
+            sessionCatalogPublication = new SessionCatalogPublication(generation, publication.authorityEpoch(), publication.snapshot(), publication.identity(), true);
+            return true;
+        }
+    }
+
+    private record SessionCatalogPublication(int generation, long authorityEpoch,
+                                             ReSyncCatalogPublicationProjection.Snapshot snapshot,
+                                             ReSyncCatalogPublicationReceiptOutbox.PublicationIdentity identity, boolean acknowledged) {}
+
+    private boolean sendCatalogPublicationReceiptFrame(int generation, byte[] payload,
+                                                       Consumer<ReSyncFrameTransport.SendResult> resultHandler) {
         try {
-            return sendFrame(ReSyncProtocolContract.MESSAGE_DATA, payload, numericChannel("flow", FLOW_CHANNEL_ID), false,
-                generation);
+            return sendFrame(ReSyncProtocolContract.MESSAGE_DATA, payload, numericChannel("flow", FLOW_CHANNEL_ID), true,
+                generation, false, resultHandler);
         } catch (RuntimeException exception) {
             logger().operation("Catalog Publication").with("reason", exception.getMessage())
                 .warn("Could not send catalog publication receipt");
@@ -10134,6 +10422,16 @@ public class ReSyncFlowClient {
             if (envelope == null || envelope.size() == 0) throw new IllegalArgumentException("Player Tracking Envelope Is Empty");
             long received = System.nanoTime();
             long serverTick = FlowJson.longValue(envelope, "serverTick", -1);
+            String type = FlowJson.string(envelope, "type", "");
+            if ("player_clock".equals(type)) {
+                handlePlayerClock(envelope, received, inboundSource.get());
+                return;
+            }
+            if ("player_tracking_live".equals(type)) {
+                handlePlayerLive(envelope, received, serverTick, inboundSource.get());
+                return;
+            }
+            List<Runnable> callbacks = new ArrayList<>();
             if ("player_tracking_batch".equals(FlowJson.string(envelope, "type", ""))) {
                 JsonElement version = envelope.get("version");
                 if (version == null || !version.isJsonPrimitive() || !version.getAsJsonPrimitive().isNumber()
@@ -10147,24 +10445,337 @@ public class ReSyncFlowClient {
                         throw new IllegalArgumentException("Player Tracking Batch Entry Is Invalid");
                     }
                 }
-                submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, 1, null));
+                callbacks.add(() -> touchPlayerStream(serverTick, 1, null));
                 for (JsonElement update : updates.getAsJsonArray()) {
                     try {
-                        handlePlayerTrackingEnvelope(update.getAsJsonObject(), received, serverTick);
+                        handlePlayerTrackingEnvelope(update.getAsJsonObject(), received, serverTick, callbacks);
                     } catch (Exception e) {
                         logger().operation("Player Tracking").error("Could not read player tracking update", e);
                     }
                 }
             } else {
-                submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, 0, null));
-                handlePlayerTrackingEnvelope(envelope, received, serverTick);
+                callbacks.add(() -> touchPlayerStream(serverTick, 0, null));
+                handlePlayerTrackingEnvelope(envelope, received, serverTick, callbacks);
             }
+            submitPlayerCallbacks(callbacks);
         } catch (Exception e) {
             logger().operation("Player Tracking").error("Could not read player tracking update", e);
+            ConnectionSource source = inboundSource.get();
+            if (source != null) scheduleTransportFailure(source.generation(), "player_tracking_invalid");
         }
     }
 
-    private void handlePlayerTrackingEnvelope(JsonObject envelope, long received, long serverTick) {
+    private void handlePlayerLive(JsonObject envelope, long received, long serverTick, ConnectionSource source) {
+        String streamId = playerString(envelope, "streamId");
+        String sequence = playerString(envelope, "sequence");
+        long value;
+        try {
+            if (source == null || streamId == null || !UUID.fromString(streamId).toString().equals(streamId)
+                    || !playerSequence(sequence)) throw new IllegalArgumentException("Invalid Player Stream Identity");
+            value = Long.parseLong(sequence);
+        } catch (RuntimeException failure) {
+            if (source != null) scheduleTransportFailure(source.generation(), "player_live_identity");
+            return;
+        }
+        PlayerLiveApplication application = new PlayerLiveApplication(streamId);
+        List<Runnable> callbacks = new ArrayList<>();
+        long sampledAt = playerTime(envelope, "sampledAt");
+        long sentAt = playerTime(envelope, "sentAt");
+        try {
+            JsonElement updates = envelope.get("updates");
+            if (!playerVersion(envelope, "version") || sampledAt <= 0 || sentAt < sampledAt || playerTime(envelope, "serverTick") < 0 || updates == null || !updates.isJsonArray()
+                    || updates.getAsJsonArray().size() == 0 || updates.getAsJsonArray().size() > 64) throw new IllegalArgumentException("Invalid Player Live Batch");
+            long oldest = Long.MAX_VALUE;
+            PlayerClock clock = playerClock;
+            for (JsonElement entry : updates.getAsJsonArray()) {
+                if (!entry.isJsonObject()) throw new IllegalArgumentException("Invalid Player Live Entry");
+                JsonObject update = entry.getAsJsonObject();
+                long captured = playerTime(update, "sampledAt");
+                if (captured <= 0 || captured > sentAt) throw new IllegalArgumentException("Invalid Player Sample Time");
+                oldest = Math.min(oldest, captured);
+                String type = playerString(update, "type");
+                if (type == null || !Set.of("playerData", "location", "locations", "roster", "presence", "heartbeat", "player_stream_status", "player_visual").contains(type)
+                        || "player_visual".equals(type) && (!"pose".equals(playerString(update, "action")) || FlowJson.bool(update, "swing", false))) {
+                    throw new IllegalArgumentException("Invalid Replaceable Player Update");
+                }
+                validateLivePlayerUpdate(update, type);
+                long age = clock.current(source, streamId, received) ? Math.max(0, clock.serverTime(received) - captured) : Math.max(0, sentAt - captured);
+                long sampledNanos = received - Math.min(age, 86_400_000L) * 1_000_000L;
+                handlePlayerTrackingEnvelope(update, received, serverTick, callbacks, application, sampledNanos);
+            }
+            if (oldest != sampledAt) throw new IllegalArgumentException("Invalid Player Batch Sample Time");
+        } catch (RuntimeException failure) {
+            scheduleTransportFailure(source.generation(), "player_live_invalid");
+            return;
+        }
+        List<Runnable> batch = List.copyOf(callbacks);
+        submitConnectionCallback(source, () -> {
+            PlayerLiveState live;
+            synchronized (this) {
+                if (playerLive == null || playerLive.source != source) {
+                    stopPlayerClock(true);
+                    playerLive = new PlayerLiveState(source, streamId);
+                }
+                live = playerLive;
+                if (!live.streamId.equals(streamId) || live.sequence == Long.MAX_VALUE || value != live.sequence + 1) {
+                    scheduleTransportFailure(source.generation(), "player_live_order");
+                    return;
+                }
+                live.sequence = value;
+            }
+            for (Runnable callback : batch) {
+                try { callback.run(); }
+                catch (RuntimeException | Error failure) { application.applied = false; }
+            }
+            synchronized (this) {
+                live.resyncPlayers.removeAll(application.fullPlayers);
+                if (!application.applied) live.rejected++;
+            }
+            sendPlayerLiveAck(source, streamId, sequence, application.applied);
+            for (String playerId : application.failedPlayers) requestLiveResync(source, live, playerId);
+            if (application.applied) touchLivePlayerStream(source, live, sequence, sampledAt, sentAt, serverTick, received);
+            else touchRejectedPlayerStream(source, live);
+            startPlayerClock(source);
+        });
+    }
+
+    private static void validateLivePlayerUpdate(JsonObject update, String type) {
+        if ("player_visual".equals(type)) {
+            requirePlayerId(playerString(update, "playerId"));
+            return;
+        }
+        if ("player_stream_status".equals(type)) {
+            if (!playerVersion(update, "version")) throw new IllegalArgumentException("Invalid Player Status Version");
+            return;
+        }
+        if ("heartbeat".equals(type)) return;
+        if ("roster".equals(type) || "locations".equals(type)) {
+            JsonElement dossiers = update.get("dossiers");
+            if (dossiers == null || !dossiers.isJsonArray() || dossiers.getAsJsonArray().size() > 4096) throw new IllegalArgumentException("Invalid Player Dossiers");
+            for (JsonElement dossier : dossiers.getAsJsonArray()) {
+                if (!dossier.isJsonObject()) throw new IllegalArgumentException("Invalid Player Dossier");
+                validateLivePlayerDossier(dossier.getAsJsonObject(), false);
+            }
+            return;
+        }
+        String playerId = playerString(update, "playerId");
+        requirePlayerId(playerId);
+        JsonObject dossier = FlowJson.object(update, "dossier");
+        if (dossier == null || !playerId.equals(playerString(dossier, "playerId"))) throw new IllegalArgumentException("Invalid Player Dossier Identity");
+        validateLivePlayerDossier(dossier, "playerData".equals(type));
+    }
+
+    private static void requirePlayerId(String playerId) {
+        if (playerId == null || !UUID.fromString(playerId).toString().equals(playerId)) throw new IllegalArgumentException("Invalid Player Identity");
+    }
+
+    private static void validateLivePlayerDossier(JsonObject dossier, boolean required) {
+        requirePlayerId(playerString(dossier, "playerId"));
+        JsonObject facets = FlowJson.object(dossier, "facets");
+        JsonObject facet = FlowJson.object(facets, "playerData");
+        if (facet == null && !required) return;
+        JsonObject data = FlowJson.object(facet, "data");
+        if (data == null) throw new IllegalArgumentException("Missing Live Player Data");
+        JsonElement baseline = data.get("inventoryBaseline");
+        String base = playerString(data, "inventoryBaseRevision");
+        long revision = playerTime(data, "inventoryRevision");
+        if (revision < 0 || base == null || !Long.toString(revision).equals(base) || baseline == null
+                || !baseline.isJsonPrimitive() || !baseline.getAsJsonPrimitive().isBoolean()) throw new IllegalArgumentException("Invalid Inventory Baseline Identity");
+        for (String key : List.of("inventory", "armor", "offhand", "enderChest")) {
+            JsonElement value = data.get(key);
+            if (baseline.getAsBoolean() ? value == null || !value.isJsonArray() : value != null) throw new IllegalArgumentException("Invalid Inventory Baseline Shape");
+        }
+    }
+
+    private static void collectLivePlayers(PlayerTrackingUpdate update, Set<String> players, boolean fullOnly) {
+        if (update.getDossier() != null) collectLivePlayer(update.getDossier(), players, fullOnly);
+        for (PlayerDossier dossier : update.getDossiers()) collectLivePlayer(dossier, players, fullOnly);
+    }
+
+    private static void collectLivePlayer(PlayerDossier dossier, Set<String> players, boolean fullOnly) {
+        PlayerFacetState facet = dossier.getFacets().get("playerData");
+        if (facet != null && (!fullOnly || Boolean.TRUE.equals(facet.getData().get("inventoryBaseline")))) players.add(dossier.getPlayerId());
+    }
+
+    private static boolean playerSequence(String value) {
+        if (value == null || value.isEmpty() || value.length() > 19 || value.charAt(0) == '0') return false;
+        for (int index = 0; index < value.length(); index++) if (value.charAt(index) < '0' || value.charAt(index) > '9') return false;
+        return true;
+    }
+
+    private static String playerString(JsonObject value, String key) {
+        JsonElement field = value == null ? null : value.get(key);
+        return field != null && field.isJsonPrimitive() && field.getAsJsonPrimitive().isString() ? field.getAsString() : null;
+    }
+
+    private static long playerTime(JsonObject value, String key) {
+        JsonElement field = value == null ? null : value.get(key);
+        if (field == null || !field.isJsonPrimitive() || !field.getAsJsonPrimitive().isNumber()) return -1;
+        try { return field.getAsBigDecimal().longValueExact(); }
+        catch (ArithmeticException | NumberFormatException failure) { return -1; }
+    }
+
+    private static boolean playerVersion(JsonObject value, String key) {
+        JsonElement field = value == null ? null : value.get(key);
+        return field != null && field.isJsonPrimitive() && field.getAsJsonPrimitive().isNumber() && "1".equals(field.getAsString());
+    }
+
+    private void sendPlayerLiveAck(ConnectionSource source, String streamId, String sequence, boolean applied) {
+        JsonObject request = new JsonObject();
+        request.addProperty("action", "liveAck");
+        request.addProperty("liveVersion", 1);
+        request.addProperty("streamId", streamId);
+        request.addProperty("sequence", sequence);
+        request.addProperty("applied", applied);
+        sendPlayerLiveData(source, request);
+    }
+
+    private void requestLiveResync(ConnectionSource source, PlayerLiveState live, String playerId) {
+        synchronized (this) {
+            if (playerLive != live || live.resyncPlayers.size() >= 4096 || !live.resyncPlayers.add(playerId)) return;
+        }
+        JsonObject request = new JsonObject();
+        request.addProperty("action", "liveResync");
+        request.addProperty("liveVersion", 1);
+        request.addProperty("streamId", live.streamId);
+        request.addProperty("playerId", playerId);
+        sendPlayerLiveData(source, request);
+    }
+
+    private boolean sendPlayerLiveData(ConnectionSource source, JsonObject request) {
+        if (source == null || connectionSource(source.generation()) != source) return false;
+        return sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
+            JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), source.generation());
+    }
+
+    private void startPlayerClock(ConnectionSource source) {
+        synchronized (this) {
+            if (source == null || !playerTrackingActive || shutdownRequested || connectionSource(source.generation()) != source) return;
+            if ((playerLive == null || playerLive.source != source) && FlowJson.integer(getPlayerControlCapabilities(), "playerLiveVersion", 0) < 1) return;
+            if (playerClockTask != null && playerClockSource == source) return;
+            if (playerClockSource != source) stopPlayerClock(true);
+            playerClockSource = source;
+            long ticket = playerClockEpoch;
+            TaskScheduler.ScheduledTask task = heartbeatScheduler.scheduleAtFixedRate(() -> probePlayerClock(source, ticket), 0, Duration.ofSeconds(5));
+            if (ticket != playerClockEpoch || playerClockSource != source) task.cancel();
+            else playerClockTask = task;
+        }
+    }
+
+    private void probePlayerClock(ConnectionSource source, long ticket) {
+        PlayerClockProbe probe;
+        synchronized (this) {
+            if (ticket != playerClockEpoch || playerClockSource != source) return;
+            if (!playerTrackingActive || shutdownRequested || connectionSource(source.generation()) != source) {
+                stopPlayerClock(false);
+                return;
+            }
+            String streamId = playerLive != null && playerLive.source == source ? playerLive.streamId : "";
+            probe = new PlayerClockProbe(source, streamId, UUID.randomUUID().toString(), System.nanoTime());
+            playerClockProbe = probe;
+        }
+        JsonObject request = new JsonObject();
+        request.addProperty("action", "clockProbe");
+        request.addProperty("liveVersion", 1);
+        request.addProperty("nonce", probe.nonce());
+        sendPlayerLiveData(source, request);
+    }
+
+    private void handlePlayerClock(JsonObject envelope, long received, ConnectionSource source) {
+        String nonce = playerString(envelope, "nonce");
+        long serverReceived = playerTime(envelope, "receivedAt");
+        long serverSent = playerTime(envelope, "sentAt");
+        if (!playerVersion(envelope, "liveVersion") || nonce == null || nonce.isEmpty() || nonce.length() > 64) return;
+        submitConnectionCallback(source, () -> {
+            synchronized (this) {
+                PlayerClockProbe probe = playerClockProbe;
+                if (!playerTrackingActive || probe == null || probe.source() != source || !probe.nonce().equals(nonce) || received < probe.sentNanos()) return;
+                long rtt = (received - probe.sentNanos()) / 1_000_000L;
+                playerClockProbe = null;
+                if (rtt > 10_000 || serverReceived <= 0 || serverSent < serverReceived || serverSent - serverReceived > rtt + 2) return;
+                String streamId = playerLive != null && playerLive.source == source ? playerLive.streamId : "";
+                if (!streamId.equals(probe.streamId())) return;
+                long transit = Math.max(0, rtt - (serverSent - serverReceived));
+                long uncertainty = (transit + 1) / 2 + 1;
+                long estimated = serverSent + transit / 2;
+                PlayerClock previous = playerClock;
+                if (!previous.current(source, streamId, received) || uncertainty <= previous.uncertainty() + Math.max(0, received - previous.anchorNanos()) / 1_000_000_000L) {
+                    playerClock = new PlayerClock(source, streamId, estimated, received, rtt, uncertainty,
+                        estimated - (System.currentTimeMillis() - Math.max(0, System.nanoTime() - received) / 1_000_000L));
+                }
+                if (playerLive != null && playerLive.source == source) {
+                    PlayerStreamStatus.Freshness freshness = playerStreamStatus().freshness();
+                    if (freshness.sampledAt() > 0) touchLivePlayerStream(source, playerLive, freshness.sequence(), freshness.sampledAt(), 0, -1, System.nanoTime());
+                }
+            }
+        });
+    }
+
+    private synchronized void stopPlayerClock(boolean reset) {
+        if (playerClockTask != null) playerClockTask.cancel();
+        playerClockTask = null;
+        playerClockSource = null;
+        playerClockEpoch++;
+        playerClockProbe = null;
+        if (reset) playerClock = PlayerClock.EMPTY;
+    }
+
+    private synchronized void touchLivePlayerStream(ConnectionSource source, PlayerLiveState live, String sequence,
+                                                    long sampledAt, long sentAt, long serverTick, long received) {
+        if (playerLive != live || connectionSource(source.generation()) != source) return;
+        touchPlayerStream(serverTick, 1, null);
+        PlayerStreamStatus previous = playerStreamStatus();
+        long now = System.nanoTime();
+        PlayerClock clock = playerClock;
+        boolean known = clock.current(source, live.streamId, now);
+        long age = sampledAt <= 0 ? -1 : known ? Math.max(0, clock.serverTime(now) - sampledAt) : sentAt > 0 ? Math.max(0, sentAt - sampledAt) + Math.max(0, now - received) / 1_000_000L : -1;
+        PlayerStreamStatus.Freshness freshness = new PlayerStreamStatus.Freshness(live.streamId, sequence, sampledAt, now, age,
+            known ? clock.anchorNanos() : 0, known ? clock.uncertainty() : -1, known ? clock.rttMillis() : 0,
+            known ? clock.offsetMillis() : 0, live.rejected, live.resyncPlayers.size(), connectionEvents.queuedCount(), connectionCallbacks.queuedCount());
+        playerStream = new PlayerStreamState(source.generation(), new PlayerStreamStatus(previous.connected(), previous.receivedAt(),
+            previous.serverTick(), previous.batchVersion(), previous.visuals(), previous.containers(), previous.inventoryEditing(),
+            previous.metrics(), previous.diagnostics(), freshness));
+    }
+
+    private synchronized void touchRejectedPlayerStream(ConnectionSource source, PlayerLiveState live) {
+        if (playerLive != live || connectionSource(source.generation()) != source) return;
+        PlayerStreamStatus previous = playerStreamStatus();
+        PlayerStreamStatus.Freshness old = previous.freshness();
+        PlayerStreamStatus.Freshness freshness = new PlayerStreamStatus.Freshness(old.streamId(), old.sequence(), old.sampledAt(),
+            old.observedNanos(), old.ageAtObservation(), old.clockNanos(), old.uncertainty(), old.rttMillis(), old.offsetMillis(),
+            live.rejected, live.resyncPlayers.size(), connectionEvents.queuedCount(), connectionCallbacks.queuedCount());
+        playerStream = new PlayerStreamState(source.generation(), new PlayerStreamStatus(previous.connected(), previous.receivedAt(),
+            previous.serverTick(), previous.batchVersion(), previous.visuals(), previous.containers(), previous.inventoryEditing(),
+            previous.metrics(), previous.diagnostics(), freshness));
+    }
+
+    public void rejectPlayerStreamDelivery(int generation) {
+        if (generation == currentConnectionGeneration()) scheduleTransportFailure(generation, "player_ui_admission");
+    }
+
+    private void submitPlayerCallbacks(List<Runnable> callbacks) {
+        if (callbacks.isEmpty()) return;
+        List<Runnable> batch = List.copyOf(callbacks);
+        callbacks.clear();
+        ConnectionSource source = inboundSource.get();
+        submitConnectionCallback(source, () -> {
+            for (Runnable callback : batch) {
+                try { callback.run(); }
+                catch (RuntimeException | Error failure) {
+                    logger().operation("Player Tracking").with("reason", failure.getMessage()).warn("Could not apply player tracking update");
+                    if (source != null) scheduleTransportFailure(source.generation(), "player_callback_failed");
+                }
+            }
+        });
+    }
+
+    private void handlePlayerTrackingEnvelope(JsonObject envelope, long received, long serverTick,
+                                               List<Runnable> callbacks) {
+        handlePlayerTrackingEnvelope(envelope, received, serverTick, callbacks, null, Long.MIN_VALUE);
+    }
+
+    private void handlePlayerTrackingEnvelope(JsonObject envelope, long received, long serverTick, List<Runnable> callbacks,
+                                               PlayerLiveApplication live, long sampledNanos) {
         String type = envelope != null && envelope.has("type") ? envelope.get("type").getAsString() : "";
         if ("player_stream_status".equals(type)) {
             if (FlowJson.integer(envelope, "version", 0) != 1) return;
@@ -10173,27 +10784,35 @@ public class ReSyncFlowClient {
                 FlowJson.decimal(envelope, "encodeMs", 0), FlowJson.decimal(envelope, "encodePeakMs", 0),
                 FlowJson.longValue(envelope, "bytesPerSecond", 0), FlowJson.longValue(envelope, "framesPerSecond", 0),
                 FlowJson.integer(envelope, "subscriptions", 0), FlowJson.integer(envelope, "pendingUpdates", 0));
-            submitConnectionCallback(inboundSource.get(), () -> touchPlayerStream(serverTick, -1, metrics));
+            callbacks.add(() -> touchPlayerStream(serverTick, -1, metrics));
             return;
         }
         if ("player_visual".equals(type)) {
             ConnectionSource source = inboundSource.get();
-            PlayerVisualEvent event = PlayerVisualEvent.read(envelope, received, serverTick, source == null ? currentConnectionGeneration() : source.generation());
+            PlayerVisualEvent event = PlayerVisualEvent.read(envelope, received, serverTick,
+                source == null ? currentConnectionGeneration() : source.generation(), sampledNanos);
             List<Consumer<PlayerVisualEvent>> recipients;
             synchronized (this) {
                 List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.get(event.playerId());
                 recipients = listeners == null ? List.of() : List.copyOf(listeners);
             }
-            submitConnectionCallback(inboundSource.get(), () -> {
+            callbacks.add(() -> {
                 for (Consumer<PlayerVisualEvent> listener : recipients) listener.accept(event);
             });
             return;
         }
         if ("player_control_capabilities".equals(type)) {
-            submitConnectionCallback(inboundSource.get(), () -> {
+            ConnectionSource source = inboundSource.get();
+            PlayerControlSnapshot capabilities = PlayerControlSnapshot.read(source, envelope);
+            callbacks.add(() -> {
                 boolean supported = supportsPlayerVisuals();
-                playerControlCapabilities = envelope;
+                synchronized (outboundLock) {
+                    if (shutdownRequested || source == null || connectionSource != source
+                        || !source.accepts(activeTransportGeneration)) return;
+                    playerControlCapabilities = capabilities;
+                }
                 touchPlayerStream(serverTick, -1, null);
+                startPlayerClock(source);
                 if (!supported && supportsPlayerVisuals()) {
                     List<UUID> visualPlayers;
                     synchronized (this) { visualPlayers = List.copyOf(playerVisualListeners.keySet()); }
@@ -10206,6 +10825,7 @@ public class ReSyncFlowClient {
             String requestId = envelope.has("requestId") ? envelope.get("requestId").getAsString() : "";
             Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
             if (pending != null) {
+                submitPlayerCallbacks(callbacks);
                 submitConnectionCallback(inboundSource.get(),
                     () -> settlePlayerControlRequest(requestId, pending, envelope, null), true, true,
                     () -> settlePlayerControlRequest(requestId, pending, null,
@@ -10217,8 +10837,21 @@ public class ReSyncFlowClient {
         if (update == null) {
             return;
         }
+        ConnectionSource source = inboundSource.get();
+        int generation = source == null ? -1 : source.generation();
         if (client != null && client.getFlowManager() != null) {
-            submitConnectionCallback(inboundSource.get(), () -> client.getFlowManager().applyPlayerTrackingUpdate(serverId, update));
+            if (live == null) callbacks.add(() -> client.getFlowManager().applyPlayerTrackingUpdate(serverId, this, generation, update));
+            else callbacks.add(() -> {
+                if (!client.getFlowManager().applyLivePlayerTrackingUpdate(serverId, this, generation, live.streamId, update)) {
+                    live.applied = false;
+                    collectLivePlayers(update, live.failedPlayers, false);
+                } else collectLivePlayers(update, live.fullPlayers, true);
+            });
+        } else if (live != null) {
+            callbacks.add(() -> {
+                live.applied = false;
+                collectLivePlayers(update, live.failedPlayers, false);
+            });
         }
     }
 
@@ -10259,25 +10892,21 @@ public class ReSyncFlowClient {
         if (message.getData().isJsonArray()) {
             for (JsonElement item : message.getData().getAsJsonArray()) {
                 if (item.isJsonObject()) {
-                    trackGenericJob(item.getAsJsonObject());
+                    trackGenericJob(item.getAsJsonObject(), "jobSnapshot".equals(message.getAction()));
                 }
             }
             return;
         }
         if (message.getData().isJsonObject()) {
             JsonObject data = message.getData().getAsJsonObject();
-            trackGenericJob(data);
+            trackGenericJob(data, "jobSnapshot".equals(message.getAction()));
         }
     }
 
     private void handleFlowJob(ByteBuffer buffer) {
         String json = readRemainingJson(buffer);
         JsonObject envelope = gson.fromJson(json, JsonObject.class);
-        if (envelope != null && envelope.has("data")) {
-            trackJobElement(envelope.get("data"));
-        } else {
-            trackGenericJob(envelope);
-        }
+        trackGenericJob(envelope);
     }
 
     private void handleTraceSnapshot(ByteBuffer buffer) {
@@ -10317,27 +10946,31 @@ public class ReSyncFlowClient {
         }
     }
 
-    private void trackJobElement(JsonElement element) {
+    private void trackJobElement(JsonElement element, boolean snapshot) {
         if (element == null || element.isJsonNull()) {
             return;
         }
         if (element.isJsonArray()) {
             for (JsonElement item : element.getAsJsonArray()) {
-                trackJobElement(item);
+                trackJobElement(item, snapshot);
             }
             return;
         }
         if (element.isJsonObject()) {
-            trackGenericJob(element.getAsJsonObject());
+            trackGenericJob(element.getAsJsonObject(), snapshot);
         }
     }
 
     private void trackGenericJob(JsonObject data) {
+        trackGenericJob(data, false);
+    }
+
+    private void trackGenericJob(JsonObject data, boolean snapshot) {
         if (data == null) {
             return;
         }
         if (data.has("data")) {
-            trackJobElement(data.get("data"));
+            trackJobElement(data.get("data"), snapshot || "jobSnapshot".equals(stringField(data, "action")));
             return;
         }
         String jobId = stringField(data, "jobId");
@@ -10363,8 +10996,10 @@ public class ReSyncFlowClient {
         String previousStatus;
         boolean duplicateTerminal;
         boolean replayedTerminal;
+        boolean historical;
         synchronized (jobRetentionLock) {
             previous = jobs.put(jobId, data);
+            historical = snapshot && previous == null;
             previousStatus = previous != null ? stringField(previous, "status") : null;
             boolean terminal = isTerminalJobStatus(status);
             TrackedJobState priorState = trackedJobStates.get(jobId);
@@ -10418,7 +11053,7 @@ public class ReSyncFlowClient {
                     false, stringField(data, "message")));
             }
             completeResourceDelete(data);
-            refreshAfterJob(action);
+            if (!historical) refreshAfterJob(action);
         } else if ("failed".equalsIgnoreCase(status)) {
             String reason = stringField(data, "errorText");
             if (reason == null || reason.isBlank()) {
@@ -10431,7 +11066,7 @@ public class ReSyncFlowClient {
                     () -> ContentDesignerScreen.handleAttributeValidationErrorsForServer(serverId, errors));
                 reason = summarizeAttributeValidationErrors(attributeErrors);
             } else {
-                reason = formatFlowDiagnostics(reason);
+                reason = reason == null || reason.isBlank() ? "The Request Failed" : formatFlowDiagnostics(reason);
             }
             String message = reason == null || reason.isBlank() ? "Failed" : reason;
             String requestId = jobRequestId(data);
@@ -10467,7 +11102,7 @@ public class ReSyncFlowClient {
                 return;
             }
             String title = action == null || action.isBlank() ? "ReSync Failed" : action + " Failed";
-            executeCurrentServerUi(manager, token, () -> new Notification(title, message, Notification.Type.ERROR));
+            if (!historical) executeCurrentServerUi(manager, token, () -> new Notification(title, message, Notification.Type.ERROR));
         } else if (isTriggerUpdateAction(action) && isTriggerFailureStatus(status)) {
             settlePendingTriggerUpdate(jobRequestId(data), parseTriggerUpdateOutcome(null, false, false,
                 stringField(data, "message")));
@@ -11463,8 +12098,8 @@ public class ReSyncFlowClient {
                     && Objects.equals(envelope.mutationId(), current.mutationId())
                     && Objects.equals(envelope.payloadHash(), current.payloadHash())
                     && envelope.deleted() == current.deleted();
-                boolean mutationMatches = (operation == ResourceOperationKind.ACTIVATE && current != null)
-                    || mutationId == null || envelope.mutationId() == null || mutationId.equals(envelope.mutationId());
+                boolean mutationMatches = current != null || envelope.mutationId() == null && envelope.revision() == 0L
+                    && envelope.payloadHash() == null && !envelope.deleted();
                 return resource != null && resource.equals(envelope.resource())
                     && resource.equals(conflict.requestedResource()) && exactCurrent && mutationMatches;
             }
@@ -11501,16 +12136,32 @@ public class ReSyncFlowClient {
         }
     }
 
-    private record EncodedRequest(int generation, ProtocolEnvelope<Map<String, Object>> envelope, byte[] bytes) {
+    private static final class MutationDispatch {
+        private boolean possible;
+        private boolean retired;
+        private ResourceAuthoringQuery.Resolution resolution;
+    }
+
+    private record EncodedRequest(int generation, ProtocolEnvelope<Map<String, Object>> envelope, byte[] bytes, MutationDispatch dispatch) {
         private long retainedBytes() { return CALLBACK_RETAINED_BYTES + bytes.length; }
     }
 
-    private EncodedRequest prepareRequest(EncodedRequest previous, Supplier<ProtocolEnvelope<Map<String, Object>>> factory) {
+    private EncodedRequest prepareRequest(EncodedRequest previous, UUID requestId, UUID mutationId,
+                                          Supplier<ProtocolEnvelope<Map<String, Object>>> factory) {
+        if (previous == null && mutationId != null) previous = storedMutationRequests.get(mutationId);
+        if (previous != null && (!requestId.equals(previous.envelope().requestId())
+            || !Objects.equals(mutationId, previous.envelope().mutationId()))) {
+            throw new IllegalStateException("Original Resource Change Identity Has Changed");
+        }
         int generation = activeTransportGeneration;
         long epoch = authorityEpochForTypedEnvelope();
+        if (previous != null && previous.envelope().mutationId() != null) {
+            if (previous.envelope().authorityEpoch() != epoch) throw new IllegalStateException("Original Resource Change Authority Has Changed");
+            return previous;
+        }
         if (previous != null && previous.generation() == generation && previous.envelope().authorityEpoch() == epoch) return previous;
         ProtocolEnvelope<Map<String, Object>> envelope = factory.get();
-        return new EncodedRequest(generation, envelope, protocolEnvelopeCodec.encodeBytes(envelope));
+        return new EncodedRequest(generation, envelope, protocolEnvelopeCodec.encodeBytes(envelope), envelope.mutationId() == null ? null : new MutationDispatch());
     }
 
     private static final class CoreRequestRecovery {
@@ -11547,7 +12198,6 @@ public class ReSyncFlowClient {
                 return false;
             }
             transportAttempt = settledAttempt;
-            encoded = null;
             return true;
         }
 
@@ -11594,7 +12244,6 @@ public class ReSyncFlowClient {
                 return false;
             }
             transportAttempt = settledAttempt;
-            encoded = null;
             return true;
         }
 
@@ -11660,7 +12309,7 @@ public class ReSyncFlowClient {
                                                ResourceOperation resourceOperation, boolean mutation,
                                                boolean openWhenReceived, String query, String legacyPayload,
                                                String legacyRequestId, boolean activationEnabled,
-                                               CatalogVersion contractVersion, int transportGeneration) {
+                                               CatalogVersion contractVersion, int transportGeneration, TypedSaveDraft recoveryDraft) {
         private PendingTypedResourceRequest {
             requestId = Objects.requireNonNull(requestId, "requestId");
             correlationId = Objects.requireNonNull(correlationId, "correlationId");
@@ -11690,7 +12339,7 @@ public class ReSyncFlowClient {
         private PendingTypedResourceRequest forTransportGeneration(int generation) {
             return new PendingTypedResourceRequest(requestId, correlationId, traceId, mutationId, operation, resource,
                 expectedRevision, type, payloadHash, resourceOperation, mutation, openWhenReceived, query,
-                legacyPayload, legacyRequestId, activationEnabled, contractVersion, generation);
+                legacyPayload, legacyRequestId, activationEnabled, contractVersion, generation, recoveryDraft);
         }
 
         private boolean matches(ProtocolEnvelope<Map<String, Object>> envelope,
@@ -11703,6 +12352,17 @@ public class ReSyncFlowClient {
                 || !envelope.capabilities().containsAll(operation == ResourceOperationKind.ACTIVATE
                     ? RESOURCE_ACTIVATION_CAPABILITIES : GENERIC_RESOURCE_CAPABILITIES)) {
                 return false;
+            }
+            if (envelope.body() instanceof ProtocolBody.ConflictResponse conflict) {
+                ResourceDocument<?> current = conflict.current();
+                return resource != null && resource.equals(expectedResource) && resource.equals(envelope.resource())
+                    && resource.equals(conflict.requestedResource())
+                    && (current == null ? envelope.mutationId() == null && envelope.revision() == 0L
+                        && envelope.payloadHash() == null && !envelope.deleted()
+                        : resource.equals(current.resource()) && envelope.revision() == current.revision()
+                            && Objects.equals(envelope.mutationId(), current.mutationId())
+                            && Objects.equals(envelope.payloadHash(), current.payloadHash())
+                            && envelope.deleted() == current.deleted());
             }
             if (document != null) {
                 if (operation != operationOf(envelope) || resource == null || !resource.equals(expectedResource)
@@ -11717,11 +12377,6 @@ public class ReSyncFlowClient {
                     && envelope.revision() == document.revision()
                     && Objects.equals(envelope.payloadHash(), document.payloadHash())
                     && envelope.deleted() == document.deleted();
-            }
-            if (envelope.body() instanceof ProtocolBody.ConflictResponse conflict) {
-                return resource != null && resource.equals(envelope.resource())
-                    && resource.equals(conflict.requestedResource())
-                    && (mutationId == null || envelope.mutationId() == null || mutationId.equals(envelope.mutationId()));
             }
             return false;
         }
@@ -11797,6 +12452,18 @@ public class ReSyncFlowClient {
         }
     }
 
+    private record TypedSaveDraft(UUID requestId, UUID mutationId, ServerResourceLocator resource,
+                                  ReSyncResourceType type, SyncedResourceCache.SaveLease<?> lease,
+                                  long generation, ContentHash payloadHash) {
+        private long version() {
+            return lease == null ? -1L : lease.version();
+        }
+
+        private boolean matches(UUID request, UUID mutation, ServerResourceLocator locator, ReSyncResourceType resourceType) {
+            return requestId.equals(request) && mutationId.equals(mutation) && resource.equals(locator) && type == resourceType;
+        }
+    }
+
     private record ResourceSaveWork(ResourceSaveKey key, String trackerId, long draftVersion, ResourceSaveFence fence,
                                     ResourceSavePreparation payloadPreparation, BooleanSupplier currentPayload,
                                     Runnable preparation, Runnable rejection, long queuedAtNanos) {
@@ -11822,7 +12489,8 @@ public class ReSyncFlowClient {
                                            UUID mutationId, UUID correlationId, UUID traceId,
                                            ServerResourceLocator resource, ResourceSaveFence fence,
                                            long expectedRevision, String expectedAuthoritativeHash,
-                                           long expectedAuthoritativeGeneration, boolean preserveNewerDraft) {
+                                           long expectedAuthoritativeGeneration, boolean preserveNewerDraft,
+                                           ReSyncResourceRevisionReconciler.Stamp reconcilerStamp) {
         private ResourceSavePreparation {
             type = Objects.requireNonNull(type, "Resource type is required");
             id = Objects.requireNonNull(id, "Resource ID is required");
@@ -11867,9 +12535,9 @@ public class ReSyncFlowClient {
                                         String preparedPayload, ContentHash preparedPayloadHash, long draftGeneration,
                                         String id, String requestId, UUID requestUuid, UUID mutationId,
                                         UUID correlationId, UUID traceId, ServerResourceLocator resource,
-                                        ResourceSaveFence fence) {
+                                        ResourceSaveFence fence, ReSyncResourceRevisionReconciler.Stamp reconcilerStamp) {
             this(type, lease, preparedPayload, preparedPayloadHash, null, draftGeneration, id, requestId, requestUuid,
-                mutationId, correlationId, traceId, resource, fence, -1L, null, -1L, false);
+                mutationId, correlationId, traceId, resource, fence, -1L, null, -1L, false, reconcilerStamp);
         }
 
         private static boolean serverIdMatches(String leaseServerId, ServerResourceLocator resource) {
@@ -11887,6 +12555,43 @@ public class ReSyncFlowClient {
 
         private long draftVersion() {
             return lease != null ? lease.version() : -1L;
+        }
+    }
+
+    private enum ResourceSaveFailure {
+        CLOSED("The ReSync connection closed before the resource was ready to save."),
+        DRAFT_REPLACED("The draft changed before the resource was ready to save. Save the current draft again."),
+        PAYLOAD_CHANGED("The prepared resource payload changed before the save was sent."),
+        RESOURCE_CHANGED("The resource identity changed before the save was sent."),
+        DRAFT_CHANGED("The local resource state changed before the save was sent. Try again."),
+        AUTHORITY_CHANGED("The resource changed on ReSync before the save was sent. Refresh it before saving again."),
+        AUTHORITY_GENERATION_CHANGED("The confirmed resource state was replaced before the save was sent. Refresh it before saving again."),
+        TRANSPORT_CHANGED("The ReSync connection changed before the resource was ready to save."),
+        SOURCE_CHANGED("The ReSync connection owner changed before the resource was ready to save."),
+        SOURCE_RETIRED("The ReSync connection ended before the resource was ready to save."),
+        AUTHORITY_NOT_READY("ReSync has not confirmed the server state needed to save. Wait for synchronization to finish."),
+        EPOCH_CHANGED("The ReSync server authority changed before the resource was ready to save."),
+        CONNECTION_CHANGED("The server connection changed before the resource was ready to save.");
+
+        private final String message;
+
+        ResourceSaveFailure(String message) {
+            this.message = message;
+        }
+    }
+
+    private record ResourceSaveRejection(ResourceSaveFailure reason, String expected, String actual) {
+        private ResourceSaveRejection {
+            expected = expected == null ? "none" : expected.substring(0, Math.min(256, expected.length()));
+            actual = actual == null ? "none" : actual.substring(0, Math.min(256, actual.length()));
+        }
+    }
+
+    private record ResourceSaveCapture(ResourceSaveFence fence, ResourceSaveRejection rejection) {
+        private ResourceSaveCapture {
+            if ((fence == null) == (rejection == null)) {
+                throw new IllegalArgumentException("Resource save capture requires a fence or rejection");
+            }
         }
     }
 
@@ -14905,6 +15610,7 @@ public class ReSyncFlowClient {
                 reestablishSession(generation);
                 retryRetainedCoreGraphSaves(generation);
                 retryRetainedTransportMutations(generation);
+                recoverStoredMutations(generation);
             }
             FlowManager manager = client != null ? client.getFlowManager() : null;
             FlowManager.ServerConnectionToken token = captureUiToken(manager);
@@ -14986,10 +15692,24 @@ public class ReSyncFlowClient {
             return false;
         }
         ServerResourceLocator resource = coreResource(type, id);
-        PendingCoreGraphRequest pending = coreRequest(type, ResourceOperationKind.LOAD, resource, 0L, null,
-            null, null, null, null, null);
-        if (openWhenReceived) {
-            pendingCoreOpenRequests.add(pending.requestId());
+        PendingCoreGraphRequest pending;
+        synchronized (pendingCoreGraphRequests) {
+            for (PendingCoreGraphRequest existing : pendingCoreGraphRequests.values()) {
+                if (existing.operation() == ResourceOperationKind.LOAD && resource.equals(existing.resource())
+                    && existing.transportGeneration() == currentOpenIntentGeneration()
+                    && Objects.equals(existing.contractVersion(), genericResourceContractVersion)
+                    && !coreResourceCalls.containsKey(existing.requestId())) {
+                    if (openWhenReceived) pendingCoreOpenRequests.add(existing.requestId());
+                    if (pendingCoreGraphRequests.get(existing.requestId()) != existing) {
+                        if (openWhenReceived) pendingCoreOpenRequests.remove(existing.requestId());
+                        continue;
+                    }
+                    return true;
+                }
+            }
+            pending = coreRequest(type, ResourceOperationKind.LOAD, resource, 0L, null,
+                null, null, null, null, null);
+            if (openWhenReceived) pendingCoreOpenRequests.add(pending.requestId());
         }
         if (dispatchCoreGraphRequest(pending, new ResourceLoadRequest(resource), null, false)) {
             return true;
@@ -15117,9 +15837,11 @@ public class ReSyncFlowClient {
             failCoreGraphSave(type, id, stableMutationId.toString(), "The editor payload is not an immutable Core graph document.");
             return false;
         }
-        ResourceSaveFence fence = captureResourceSaveFence();
+        ResourceSaveCapture capture = captureResourceSaveFence();
+        ResourceSaveFence fence = capture.fence();
         if (fence == null) {
-            failCoreGraphSave(type, id, stableMutationId.toString(), "The ReSync connection changed before the Core graph was ready to save.");
+            String message = resourceSaveCaptureFailure(capture, resource, stableRequestId, stableMutationId);
+            failCoreGraphSave(type, id, stableMutationId.toString(), message);
             return false;
         }
         CoreGraphSavePreparation preparation = new CoreGraphSavePreparation(type, item, id, stableRequestId,
@@ -15222,6 +15944,10 @@ public class ReSyncFlowClient {
     }
 
     private boolean sendCoreGraphDelete(ReSyncResourceType type, String id) {
+        return sendCoreGraphDelete(type, id, null);
+    }
+
+    private boolean sendCoreGraphDelete(ReSyncResourceType type, String id, UUID deleteOwnerId) {
         if (shutdownRequested) {
             traceDeletePreflight(type, id, "rejected", "shutdown", null, null, 0L, null, null);
             return false;
@@ -15249,6 +15975,10 @@ public class ReSyncFlowClient {
             : projection != null && projection.activationState() != null ? projection.activationState().wireName() : "unknown";
         PendingCoreGraphRequest pending = coreRequest(type, ResourceOperationKind.DELETE, resource, expectedRevision,
             mutationId, null, null, null, null, expectedAssetHash);
+        if (deleteOwnerId != null && !bindResourceDelete(type, id, deleteOwnerId, pending.requestId(), mutationId)) {
+            pendingCoreGraphRequests.remove(pending.requestId(), pending);
+            return false;
+        }
         boolean admitted = dispatchCoreGraphRequest(pending, new ResourceDeleteRequest(resource, expectedRevision, mutationId),
             expectedAssetHash, true);
         traceDeletePreflight(type, id, admitted ? "admitted" : "rejected",
@@ -15337,6 +16067,7 @@ public class ReSyncFlowClient {
             }
             boolean admitted = enqueuePendingSend(pending.requestId().toString(),
                 mutation ? ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES : CALLBACK_RETAINED_BYTES,
+                mutation ? PendingSendPriority.DURABLE : PendingSendPriority.STANDARD, null, -1,
                 () -> dispatchCoreGraphRequest(pending, operation, payloadHash, mutation));
             if (!admitted) {
                 traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -15351,15 +16082,20 @@ public class ReSyncFlowClient {
         try {
             EncodedRequest encoded;
             synchronized (recovery) {
-                encoded = prepareRequest(recovery.encoded, () -> coreRequestEnvelope(pending, operation, payloadHash,
+                encoded = prepareRequest(recovery.encoded, pending.requestId(), pending.mutationId(), () -> coreRequestEnvelope(pending, operation, payloadHash,
                     fence != null ? fence.authorityEpoch() : directCall != null ? directCall.authorityEpoch : 0L));
                 recovery.encoded = encoded;
             }
+            if (mutation && !mutationStored(retainedMutation(encoded, pending.operation()), encoded.dispatch(),
+                () -> dispatchCoreGraphRequest(pending, operation, payloadHash, true, fence), message -> failCorePending(pending, message))) return true;
             envelope = encoded.envelope();
             int expectedGeneration = fence != null ? fence.transportGeneration() : directCall != null ? directCall.generation : -1;
+            if (mutation) synchronized (transportMutationRetentionLock) {
+                if (pendingCoreGraphRequests.get(pending.requestId()) != pending) return true;
+            }
             if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID,
                 false, expectedGeneration, false,
-                result -> settleCoreRequestTransportResult(pending, recovery, attempt, envelope.authorityEpoch(), result))) {
+                result -> settleCoreRequestTransportResult(pending, recovery, attempt, envelope.authorityEpoch(), result), encoded.dispatch())) {
                 recovery.dispatchFailed(attempt);
                 if (fence != null && !currentResourceSaveFence(fence)) {
                     traceDeleteDispatchRejection(pending, "generation_fence_changed");
@@ -15368,10 +16104,10 @@ public class ReSyncFlowClient {
                 }
                 if (pendingSendThread == TaskIdentities.access.current()) {
                     traceDeleteDispatchRejection(pending, "wire_dispatch_rejected");
-                    diagnoseCoreRead(pending, "admission_false");
                     return false;
                 }
                 boolean admitted = enqueuePendingSend(pending.requestId().toString(), encoded.retainedBytes(),
+                    mutation ? PendingSendPriority.DURABLE : PendingSendPriority.STANDARD, null, -1,
                     () -> dispatchCoreGraphRequest(pending, operation, payloadHash, mutation, fence));
                 if (!admitted) {
                     traceDeleteDispatchRejection(pending, "send_queue_rejected");
@@ -15428,7 +16164,7 @@ public class ReSyncFlowClient {
         if (recovery.responseReceived(attempt)) {
             return;
         }
-        long timeoutSeconds = attempt == 1 ? CORE_REQUEST_TIMEOUT_SECONDS : CORE_REQUEST_REPLAY_TIMEOUT_SECONDS;
+        long timeoutSeconds = responseWaitSeconds(attempt == 1 ? CORE_REQUEST_TIMEOUT_SECONDS : CORE_REQUEST_REPLAY_TIMEOUT_SECONDS);
         traceLifecycle(serverId, "settlement_timeout_scheduled", "serverId", serverId, "type", pending.type().typeId(),
             "id", boundedCoreDiagnostic(pending.resource() == null ? "catalog" : pending.resource().id()), "operation",
             pending.operation(), "requestId", pending.requestId(), "correlationId", pending.correlationId(), "traceId",
@@ -15483,7 +16219,7 @@ public class ReSyncFlowClient {
                 }
                 return;
             }
-            long timeoutSeconds = attempt == 1 ? CORE_REQUEST_TIMEOUT_SECONDS : CORE_REQUEST_REPLAY_TIMEOUT_SECONDS;
+            long timeoutSeconds = responseWaitSeconds(attempt == 1 ? CORE_REQUEST_TIMEOUT_SECONDS : CORE_REQUEST_REPLAY_TIMEOUT_SECONDS);
             heartbeatScheduler.schedule(() -> handleCoreRequestDeadline(pending, recovery, attempt, false), Duration.ofSeconds(timeoutSeconds));
         } catch (RuntimeException recoveryFailure) {
             try {
@@ -15509,6 +16245,18 @@ public class ReSyncFlowClient {
             "byteCount", result.byteCount(), "queuedFrameCount", result.queuedFrameCount(), "queuedByteCount",
             result.queuedByteCount(), "reason", boundedCoreDiagnostic(result.reason()), "elapsedMs",
             temporaryLifecycleElapsed(requestId, false));
+    }
+
+    private long responseWaitSeconds(long defaultSeconds) {
+        if (frameTransport == null) return defaultSeconds;
+        try {
+            Duration budget = frameTransport.responseWaitBudget();
+            if (budget == null || budget.isNegative() || budget.isZero()) return defaultSeconds;
+            Duration bounded = budget.compareTo(Duration.ofSeconds(45L)) > 0 ? Duration.ofSeconds(45L) : budget;
+            return Math.max(defaultSeconds, bounded.getSeconds() + (bounded.getNano() == 0 ? 0L : 1L));
+        } catch (RuntimeException failure) {
+            return defaultSeconds;
+        }
     }
 
     private void handleCoreRequestDeadline(PendingCoreGraphRequest pending, CoreRequestRecovery recovery, int attempt,
@@ -15540,7 +16288,7 @@ public class ReSyncFlowClient {
             return;
         }
         if (recovery.mutation && retainCoreTransportMutation(pending, recovery)) {
-            scheduleTransportFailure(pending.transportGeneration(), "mutation_response_unresolved");
+            recoverStoredMutation(pending.mutationId(), pending.transportGeneration(), 0);
             return;
         }
         String message = responseSettlement
@@ -16027,7 +16775,10 @@ public class ReSyncFlowClient {
         } else if (pending.operation() == ResourceOperationKind.DELETE) {
             FlowManager manager = client != null ? client.getFlowManager() : null;
             if (manager != null) {
-                manager.failResourceDelete(serverId, pending.type(), pending.resource().id(), message);
+                manager.failResourceDelete(serverId, pending.type(), pending.resource().id(), this,
+                    pending.requestId(), pending.mutationId(), message,
+                    () -> isConnectionReadyGeneration(pending.transportGeneration()) && currentMutationClient()
+                        && authoritativeResourceRevision(pending.type(), pending.resource().id()) <= pending.expectedRevision());
             }
         } else if (pending.operation() == ResourceOperationKind.DUPLICATE) {
             FlowManager manager = client != null ? client.getFlowManager() : null;
@@ -16104,6 +16855,7 @@ public class ReSyncFlowClient {
         CoreResourceCall directCall = coreResourceCall(pending.correlationId());
         if (directCall != null) {
             finishCoreResourceCall(directCall, null, new IllegalStateException(message == null ? "The resource request failed" : message));
+            if (resourceMutationOperation(pending.operation())) discardUnsentMutation(pending.mutationId());
             return true;
         }
         synchronized (transportMutationRetentionLock) {
@@ -16120,6 +16872,7 @@ public class ReSyncFlowClient {
                 coreRequestRecoveries.remove(pending.requestId());
             }
         }
+        if (resourceMutationOperation(pending.operation())) discardUnsentMutation(pending.mutationId());
         if (!retainOpenIntent) {
             removeOpenIntent(pending);
         }
@@ -16127,6 +16880,7 @@ public class ReSyncFlowClient {
         corePageContinuations.remove(pending.correlationId());
         coreResourcePageCursors.remove(pending.correlationId());
         activeCoreListCorrelations.remove(new CoreListKey(pending.type(), pending.query()), pending.correlationId());
+        retainResourceListDemand(pending.type(), pending.operation(), pending.query(), retryable);
         cancelPendingSend(pending.requestId().toString());
         String reason = message == null || message.isBlank() ? "The Core graph update failed." : message;
         traceLifecycle(serverId, reason.contains("did not confirm") ? "settlement_timeout" : "wire_failed",
@@ -16148,6 +16902,17 @@ public class ReSyncFlowClient {
                                                              String legacyPayload, String legacyRequestId,
                                                              boolean activationEnabled, UUID requestId,
                                                              UUID correlationId, UUID traceId) {
+        return typedResourceRequest(type, operation, resource, expectedRevision, mutationId, payloadHash, mutation,
+            openWhenReceived, query, legacyPayload, legacyRequestId, activationEnabled, requestId, correlationId, traceId, null);
+    }
+
+    private PendingTypedResourceRequest typedResourceRequest(ReSyncResourceType type, ResourceOperation operation,
+                                                             ServerResourceLocator resource, long expectedRevision,
+                                                             UUID mutationId, ContentHash payloadHash,
+                                                             boolean mutation, boolean openWhenReceived, String query,
+                                                             String legacyPayload, String legacyRequestId,
+                                                             boolean activationEnabled, UUID requestId,
+                                                             UUID correlationId, UUID traceId, TypedSaveDraft recoveryDraft) {
         synchronized (outboundLock) {
             int generation = activeTransportGeneration;
             if (generation < 0 && !mutation) {
@@ -16160,7 +16925,7 @@ public class ReSyncFlowClient {
                 correlationId == null ? UUID.randomUUID() : correlationId,
                 traceId == null ? UUID.randomUUID() : traceId, mutationId, operation.kind(), resource, expectedRevision,
                 type, payloadHash, operation, mutation, openWhenReceived, query, legacyPayload, legacyRequestId,
-                activationEnabled, genericResourceContractVersion, generation);
+                activationEnabled, genericResourceContractVersion, generation, recoveryDraft);
             PendingTypedResourceRequest replaced = pendingTypedResourceRequests.put(pending.requestId(), pending);
             if (replaced != null && replaced != pending) {
                 clearPendingTypedReplays(pending.requestId());
@@ -16237,13 +17002,18 @@ public class ReSyncFlowClient {
         try {
             EncodedRequest encoded;
             synchronized (delivery) {
-                encoded = prepareRequest(delivery.encoded, () -> typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : 0L));
+                encoded = prepareRequest(delivery.encoded, pending.requestId(), pending.mutationId(), () -> typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : 0L));
                 delivery.encoded = encoded;
             }
+            if (pending.mutation() && !mutationStored(retainedMutation(encoded, pending.operation()), encoded.dispatch(),
+                () -> dispatchTypedResourceRequest(pending, fence), message -> failTypedResourceRequest(pending, message))) return true;
             envelope = encoded.envelope();
+            if (pending.mutation()) synchronized (transportMutationRetentionLock) {
+                if (pendingTypedResourceRequests.get(pending.requestId()) != pending) return true;
+            }
             if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID,
                 false, expectedGeneration, false,
-                result -> settleTypedRequestTransportResult(pending, delivery, attempt, envelope.authorityEpoch(), result))) {
+                result -> settleTypedRequestTransportResult(pending, delivery, attempt, envelope.authorityEpoch(), result), encoded.dispatch())) {
                 delivery.dispatchFailed(attempt);
                 if (expectedGeneration >= 0 && activeTransportGeneration != expectedGeneration) {
                     traceDeleteDispatchRejection(pending, "generation_fence_changed");
@@ -16308,7 +17078,7 @@ public class ReSyncFlowClient {
             result.queuedFrameCount(), "queuedByteCount", result.queuedByteCount(), "elapsedMs",
             temporaryLifecycleElapsed(pending.requestId(), false));
         try {
-            heartbeatScheduler.schedule(() -> handleTypedResourceResponseDeadline(pending, delivery, attempt), Duration.ofSeconds(TYPED_RESOURCE_RESPONSE_TIMEOUT_SECONDS));
+            heartbeatScheduler.schedule(() -> handleTypedResourceResponseDeadline(pending, delivery, attempt), Duration.ofSeconds(responseWaitSeconds(TYPED_RESOURCE_RESPONSE_TIMEOUT_SECONDS)));
         } catch (RuntimeException exception) {
             if (pendingTypedResourceRequests.get(pending.requestId()) == pending
                 && typedRequestDeliveries.get(pending.requestId()) == delivery) {
@@ -16358,7 +17128,7 @@ public class ReSyncFlowClient {
                 }
                 return;
             }
-            heartbeatScheduler.schedule(() -> handleTypedResourceResponseDeadline(pending, delivery, attempt), Duration.ofSeconds(TYPED_RESOURCE_RESPONSE_TIMEOUT_SECONDS));
+            heartbeatScheduler.schedule(() -> handleTypedResourceResponseDeadline(pending, delivery, attempt), Duration.ofSeconds(responseWaitSeconds(TYPED_RESOURCE_RESPONSE_TIMEOUT_SECONDS)));
         } catch (RuntimeException recoveryFailure) {
             try {
                 if (pending.mutation() && retainTypedTransportMutation(pending)) {
@@ -16377,7 +17147,7 @@ public class ReSyncFlowClient {
             || typedRequestDeliveries.get(pending.requestId()) != delivery || !delivery.current(attempt)) {
             return;
         }
-        if (pending.mutation() && delivery.claimReplay(attempt)) {
+        if ((pending.mutation() || pending.operation() == ResourceOperationKind.LIST) && delivery.claimReplay(attempt)) {
             traceLifecycle(serverId, "request_replay", "serverId", serverId, "type", pending.type().typeId(), "id",
                 boundedCoreDiagnostic(pending.resource() == null ? "catalog" : pending.resource().id()), "operation",
                 pending.operation(), "requestId", pending.requestId(), "correlationId", pending.correlationId(),
@@ -16392,7 +17162,7 @@ public class ReSyncFlowClient {
             return;
         }
         if (pending.mutation() && retainTypedTransportMutation(pending)) {
-            scheduleTransportFailure(pending.transportGeneration(), "mutation_response_unresolved");
+            recoverStoredMutation(pending.mutationId(), pending.transportGeneration(), 0);
             return;
         }
         failTypedResourceRequest(pending, "ReSync did not confirm the typed resource request.");
@@ -16649,13 +17419,12 @@ public class ReSyncFlowClient {
         if (!isProtocolResourceType(type)) {
             return;
         }
-        if (!type.isGraph()) {
-            int generation = activeTransportGeneration();
-            if (generation >= 0 && !isConnectionReadyGeneration(generation)) {
-                deferResourceListUntilReady(type);
-                return;
-            }
+        deferredResourceLists.add(type);
+        if (!resourceListsReady()) {
+            ensureConnected();
+            return;
         }
+        if (!deferredResourceLists.remove(type)) return;
         if (type.isGraph()) {
             sendCoreGraphList(type, null, "", UUID.randomUUID(), UUID.randomUUID());
             return;
@@ -16668,15 +17437,9 @@ public class ReSyncFlowClient {
         requestLegacyResourceList(type);
     }
 
-    private boolean deferResourceListUntilReady(ReSyncResourceType type) {
-        return enqueueReplaceablePendingSend("resource-list:" + type.typeId(), CALLBACK_RETAINED_BYTES, () -> {
-            int generation = activeTransportGeneration();
-            if (generation < 0 || !isConnectionReadyGeneration(generation)) {
-                return false;
-            }
-            requestResourceList(type);
-            return true;
-        });
+    private void retainResourceListDemand(ReSyncResourceType type, ResourceOperationKind operation, String query, boolean retryable) {
+        if (!shutdownRequested && retryable && operation == ResourceOperationKind.LIST
+            && normalizeOptionalText(query) == null && !resourceListsReady()) deferredResourceLists.add(type);
     }
 
     private void requestLegacyResourceList(ReSyncResourceType type) {
@@ -16915,7 +17678,7 @@ public class ReSyncFlowClient {
         sendPlayerTrackingAction("snapshot", null);
     }
 
-    public boolean supportsPlayerVisuals() { return FlowJson.bool(playerControlCapabilities, "playerVisuals", false); }
+    public boolean supportsPlayerVisuals() { return FlowJson.bool(getPlayerControlCapabilities(), "playerVisuals", false); }
 
     public synchronized AutoCloseable watchPlayerVisuals(UUID playerId, Consumer<PlayerVisualEvent> listener) {
         if (shutdownRequested || playerId == null || listener == null || !supportsPlayerVisuals()) return () -> {};
@@ -16988,12 +17751,24 @@ public class ReSyncFlowClient {
     }
 
     public JsonObject getPlayerControlCapabilities() {
-        return playerControlCapabilities;
+        PlayerControlSnapshot capabilities = playerControlCapabilities;
+        return capabilities == null || !isPlayerTrackingConnected() || capabilities.source() != connectionSource(currentConnectionGeneration())
+            ? null : capabilities.document();
+    }
+
+    public PlayerControlAvailability getPlayerControlOperationAvailability(String operation) {
+        synchronized (outboundLock) {
+            PlayerControlSnapshot capabilities = playerControlCapabilities;
+            if (!isPlayerTrackingConnected() || capabilities == null || capabilities.source() != connectionSource
+                || !capabilities.operationsKnown()) return PlayerControlAvailability.WAITING;
+            return operation != null && capabilities.operations().contains(operation)
+                ? PlayerControlAvailability.AVAILABLE : PlayerControlAvailability.UNSUPPORTED;
+        }
     }
 
     public synchronized PlayerStreamStatus playerStreamStatus() {
         int generation = currentConnectionGeneration();
-        boolean connected = isConnectedState();
+        boolean connected = isPlayerTrackingConnected();
         PlayerStreamState state = playerStream;
         if (state.generation() == generation && state.status().connected() == connected) return state.status();
         PlayerStreamStatus previous = state.status();
@@ -17004,23 +17779,20 @@ public class ReSyncFlowClient {
     }
 
     public boolean isPlayerStreamCurrent(int generation) {
-        return generation == currentConnectionGeneration() && isConnectedState();
+        return generation == currentConnectionGeneration() && isPlayerTrackingConnected();
     }
 
     private synchronized void touchPlayerStream(long tick, int batchVersion, PlayerStreamStatus.Metrics metrics) {
         PlayerStreamStatus previous = playerStreamStatus();
-        boolean editable = false;
-        JsonObject capabilities = playerControlCapabilities;
-        if (capabilities != null && capabilities.has("operations") && capabilities.get("operations").isJsonArray()) {
-            for (JsonElement operation : capabilities.getAsJsonArray("operations")) {
-                if (operation.isJsonPrimitive() && ("onlineInventoryEdit".equals(operation.getAsString()) || "inventoryEdit".equals(operation.getAsString())
-                    || "inventoryEditBatch".equals(operation.getAsString()))) editable = true;
-            }
-        }
-        PlayerStreamStatus status = new PlayerStreamStatus(isConnectedState(), System.currentTimeMillis(),
+        PlayerControlSnapshot snapshot = playerControlCapabilities;
+        if (snapshot != null && snapshot.source() != connectionSource(currentConnectionGeneration())) snapshot = null;
+        JsonObject capabilities = snapshot == null ? null : snapshot.document();
+        boolean editable = snapshot != null && (snapshot.operations().contains("onlineInventoryEdit")
+            || snapshot.operations().contains("inventoryEdit") || snapshot.operations().contains("inventoryEditBatch"));
+        PlayerStreamStatus status = new PlayerStreamStatus(isPlayerTrackingConnected(), System.currentTimeMillis(),
             Math.max(previous.serverTick(), tick), batchVersion < 0 ? previous.batchVersion() : Math.max(previous.batchVersion(), batchVersion),
             FlowJson.bool(capabilities, "playerVisuals", false), FlowJson.bool(capabilities, "playerContainers", false), editable,
-            metrics == null ? previous.metrics() : metrics, FlowJson.integer(capabilities, "playerDiagnosticsVersion", 0) >= 1);
+            metrics == null ? previous.metrics() : metrics, FlowJson.integer(capabilities, "playerDiagnosticsVersion", 0) >= 1, previous.freshness());
         playerStream = new PlayerStreamState(currentConnectionGeneration(), status);
     }
 
@@ -17031,7 +17803,7 @@ public class ReSyncFlowClient {
 
     public Async<JsonObject> requestPlayerControl(String action, UUID playerId, Map<String, Object> payload) {
         if (shutdownRequested) return Async.failed(new IllegalStateException("ReSync client is shut down"));
-        if (!isConnected()) return Async.failed(new IllegalStateException("ReSync Unavailable"));
+        if (!isPlayerTrackingConnected()) return Async.failed(new IllegalStateException("ReSync Unavailable"));
         String requestId = serverId + '-' + playerControlSequence.incrementAndGet();
         JsonObject request = payload == null ? new JsonObject() : gson.toJsonTree(payload).getAsJsonObject();
         request.addProperty("type", "player_control");
@@ -17042,7 +17814,7 @@ public class ReSyncFlowClient {
         Async<JsonObject> result = Async.pending();
         int generation;
         synchronized (outboundLock) {
-            if (shutdownRequested || !isConnected()) {
+            if (shutdownRequested || !isPlayerTrackingConnected()) {
                 return Async.failed(new IllegalStateException(
                     shutdownRequested ? "ReSync client is shut down" : "ReSync Unavailable"));
             }
@@ -17138,7 +17910,7 @@ public class ReSyncFlowClient {
         if (action == null || action.isBlank()) {
             return;
         }
-        if (!isConnected()) {
+        if (!isPlayerTrackingConnected()) {
             return;
         }
         JsonObject request = new JsonObject();
@@ -17327,20 +18099,26 @@ public class ReSyncFlowClient {
             DesignerSaveNotifications.failExact(ticket, "The resource locator is unavailable.");
             return false;
         }
-        ResourceSaveFence fence = captureResourceSaveFence();
+        ResourceSaveCapture capture = captureResourceSaveFence();
+        ResourceSaveFence fence = capture.fence();
         if (fence == null) {
-            notifyResumableResourceSaveFailure(type, id, requestUuid.toString(), true,
-                "The ReSync connection changed before the resource was ready to save.");
+            String message = resourceSaveCaptureFailure(capture, resource, requestUuid, mutationId);
+            if (!notifyResumableResourceSaveFailure(type, id, requestUuid.toString(), true, message)) {
+                DesignerSaveNotifications.failExact(ticket, message);
+            }
             return false;
         }
         ResourceSavePreparation preparation;
         try {
+            ReSyncResourceRevisionReconciler.Stamp reconcilerStamp = expectedRevision < 0L
+                ? captureResourceSaveStamp(type, id, draftLease, draftGeneration) : null;
             ContentHash draftPayloadHash = draftLease == null ? null : ResourcePayloadCodecs.json()
                 .canonicalize(jsonObjectPayload(draftLease.serialize(type::serialize))).checksum();
             preparation = new ResourceSavePreparation(type, draftLease, payloadJson, payloadHash, draftPayloadHash,
                 draftGeneration, id,
                 requestUuid.toString(), requestUuid, mutationId, UUID.randomUUID(), UUID.randomUUID(), resource, fence,
-                expectedRevision, expectedAuthoritativeHash, expectedAuthoritativeGeneration, preserveNewerDraft);
+                expectedRevision, expectedAuthoritativeHash, expectedAuthoritativeGeneration, preserveNewerDraft,
+                reconcilerStamp);
         } catch (RuntimeException exception) {
             DesignerSaveNotifications.failExact(ticket, "The resource save request is invalid.");
             return false;
@@ -17380,9 +18158,12 @@ public class ReSyncFlowClient {
             failTrackedResourceSave(type, id, requestId, "The resource locator is unavailable.");
             return false;
         }
-        ResourceSaveFence fence = captureResourceSaveFence();
+        ResourceSaveCapture capture = captureResourceSaveFence();
+        ResourceSaveFence fence = capture.fence();
         if (fence == null) {
-            failTrackedResourceSave(type, id, requestId, "The ReSync connection changed before the resource was ready to save.");
+            String message = resourceSaveCaptureFailure(capture, resource, requestUuid,
+                ticket != null ? parseSaveIdentity(ticket.mutationId()) : null);
+            failTrackedResourceSave(type, id, requestId, message);
             return false;
         }
         UUID mutationId = ticket != null ? parseSaveIdentity(ticket.mutationId()) : null;
@@ -17393,9 +18174,11 @@ public class ReSyncFlowClient {
                 return false;
             }
         }
+        long draftGeneration = resourceSaveGeneration(type, id);
+        ReSyncResourceRevisionReconciler.Stamp reconcilerStamp = captureResourceSaveStamp(type, id, lease, draftGeneration);
         ResourceSavePreparation preparation = new ResourceSavePreparation(type, lease, null, null,
-            resourceSaveGeneration(type, id), id, requestId,
-            requestUuid, mutationId, UUID.randomUUID(), UUID.randomUUID(), resource, fence);
+            draftGeneration, id, requestId,
+            requestUuid, mutationId, UUID.randomUUID(), UUID.randomUUID(), resource, fence, reconcilerStamp);
         boolean admitted = enqueueResourceSave(new ResourceSaveKey(type, id), requestId, preparation.draftVersion(), fence,
             preparation,
             preparation::currentPayload,
@@ -17421,6 +18204,21 @@ public class ReSyncFlowClient {
     private long resourceSaveGeneration(ReSyncResourceType type, String id) {
         FlowManager manager = client != null ? client.getFlowManager() : null;
         return manager != null ? manager.resourceSaveGeneration(serverId, type, id) : -1L;
+    }
+
+    private ReSyncResourceRevisionReconciler.Stamp captureResourceSaveStamp(ReSyncResourceType type, String id,
+                                                                          SyncedResourceCache.SaveLease<?> lease,
+                                                                          long draftGeneration) {
+        if (lease == null) {
+            return null;
+        }
+        ReSyncResourceRevisionReconciler.Stamp stamp = resourceRevisionReconciler.stamp(serverId, type.typeId(), id);
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        if (stamp == null || draftGeneration >= 0L && (manager == null
+            || !manager.matchesResourceSaveDraft(serverId, type, id, lease, draftGeneration))) {
+            return null;
+        }
+        return stamp;
     }
 
     boolean submitResourcePreparation(Runnable preparation) {
@@ -17582,11 +18380,11 @@ public class ReSyncFlowClient {
     }
 
     private void prepareResourceSave(ResourceSavePreparation preparation) {
-        if (!currentResourceSavePreparation(preparation)) {
-            failPreparedResourceSave(preparation, "The ReSync connection changed before the resource was ready to save.");
+        if (!admitResourceSave(preparation, -1L, "queued")) {
             return;
         }
-        long authoritativeRevision = authoritativeResourceRevision(preparation.type(), preparation.id());
+        long authoritativeRevision = preparation.reconcilerStamp() != null ? preparation.reconcilerStamp().revision()
+            : authoritativeResourceRevision(preparation.type(), preparation.id());
         ResourcePresentationIntent createPresentation = pendingCreatePresentations.get(preparation.mutationId());
         if (createPresentation != null) {
             ReSyncResourceRevisionReconciler.ResourceResult current = resourceRevisionReconciler.get(serverId,
@@ -17614,9 +18412,7 @@ public class ReSyncFlowClient {
             failPreparedResourceSave(preparation, saveFailureMessage(exception));
             return;
         }
-        if (!currentResourceSavePreparation(preparation)
-            || !currentResourceSaveAuthority(preparation, authoritativeRevision)) {
-            failPreparedResourceSave(preparation, "The resource changed while preparing the save. Try again.");
+        if (!admitResourceSave(preparation, authoritativeRevision, "serialized")) {
             return;
         }
         Map<String, Object> payload;
@@ -17635,12 +18431,12 @@ public class ReSyncFlowClient {
         }
         if (preparation.preparedPayloadHash() != null
             && !preparation.preparedPayloadHash().equals(canonical.checksum())) {
-            failPreparedResourceSave(preparation, "The prepared resource payload changed before the save was sent.");
+            ResourceSaveRejection rejection = new ResourceSaveRejection(ResourceSaveFailure.PAYLOAD_CHANGED,
+                preparation.preparedPayloadHash().canonicalText(), canonical.checksum().canonicalText());
+            failPreparedResourceSave(preparation, rejection.reason().message, true, rejection, "canonicalized");
             return;
         }
-        if (!currentResourceSavePreparation(preparation)
-            || !currentResourceSaveAuthority(preparation, authoritativeRevision)) {
-            failPreparedResourceSave(preparation, "The resource changed while preparing the save. Try again.");
+        if (!admitResourceSave(preparation, authoritativeRevision, "canonicalized")) {
             return;
         }
         long expectedRevision = createPresentation != null ? authoritativeRevision
@@ -17689,86 +18485,208 @@ public class ReSyncFlowClient {
             : createPresentation != null
             ? new ResourceCreateRequest<>(preparation.resource(), canonical, preparation.mutationId(), createPresentation)
             : new ResourceCreateRequest<>(preparation.resource(), canonical, preparation.mutationId());
+        if (!preparation.type().isGraph()) {
+            TypedSaveDraft draft = new TypedSaveDraft(preparation.requestUuid(), preparation.mutationId(),
+                preparation.resource(), preparation.type(), preparation.lease(), preparation.draftGeneration(),
+                preparation.draftPayloadHash() != null ? preparation.draftPayloadHash() : canonical.checksum());
+            boolean retained;
+            synchronized (transportMutationRetentionLock) {
+                TypedSaveDraft previous = typedSaveDrafts.get(preparation.mutationId());
+                retained = !shutdownRequested && (previous != null ? previous.equals(draft)
+                    : typedSaveDrafts.size() < MAX_PENDING_RESOURCE_PREPARATIONS);
+                if (retained) typedSaveDrafts.putIfAbsent(preparation.mutationId(), draft);
+            }
+            if (!retained) {
+                failPreparedResourceSave(preparation, "The resource save recovery capacity is full. Reconnect To Retry.", false);
+                return;
+            }
+        }
         PendingTypedResourceRequest pending = typedResourceRequest(preparation.type(), operation, preparation.resource(),
             expectedRevision, preparation.mutationId(), canonical.checksum(), true, false, null, json,
             preparation.requestId(), false, preparation.requestUuid(), preparation.correlationId(), preparation.traceId());
         dispatchTypedResourceRequest(pending, preparation.fence());
     }
 
-    private ResourceSaveFence captureResourceSaveFence() {
+    private ResourceSaveCapture captureResourceSaveFence() {
+        if (shutdownRequested) {
+            return new ResourceSaveCapture(null,
+                new ResourceSaveRejection(ResourceSaveFailure.CLOSED, "active client", "closed"));
+        }
         int generation = activeTransportGeneration;
         ConnectionSource source = connectionSource(generation);
-        if (generation < 0 || source == null || !typedMutationAuthorityReady()) {
-            return null;
+        if (generation < 0) {
+            return new ResourceSaveCapture(null, new ResourceSaveRejection(ResourceSaveFailure.TRANSPORT_CHANGED,
+                "active transport", "generation=" + generation));
+        }
+        if (source == null) {
+            int currentGeneration = activeTransportGeneration;
+            ResourceSaveRejection rejection = shutdownRequested
+                ? new ResourceSaveRejection(ResourceSaveFailure.CLOSED, "active client", "closed")
+                : currentGeneration != generation
+                ? new ResourceSaveRejection(ResourceSaveFailure.TRANSPORT_CHANGED,
+                    Integer.toString(generation), Integer.toString(currentGeneration))
+                : new ResourceSaveRejection(ResourceSaveFailure.SOURCE_RETIRED, "active source=" + generation, "missing or retired");
+            return new ResourceSaveCapture(null, rejection);
+        }
+        if (!typedMutationAuthorityReady()) {
+            return new ResourceSaveCapture(null, resourceSaveAuthorityRejection(handshakeAuthorityEpoch));
         }
         long authorityEpoch = handshakeAuthorityEpoch;
         FlowManager manager = client != null ? client.getFlowManager() : null;
         FlowManager.ServerConnectionToken connectionToken = captureUiToken(manager);
-        if (authorityEpoch < 1L || manager != null && connectionToken == null) {
-            return null;
+        if (authorityEpoch < 1L) {
+            return new ResourceSaveCapture(null, resourceSaveAuthorityRejection(authorityEpoch));
+        }
+        if (manager != null && connectionToken == null) {
+            return new ResourceSaveCapture(null, new ResourceSaveRejection(ResourceSaveFailure.CONNECTION_CHANGED,
+                "current server connection token", "missing"));
         }
         ResourceSaveFence fence = new ResourceSaveFence(generation, source, authorityEpoch, connectionToken);
-        return currentResourceSaveFence(fence) ? fence : null;
+        ResourceSaveRejection rejection = resourceSaveFenceRejection(fence);
+        return new ResourceSaveCapture(rejection == null ? fence : null, rejection);
+    }
+
+    private String resourceSaveCaptureFailure(ResourceSaveCapture capture, ServerResourceLocator resource,
+                                              UUID requestId, UUID mutationId) {
+        ResourceSaveRejection rejection = Objects.requireNonNull(capture.rejection(), "Resource save rejection is required");
+        ReLog.logger(LogTypes.FLOW).source(LogSource.server(serverId, serverId))
+            .component(ReSyncFlowClient.class).operation("Resource Save Preparation")
+            .with("reason", rejection.reason()).with("stage", "capture")
+            .with("resource", boundedCoreDiagnostic(resource.canonicalText()))
+            .with("requestId", requestId).with("mutationId", mutationId == null ? "none" : mutationId)
+            .with("expected", rejection.expected()).with("actual", rejection.actual())
+            .error(rejection.reason().message);
+        return rejection.reason().message;
+    }
+
+    private ResourceSaveRejection resourceSaveAuthorityRejection(long authorityEpoch) {
+        return new ResourceSaveRejection(ResourceSaveFailure.AUTHORITY_NOT_READY,
+            "epoch=" + (authorityEpoch > 0L ? Long.toString(authorityEpoch) : "positive") + ",advertised=true,established=true",
+            "handshake=" + handshakeAuthorityEpoch + ",reconciler=" + resourceRevisionReconciler.authorityEpoch(serverId)
+                + ",worldGeneration=" + WorldGenManager.getInstance().authorityEpoch(serverId)
+                + ",advertised=" + authorityEpochAdvertised + ",established=" + authorityEpochEstablished);
     }
 
     private boolean currentResourceSaveFence(ResourceSaveFence fence) {
-        if (fence == null || shutdownRequested || activeTransportGeneration != fence.transportGeneration()
-            || connectionSource(fence.transportGeneration()) != fence.connectionSource()
-            || !fence.connectionSource().accepts(fence.transportGeneration()) || !typedMutationAuthorityReady()
-            || handshakeAuthorityEpoch != fence.authorityEpoch()
-            || resourceRevisionReconciler.authorityEpoch(serverId) != fence.authorityEpoch()) {
-            return false;
-        }
-        FlowManager manager = client != null ? client.getFlowManager() : null;
-        return fence.connectionToken() == null || manager != null && manager.isCurrentServerConnection(fence.connectionToken());
+        return resourceSaveFenceRejection(fence) == null;
     }
 
-    private boolean currentResourceSavePreparation(ResourceSavePreparation preparation) {
-        if (preparation == null || shutdownRequested
-            || !preparation.currentPayload()
-            || !preparation.resource().equals(resourceLocator(preparation.type(), preparation.id()))) {
-            return false;
+    private ResourceSaveRejection resourceSaveFenceRejection(ResourceSaveFence fence) {
+        if (fence == null) {
+            return new ResourceSaveRejection(ResourceSaveFailure.CONNECTION_CHANGED, "save fence", "missing");
         }
-        if (preparation.draftGeneration() >= 0L) {
-            FlowManager manager = client != null ? client.getFlowManager() : null;
+        if (shutdownRequested) {
+            return new ResourceSaveRejection(ResourceSaveFailure.CLOSED, "active client", "closed");
+        }
+        int generation = activeTransportGeneration;
+        if (generation != fence.transportGeneration()) {
+            return new ResourceSaveRejection(ResourceSaveFailure.TRANSPORT_CHANGED,
+                Integer.toString(fence.transportGeneration()), Integer.toString(generation));
+        }
+        ConnectionSource source = connectionSource(fence.transportGeneration());
+        if (source != fence.connectionSource()) {
+            return new ResourceSaveRejection(ResourceSaveFailure.SOURCE_CHANGED,
+                "source=" + fence.connectionSource().generation(), source == null ? "missing" : "different source=" + source.generation());
+        }
+        if (!source.accepts(fence.transportGeneration())) {
+            return new ResourceSaveRejection(ResourceSaveFailure.SOURCE_RETIRED, "active source=" + generation, "retired");
+        }
+        if (!typedMutationAuthorityReady()) {
+            return resourceSaveAuthorityRejection(fence.authorityEpoch());
+        }
+        long epoch = handshakeAuthorityEpoch;
+        if (epoch != fence.authorityEpoch()) {
+            return new ResourceSaveRejection(ResourceSaveFailure.EPOCH_CHANGED,
+                "handshake=" + fence.authorityEpoch(), "handshake=" + epoch);
+        }
+        long reconcilerEpoch = resourceRevisionReconciler.authorityEpoch(serverId);
+        if (reconcilerEpoch != fence.authorityEpoch()) {
+            return new ResourceSaveRejection(ResourceSaveFailure.EPOCH_CHANGED,
+                "reconciler=" + fence.authorityEpoch(), "reconciler=" + reconcilerEpoch);
+        }
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        if (fence.connectionToken() != null && (manager == null || !manager.isCurrentServerConnection(fence.connectionToken()))) {
+            FlowManager.ServerConnectionToken token = captureUiToken(manager);
+            return new ResourceSaveRejection(ResourceSaveFailure.CONNECTION_CHANGED,
+                "token=" + fence.connectionToken().generation(), token == null ? "missing" : "token=" + token.generation());
+        }
+        return null;
+    }
+
+    private boolean admitResourceSave(ResourceSavePreparation preparation, long capturedRevision, String stage) {
+        ResourceSaveRejection rejection = resourceSavePreparationRejection(preparation, capturedRevision);
+        if (rejection == null) {
+            return true;
+        }
+        failPreparedResourceSave(preparation, rejection.reason().message, true, rejection, stage);
+        return false;
+    }
+
+    private ResourceSaveRejection resourceSavePreparationRejection(ResourceSavePreparation preparation, long capturedRevision) {
+        if (shutdownRequested) {
+            return new ResourceSaveRejection(ResourceSaveFailure.CLOSED, "active client", "closed");
+        }
+        if (!preparation.currentPayload()) {
+            return new ResourceSaveRejection(ResourceSaveFailure.DRAFT_REPLACED,
+                "held draft=" + preparation.draftVersion(), "held draft is no longer current");
+        }
+        ServerResourceLocator resource = resourceLocator(preparation.type(), preparation.id());
+        if (!preparation.resource().equals(resource)) {
+            return new ResourceSaveRejection(ResourceSaveFailure.RESOURCE_CHANGED,
+                preparation.resource().canonicalText(), resource == null ? "missing" : resource.canonicalText());
+        }
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        boolean fencedDraft = preparation.lease() != null
+            && (preparation.expectedRevision() >= 0L || preparation.reconcilerStamp() != null);
+        if (preparation.draftGeneration() >= 0L && !fencedDraft) {
             if (manager == null || !preparation.preserveNewerDraft()
                 && !manager.matchesResourceSaveDraft(serverId, preparation.type(), preparation.id(),
                     preparation.lease(), preparation.draftGeneration(), preparation.draftPayloadHash())) {
-                return false;
+                return new ResourceSaveRejection(ResourceSaveFailure.DRAFT_CHANGED,
+                    "generation=" + preparation.draftGeneration() + ",draft=" + preparation.draftVersion(), manager == null ? "manager missing"
+                    : "generation=" + manager.resourceSaveGeneration(serverId, preparation.type(), preparation.id()) + ",draft fence changed");
+            }
+        }
+        if (preparation.reconcilerStamp() != null) {
+            ReSyncResourceRevisionReconciler.Stamp stamp = resourceRevisionReconciler.stamp(serverId,
+                preparation.type().typeId(), preparation.id());
+            long revision = resourceRevisionWatermarks.getOrDefault(resourceRevisionKey(preparation.type(), preparation.id()), 0L);
+            if (!preparation.reconcilerStamp().equals(stamp) || revision > preparation.reconcilerStamp().revision()
+                || preparation.reconcilerStamp().authorityEpoch() != preparation.fence().authorityEpoch()) {
+                return new ResourceSaveRejection(ResourceSaveFailure.AUTHORITY_CHANGED,
+                    preparation.reconcilerStamp().toString(), "watermark=" + revision + ",stamp=" + stamp);
             }
         }
         if (preparation.expectedRevision() >= 0L) {
-            FlowManager manager = client != null ? client.getFlowManager() : null;
             long expectedGeneration = !preparation.preserveNewerDraft() && preparation.lease() == null
                 ? preparation.expectedAuthoritativeGeneration() : -1L;
             if (manager == null || !manager.matchesAuthoritativeResourceFence(serverId, preparation.type(),
                 preparation.id(), preparation.expectedRevision(), preparation.expectedAuthoritativeHash(),
                 expectedGeneration)) {
-                return false;
+                boolean contentMatches = manager != null && expectedGeneration >= 0L
+                    && manager.matchesAuthoritativeResourceFence(serverId, preparation.type(), preparation.id(),
+                        preparation.expectedRevision(), preparation.expectedAuthoritativeHash());
+                ReSyncResourceRevisionReconciler.ResourceResult current = resourceRevisionReconciler.get(serverId,
+                    preparation.type().typeId(), preparation.id());
+                return new ResourceSaveRejection(contentMatches ? ResourceSaveFailure.AUTHORITY_GENERATION_CHANGED
+                    : ResourceSaveFailure.AUTHORITY_CHANGED,
+                    "revision=" + preparation.expectedRevision() + ",hash=" + preparation.expectedAuthoritativeHash()
+                        + ",generation=" + expectedGeneration,
+                    manager == null ? "manager missing" : current == null ? "missing"
+                        : "revision=" + current.revision() + ",hash=" + current.payloadHash()
+                            + ",deleted=" + current.deleted() + (contentMatches ? ",generationMatches=false" : ""));
+            }
+        } else if (capturedRevision >= 0L && preparation.reconcilerStamp() == null) {
+            long revision = authoritativeResourceRevision(preparation.type(), preparation.id());
+            if (revision != capturedRevision || pendingCreatePresentations.containsKey(preparation.mutationId())
+                && !resourceCreationAllowed(preparation, capturedRevision, resourceRevisionReconciler.get(serverId,
+                    preparation.type().typeId(), preparation.id()))) {
+                return new ResourceSaveRejection(ResourceSaveFailure.AUTHORITY_CHANGED,
+                    "revision=" + capturedRevision, "revision=" + revision
+                        + (revision == capturedRevision ? ",creation fence changed" : ""));
             }
         }
-        if (!currentResourceSaveFence(preparation.fence())) {
-            return false;
-        }
-        return true;
-    }
-
-    private boolean currentResourceSaveAuthority(ResourceSavePreparation preparation, long capturedRevision) {
-        if (preparation == null) {
-            return false;
-        }
-        if (preparation.expectedRevision() >= 0L) {
-            FlowManager manager = client != null ? client.getFlowManager() : null;
-            long expectedGeneration = !preparation.preserveNewerDraft() && preparation.lease() == null
-                ? preparation.expectedAuthoritativeGeneration() : -1L;
-            return manager != null && manager.matchesAuthoritativeResourceFence(serverId, preparation.type(),
-                preparation.id(), preparation.expectedRevision(), preparation.expectedAuthoritativeHash(),
-                expectedGeneration);
-        }
-        return authoritativeResourceRevision(preparation.type(), preparation.id()) == capturedRevision
-            && (!pendingCreatePresentations.containsKey(preparation.mutationId())
-                || resourceCreationAllowed(preparation, capturedRevision, resourceRevisionReconciler.get(serverId,
-                    preparation.type().typeId(), preparation.id())));
+        return resourceSaveFenceRejection(preparation.fence());
     }
 
     private boolean resourceCreationAllowed(ResourceSavePreparation preparation, long revision,
@@ -17789,11 +18707,26 @@ public class ReSyncFlowClient {
     }
 
     private void failPreparedResourceSave(ResourceSavePreparation preparation, String message, boolean retryable) {
+        failPreparedResourceSave(preparation, message, retryable, null, null);
+    }
+
+    private void failPreparedResourceSave(ResourceSavePreparation preparation, String message, boolean retryable,
+                                          ResourceSaveRejection rejection, String stage) {
         if (preparation == null) {
             return;
         }
-        ReLog.logger(LogTypes.FLOW).source(LogSource.server(serverId, serverId))
-            .component(ReSyncFlowClient.class).operation("Resource Save Preparation").error(message);
+        if (!storedMutationIntents.containsKey(preparation.mutationId())) typedSaveDrafts.remove(preparation.mutationId());
+        ReLogger failureLogger = ReLog.logger(LogTypes.FLOW).source(LogSource.server(serverId, serverId))
+            .component(ReSyncFlowClient.class).operation("Resource Save Preparation");
+        if (rejection != null) {
+            failureLogger = failureLogger.with("reason", rejection.reason()).with("stage", stage)
+                .with("resource", boundedCoreDiagnostic(preparation.resource().canonicalText()))
+                .with("requestId", preparation.requestUuid()).with("mutationId", preparation.mutationId())
+                .with("draftVersion", preparation.draftVersion()).with("draftGeneration", preparation.draftGeneration())
+                .with("generation", preparation.fence().transportGeneration()).with("authorityEpoch", preparation.fence().authorityEpoch())
+                .with("expected", rejection.expected()).with("actual", rejection.actual());
+        }
+        failureLogger.error(message);
         if (!retryable) {
             pendingCreatePresentations.remove(preparation.mutationId());
         }
@@ -17882,7 +18815,7 @@ public class ReSyncFlowClient {
                 || DesignerSaveNotifications.isTrackedRequest(serverId, type, id, requestId));
     }
 
-    boolean sendSettledResourceDelete(ReSyncResourceType type, String id) {
+    boolean sendSettledResourceDelete(ReSyncResourceType type, String id, UUID deleteOwnerId) {
         if (shutdownRequested) {
             traceDeletePreflight(type, id, "rejected", "shutdown", null, null, 0L, null, null);
             return false;
@@ -17892,7 +18825,7 @@ public class ReSyncFlowClient {
             return false;
         }
         if (type.isGraph()) {
-            return sendCoreGraphDelete(type, id);
+            return sendCoreGraphDelete(type, id, deleteOwnerId);
         }
         if (!supportsGenericResource(type, ResourceOperationKind.DELETE, true)) {
             traceDeletePreflight(type, id, "rejected", "capability_unavailable", null, null, 0L, null, null);
@@ -17920,6 +18853,7 @@ public class ReSyncFlowClient {
             return false;
         }
         UUID mutationId = UUID.randomUUID();
+        if (!bindResourceDelete(type, id, deleteOwnerId, UUID.fromString(requestId), mutationId)) return false;
         ResourceOperation operation = new ResourceDeleteRequest(resource, expectedRevision, mutationId);
         PendingTypedResourceRequest pending = typedResourceRequest(type, operation, resource, expectedRevision, mutationId,
             null, true, false, null, id, requestId, false, UUID.fromString(requestId), UUID.randomUUID(), UUID.randomUUID());
@@ -18487,6 +19421,7 @@ public class ReSyncFlowClient {
             }
             if (pending.operation() != ResourceOperationKind.CREATE && pending.operation() != ResourceOperationKind.SAVE
                 && pending.operation() != ResourceOperationKind.DELETE
+                && pending.operation() != ResourceOperationKind.DUPLICATE
                 && pending.operation() != ResourceOperationKind.ACTIVATE) {
                 return false;
             }
@@ -18509,6 +19444,1028 @@ public class ReSyncFlowClient {
             pending.transportGeneration(), "authorityEpoch", handshakeAuthorityEpoch, "revision",
             pending.expectedRevision());
         return true;
+    }
+
+    private void discardUnsentMutation(UUID mutationId) {
+        if (mutationId == null) return;
+        MutationDispatch dispatch = mutationDispatches.get(mutationId);
+        Async<Void> stored = mutationStores.get(mutationId);
+        if (dispatch == null || stored == null) return;
+        synchronized (dispatch) {
+            if (dispatch.possible) return;
+            dispatch.retired = true;
+        }
+        ReSyncCatalogPublicationCache.RetainedMutation expected = storedMutationIntents.get(mutationId);
+        stored.whenComplete((ignored, failure) -> {
+            catalogPublicationCache.retainedMutation(mutationId).thenCompose(retained -> retained.isPresent() && expected != null && expected.sameRequest(retained.orElseThrow())
+                ? catalogPublicationCache.settleMutation(retained.orElseThrow()) : Async.<Void>completed(null)).whenComplete((removed, problem) -> {
+                    if (problem == null) {
+                        mutationStores.remove(mutationId, stored);
+                        mutationDispatches.remove(mutationId, dispatch);
+                        storedMutationRequests.remove(mutationId);
+                        storedMutationIntents.remove(mutationId);
+                        typedSaveDrafts.remove(mutationId);
+                    }
+                });
+        });
+    }
+
+    private ReSyncCatalogPublicationCache.RetainedMutation retainedMutation(EncodedRequest encoded, ResourceOperationKind operation) {
+        ProtocolEnvelope<Map<String, Object>> envelope = encoded.envelope();
+        String catalogKey = catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText).orElse("");
+        ReSyncCatalogPublicationCache.RetainedMutation resident = storedMutationIntents.get(envelope.mutationId());
+        if (resident != null) {
+            EncodedRequest original = storedMutationRequests.get(envelope.mutationId());
+            if (original == null || original != encoded && !Arrays.equals(original.bytes(), encoded.bytes())) throw new IllegalStateException("Original Resource Change Identity Has Changed");
+            if (!resident.clientId().equals(stableClientId) || !resident.catalogKey().equals(catalogKey)) throw new IllegalStateException("Original Resource Change Authority Has Changed");
+            return resident;
+        }
+        ReSyncCatalogPublicationCache.RetainedMutation mutation = new ReSyncCatalogPublicationCache.RetainedMutation(envelope.requestId(), envelope.mutationId(), envelope.resource(), envelope.revision(), operation,
+            new String(encoded.bytes(), StandardCharsets.UTF_8), stableClientId, catalogKey, ReSyncCatalogPublicationCache.MutationPhase.PREPARED);
+        storedMutationRequests.putIfAbsent(envelope.mutationId(), encoded);
+        ReSyncCatalogPublicationCache.RetainedMutation previous = storedMutationIntents.putIfAbsent(envelope.mutationId(), mutation);
+        if (previous != null && !previous.sameRequest(mutation)) throw new IllegalStateException("Original Resource Change Identity Has Changed");
+        return previous == null ? mutation : previous;
+    }
+
+    private boolean mutationStored(ReSyncCatalogPublicationCache.RetainedMutation mutation, MutationDispatch dispatch, Runnable resume, Consumer<String> failed) {
+        Async<Void> stored;
+        boolean created = false;
+        synchronized (transportMutationRetentionLock) {
+            MutationDispatch previous = mutationDispatches.putIfAbsent(mutation.mutationId(), dispatch);
+            if (previous != null && previous != dispatch) throw new IllegalStateException("Original Resource Change Dispatch Has Changed");
+            stored = mutationStores.get(mutation.mutationId());
+            if (stored == null) {
+                stored = Async.pending();
+                mutationStores.put(mutation.mutationId(), stored);
+                created = true;
+            }
+        }
+        if (created) {
+            Async<Void> completion = stored;
+            catalogPublicationCache.retainMutation(mutation).thenCompose(ignored -> catalogPublicationCache.dispatchMutation(mutation)).whenComplete((ignored, failure) -> {
+                if (failure == null) completion.complete(null);
+                else {
+                    discardUnsentMutation(mutation.mutationId());
+                    completion.fail(failure);
+                }
+            });
+        }
+        if (stored.isDone()) {
+            if (stored.failure() == null) return true;
+            discardUnsentMutation(mutation.mutationId());
+            failed.accept("Resource Change Was Not Sent. Recovery Storage Is Unavailable");
+            return false;
+        }
+        if (mutationStoreContinuations.add(mutation.mutationId())) stored.whenComplete((ignored, failure) -> {
+            mutationStoreContinuations.remove(mutation.mutationId());
+            if (failure != null) {
+                discardUnsentMutation(mutation.mutationId());
+                failed.accept("Resource Change Was Not Sent. Recovery Storage Is Unavailable");
+            } else resume.run();
+        });
+        return false;
+    }
+
+    private PendingCoreGraphRequest retainedCoreRequest(UUID requestId) {
+        PendingCoreGraphRequest pending = pendingCoreGraphRequests.get(requestId);
+        if (pending != null) return pending;
+        RetainedCoreGraphSave save = retainedCoreGraphSaves.get(requestId);
+        if (save != null) return save.pending();
+        RetainedCoreTransportMutation transport = retainedCoreTransportMutations.get(requestId);
+        return transport == null ? null : transport.pending();
+    }
+
+    private PendingTypedResourceRequest retainedTypedRequest(UUID requestId) {
+        PendingTypedResourceRequest pending = pendingTypedResourceRequests.get(requestId);
+        return pending != null ? pending : retainedTypedTransportMutations.get(requestId);
+    }
+
+    private ReSyncCatalogPublicationCache.RetainedMutation matchingStoredMutationResponse(
+        ProtocolEnvelope<Map<String, Object>> envelope, int generation) {
+        if (envelope.requestId() == null || envelope.kind() == ProtocolEnvelope.Kind.EVENT
+            || envelope.kind() != ProtocolEnvelope.Kind.ACK && envelope.kind() != ProtocolEnvelope.Kind.CONFLICT
+                && !isRejectedProtocolEnvelope(envelope)
+            || !isConnectionReadyGeneration(generation) || !matchesServer(envelope)
+            || envelope.authorityEpoch() != authorityEpochForTypedEnvelope() || !currentMutationClient()) return null;
+        ReSyncCatalogPublicationCache.RetainedMutation retained = envelope.mutationId() == null
+            ? null : storedMutationIntents.get(envelope.mutationId());
+        if ((retained == null || !retained.requestId().equals(envelope.requestId()))
+            && envelope.kind() != ProtocolEnvelope.Kind.ACK) {
+            retained = storedMutationIntents.values().stream()
+                .filter(value -> value.requestId().equals(envelope.requestId())).findFirst().orElse(null);
+        }
+        if (retained == null || retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.LEGACY
+            || !retained.requestId().equals(envelope.requestId()) || !retained.clientId().equals(stableClientId)
+            || !catalogAuthorityAllowsTypedMutation(catalogAuthority)
+            || !catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText)
+                .orElse("").equals(retained.catalogKey())) return null;
+        EncodedRequest encoded = storedMutationRequests.get(retained.mutationId());
+        if (encoded == null || storedMutationAuthorityChanged(retained, encoded)) return null;
+        ProtocolEnvelope<Map<String, Object>> original = encoded.envelope();
+        if (!original.requestId().equals(envelope.requestId()) || !original.correlationId().equals(envelope.correlationId())
+            || !original.traceId().equals(envelope.traceId()) || !original.operation().equals(envelope.operation())
+            || !original.contractVersion().equals(envelope.contractVersion())
+            || !envelope.capabilities().containsAll(retained.operation() == ResourceOperationKind.ACTIVATE
+                ? RESOURCE_ACTIVATION_CAPABILITIES : GENERIC_RESOURCE_CAPABILITIES)) return null;
+        if (isRejectedProtocolEnvelope(envelope)) {
+            return !rejectionRetryable(envelope) && retained.resource().equals(rejectionResource(envelope))
+                && retained.mutationId().equals(rejectionMutationId(envelope)) ? retained : null;
+        }
+        if (!retained.resource().equals(envelope.resource()) || !RESOURCE_DOCUMENT_TYPE.equals(envelope.payloadType())) return null;
+        if (envelope.kind() == ProtocolEnvelope.Kind.CONFLICT && envelope.status() == ProtocolEnvelope.Status.CONFLICT
+            && envelope.body() instanceof ProtocolBody.ConflictResponse conflict) {
+            ResourceDocument<?> current = conflict.current();
+            return retained.resource().equals(conflict.requestedResource())
+                && (current == null ? envelope.mutationId() == null && envelope.revision() == 0L
+                    && envelope.payloadHash() == null && !envelope.deleted()
+                    : storedResponseDocumentMatches(envelope, current)) ? retained : null;
+        }
+        if (envelope.kind() != ProtocolEnvelope.Kind.ACK
+            || envelope.status() != ProtocolEnvelope.Status.OK && envelope.status() != ProtocolEnvelope.Status.ACCEPTED
+            || !retained.mutationId().equals(envelope.mutationId())
+            || envelope.revision() <= (retained.operation() == ResourceOperationKind.DUPLICATE ? 0L : retained.expectedRevision())) return null;
+        if (envelope.body() instanceof ProtocolBody.ResourceCreateResponse response) {
+            return original.body() instanceof ProtocolBody.ResourceRequest request
+                && request.operation() instanceof ResourceCreateRequest<?> create
+                && create.presentation() != null && create.presentation().equals(response.result().presentation())
+                && storedResponseDocumentMatches(envelope, response.result().resource())
+                && retained.mutationId().equals(response.result().projectMetadata().mutationId()) ? retained : null;
+        }
+        if (!(envelope.body() instanceof ProtocolBody.ResourceDocumentResponse response)
+            || response.operation() != retained.operation()
+            || !storedResponseDocumentMatches(envelope, response.document())) return null;
+        if (original.body() instanceof ProtocolBody.ResourceRequest request
+            && request.operation() instanceof ResourceCreateRequest<?> create && create.presentation() != null) return null;
+        return retained;
+    }
+
+    private boolean storedResponseDocumentMatches(ProtocolEnvelope<Map<String, Object>> envelope,
+                                                   ResourceDocument<?> document) {
+        return document != null && Objects.equals(envelope.resource(), document.resource())
+            && envelope.revision() == document.revision() && Objects.equals(envelope.mutationId(), document.mutationId())
+            && Objects.equals(envelope.payloadHash(), document.payloadHash()) && envelope.deleted() == document.deleted();
+    }
+
+    private void settleStoredMutationResponse(ReSyncCatalogPublicationCache.RetainedMutation retained,
+        ProtocolEnvelope<Map<String, Object>> envelope, int generation, PendingCoreGraphRequest core,
+        PendingTypedResourceRequest typed) {
+        if (matchingStoredMutationResponse(envelope, generation) == null
+            || coreSaveSessionSettlementRecoveries.containsKey(retained.mutationId())) return;
+        ResourceDocument<Map<String, Object>> document = envelope.body() instanceof ProtocolBody.ResourceDocumentResponse response
+            ? castResourceDocument(response.document()) : envelope.body() instanceof ProtocolBody.ConflictResponse conflict
+                ? castResourceDocument(conflict.current()) : envelope.body() instanceof ProtocolBody.ResourceCreateResponse response
+                    ? castResourceDocument(response.result().resource()) : null;
+        if (pendingCoreGraphRequests.containsKey(retained.requestId())
+            || pendingTypedResourceRequests.containsKey(retained.requestId())) {
+            if (document == null || envelope.kind() != ProtocolEnvelope.Kind.ACK
+                    && envelope.kind() != ProtocolEnvelope.Kind.CONFLICT
+                || authoritativeResourceRevision(ReSyncResourceType.byTypeId(retained.resource().resourceType().value()),
+                    retained.resource().id()) <= document.revision()) return;
+        }
+        if (envelope.body() instanceof ProtocolBody.ResourceCreateResponse response) {
+            document = castResourceDocument(response.result().resource());
+            ResourceDocument<Map<String, Object>> metadata = castResourceDocument(response.result().projectMetadata());
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+            if (!aggregatePresentationMatches(type, retained.resource().id(), metadata, response.result().presentation())
+                || !reconcileStoredDocument(aggregatePrimaryEnvelope(envelope, metadata), metadata, generation)) return;
+        }
+        if (document != null && !reconcileStoredDocument(envelope.body() instanceof ProtocolBody.ResourceCreateResponse
+            ? aggregatePrimaryEnvelope(envelope, document) : envelope, document, generation,
+                envelope.kind() == ProtocolEnvelope.Kind.ACK ? typed : null)) return;
+        if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.ACTIVATE
+            && !completeStoredActivation(retained, document, generation)) return;
+        if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DELETE
+            && (document == null || !settleDeleteReceipt(retained.resource(), retained.requestId(), retained.mutationId(),
+                retained.expectedRevision(), document.revision(), document.payloadHash(), document.deleted(),
+                generation, envelope.authorityEpoch()))) return;
+        if (envelope.body() instanceof ProtocolBody.ResourceCreateResponse) {
+            FlowManager manager = client != null ? client.getFlowManager() : null;
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+            if (manager == null || !manager.settleAggregateCreation(serverId, type, retained.resource().id(),
+                retained.requestId(), retained.mutationId())) return;
+        }
+        FlowManager.ResourceSaveSettlement typedSettlement = envelope.kind() == ProtocolEnvelope.Kind.ACK
+            ? settleRetainedTypedSave(retained, document, generation, envelope.authorityEpoch())
+            : new FlowManager.ResourceSaveSettlement(true, false);
+        if (!typedSettlement.accepted()) return;
+        boolean editorUpdated = typedSettlement.currentAtFinish();
+        if (envelope.kind() == ProtocolEnvelope.Kind.ACK && core != null && core.submittedPayloadHash() != null
+            && document != null && !document.deleted()
+            && DesignerSaveNotifications.isTrackedRequest(serverId, core.type(), core.resource().id(), core.requestId().toString())) {
+            GraphResourceState state = resourceRevisionReconciler.graphState(core.resource()).orElse(null);
+            FlowManager manager = client != null ? client.getFlowManager() : null;
+            FlowManager.ServerConnectionToken token = captureUiToken(manager);
+            if (state == null || manager == null || token == null) return;
+            ReSyncCatalogAuthoringProjection.Snapshot snapshot = activeAuthoringSnapshot()
+                .filter(ignored -> catalogAuthority == CatalogAuthority.TYPED_PUBLICATION).orElse(null);
+            if (snapshot == null) return;
+            ProtocolEnvelope<Map<String, Object>> primary = envelope.body() instanceof ProtocolBody.ResourceCreateResponse
+                ? aggregatePrimaryEnvelope(envelope, document) : envelope;
+            CoreGraphResourceProjection.Projection projection = CoreGraphResourceProjection.project(primary,
+                coreResourceCapabilities(snapshot.publication()), snapshot.publication().binding());
+            if (!projection.accepted() || !projection.live() || !currentCoreAuthoringSnapshot(snapshot)) return;
+            CoreGraphMutationResult result = new CoreGraphMutationResult(core.requestId(), core.correlationId(),
+                core.traceId(), core.mutationId(), core.operation(), core.resource(), core.expectedRevision(),
+                core.payloadHash(), document.revision(), document.mutationId(), document.payloadHash(),
+                envelope.status(), document.deleted());
+            FlowManager.CoreGraphSaveSettlement settlement = manager.settleCoreGraphEditorSessionSaveAuthoritative(
+                token, result, core.submittedPayloadHash(), projection.corePayload());
+            if (!settlement.settled()) return;
+            editorUpdated = settlement.editorUpdated();
+        }
+        boolean updateEditor = editorUpdated;
+        ResourceDocument<Map<String, Object>> settledDocument = document;
+        settleStoredMutation(retained, generation, envelope.authorityEpoch(), retained.catalogKey()).whenComplete((ignored, failure) -> {
+            if (failure != null) return;
+            CoreResourceCall direct = coreResourceCall(envelope.correlationId());
+            if (direct != null) finishCoreResourceCall(direct,
+                isRejectedProtocolEnvelope(envelope) ? null : envelope,
+                isRejectedProtocolEnvelope(envelope) ? new IllegalStateException(rejectionMessage(envelope)) : null);
+            if (envelope.kind() == ProtocolEnvelope.Kind.ACK) {
+                String trackerId = typed != null ? saveRequestId(typed) : retained.mutationId().toString();
+                completeResourceSave(trackerId);
+                clearRetainedMutation(retained);
+                if (isConnectionReadyGeneration(generation)) {
+                    completeStoredSaveNotification(retained, core, typed, settledDocument, updateEditor,
+                        typedSettlement.generation(), generation);
+                }
+            } else settleStoredMutationFailure(retained, envelope.kind() == ProtocolEnvelope.Kind.CONFLICT
+                ? "The resource changed before the update completed." : rejectionMessage(envelope));
+        });
+    }
+
+    private FlowManager.ResourceSaveSettlement settleRetainedTypedSave(PendingTypedResourceRequest pending,
+        ResourceDocument<Map<String, Object>> document, int generation, long epoch) {
+        if (pending == null || pending.type().isGraph() || pending.operation() != ResourceOperationKind.CREATE
+            && pending.operation() != ResourceOperationKind.SAVE) return new FlowManager.ResourceSaveSettlement(true, false);
+        if (document == null || document.deleted() || !pending.resource().equals(document.resource())
+            || !typedResourceDocumentFenceCurrent(generation, epoch)) return new FlowManager.ResourceSaveSettlement(false, false);
+        TypedSaveDraft draft = typedSaveDraft(pending);
+        if (draft == null) return new FlowManager.ResourceSaveSettlement(false, false);
+        FlowManager.ResourceSaveSettlement settlement = settleTypedSaveDraft(draft,
+            () -> typedResourceDocumentFenceCurrent(generation, epoch) && currentMutationClient(), null);
+        boolean currentHead = exactAuthoritativeResourceDocument(pending.type(), document, epoch);
+        return new FlowManager.ResourceSaveSettlement(settlement.accepted(), settlement.currentAtFinish() && currentHead,
+            settlement.generation());
+    }
+
+    private TypedSaveDraft typedSaveDraft(PendingTypedResourceRequest pending) {
+        TypedSaveDraft draft = pending == null ? null : typedSaveDrafts.get(pending.mutationId());
+        return draft != null && draft.matches(pending.requestId(), pending.mutationId(), pending.resource(), pending.type())
+            ? draft : null;
+    }
+
+    private FlowManager.ResourceSaveSettlement settleTypedSaveDraft(TypedSaveDraft draft, BooleanSupplier current,
+                                                                    FlowManager.ResourceProjectionLease projection) {
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        FlowManager.ServerConnectionToken token = captureUiToken(manager);
+        if (draft == null || manager == null || token == null) return new FlowManager.ResourceSaveSettlement(false, false);
+        return manager.settleRetainedResourceSaveAuthoritative(token, draft.type(), draft.resource().id(),
+            draft.lease(), draft.version(), draft.payloadHash(), projection,
+            () -> current.getAsBoolean() && currentMutationClient() && typedSaveDrafts.get(draft.mutationId()) == draft);
+    }
+
+    private FlowManager.ResourceSaveSettlement settleRetainedTypedSave(ReSyncCatalogPublicationCache.RetainedMutation retained,
+        ResourceDocument<Map<String, Object>> document, int generation, long epoch) {
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+        if (type == null) return new FlowManager.ResourceSaveSettlement(false, false);
+        if (type.isGraph() || retained.operation() != ResourceOperationKind.CREATE
+            && retained.operation() != ResourceOperationKind.SAVE) return new FlowManager.ResourceSaveSettlement(true, false);
+        TypedSaveDraft draft = typedSaveDrafts.get(retained.mutationId());
+        PendingTypedResourceRequest pending = retainedTypedRequest(retained.requestId());
+        if (draft == null) return new FlowManager.ResourceSaveSettlement(pending == null, false);
+        if (!draft.matches(retained.requestId(), retained.mutationId(), retained.resource(), type)
+            || document == null || !retained.resource().equals(document.resource())) return new FlowManager.ResourceSaveSettlement(false, false);
+        FlowManager.ResourceSaveSettlement settlement = settleTypedSaveDraft(draft,
+            () -> typedResourceDocumentFenceCurrent(generation, epoch), null);
+        return new FlowManager.ResourceSaveSettlement(settlement.accepted(), settlement.currentAtFinish()
+            && exactAuthoritativeResourceDocument(type, document, epoch), settlement.generation());
+    }
+
+    private void completeStoredSaveNotification(ReSyncCatalogPublicationCache.RetainedMutation retained,
+        PendingCoreGraphRequest core, PendingTypedResourceRequest typed,
+        ResourceDocument<Map<String, Object>> document, boolean editorUpdated, long saveGeneration, int generation) {
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+        String trackerId = typed != null ? saveRequestId(typed) : core != null ? core.requestId().toString() : null;
+        DesignerSaveNotifications.SaveTarget target = trackerId == null
+            ? DesignerSaveNotifications.completeMutation(serverId, type, retained.resource().id(), retained.mutationId().toString())
+            : DesignerSaveNotifications.complete(serverId, type, retained.resource().id(), trackerId, editorUpdated);
+        if (!editorUpdated || target == null || !target.shouldUpdateResourceState() || document == null) return;
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        FlowManager.ServerConnectionToken token = captureUiToken(manager);
+        executeCurrentServerUi(manager, token, () -> {
+            if (!isConnectionReadyGeneration(generation)
+                || authoritativeResourceRevision(type, retained.resource().id()) != document.revision()
+                || typed != null && manager.resourceSaveGeneration(serverId, type, retained.resource().id()) != saveGeneration) return;
+            GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), retained.resource().id());
+            GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
+            if (studioScreen != null) studioScreen.markStudioDocumentSaved(type.typeId(), retained.resource().id(),
+                target.sequence(), document.revision(), document.payloadHash().canonicalText(), document.mutationId().toString());
+        });
+    }
+
+    private boolean reconcileStoredDocument(ProtocolEnvelope<Map<String, Object>> envelope,
+                                             ResourceDocument<Map<String, Object>> document, int generation) {
+        return reconcileStoredDocument(envelope, document, generation, null);
+    }
+
+    private boolean reconcileStoredDocument(ProtocolEnvelope<Map<String, Object>> envelope,
+        ResourceDocument<Map<String, Object>> document, int generation, PendingTypedResourceRequest pending) {
+        if (document == null || !typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch())) return false;
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(document.resource().resourceType().value());
+        if (type == null || !isProtocolResourceType(type)) return false;
+        if (type.isGraph()) {
+            GraphResourceState current = resourceRevisionReconciler.graphState(document.resource()).orElse(null);
+            if (current != null && current.revision() >= document.revision()) {
+                return current.revision() > document.revision() || current.mutationId().equals(document.mutationId())
+                    && current.protocolHash().equals(document.payloadHash()) && current.deleted() == document.deleted();
+            }
+            ReSyncCatalogAuthoringProjection.Snapshot snapshot = activeAuthoringSnapshot()
+                .filter(ignored -> catalogAuthority == CatalogAuthority.TYPED_PUBLICATION).orElse(null);
+            if (snapshot == null) return false;
+            CoreGraphResourceProjection.Projection projection = CoreGraphResourceProjection.project(envelope,
+                coreResourceCapabilities(snapshot.publication()), snapshot.publication().binding());
+            if (!projection.accepted() || !projection.live() && !projection.tombstoned()) return false;
+            synchronized (catalogLifecycleLock) {
+                if (!currentCoreAuthoringSnapshot(snapshot)
+                    || !typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch())) return false;
+                applyCoreProjection(projection, false);
+            }
+            current = resourceRevisionReconciler.graphState(document.resource()).orElse(null);
+            return current != null && current.revision() >= document.revision()
+                && (current.revision() > document.revision() || current.mutationId().equals(document.mutationId())
+                    && current.protocolHash().equals(document.payloadHash()) && current.deleted() == document.deleted());
+        }
+        ReSyncResourceRevisionReconciler.ResourceResult current = resourceRevisionReconciler.get(serverId,
+            type.typeId(), document.resource().id());
+        if (current != null && current.authorityEpoch() == envelope.authorityEpoch()
+            && current.revision() > document.revision()) return true;
+        return exactAuthoritativeResourceDocument(type, document, envelope.authorityEpoch())
+            || applyTypedResourceDocument(type, document, envelope.authorityEpoch(), false,
+                document.activationState() != null, generation, pending) == GenericResourceProjectionOutcome.APPLIED;
+    }
+
+    private boolean completeStoredActivation(ReSyncCatalogPublicationCache.RetainedMutation retained,
+                                              ResourceDocument<Map<String, Object>> document, int generation) {
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        FlowManager.ServerConnectionToken token = captureUiToken(manager);
+        if (document == null || manager == null || token == null || !manager.isCurrentServerConnection(token)
+            || !typedResourceDocumentFenceCurrent(generation, authorityEpochForTypedEnvelope())) return false;
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+        if (type == null) return false;
+        if (type.isGraph()) {
+            PendingResourceActivation pending = pendingResourceActivations.get(retained.requestId());
+            if (pending == null) return true;
+            GraphResourceState state = resourceRevisionReconciler.graphState(retained.resource()).orElse(null);
+            if (state == null || !manager.commitCoreResourceActivation(serverId, type,
+                retained.resource().id(), pending.legacyRequestId(), state.activationState() == ResourceActivationState.ACTIVE,
+                "", false, () -> {})) return false;
+            pendingResourceActivations.remove(retained.requestId(), pending);
+        } else {
+            PendingTypedResourceRequest pending = retainedTypedRequest(retained.requestId());
+            if (pending != null && !manager.completeResourceActivationReconciled(token, type,
+                retained.resource().id(), pending.legacyRequestId())) return false;
+        }
+        return isConnectionReadyGeneration(generation) && manager.isCurrentServerConnection(token);
+    }
+
+    private Async<Void> settleStoredMutation(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation,
+                                            long epoch, String catalogKey) {
+        StoredMutationQuery query;
+        StoredMutationSettlement settlement;
+        boolean start;
+        synchronized (transportMutationRetentionLock) {
+            if (!mutationResponseSettlements.add(retained.mutationId())) return Async.failed(
+                new IllegalStateException("Resource Change Settlement Is Already Pending"));
+            query = mutationStatusQueries.get(retained.mutationId());
+            if (query != null && query.settlement != null) {
+                mutationResponseSettlements.remove(retained.mutationId());
+                return Async.failed(new IllegalStateException("Resource Change Settlement Is Already Pending"));
+            }
+            if (query != null && (query.cancelled || query.generation != generation || !query.retained.sameRequest(retained))
+                || query == null && mutationStatusQueries.size() >= 256) {
+                mutationResponseSettlements.remove(retained.mutationId());
+                notifyError("Resource Recovery Is Busy. Reconnect To Check Its Original Request: " + retained.mutationId());
+                return Async.failed(new IllegalStateException("Resource Change Settlement Could Not Be Admitted"));
+            }
+            if (query == null) {
+                query = new StoredMutationQuery(retained, generation, 0);
+                mutationStatusQueries.put(retained.mutationId(), query);
+            }
+            settlement = new StoredMutationSettlement(epoch, catalogKey, storedMutationRequests.get(retained.mutationId()),
+                typedSaveDrafts.get(retained.mutationId()), query.attempt);
+            query.settlement = settlement;
+            start = query.started;
+        }
+        StoredMutationQuery owner = query;
+        settlement.result.whenComplete((ignored, failure) -> mutationResponseSettlements.remove(retained.mutationId()));
+        settlement.result.onCancel(() -> {
+            synchronized (transportMutationRetentionLock) {
+                owner.cancelled = true;
+                mutationStatusQueries.remove(retained.mutationId(), owner);
+                if (owner.retryTask != null) owner.retryTask.cancel();
+            }
+            owner.result.cancel();
+            drainStoredMutationQueries();
+        });
+        if (start) writeStoredMutationSettlement(owner);
+        else drainStoredMutationQueries();
+        return settlement.result;
+    }
+
+    private boolean currentStoredMutationSettlement(StoredMutationQuery query) {
+        StoredMutationSettlement settlement = query.settlement;
+        ReSyncCatalogPublicationCache.RetainedMutation retained = query.retained;
+        return settlement != null && !query.cancelled && !shutdownRequested
+            && mutationStatusQueries.get(retained.mutationId()) == query
+            && isConnectionReadyGeneration(query.generation) && currentMutationClient() && typedMutationAuthorityReady()
+            && settlement.epoch == authorityEpochForTypedEnvelope()
+            && catalogAuthorityAllowsTypedMutation(catalogAuthority)
+            && catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText)
+                .orElse("").equals(settlement.catalogKey)
+            && (retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.LEGACY
+                || retained.clientId().equals(stableClientId)
+                    && retained.sameRequest(storedMutationIntents.get(retained.mutationId())))
+            && storedMutationRequests.get(retained.mutationId()) == settlement.original
+            && typedSaveDrafts.get(retained.mutationId()) == settlement.draft;
+    }
+
+    private Async<Void> writeStoredMutationSettlement(StoredMutationQuery query) {
+        StoredMutationSettlement settlement = query.settlement;
+        boolean current;
+        synchronized (transportMutationRetentionLock) {
+            if (settlement.result.isDone() || settlement.writing) return settlement.result;
+            current = currentStoredMutationSettlement(query);
+            if (current) settlement.writing = true;
+        }
+        if (!current) {
+            settlement.result.fail(new IllegalStateException("Resource Change Settlement Authority Changed"));
+            return settlement.result;
+        }
+        Async<Void> work;
+        try { work = catalogPublicationCache.settleMutation(query.retained); }
+        catch (RuntimeException failure) { work = Async.failed(failure); }
+        work.whenComplete((ignored, failure) -> {
+            boolean accepted;
+            synchronized (transportMutationRetentionLock) {
+                settlement.writing = false;
+                accepted = currentStoredMutationSettlement(query);
+                if (failure == null) {
+                    UUID mutationId = query.retained.mutationId();
+                    if (storedMutationRequests.get(mutationId) == settlement.original
+                        && (query.retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.LEGACY
+                            || query.retained.sameRequest(storedMutationIntents.get(mutationId)))) {
+                        mutationStores.remove(mutationId);
+                        retireMutationDispatch(mutationId);
+                        storedMutationRequests.remove(mutationId, settlement.original);
+                        storedMutationIntents.remove(mutationId);
+                        if (settlement.draft != null) typedSaveDrafts.remove(mutationId, settlement.draft);
+                    }
+                }
+            }
+            if (failure == null && accepted) settlement.result.complete(null);
+            else if (failure != null && accepted) retryStoredMutationSettlement(query, failure);
+            else settlement.result.fail(new IllegalStateException("Resource Change Settlement Authority Changed", failure));
+        });
+        return settlement.result;
+    }
+
+    private void retryStoredMutationSettlement(StoredMutationQuery query, Throwable failure) {
+        StoredMutationSettlement settlement = query.settlement;
+        boolean current;
+        boolean retry;
+        Object token;
+        synchronized (transportMutationRetentionLock) {
+            if (settlement.result.isDone() || settlement.retryToken != null) return;
+            current = currentStoredMutationSettlement(query);
+            retry = current && settlement.attempt < MAX_STORED_MUTATION_RECOVERY_ATTEMPTS;
+            token = retry ? new Object() : null;
+            if (retry) {
+                settlement.attempt++;
+                settlement.retryToken = token;
+            }
+        }
+        if (!current) {
+            settlement.result.fail(new IllegalStateException("Resource Change Settlement Authority Changed", failure));
+            return;
+        }
+        if (retry) {
+            try {
+                TaskScheduler.ScheduledTask task = heartbeatScheduler.schedule(() -> {
+                    synchronized (transportMutationRetentionLock) {
+                        if (settlement.retryToken != token) return;
+                        settlement.retryToken = null;
+                        query.retryTask = null;
+                    }
+                    writeStoredMutationSettlement(query);
+                }, Duration.ofSeconds(responseWaitSeconds(2L)));
+                boolean invalidated;
+                synchronized (transportMutationRetentionLock) {
+                    boolean owned = settlement.retryToken == token;
+                    invalidated = owned && !settlement.result.isDone()
+                        && !currentStoredMutationSettlement(query);
+                    if (owned && !settlement.result.isDone() && !invalidated) query.retryTask = task;
+                    else task.cancel();
+                }
+                if (invalidated) settlement.result.fail(new IllegalStateException("Resource Change Settlement Authority Changed"));
+                return;
+            } catch (RuntimeException schedulingFailure) {
+                synchronized (transportMutationRetentionLock) {
+                    if (settlement.retryToken != token) return;
+                    settlement.retryToken = null;
+                }
+                failure = schedulingFailure;
+            }
+        }
+        settlement.result.fail(failure);
+        notifyError("Resource Change Recovery Could Not Be Completed. Reconnect To Check Its Original Request: "
+            + query.retained.mutationId());
+    }
+
+    private void clearRetainedMutation(ReSyncCatalogPublicationCache.RetainedMutation retained) {
+        synchronized (transportMutationRetentionLock) {
+            synchronized (coreSaveRecoveryLock) {
+                retainedCoreGraphSaves.remove(retained.requestId());
+                retainedCoreTransportMutations.remove(retained.requestId());
+                PendingCoreGraphRequest core = pendingCoreGraphRequests.get(retained.requestId());
+                if (core != null && retained.mutationId().equals(core.mutationId())) {
+                    pendingCoreGraphRequests.remove(retained.requestId(), core);
+                    coreRequestRecoveries.remove(retained.requestId());
+                }
+            }
+            retainedTypedTransportMutations.remove(retained.requestId());
+            PendingTypedResourceRequest typed = pendingTypedResourceRequests.get(retained.requestId());
+            if (typed != null && retained.mutationId().equals(typed.mutationId())) removePendingTypedResourceRequest(typed);
+        }
+        pendingCreatePresentations.remove(retained.mutationId());
+        cancelPendingSend(retained.requestId().toString());
+    }
+
+    private void recoverStoredMutations(int generation) {
+        if (!isConnectionReadyGeneration(generation) || !resourceAuthoringAvailable() || !typedMutationAuthorityReady()) return;
+        catalogPublicationCache.retainedMutations(protocolServerId()).whenComplete((retained, failure) -> {
+            if (failure != null) {
+                notifyError("Unfinished Resource Changes Could Not Be Loaded. Reconnect To Retry");
+                return;
+            }
+            recoverStoredBatch(retained, 0, generation);
+        });
+    }
+
+    private void recoverStoredBatch(List<ReSyncCatalogPublicationCache.RetainedMutation> retained, int index, int generation) {
+        if (index >= retained.size() || !isConnectionReadyGeneration(generation)) return;
+        queryStoredMutation(retained.get(index), generation, 0).whenComplete((ignored, failure) -> recoverStoredBatch(retained, index + 1, generation));
+    }
+
+    private void recoverStoredMutation(UUID mutationId, int generation, int attempt) {
+        if (!isConnectionReadyGeneration(generation)) return;
+        if (!resourceAuthoringAvailable() || !typedMutationAuthorityReady()) {
+            notifyError("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + mutationId);
+            return;
+        }
+        catalogPublicationCache.retainedMutation(mutationId).whenComplete((retained, failure) -> {
+            if (failure == null && retained != null && retained.isPresent()) queryStoredMutation(retained.orElseThrow(), generation, attempt);
+        });
+    }
+
+    private Async<Void> queryStoredMutation(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation, int attempt) {
+        StoredMutationQuery query;
+        synchronized (transportMutationRetentionLock) {
+            if (!isConnectionReadyGeneration(generation)) return Async.completed(null);
+            StoredMutationQuery existing = mutationStatusQueries.get(retained.mutationId());
+            if (existing != null) return existing.result;
+            if (mutationStatusQueries.size() >= 256) return Async.failed(
+                new IllegalStateException("Too Many Resource Recovery Queries"));
+            query = new StoredMutationQuery(retained, generation, attempt);
+            mutationStatusQueries.put(retained.mutationId(), query);
+        }
+        query.result.onCancel(() -> {
+            StoredMutationSettlement settlement;
+            synchronized (transportMutationRetentionLock) {
+                query.cancelled = true;
+                mutationStatusQueries.remove(retained.mutationId(), query);
+                if (query.retryTask != null) query.retryTask.cancel();
+                settlement = query.settlement;
+            }
+            if (settlement != null) settlement.result.cancel();
+            drainStoredMutationQueries();
+        });
+        drainStoredMutationQueries();
+        return query.result;
+    }
+
+    private void drainStoredMutationQueries() {
+        synchronized (transportMutationRetentionLock) {
+            if (drainingMutationStatusQueries) return;
+            drainingMutationStatusQueries = true;
+        }
+        while (true) {
+            StoredMutationQuery next;
+            synchronized (transportMutationRetentionLock) {
+                long active = mutationStatusQueries.values().stream().filter(query -> query.started).count();
+                next = active >= 8 ? null : mutationStatusQueries.values().stream()
+                    .filter(query -> !query.started).findFirst().orElse(null);
+                if (next == null) {
+                    drainingMutationStatusQueries = false;
+                    return;
+                }
+                next.started = true;
+            }
+            Async<Void> work;
+            try {
+                work = next.settlement != null ? writeStoredMutationSettlement(next)
+                    : catalogPublicationCache.retainedMutation(next.retained.mutationId()).thenCompose(retained ->
+                        retained.isPresent() && next.retained.sameRequest(retained.orElseThrow())
+                            ? next.settlement != null ? writeStoredMutationSettlement(next) : runStoredMutationQuery(next)
+                            : Async.<Void>completed(null));
+            } catch (RuntimeException failure) {
+                work = Async.failed(failure);
+            }
+            work.whenComplete((ignored, failure) -> completeStoredMutationQuery(next, failure));
+        }
+    }
+
+    private void completeStoredMutationQuery(StoredMutationQuery query, Throwable failure) {
+        StoredMutationSettlement settlement;
+        boolean waiting;
+        synchronized (transportMutationRetentionLock) {
+            settlement = query.settlement;
+            waiting = settlement != null && !settlement.result.isDone();
+            if (!waiting) {
+                mutationStatusQueries.remove(query.retained.mutationId(), query);
+                if (query.retryTask != null) query.retryTask.cancel();
+                if (settlement != null) failure = settlement.result.failure();
+            }
+        }
+        if (waiting) {
+            settlement.result.whenComplete((ignored, problem) -> completeStoredMutationQuery(query, problem));
+            return;
+        }
+        if (failure != null && !query.cancelled && settlement == null) {
+            retryStoredMutation(query.retained, query.generation, query.attempt);
+        }
+        if (failure == null) query.result.complete(null);
+        else query.result.fail(failure);
+        drainStoredMutationQueries();
+    }
+
+    private void retireStoredMutationQueries(int generation) {
+        List<StoredMutationQuery> retired;
+        synchronized (transportMutationRetentionLock) {
+            retired = mutationStatusQueries.values().stream().filter(query -> query.generation == generation).toList();
+            for (StoredMutationQuery query : retired) {
+                query.cancelled = true;
+                mutationStatusQueries.remove(query.retained.mutationId(), query);
+                if (query.retryTask != null) query.retryTask.cancel();
+            }
+        }
+        for (StoredMutationQuery query : retired) {
+            if (query.settlement != null) query.settlement.result.fail(
+                new IllegalStateException("Resource Change Settlement Disconnected. Reconnect To Retry"));
+            query.result.complete(null);
+        }
+    }
+
+    private static final class StoredMutationSettlement {
+        private final long epoch;
+        private final String catalogKey;
+        private final EncodedRequest original;
+        private final TypedSaveDraft draft;
+        private final Async<Void> result = Async.pending();
+        private int attempt;
+        private boolean writing;
+        private Object retryToken;
+
+        private StoredMutationSettlement(long epoch, String catalogKey, EncodedRequest original,
+                                          TypedSaveDraft draft, int attempt) {
+            this.epoch = epoch;
+            this.catalogKey = catalogKey;
+            this.original = original;
+            this.draft = draft;
+            this.attempt = attempt;
+        }
+    }
+
+    private static final class StoredMutationQuery {
+        private final ReSyncCatalogPublicationCache.RetainedMutation retained;
+        private final int generation;
+        private final int attempt;
+        private final Async<Void> result = Async.pending();
+        private boolean started;
+        private volatile boolean cancelled;
+        private volatile StoredMutationSettlement settlement;
+        private TaskScheduler.ScheduledTask retryTask;
+
+        private StoredMutationQuery(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation, int attempt) {
+            this.retained = retained;
+            this.generation = generation;
+            this.attempt = attempt;
+        }
+    }
+
+    private Async<Void> runStoredMutationQuery(StoredMutationQuery recovery) {
+        ReSyncCatalogPublicationCache.RetainedMutation retained = recovery.retained;
+        int generation = recovery.generation;
+        int attempt = recovery.attempt;
+        if (!isConnectionReadyGeneration(generation) || !protocolServerId().equals(retained.resource().serverId())
+            || !currentMutationClient() || retained.phase() != ReSyncCatalogPublicationCache.MutationPhase.LEGACY
+                && !stableClientId.equals(retained.clientId())) return Async.completed(null);
+        EncodedRequest original;
+        boolean resolve;
+        ResourceAuthoringQuery query;
+        String recoveryCatalogKey;
+        try {
+            synchronized (transportMutationRetentionLock) {
+                if (recovery.cancelled || mutationStatusQueries.get(retained.mutationId()) != recovery) return Async.completed(null);
+                if (recovery.settlement != null) return recovery.settlement.result;
+                recoveryCatalogKey = catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText).orElse("");
+                original = retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.LEGACY
+                    ? null : storedMutationRequest(retained, generation);
+                resolve = original != null && storedMutationAuthorityChanged(retained, original);
+                query = new ResourceAuthoringQuery(resolve ? ResourceAuthoringQuery.Kind.RESOLVE : ResourceAuthoringQuery.Kind.STATUS,
+                    retained.resource(), retained.expectedRevision(), retained.mutationId(), null,
+                    resolve ? storedMutationResolution(retained, original) : null);
+            }
+        } catch (RuntimeException failure) {
+            notifyError("Original Resource Change Could Not Be Recovered: " + retained.mutationId());
+            return Async.failed(failure);
+        }
+        boolean recovered = !mutationStores.containsKey(retained.mutationId());
+        return requestResourceAuthoring(query, () -> !recovery.cancelled && recovery.settlement == null
+            && isConnectionReadyGeneration(generation) && currentMutationClient()
+            && catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText)
+                .orElse("").equals(recoveryCatalogKey)).thenCompose(response -> {
+            if (recovery.cancelled || recovery.settlement != null
+                || original != null && (!storedMutationIntents.containsKey(retained.mutationId())
+                    || mutationResponseSettlements.contains(retained.mutationId()))) return Async.<Void>completed(null);
+            ProtocolBody.ControlResponse control = (ProtocolBody.ControlResponse) response.body();
+            if (!catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText).orElse("").equals(recoveryCatalogKey)
+                || !retained.resource().canonicalText().equals(control.values().get("resource"))
+                || !retained.mutationId().toString().equals(control.values().get("mutationId"))
+                || !Long.toString(authorityEpochForTypedEnvelope()).equals(control.values().get("authorityEpoch"))) return Async.<Void>failed(new IllegalStateException("Resource Recovery Authority Changed"));
+            if (!Boolean.TRUE.equals(control.values().get("settled"))) {
+                if (!resolve && "unknown".equals(control.values().get("status"))
+                    && (original == null || !storedMutationAuthorityChanged(retained, original))) dispatchStoredMutation(retained, generation);
+                retryStoredMutation(retained, generation, attempt);
+                return Async.<Void>completed(null);
+            }
+            String status = Objects.toString(control.values().get("status"), "");
+            if (!Set.of("applied", "rejected", "not_found", "conflict", "revision_conflict", "idempotency_conflict").contains(status)) {
+                return Async.<Void>failed(new IllegalStateException("Resource Recovery Status Is Invalid"));
+            }
+            if ("applied".equals(status) && !resolve && original != null) {
+                dispatchStoredMutation(retained, generation);
+                retryStoredMutation(retained, generation, attempt);
+                return Async.<Void>completed(null);
+            }
+            Async<Void> reconciliation = "applied".equals(status)
+                ? reconcileStoredMutationHead(retained, original, control, generation, response.authorityEpoch())
+                : Async.completed(null);
+            return reconciliation.thenCompose(ignored -> settleStoredMutation(retained, generation,
+                response.authorityEpoch(), recoveryCatalogKey)).thenAccept(ignored -> {
+                if (!"applied".equals(status)) settleStoredMutationFailure(retained,
+                    Objects.toString(control.values().get("reason"), "Original Resource Change Was Rejected"));
+                else {
+                    PendingTypedResourceRequest typed = retainedTypedRequest(retained.requestId());
+                    completeResourceSave(typed != null ? saveRequestId(typed) : retained.mutationId().toString());
+                    DesignerSaveNotifications.completeMutation(serverId,
+                        ReSyncResourceType.byTypeId(retained.resource().resourceType().value()),
+                        retained.resource().id(), retained.mutationId().toString());
+                    clearRetainedMutation(retained);
+                }
+                if (recovered && isConnectionReadyGeneration(generation)) {
+                    FlowManager manager = client != null ? client.getFlowManager() : null;
+                    executeCurrentServerUi(manager, () -> new Notification("Resource Recovery", retained.resource().resourceType().value()
+                        + ":" + retained.resource().id() + " · " + ("applied".equals(status) ? "Saved" : "Rejected"), "applied".equals(status) ? Notification.Type.INFO : Notification.Type.WARN));
+                }
+            });
+        });
+    }
+
+    private Async<ProtocolEnvelope<Map<String, Object>>> loadStoredMutationHead(ServerResourceLocator resource,
+                                                                               int generation, long epoch) {
+        return loadStoredMutationHead(resource, generation, epoch, null);
+    }
+
+    private Async<ProtocolEnvelope<Map<String, Object>>> loadStoredMutationHead(ServerResourceLocator resource,
+        int generation, long epoch, TypedSaveDraft recoveryDraft) {
+        BooleanSupplier current = () -> isConnectionReadyGeneration(generation) && currentMutationClient()
+            && authorityEpochForTypedEnvelope() == epoch;
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (type == null || !current.getAsBoolean()) return Async.failed(new IllegalStateException("Resource Recovery Authority Changed"));
+        if (type.isGraph()) return requestCoreResource(new ResourceLoadRequest(resource), current);
+        CoreResourceCall call = new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), resource,
+            generation, epoch, current);
+        if (!admitCoreResourceCall(call)) return call.result;
+        PendingTypedResourceRequest pending = typedResourceRequest(type, new ResourceLoadRequest(resource), resource,
+            0L, null, null, false, false, null, null, null, false, call.requestId, call.correlationId, call.traceId, recoveryDraft);
+        if (pending == null || !dispatchTypedResourceRequest(pending)) finishCoreResourceCall(call, null,
+            new IllegalStateException("The authoritative recovery read was not admitted"));
+        return call.result;
+    }
+
+    private Async<Void> reconcileStoredMutationHead(ReSyncCatalogPublicationCache.RetainedMutation retained,
+        EncodedRequest original, ProtocolBody.ControlResponse receipt, int generation, long epoch) {
+        long revision;
+        String hash;
+        boolean deleted;
+        try {
+            revision = Long.parseLong((String) receipt.values().get("revision"));
+            hash = new ContentHash((String) receipt.values().get("payloadHash")).canonicalText();
+            deleted = (Boolean) receipt.values().get("deleted");
+            if (revision <= (retained.operation() == ResourceOperationKind.DUPLICATE ? 0L : retained.expectedRevision())) {
+                throw new IllegalArgumentException("Invalid recovered revision");
+            }
+        } catch (RuntimeException failure) {
+            return Async.failed(new IllegalStateException("Resource Recovery Receipt Is Invalid", failure));
+        }
+        TypedSaveDraft recoveryDraft = typedSaveDrafts.get(retained.mutationId());
+        if (recoveryDraft != null && !recoveryDraft.matches(retained.requestId(), retained.mutationId(), retained.resource(),
+            ReSyncResourceType.byTypeId(retained.resource().resourceType().value()))) {
+            return Async.failed(new IllegalStateException("Resource Save Draft Identity Has Changed"));
+        }
+        return loadStoredMutationHead(retained.resource(), generation, epoch, recoveryDraft).thenCompose(response -> {
+            if (!isConnectionReadyGeneration(generation) || !currentMutationClient()
+                || response.authorityEpoch() != epoch || authorityEpochForTypedEnvelope() != epoch
+                || !(response.body() instanceof ProtocolBody.ResourceDocumentResponse result)) {
+                return Async.<Void>failed(new IllegalStateException("Resource Recovery Head Is Unavailable"));
+            }
+            ResourceDocument<Map<String, Object>> document = castResourceDocument(result.document());
+            if (!retained.resource().equals(document.resource()) || document.revision() < revision
+                || document.revision() == revision && (!retained.mutationId().equals(document.mutationId())
+                    || !hash.equals(document.payloadHash().canonicalText()) || deleted != document.deleted())
+                || !reconcileStoredDocument(response, document, generation)) {
+                return Async.<Void>failed(new IllegalStateException("Resource Recovery Head Did Not Match Its Receipt"));
+            }
+            if (retained.operation() == ResourceOperationKind.ACTIVATE
+                && !completeStoredActivation(retained, document, generation)) {
+                return Async.<Void>failed(new IllegalStateException("Resource Activation Is Awaiting Action Reconciliation"));
+            }
+            if (retained.operation() == ResourceOperationKind.DELETE
+                && !settleDeleteReceipt(retained.resource(), retained.requestId(), retained.mutationId(), retained.expectedRevision(),
+                    revision, new ContentHash(hash), deleted, generation, epoch)) {
+                return Async.<Void>failed(new IllegalStateException("Resource Delete Is Awaiting Acknowledgment Reconciliation"));
+            }
+            if (!settleRetainedTypedSave(retained, document, generation, epoch).accepted()) {
+                return Async.<Void>failed(new IllegalStateException("Resource Save Is Awaiting Draft Reconciliation"));
+            }
+            if (original != null && original.envelope().body() instanceof ProtocolBody.ResourceRequest request
+                && request.operation() instanceof ResourceCreateRequest<?> create && create.presentation() != null) {
+                ServerResourceLocator metadata = coreResource(ReSyncResourceType.PROJECT_METADATA, serverId);
+                return loadStoredMutationHead(metadata, generation, epoch).thenAccept(metadataResponse -> {
+                    if (!isConnectionReadyGeneration(generation) || !currentMutationClient()
+                        || authorityEpochForTypedEnvelope() != epoch || metadataResponse.authorityEpoch() != epoch
+                        || !(metadataResponse.body() instanceof ProtocolBody.ResourceDocumentResponse metadataResult)
+                        || metadataResult.document().deleted()
+                        || !reconcileStoredDocument(metadataResponse, castResourceDocument(metadataResult.document()), generation)) {
+                        throw new IllegalStateException("Resource Creation Metadata Recovery Is Unavailable");
+                    }
+                    FlowManager manager = client != null ? client.getFlowManager() : null;
+                    ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+                    if (manager == null || !manager.settleAggregateCreation(serverId, type, retained.resource().id(),
+                        retained.requestId(), retained.mutationId())) {
+                        throw new IllegalStateException("Resource Creation Is Awaiting Metadata Reconciliation");
+                    }
+                });
+            }
+            return Async.<Void>completed(null);
+        });
+    }
+
+    private void settleStoredMutationFailure(ReSyncCatalogPublicationCache.RetainedMutation retained, String message) {
+        PendingCoreGraphRequest core;
+        PendingTypedResourceRequest typed;
+        synchronized (transportMutationRetentionLock) {
+            synchronized (coreSaveRecoveryLock) {
+                RetainedCoreTransportMutation transport = retainedCoreTransportMutations.remove(retained.requestId());
+                RetainedCoreGraphSave saved = retainedCoreGraphSaves.remove(retained.requestId());
+                core = pendingCoreGraphRequests.remove(retained.requestId());
+                if (core == null && transport != null) core = transport.pending();
+                if (core == null && saved != null) core = saved.pending();
+                coreRequestRecoveries.remove(retained.requestId());
+            }
+            typed = retainedTypedTransportMutations.remove(retained.requestId());
+            if (typed != null) {
+                PendingTypedResourceRequest pending = pendingTypedResourceRequests.putIfAbsent(retained.requestId(), typed);
+                if (pending != null) typed = pending;
+            } else typed = pendingTypedResourceRequests.get(retained.requestId());
+        }
+        cancelPendingSend(retained.requestId().toString());
+        if (core != null) {
+            CoreResourceCall direct = coreResourceCall(core.correlationId());
+            if (direct != null) finishCoreResourceCall(direct, null, new IllegalStateException(message));
+            removeOpenIntent(core);
+            pendingCoreOpenRequests.remove(core.requestId());
+            failCoreGraphMutation(core, message, false);
+        }
+        if (typed != null) failTypedResourceRequest(typed, message, false, false);
+    }
+
+    private void dispatchStoredMutation(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation) {
+        if (retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.LEGACY) throw new IllegalStateException("Original Resource Change Request Was Not Retained By This Version");
+        if (!isConnectionReadyGeneration(generation) || !typedMutationAuthorityReady() || !resourceAuthoringAvailable()
+            || !catalogAuthorityAllowsTypedMutation(catalogAuthority) || !currentMutationClient() || !stableClientId.equals(retained.clientId())
+            || !catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText).orElse("").equals(retained.catalogKey())) throw new IllegalStateException("Original Resource Change Authority Has Changed");
+        if (pendingCoreGraphRequests.containsKey(retained.requestId()) || pendingTypedResourceRequests.containsKey(retained.requestId())) return;
+        EncodedRequest encoded = storedMutationRequest(retained, generation);
+        if (encoded.envelope().authorityEpoch() != authorityEpochForTypedEnvelope() || !encoded.envelope().contractVersion().equals(genericResourceContractVersion)) throw new IllegalStateException("Original Resource Change Authority Has Changed");
+        MutationDispatch dispatch = encoded.dispatch();
+        MutationDispatch previous = mutationDispatches.putIfAbsent(retained.mutationId(), dispatch);
+        if (previous != null && previous != dispatch) throw new IllegalStateException("Original Resource Change Dispatch Has Changed");
+        synchronized (dispatch) {
+            if (dispatch.retired) {
+                discardUnsentMutation(retained.mutationId());
+                return;
+            }
+        }
+        catalogPublicationCache.dispatchMutation(retained).whenComplete((ignored, failure) -> {
+            if (failure != null || !isConnectionReadyGeneration(generation) || !typedMutationAuthorityReady() || !resourceAuthoringAvailable()
+                || !currentMutationClient() || !stableClientId.equals(retained.clientId()) || encoded.envelope().authorityEpoch() != authorityEpochForTypedEnvelope()
+                || !encoded.envelope().contractVersion().equals(genericResourceContractVersion) || !catalogAuthorityAllowsTypedMutation(catalogAuthority)
+                || !catalogPublicationProjection.acknowledgedKey().map(CatalogCacheKey::canonicalText).orElse("").equals(retained.catalogKey())) return;
+            sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID, false, generation, false, null, dispatch);
+        });
+    }
+
+    private boolean currentMutationClient() {
+        try { return identityProvider == null || stableClientId.equals(identityProvider.clientId(serverId)); }
+        catch (RuntimeException failure) { return false; }
+    }
+
+    private boolean bindResourceDelete(ReSyncResourceType type, String id, UUID ownerId, UUID requestId, UUID mutationId) {
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        FlowManager.ServerConnectionToken token = captureUiToken(manager);
+        return manager != null && token != null && manager.bindResourceDelete(token, type, id, ownerId, requestId, mutationId);
+    }
+
+    private boolean settleDeleteReceipt(ServerResourceLocator resource, UUID requestId, UUID mutationId,
+        long expectedRevision, long revision, ContentHash hash, boolean deleted, int generation, long epoch) {
+        ReSyncResourceType type = resource == null ? null : ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (type == null || !protocolServerId().equals(resource.serverId()) || requestId == null || mutationId == null
+            || !deleted || hash == null || revision <= expectedRevision) return false;
+        FlowManager manager = client != null ? client.getFlowManager() : null;
+        FlowManager.ServerConnectionToken token = captureUiToken(manager);
+        return manager != null && token != null && manager.acknowledgeResourceDelete(token, type, resource.id(),
+            requestId, mutationId, () -> typedResourceDocumentFenceCurrent(generation, epoch) && currentMutationClient()
+                && currentDeleteReceiptHead(type, resource, mutationId, revision, hash, epoch));
+    }
+
+    private boolean currentDeleteReceiptHead(ReSyncResourceType type, ServerResourceLocator resource, UUID mutationId,
+                                             long revision, ContentHash hash, long epoch) {
+        if (type.isGraph()) {
+            GraphResourceState head = resourceRevisionReconciler.graphState(resource).orElse(null);
+            return head != null && (head.revision() > revision || head.revision() == revision && head.deleted()
+                && mutationId.equals(head.mutationId()) && hash.equals(head.protocolHash()));
+        }
+        ReSyncResourceRevisionReconciler.ResourceResult head = resourceRevisionReconciler.get(serverId, type.typeId(), resource.id());
+        return head != null && head.authorityEpoch() == epoch && (head.revision() > revision
+            || head.revision() == revision && head.deleted() && mutationId.toString().equals(head.mutationId())
+                && hash.canonicalText().equals(head.payloadHash()));
+    }
+
+    private boolean storedMutationAuthorityChanged(ReSyncCatalogPublicationCache.RetainedMutation retained, EncodedRequest original) {
+        return original.envelope().authorityEpoch() != authorityEpochForTypedEnvelope()
+            || !original.envelope().contractVersion().equals(genericResourceContractVersion)
+            || catalogPublicationProjection.acknowledgedKey().map(key -> !key.canonicalText().equals(retained.catalogKey())).orElse(false);
+    }
+
+    private ResourceAuthoringQuery.Resolution storedMutationResolution(ReSyncCatalogPublicationCache.RetainedMutation retained, EncodedRequest original) {
+        synchronized (original.dispatch()) {
+            if (original.dispatch().resolution == null) original.dispatch().resolution = ResourceAuthoringQuery.Resolution.from(
+                original.envelope(), retained.clientId(), retained.catalogKey());
+            return original.dispatch().resolution;
+        }
+    }
+
+    private EncodedRequest storedMutationRequest(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation) {
+        ReSyncCatalogPublicationCache.RetainedMutation resident = storedMutationIntents.putIfAbsent(retained.mutationId(), retained);
+        if (resident != null && !resident.sameRequest(retained)) throw new IllegalStateException("Original Resource Change Identity Has Changed");
+        return storedMutationRequests.computeIfAbsent(retained.mutationId(), ignored -> {
+            ProtocolEnvelope<Map<String, Object>> envelope = protocolEnvelopeCodec.decodeText(retained.envelope());
+            if (envelope.kind() != ProtocolEnvelope.Kind.REQUEST || !protocolServerId().equals(envelope.serverId()) || !retained.requestId().equals(envelope.requestId())
+                || !retained.mutationId().equals(envelope.mutationId()) || !retained.resource().equals(envelope.resource())
+                || retained.expectedRevision() != envelope.revision() || !(envelope.body() instanceof ProtocolBody.ResourceRequest request)
+                || request.operation().kind() != retained.operation() || !coreOperationReference(retained.operation()).equals(envelope.operation())) throw new IllegalStateException("Original Resource Change Identity Is Invalid");
+            MutationDispatch dispatch = new MutationDispatch();
+            dispatch.possible = retained.phase() == ReSyncCatalogPublicationCache.MutationPhase.DISPATCHING;
+            return new EncodedRequest(generation, envelope, retained.envelope().getBytes(StandardCharsets.UTF_8), dispatch);
+        });
+    }
+
+    private void retireMutationDispatch(UUID mutationId) {
+        MutationDispatch dispatch = mutationDispatches.remove(mutationId);
+        if (dispatch != null) synchronized (dispatch) { dispatch.retired = true; }
+    }
+
+    private void retryStoredMutation(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation, int attempt) {
+        if (!isConnectionReadyGeneration(generation)) return;
+        if (attempt >= MAX_STORED_MUTATION_RECOVERY_ATTEMPTS) {
+            notifyError("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + retained.mutationId());
+            return;
+        }
+        try { heartbeatScheduler.schedule(() -> recoverStoredMutation(retained.mutationId(), generation, attempt + 1), Duration.ofSeconds(responseWaitSeconds(2L))); }
+        catch (RuntimeException failure) { notifyError("Resource Recovery Could Not Be Scheduled. Reconnect To Retry"); }
     }
 
     private boolean retainTypedTransportMutation(PendingTypedResourceRequest pending) {
@@ -18563,7 +20520,7 @@ public class ReSyncFlowClient {
                     "The server no longer advertises the Core graph save capability.");
                 continue;
             }
-            ResourceSaveFence fence = captureResourceSaveFence();
+            ResourceSaveFence fence = captureResourceSaveFence().fence();
             if (fence == null || fence.transportGeneration() != generation) {
                 return;
             }
@@ -18623,7 +20580,7 @@ public class ReSyncFlowClient {
             PendingTypedResourceRequest retained = entry.getValue();
             PendingTypedResourceRequest resumed = retained.forTransportGeneration(generation);
             ResourceSaveFence fence = resumed.operation() == ResourceOperationKind.CREATE
-                || resumed.operation() == ResourceOperationKind.SAVE ? captureResourceSaveFence() : null;
+                || resumed.operation() == ResourceOperationKind.SAVE ? captureResourceSaveFence().fence() : null;
             if ((resumed.operation() == ResourceOperationKind.CREATE || resumed.operation() == ResourceOperationKind.SAVE)
                 && (fence == null || fence.transportGeneration() != generation)) {
                 continue;
@@ -18646,8 +20603,11 @@ public class ReSyncFlowClient {
                 continue;
             }
             String trackerId = saveRequestId(resumed);
+            TypedSaveDraft draft = typedSaveDraft(resumed);
             boolean admitted = enqueueResourceSave(new ResourceSaveKey(resumed.type(), resumed.resource().id()),
-                trackerId, -1L, fence, null, () -> true,
+                trackerId, draft == null ? -1L : draft.version(), fence, null,
+                () -> draft != null && (draft.lease() != null ? draft.lease().isCurrent()
+                    : resourceSaveGeneration(draft.type(), draft.resource().id()) == draft.generation()),
                 () -> dispatchTypedResourceRequest(resumed, fence),
                 () -> retainTypedTransportMutation(resumed));
             if (!admitted) {
@@ -20051,6 +22011,7 @@ public class ReSyncFlowClient {
     }
 
     private void stopHeartbeat() {
+        stopPlayerClock(true);
         if (heartbeatTask != null) {
             heartbeatTask.cancel();
             heartbeatTask = null;
@@ -20080,37 +22041,56 @@ public class ReSyncFlowClient {
         return "ws://" + raw;
     }
 
-    private synchronized void scheduleReconnect(int generation) {
+    private void scheduleReconnect(int generation) {
         scheduleReconnect(generation, Duration.ofSeconds(RECONNECT_DELAY_SECONDS));
     }
 
-    private synchronized void scheduleReconnect(int generation, Duration delay) {
-        if (shutdownRequested || connectionGeneration.get() != generation) {
-            return;
-        }
-        if (reconnectTask != null && !reconnectTask.isCancelled()) {
-            if (reconnectGeneration == generation) {
+    private void scheduleReconnect(int generation, Duration delay) {
+        ReconnectAttempt attempt;
+        TaskScheduler.ScheduledTask previous;
+        synchronized (reconnectLock) {
+            if (shutdownRequested || connectionGeneration.get() != generation) {
                 return;
             }
-            reconnectTask.cancel();
+            ReconnectAttempt current = reconnectAttempt;
+            if (current != null && current.generation == generation
+                && (current.task == null || !current.task.isCancelled())) return;
+            previous = current == null ? null : current.task;
+            attempt = new ReconnectAttempt(generation);
+            reconnectAttempt = attempt;
         }
-        reconnectGeneration = generation;
-        reconnectTask = heartbeatScheduler.schedule(() -> {
-            synchronized (ReSyncFlowClient.this) {
-                if (reconnectGeneration != generation) {
-                    return;
+        TaskScheduler.ScheduledTask task;
+        try {
+            if (previous != null) previous.cancel();
+            task = heartbeatScheduler.schedule(() -> {
+                synchronized (reconnectLock) {
+                    if (reconnectAttempt != attempt) return;
+                    reconnectAttempt = null;
                 }
-                reconnectTask = null;
-                reconnectGeneration = -1;
+                if (!shutdownRequested && connectionGeneration.get() == generation) {
+                    ensureConnected();
+                }
+            }, delay);
+        } catch (RuntimeException | Error failure) {
+            synchronized (reconnectLock) {
+                if (reconnectAttempt == attempt) reconnectAttempt = null;
             }
-            if (!shutdownRequested && connectionGeneration.get() == generation) {
-                ensureConnected();
+            throw failure;
+        }
+        synchronized (reconnectLock) {
+            if (reconnectAttempt == attempt) {
+                attempt.task = task;
+                return;
             }
-        }, delay);
+        }
+        task.cancel();
     }
 
-    public synchronized boolean isReconnectPending() {
-        return reconnectGeneration >= 0 && reconnectTask != null && !reconnectTask.isCancelled();
+    public boolean isReconnectPending() {
+        synchronized (reconnectLock) {
+            ReconnectAttempt attempt = reconnectAttempt;
+            return attempt != null && (attempt.task == null || !attempt.task.isCancelled());
+        }
     }
 
     private boolean notifyConnectionErrorUnlessRetrying(String message) {
@@ -20264,6 +22244,8 @@ public class ReSyncFlowClient {
         if (owner) {
             synchronized (outboundLock) {
                 shutdownRequested = true;
+                playerControlCapabilities = null;
+                deferredResourceLists.clear();
             }
             Async<Void> deferred = deferredFrameConnect.getAndSet(null);
             if (deferred != null) {
@@ -20443,6 +22425,7 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, () -> failPendingConnectionRequests("ReSync Disconnected", false));
         failure = runShutdownStep(failure, () -> failRetainedCoreGraphSaves("ReSync Disconnected"));
         failure = runShutdownStep(failure, () -> failRetainedTransportMutations("ReSync Disconnected"));
+        failure = runShutdownStep(failure, typedSaveDrafts::clear);
         failure = runShutdownStep(failure, () -> {
             synchronized (jobRetentionLock) {
                 jobs.clear();
@@ -20487,6 +22470,7 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, collaboration::clear);
         failure = runShutdownStep(failure, workspaces::clear);
         failure = runShutdownStep(failure, this::shutdownCatalogPublicationWorker);
+        failure = runShutdownStep(failure, catalogPublicationProjection::releaseCache);
         failure = runShutdownStep(failure, heartbeatScheduler::shutdownNow);
         failure = runShutdownStep(failure, triggerUpdatePreparations::shutdownNow);
         failure = runShutdownStep(failure, resourcePreparations::shutdownNow);
@@ -20512,6 +22496,11 @@ public class ReSyncFlowClient {
     }
 
     private void shutdownCatalogPublicationWorker() {
+        catalogCacheHydrationRequest.incrementAndGet();
+        Async<?> hydration = catalogCacheHydration.getAndSet(null);
+        if (hydration != null) {
+            hydration.cancel();
+        }
         catalogPublicationAccountingClosed.set(true);
         catalogPublicationWorkEpoch.incrementAndGet();
         if (catalogPublicationDecoder != null) {
@@ -20578,16 +22567,27 @@ public class ReSyncFlowClient {
             .error("ReSync shutdown completed with cleanup failures", failure);
     }
 
-    private synchronized void cancelReconnectTask() {
-        if (reconnectTask != null) {
-            reconnectTask.cancel();
-            reconnectTask = null;
+    private TaskScheduler.ScheduledTask detachReconnectTask(int generation) {
+        synchronized (reconnectLock) {
+            ReconnectAttempt attempt = reconnectAttempt;
+            if (attempt == null || attempt.generation > generation) return null;
+            reconnectAttempt = null;
+            return attempt.task;
         }
-        reconnectGeneration = -1;
+    }
+
+    private void cancelReconnectTask() {
+        TaskScheduler.ScheduledTask task = detachReconnectTask(connectionGeneration.get());
+        if (task != null) task.cancel();
     }
 
     public boolean isConnectedState() {
         return isPublishedConnection();
+    }
+
+    public boolean isPlayerTrackingConnected() {
+        int generation = currentConnectionGeneration();
+        return !shutdownRequested && isConnectionReadyGeneration(generation) && isConnected();
     }
 
     public TaskScheduler scheduler() {
@@ -20775,7 +22775,12 @@ public class ReSyncFlowClient {
         String coalesceKey = priority == PendingSendPriority.REPLACEABLE
             ? outboundCoalesceKey(messageType, payload, channel, generation) : null;
         int fence = expectedGeneration >= 0 ? expectedGeneration : generation;
-        boolean disposable = messageType == ReSyncProtocolContract.MESSAGE_SUBSCRIBE || messageType == ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE;
+        boolean receipt = messageType == ReSyncProtocolContract.MESSAGE_DATA && channel == numericChannel("flow", FLOW_CHANNEL_ID)
+            && payload.length > 0 && (payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CLIENT_RECEIVED
+                || payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED
+                || payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_REJECTED);
+        boolean disposable = receipt || messageType == ReSyncProtocolContract.MESSAGE_SUBSCRIBE
+            || messageType == ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE;
         return admitPendingSendPlanLocked(null, Math.max(1, payload.length), priority, coalesceKey, fence, () -> {
             byte[] retainedPayload = payload.clone();
             PendingSendReplay replay = disposable ? null : replayGeneration -> () -> sendFrame(messageType, retainedPayload, channel,
@@ -21596,7 +23601,11 @@ public class ReSyncFlowClient {
             if (owned == null || owned <= 0 || leases <= 0) {
                 return;
             }
-            leaseOwners.put(owner, owned - 1);
+            if (owned == 1) {
+                leaseOwners.remove(owner);
+            } else {
+                leaseOwners.put(owner, owned - 1);
+            }
             if (--leases == 0 || !active) {
                 notifyAll();
             }

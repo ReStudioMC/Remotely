@@ -1,7 +1,15 @@
 package redxax.oxy.remotely.data.flow;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import redxax.oxy.remotely.util.DesktopTaskIdentities;
+import redxax.oxy.remotely.util.TaskIdentities;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.util.BrowserSafeState;
@@ -16,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +42,33 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncFlowClientTransportBackpressureTest {
+    private Async.Snapshot previousAsync;
+    private TaskIdentities.Access previousIdentity;
+    private TaskScheduler previousScheduler;
+    private ExecutorService workers;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void installWorkers() {
+        previousAsync = Async.snapshot();
+        previousIdentity = TaskIdentities.access;
+        previousScheduler = TaskSchedulers.current();
+        workers = Executors.newVirtualThreadPerTaskExecutor();
+        scheduler = new JvmTaskScheduler();
+        Async.installExecutor(workers::execute, ignored -> Thread.currentThread().interrupt());
+        DesktopTaskIdentities.install();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void restoreWorkers() {
+        Async.restore(previousAsync);
+        TaskIdentities.install(previousIdentity);
+        TaskSchedulers.configure(previousScheduler);
+        workers.shutdownNow();
+        scheduler.close();
+    }
+
     @Test
     void saturatedQueueCoalescesReplaceableWorkBeforeAdmittingCriticalWork() throws Exception {
         AtomicInteger generation = new AtomicInteger(1);
@@ -376,6 +413,54 @@ class ReSyncFlowClientTransportBackpressureTest {
             assertTrue(awaitPendingSendRelease(client, requestId));
         } finally {
             release.countDown();
+            client.shutdown();
+        }
+    }
+
+    @Test
+    void playerBatchDeliversItsLatestStateBeforeItsControlResponseUnderPressure() throws Exception {
+        ReSyncFlowClient client = new ReSyncFlowClient("player-batch:" + UUID.randomUUID(),
+            new ClosedTransport(), null, new ReSyncCatalogPublicationCache());
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch settled = new CountDownLatch(1);
+        String requestId = UUID.randomUUID().toString();
+        Async<JsonObject> response = Async.pending();
+        response.whenComplete((value, failure) -> settled.countDown());
+        try {
+            Field field = ReSyncFlowClient.class.getDeclaredField("connectionCallbacks");
+            field.setAccessible(true);
+            ((BoundedTransportExecutor) field.get(client)).execute(() -> { entered.countDown(); await(release); });
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            pendingPlayerControls(client).put(requestId, response);
+            JsonArray updates = new JsonArray();
+            for (int index = 1; index <= 63; index++) {
+                JsonObject status = new JsonObject();
+                status.addProperty("type", "player_stream_status");
+                status.addProperty("version", 1);
+                status.addProperty("framesPerSecond", index);
+                updates.add(status);
+            }
+            JsonObject control = new JsonObject();
+            control.addProperty("type", "player_control_response");
+            control.addProperty("requestId", requestId);
+            updates.add(control);
+            JsonObject batch = new JsonObject();
+            batch.addProperty("type", "player_tracking_batch");
+            batch.addProperty("version", 1);
+            batch.add("updates", updates);
+            inboundFrameBytes(client).set(512 * 1024);
+            Method handler = ReSyncFlowClient.class.getDeclaredMethod("handlePlayerTrackingMessage", byte[].class);
+            handler.setAccessible(true);
+            handler.invoke(client, (Object) batch.toString().getBytes(StandardCharsets.UTF_8));
+            inboundFrameBytes(client).remove();
+            release.countDown();
+            assertTrue(settled.await(2, TimeUnit.SECONDS));
+            assertNull(response.failure());
+            assertEquals(63L, client.playerStreamStatus().metrics().framesPerSecond());
+        } finally {
+            release.countDown();
+            inboundFrameBytes(client).remove();
             client.shutdown();
         }
     }

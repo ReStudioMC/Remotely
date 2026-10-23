@@ -12,11 +12,18 @@ import redxax.oxy.remotely.test.TestDrawContext;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Clock;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 
+import java.time.Duration;
+import java.util.function.Consumer;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -58,6 +65,57 @@ final class FlowManagerStudioOpenLifecycleTest {
     }
 
     @Test
+    void sharedStudioOpensWhileItsHandshakeIsStillPending() {
+        ApplicationHost previousHost = ApplicationHostRegistry.current();
+        RemotelyClient previousClient = RemotelyClient.INSTANCE;
+        TestHost host = new TestHost();
+        RemotelyClient client = new RemotelyClient(RemotelyComposition.browser(host).build());
+        JvmTaskScheduler scheduler = new JvmTaskScheduler();
+        ReSyncFlowClientFactory factory = (id, api, url, key, transport, context) -> new ReSyncFlowClient(id, transport, key,
+                ReSyncFlowClientContext.defaults(), scheduler, Clock.system(), null, ReSyncCredentialProvider.apiKey());
+        FlowManager manager = new FlowManager(client, null, factory, scheduler, Clock.system(), null);
+        ConnectingTransport transport = new ConnectingTransport();
+        ScreenManager screens = ScreenManager.getInstance();
+        var runtime = screens.runtime();
+        screens.restoreRuntimeReference(null);
+        ApplicationHostRegistry.install(host);
+        RemotelyClient.INSTANCE = client;
+        manager.install();
+        try {
+            Async<Void> connection = manager.connectNetworkReSync("abcdefab-cdef-4abc-8def-abcdefabcdef", "relay-credential", transport, () -> true);
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+                while (!connection.isDone()) {
+                    screens.processTasks();
+                    Thread.sleep(5L);
+                }
+                connection.join();
+            });
+            assertNull(host.screen);
+            var owner = manager.ensureReSyncFlowClient("abcdefab-cdef-4abc-8def-abcdefabcdef");
+            Async<Void> opening = manager.openNetworkReSyncStudio("abcdefab-cdef-4abc-8def-abcdefabcdef", "Shared Server", transport, () -> true);
+            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+                while (!opening.isDone()) {
+                    screens.processTasks();
+                    Thread.sleep(5L);
+                }
+                opening.join();
+            });
+            FlowEditorScreen studio = assertInstanceOf(FlowEditorScreen.class, host.screen);
+            assertEquals("abcdefab-cdef-4abc-8def-abcdefabcdef", studio.getServerId());
+            assertTrue(transport.isOpen());
+            assertTrue(owner == manager.ensureReSyncFlowClient(studio.getServerId()));
+            assertEquals(ReSyncFlowClient.ConnectionState.CONNECTING, manager.getFlowClientConnectionState(studio.getServerId()));
+        } finally {
+            if (host.screen != null) host.screen.removed();
+            manager.shutdown();
+            scheduler.close();
+            screens.restoreRuntimeReference(runtime);
+            ApplicationHostRegistry.install(previousHost);
+            RemotelyClient.INSTANCE = previousClient;
+        }
+    }
+
+    @Test
     void disconnectedFullEditorClosesFromTheLoadingSurface() {
         ThemeManager.initBrowserDefaults();
         ApplicationHost previousHost = ApplicationHostRegistry.current();
@@ -89,6 +147,20 @@ final class FlowManagerStudioOpenLifecycleTest {
             ApplicationHostRegistry.install(previousHost);
             RemotelyClient.INSTANCE = previousClient;
         }
+    }
+
+    private static final class ConnectingTransport implements ReSyncFrameTransport {
+        private Runnable opened = () -> {};
+        private Runnable closed = () -> {};
+        private State state = State.NEW;
+        @Override public void setFrameHandler(Consumer<byte[]> handler) { }
+        @Override public void setOpenHandler(Runnable handler) { opened = handler; }
+        @Override public void setCloseHandler(Runnable handler) { closed = handler; }
+        @Override public void connect() { state = State.OPEN; opened.run(); }
+        @Override public void send(byte[] frame) { }
+        @Override public void close() { state = State.CLOSED; closed.run(); }
+        @Override public boolean isOpen() { return state == State.OPEN; }
+        @Override public State state() { return state; }
     }
 
     private static final class TestHost implements ApplicationHost {
