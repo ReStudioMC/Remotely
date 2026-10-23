@@ -17,6 +17,8 @@ import java.util.stream.Stream;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rebase.backend.CapabilityDescriptor;
@@ -155,6 +157,10 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
     void closed() { changed(); synchronized (listeners) { listeners.clear(); } }
     @Override public String serverId(Object server) { return owns(server) ? target.id() : ""; }
     @Override public String serverId(ServerModels.ClientServerView server) { return serverId((Object) server); }
+    @Override public String reSyncServerId(Object server) { return owns(server) ? target.reSyncServerId() : ""; }
+    @Override public void connectReSync(Object server, FlowManager flows) {
+        if (owns(server) && action("resync.open").available()) CollaborationReSyncTransport.ensure(target, flows, TaskSchedulers.current());
+    }
     @Override public String serverName(Object server) { return owns(server) ? target.name() : ""; }
     @Override public String serverDataRoot(Object server) { return owns(server) ? target.path() : ""; }
     @Override public DeveloperCapabilityProvider developer(Object server) { return owns(server) ? developer : DeveloperCapabilityProvider.unavailable(); }

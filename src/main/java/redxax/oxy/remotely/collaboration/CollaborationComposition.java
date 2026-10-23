@@ -5,6 +5,7 @@ import restudio.rebase.collaboration.ServerCollaborationOwner;
 import restudio.rebase.collaboration.ServerCollaborationModels;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.collaboration.CollaborationGuestAccess;
+import restudio.rebase.collaboration.CollaborationRecovery;
 import restudio.rebase.collaboration.CollaborationGuestSessions;
 import restudio.rebase.collaboration.CollaborationControllerTransport;
 import restudio.rebase.controller.ControllerOperation;
@@ -41,6 +42,8 @@ import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rebase.collaboration.ServerCollaborationModels.JoinRequest;
 
 import java.time.Duration;
@@ -58,14 +61,23 @@ import java.util.function.Supplier;
 public final class CollaborationComposition implements AutoCloseable {
     private static final ServerTerminalPlatform.Access SIGN_IN = new ServerTerminalPlatform.Access("Sign In To Connect", Identifier.icon("ReCollab.png"), "", null);
     private static final ServerTerminalPlatform.Access UNAVAILABLE = new ServerTerminalPlatform.Access("Server Access Is Unavailable", Identifier.icon("ReCollab.png"), "", null);
-    private final ServerCollaborationRuntime runtime;
+    private volatile ServerCollaborationRuntime runtime;
+    private volatile boolean ready;
+    private final WebSocketTransport transport;
+    private final Clock clock;
+    private final Supplier<Async<CollaborationRecovery>> recoveryFactory;
+    private final List<Runnable> readyActions = new ArrayList<>();
+    private final List<Consumer<ServerCollaborationRuntime>> preparingActions = new ArrayList<>();
+    private Async<Void> recoveryAttempt;
+    private Throwable recoveryFailure;
+    private Notification recoveryNotice;
     private final ServerCollaborationClient client;
     private final TaskScheduler scheduler;
     private Presence presence;
     private TaskScheduler.ScheduledTask presencePoll;
     private final Set<String> receiptNotices = new HashSet<>();
     private final Set<String> receiptReads = new HashSet<>();
-    private final ServerCollaborationOwner localOwner;
+    private ServerCollaborationOwner localOwner;
     private final Map<String, ServerCollaborationOwner> remoteOwners = new LinkedHashMap<>();
     private final Map<String, Consumer<Snapshot>> ownerListeners = new LinkedHashMap<>();
     private RemotelyClient attachedClient;
@@ -90,19 +102,110 @@ public final class CollaborationComposition implements AutoCloseable {
     private Map<String, ServerTerminalPlatform.Access> connections = Map.of();
 
     public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
-                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject) {
+                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
+                                    CollaborationRecovery recovery) {
+        this(client, transport, clock, scheduler, accountAuthority, accountSubject, () -> Async.completed(Objects.requireNonNull(recovery)), false);
+        runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests, () -> null, Objects.requireNonNull(recovery));
+        localOwner = ServerCollaborationOwner.local(runtime);
+        ready = true;
+        presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
+    }
+
+    public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
+                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
+                                    Supplier<Async<CollaborationRecovery>> recoveryFactory) {
+        this(client, transport, clock, scheduler, accountAuthority, accountSubject, recoveryFactory, true);
+    }
+
+    private CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
+                                     TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
+                                     Supplier<Async<CollaborationRecovery>> recoveryFactory, boolean opening) {
         this.accountAuthority = Objects.requireNonNull(accountAuthority);
         this.accountSubject = Objects.requireNonNull(accountSubject);
         this.client = Objects.requireNonNull(client);
         this.scheduler = Objects.requireNonNull(scheduler);
-        runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests);
-        localOwner = ServerCollaborationOwner.local(runtime);
+        this.transport = Objects.requireNonNull(transport);
+        this.clock = Objects.requireNonNull(clock);
+        this.recoveryFactory = Objects.requireNonNull(recoveryFactory);
         authority = currentAuthority();
-        presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
+        if (opening) retryRecovery();
+    }
+
+    public synchronized void onPreparing(Consumer<ServerCollaborationRuntime> action) {
+        if (closed || ready) throw new IllegalStateException("Collaboration Preparation Has Already Ended");
+        preparingActions.add(Objects.requireNonNull(action));
+    }
+
+    public synchronized void onReady(Runnable action) {
+        if (closed) throw new IllegalStateException("Collaboration Is Closed");
+        if (ready) Objects.requireNonNull(action).run();
+        else readyActions.add(Objects.requireNonNull(action));
+    }
+
+    public synchronized Async<Void> retryRecovery() {
+        if (closed) return Async.failed(new IllegalStateException("Collaboration Is Closed"));
+        if (ready) return Async.completed(null);
+        if (recoveryAttempt != null && !recoveryAttempt.isDone()) return recoveryAttempt;
+        Async<Void> result = Async.pending();
+        recoveryAttempt = result;
+        recoveryFailure = null;
+        if (recoveryNotice != null) recoveryNotice.update().message("Preparing Collaboration").loading(true).autoSlideOut(false).action(null).commit();
+        Async<CollaborationRecovery> opening;
+        try { opening = runtime == null ? Objects.requireNonNull(recoveryFactory.get()) : Async.completed(null); }
+        catch (Throwable failure) { opening = Async.failed(failure); }
+        Async.withTimeout(opening, scheduler, Duration.ofSeconds(10)).whenComplete((store, failure) -> {
+            synchronized (CollaborationComposition.this) {
+                if (closed) { result.complete(null); return; }
+                try {
+                    if (failure != null) throw new IllegalStateException("Collaboration Recovery Storage Is Unavailable", failure);
+                    if (runtime == null) {
+                        runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests, () -> null, Objects.requireNonNull(store));
+                        localOwner = ServerCollaborationOwner.local(runtime);
+                    }
+                    for (Consumer<ServerCollaborationRuntime> action : List.copyOf(preparingActions)) {
+                        action.accept(runtime);
+                        preparingActions.remove(action);
+                    }
+                    ready = true;
+                    authority = currentAuthority();
+                    presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
+                    if (attachedClient != null) attach(attachedClient);
+                    for (Runnable action : List.copyOf(readyActions)) {
+                        action.run();
+                        readyActions.remove(action);
+                    }
+                    if (recoveryNotice != null) recoveryNotice.update().message("Collaboration Ready").description("Sharing Is Available")
+                            .loading(false).type(Notification.Type.SUCCESS).autoSlideOut(true).action(null).commit();
+                    result.complete(null);
+                } catch (Throwable problem) {
+                    ready = false;
+                    if (presencePoll != null) presencePoll.cancel();
+                    recoveryFailure = problem;
+                    ReLog.logger(LogTypes.APPLICATION).component(CollaborationComposition.class).warn("Collaboration Preparation Failed", problem);
+                    showRecoveryFailure();
+                    result.fail(problem);
+                }
+            }
+        });
+        return result;
+    }
+
+    private synchronized void showRecoveryFailure() {
+        if (closed || attachedClient == null || recoveryFailure == null) return;
+        attachedClient.getHost().execute(() -> {
+            synchronized (CollaborationComposition.this) {
+                if (closed || ready || recoveryFailure == null) return;
+                if (recoveryNotice == null || !recoveryNotice.visible) recoveryNotice = new Notification.Builder().message("Collaboration Unavailable")
+                        .description("Recovery Storage Could Not Open. Click To Retry")
+                        .type(Notification.Type.WARN).autoSlideOut(false).action(this::retryRecovery).build();
+                else recoveryNotice.update().message("Collaboration Unavailable").description("Recovery Storage Could Not Open. Click To Retry")
+                        .loading(false).type(Notification.Type.WARN).autoSlideOut(false).action(this::retryRecovery).commit();
+            }
+        });
     }
 
     private synchronized void keepPresence() {
-        if (closed) return;
+        if (closed || !ready) return;
         String account = currentAuthority();
         if (!account.equals(authority)) { accountChanged(); return; }
         if (account.isBlank()) {
@@ -186,11 +289,12 @@ public final class CollaborationComposition implements AutoCloseable {
         });
     }
 
-    public ServerCollaborationRuntime runtime() { return runtime; }
+    public ServerCollaborationRuntime runtime() { return ready ? runtime : null; }
     public Supplier<String> accountAuthority() { return accountAuthority; }
     public Supplier<String> accountSubject() { return accountSubject; }
 
     public synchronized void accountChanged() {
+        if (!ready) { authority = currentAuthority(); return; }
         synchronized (receiptNotices) { receiptNotices.clear(); }
         synchronized (receiptReads) { receiptReads.clear(); }
         String current = currentAuthority();
@@ -231,7 +335,7 @@ public final class CollaborationComposition implements AutoCloseable {
         remoteOwners.put(sourceId, Objects.requireNonNull(control));
         Consumer<Snapshot> listener = ignored -> {
             RemotelyClient current = attachedClient;
-            if (current != null) current.getHost().execute(() -> notifyOwner(current, runtime.snapshot()));
+            if (current != null && ready) current.getHost().execute(() -> { if (ready && !closed) notifyOwner(current, runtime.snapshot()); });
         };
         ownerListeners.put(sourceId, listener);
         control.addListener(listener);
@@ -244,7 +348,7 @@ public final class CollaborationComposition implements AutoCloseable {
         expected.close();
     }
 
-    public synchronized ServerCollaborationOwner ownerControl(String sourceId) { return remoteOwners.getOrDefault(sourceId, localOwner); }
+    public synchronized ServerCollaborationOwner ownerControl(String sourceId) { return remoteOwners.getOrDefault(sourceId, ready ? localOwner : null); }
 
     private Snapshot ownerSnapshot(Snapshot local) {
         Map<String, ServerCollaborationRuntime.Binding> bindings = new LinkedHashMap<>();
@@ -287,6 +391,7 @@ public final class CollaborationComposition implements AutoCloseable {
     public synchronized void attach(RemotelyClient client) {
         if (closed || listener != null) return;
         attachedClient = client;
+        if (!ready) { showRecoveryFailure(); return; }
         onClose(CollaborationScreen.installServers(ReStudioCommunityProviders.current(), runtime, scheduler, accountAuthority, this::hostControls,
                 (screen, server) -> { if (!closed) open(screen, server, client); }, this::serverPanel));
         listener = value -> {
@@ -435,7 +540,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     public CollaborationGuestTarget guest(Object value) {
-        if (closed) return null;
+        if (closed || !ready) return null;
         if (value instanceof CollaborationGuestTarget target) {
             CollaborationGuestTarget current = guest(target.view());
             return current != null && current.accountId().equals(target.accountId()) ? current : null;
@@ -453,7 +558,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     public synchronized List<ClientServerView> views() {
-        if (closed || !authority.equals(currentAuthority())) return List.of();
+        if (closed || !ready || !authority.equals(currentAuthority())) return List.of();
         return guests.views().stream().filter(view -> {
             Server server = directory.get(view.identifier);
             return server != null && !owners.containsKey(server.sourceId());
@@ -557,7 +662,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     private boolean serverControlAvailable(ServerCollaborationOwner control, Server server) {
-        return !closed && server.ownerId().equals(accountSubject.get())
+        return !closed && control != null && server.ownerId().equals(accountSubject.get())
                 && (remoteOwners.get(server.sourceId()) == control || serverBound(control, server));
     }
 
@@ -572,6 +677,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     public void open(Screen parent, Server server, RemotelyClient client) {
+        if (!ready) { showRecoveryFailure(); return; }
         CollaborationGuestAccess access = runtime.guest(server.id());
         CollaborationGuestTarget target = access == null || access.authorization() == null ? null
                 : guests.get(access.authorization().sessionId());
@@ -672,7 +778,7 @@ public final class CollaborationComposition implements AutoCloseable {
             closeRunning = true;
         }
         Async<Void> drain;
-        try { drain = runtime.drainedClose().thenCompose(ignored -> stopPresence()); }
+        try { drain = (runtime == null ? Async.<Void>completed(null) : runtime.drainedClose()).thenCompose(ignored -> stopPresence()); }
         catch (Throwable failure) {
             synchronized (this) { closeRunning = false; }
             attempt.fail(failure);
@@ -709,6 +815,9 @@ public final class CollaborationComposition implements AutoCloseable {
                 actions = List.copyOf(cleanup);
                 if (actions.isEmpty()) {
                     released = true;
+                    readyActions.clear();
+                    preparingActions.clear();
+                    if (recoveryNotice != null) recoveryNotice.update().loading(false).action(null).commit();
                     closeRemoteOwners();
                     attachedClient = null;
                     owners.clear();

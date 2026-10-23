@@ -11,8 +11,18 @@ import restudio.rebase.collaboration.CollaborationControllerTransport;
 import restudio.rebase.collaboration.CollaborationReceipts;
 import restudio.rebase.collaboration.CollaborationControllerCodecs;
 import restudio.rebase.controller.ControllerCodecs;
+import restudio.rebase.controller.ControllerCatalogue;
+import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerClient;
+import restudio.rebase.controller.ControllerClients;
+import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.backend.feature.ControllerUiAccess;
+import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
+import java.util.ArrayList;
 import restudio.rebase.controller.ControllerOperation;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import restudio.rebase.content.ContentClient;
 import restudio.rebase.backend.player.ControllerPlayerClient;
 import restudio.rebase.backend.ServerExecutionRequests;
@@ -96,6 +106,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     private volatile ServerScreenHost.ServerState state = ServerScreenHost.ServerState.UNKNOWN;
     private volatile boolean closed;
     private CollaborationReSyncTransport reSync;
+    private Async<Void> reSyncOpening;
     private volatile String reSyncServerId = "";
     private ContentResourceUi resourceUi;
     private ControllerOperations resourceOperations;
@@ -163,7 +174,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         });
     }
 
-    public void invalidateController() { controller.invalidate(); controllerTransport.invalidateCatalogue(); }
+    public void invalidateController() { controller.invalidate(); controllerTransport.invalidateCatalogue(); recovery.invalidate(); }
 
     public synchronized Async<Void> refreshMetadata() {
         if (!active() || !controllerAvailable()) return Async.completed(null);
@@ -303,6 +314,113 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         return () -> access.removeEventListener(listener);
     }
 
+    private final RecoveryAccess recovery = new RecoveryAccess();
+
+    @Override public ControllerUiAccess recoveryAccess() { return controllerAvailable() ? recovery : null; }
+    @Override public ServerUiCapabilityProvider.Availability recoveryEffects() {
+        return ServerUiCapabilityProvider.Availability.missing("Request Changes Require The Original Operation Owner");
+    }
+
+    private final class RecoveryAccess implements ControllerUiAccess {
+        private final List<Runnable> listeners = new ArrayList<>();
+        private ControllerClient client;
+        private ControllerCatalogue catalogue;
+        private Async<ControllerCatalogue> loading;
+        private Throwable failure;
+        private String stamp;
+        private long generation;
+        private long retryAt;
+
+        @Override public ControllerTransport transport() { return controllerTransport; }
+        @Override public synchronized ControllerClient client() {
+            if (client == null) client = ControllerClients.create(controllerTransport);
+            return client;
+        }
+        @Override public ControllerOperations operations() { return CollaborationGuestTarget.this.operations(); }
+        @Override public ControllerBinding binding() { return controller.binding(); }
+        @Override public ControllerOwner owner(String feature) { controller.revision(feature); return ControllerOwner.SERVICE; }
+        @Override public String revision(String feature) { return controller.revision(feature); }
+
+        @Override public ControllerCatalogue catalogue() {
+            Async<ControllerCatalogue> result;
+            long expected;
+            String metadata = access.metadataStamp();
+            synchronized (this) {
+                if (!active() || !controllerAvailable()) throw new SecurityException("Shared Controller Recovery Is Unavailable");
+                if (!Objects.equals(metadata, stamp)) {
+                    generation++;
+                    catalogue = null;
+                    loading = null;
+                    failure = null;
+                    stamp = metadata;
+                }
+                if (catalogue != null) return catalogue;
+                if (loading != null && !loading.isDone()) return null;
+                if (failure != null && Clock.system().millis() < retryAt) throw new IllegalStateException("Recovery Requests Could Not Be Loaded. Refresh To Retry", failure);
+                expected = generation;
+                result = Async.pending();
+                loading = result;
+            }
+            controller.ready().thenCompose(workspace -> client().catalogue(workspace.binding())).whenComplete((value, problem) -> {
+                List<Runnable> changed;
+                synchronized (RecoveryAccess.this) {
+                    if (!active() || expected != generation || loading != result || !metadata.equals(access.metadataStamp())) {
+                        result.fail(new SecurityException("Shared Controller Recovery Changed"));
+                        return;
+                    }
+                    if (problem == null) {
+                        try {
+                            if (value == null || !binding().equals(value.binding())) problem = new SecurityException("Shared Controller Recovery Binding Changed");
+                        } catch (RuntimeException changedBinding) { problem = changedBinding; }
+                    }
+                    if (problem == null) catalogue = value;
+                    else {
+                        failure = problem;
+                        retryAt = Clock.system().millis() + 1000L;
+                    }
+                    changed = List.copyOf(listeners);
+                }
+                if (problem == null) result.complete(value);
+                else result.fail(problem);
+                changed.forEach(Runnable::run);
+            });
+            synchronized (this) { return catalogue; }
+        }
+
+        @Override public void reloadCatalogue(String expected) {
+            synchronized (this) {
+                if (catalogue != null && !catalogue.stamp().equals(expected)) return;
+            }
+            invalidate();
+        }
+
+        private void invalidate() {
+            Async<ControllerCatalogue> previous;
+            synchronized (this) {
+                generation++;
+                catalogue = null;
+                failure = null;
+                previous = loading;
+                loading = null;
+            }
+            if (previous != null) previous.fail(new IllegalStateException("Shared Controller Recovery Changed"));
+        }
+
+        @Override public AutoCloseable observe(Runnable changed) {
+            synchronized (this) { listeners.add(changed); }
+            AutoCloseable observation = observeController(changed);
+            return () -> {
+                synchronized (RecoveryAccess.this) { listeners.remove(changed); }
+                observation.close();
+            };
+        }
+
+        @Override public Async<Void> refresh() {
+            invalidateController();
+            return controller.ready().thenApply(ignored -> null);
+        }
+    }
+
     public boolean controllerAvailable() { return capabilities.action("controller.workspace").available(); }
 
     public ServerModels.ClientServerView view() { return view; }
@@ -407,12 +525,40 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         return maxMessageBytes - 32 - CollaborationWire.encode(envelope).getBytes(StandardCharsets.UTF_8).length;
     }
 
+    Async<Void> openReSync(Supplier<Async<Void>> open) {
+        Async<Void> result;
+        synchronized (this) {
+            if (!active()) return Async.failed(new IllegalStateException("Shared Server Has Closed"));
+            if (reSyncOpening != null) return reSyncOpening;
+            result = Async.pending();
+            reSyncOpening = result;
+        }
+        result.whenComplete((ignored, failure) -> {
+            synchronized (CollaborationGuestTarget.this) {
+                if (reSyncOpening == result) reSyncOpening = null;
+            }
+        });
+        try {
+            Async<Void> operation = open.get();
+            result.onCancel(operation::cancel);
+            operation.whenComplete((ignored, failure) -> {
+                if (failure == null) result.complete(null);
+                else result.fail(failure);
+            });
+        } catch (RuntimeException | Error failure) {
+            result.fail(failure);
+        }
+        return result;
+    }
+
+    synchronized CollaborationReSyncTransport reSyncTransport() { return reSync; }
+
     synchronized void reSync(CollaborationReSyncTransport transport, String serverId) {
         if (reSync != null) reSync.close();
         if (closed) transport.close(); else { reSync = transport; reSyncServerId = serverId; }
     }
 
-    public String reSyncServerId() { return reSyncServerId; }
+    public synchronized String reSyncServerId() { return reSync != null && reSync.isOpen() ? reSyncServerId : ""; }
     public synchronized FlowManager.ServerConnectionToken reSyncConnection(FlowManager flows) {
         return active() && reSync != null && reSync.isOpen() ? flows.networkConnectionToken(reSyncServerId, reSync) : null;
     }
@@ -434,9 +580,11 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
 
     @Override
     public void close() {
+        Async<Void> opening;
         synchronized (this) {
             if (closed) return;
             closed = true;
+            opening = reSyncOpening;
             if (metadataLoading != null) metadataLoading.fail(new IllegalStateException("Shared Server Has Closed"));
             metadataLoading = null;
             if (appearanceLoading != null) appearanceLoading.fail(new IllegalStateException("Shared Server Has Closed"));
@@ -444,6 +592,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
             ServerIconProvider.releaseSharedIcon(view);
             appearanceObserver = value -> {};
         }
+        if (opening != null) opening.cancel();
         List<Async<JsonObject>> operations;
         synchronized (pending) { operations = List.copyOf(pending); pending.clear(); }
         operations.forEach(Async::cancel);
@@ -454,6 +603,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         if (proxyUi != null) proxyUi.close();
         files.close();
         terminal.close();
+        recovery.invalidate();
         controller.close();
         capabilities.closed();
     }

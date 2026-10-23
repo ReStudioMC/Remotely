@@ -1,34 +1,46 @@
 package redxax.oxy.remotely.collaboration;
 
-import restudio.rebase.collaboration.CollaborationWire;
-
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
+import restudio.rebase.collaboration.CollaborationWire;
+import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 
 import java.io.ByteArrayOutputStream;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 public final class CollaborationReSyncTransport implements ReSyncFrameTransport {
     private static final int CHUNK_BYTES = 32768;
-    private final CollaborationGuestTarget target;
+    private final BiFunction<String, JsonObject, Async<JsonObject>> requests;
+    private final BooleanSupplier active;
     private final TaskScheduler scheduler;
     private final String connection;
     private final int chunkBytes;
     private final int replyBytes;
+    private final boolean frameBatch;
+    private final boolean sendBatch;
+    private final boolean pollCredit;
+    private final int sendBytes;
+    private final int sendWindow;
     private final ArrayDeque<Pending> sends = new ArrayDeque<>();
     private final ByteArrayOutputStream received = new ByteArrayOutputStream();
     private Predicate<byte[]> frames = ignored -> true;
-    private byte[] retainedFrame;
+    private final ArrayDeque<byte[]> retainedFrames = new ArrayDeque<>();
     private Runnable opened = () -> {};
     private Runnable closed = () -> {};
     private Consumer<Throwable> errors = ignored -> {};
@@ -40,26 +52,67 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     private long receiveSequence = 1;
     private long queuedBytes;
     private boolean sending;
+    private boolean drainScheduled;
+    private boolean draining;
+    private boolean publishing;
+    private boolean pollActive;
+    private long retainedBytes;
+    private long sendBatchSequence = 1;
+    private long plannedSendSequence = 1;
+    private final ArrayDeque<Batch> batches = new ArrayDeque<>();
+    private Async<JsonObject> sendingRequest;
     private Async<JsonObject> polling;
 
-    private CollaborationReSyncTransport(CollaborationGuestTarget target, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes) {
-        this.target = target;
+    CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch) {
+        this(requests, active, maxMessageBytes, scheduler, connection, negotiatedChunkBytes, negotiatedReplyBytes, frameBatch, false, false, negotiatedChunkBytes, 1);
+    }
+
+    private CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch, boolean sendBatch, boolean pollCredit, int negotiatedSendBytes, int sendWindow) {
+        this.requests = Objects.requireNonNull(requests);
+        this.active = Objects.requireNonNull(active);
         this.scheduler = scheduler;
         this.connection = connection;
-        chunkBytes = Math.max(1, Math.min(negotiatedChunkBytes, (target.maxMessageBytes() - 2048) / 4 * 3));
+        chunkBytes = Math.max(1, Math.min(negotiatedChunkBytes, (maxMessageBytes - 2048) / 4 * 3));
         replyBytes = negotiatedReplyBytes;
+        this.frameBatch = frameBatch;
+        this.sendBatch = sendBatch;
+        this.sendWindow = sendBatch ? sendWindow : 1;
+        this.pollCredit = pollCredit && frameBatch;
+        sendBytes = Math.max(1, Math.min(negotiatedSendBytes, Math.min(chunkBytes, (maxMessageBytes - 8192) / 4 * 3)));
     }
 
     public static Async<Void> open(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
+        return ensure(target, flows, scheduler).thenCompose(ignored ->
+                flows.openNetworkReSyncStudio(target.reSyncServerId(), target.name(), target.reSyncTransport(), target::active));
+    }
+
+    public static Async<Void> ensure(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
+        return target.openReSync(() -> {
+            CollaborationReSyncTransport current = target.reSyncTransport();
+            return current != null && current.isOpen() && target.reSyncConnection(flows) != null
+                    ? Async.completed(null) : connect(target, flows, scheduler);
+        });
+    }
+
+    private static Async<Void> connect(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
         JsonObject arguments = new JsonObject();
         arguments.addProperty("chunkBytes", CHUNK_BYTES);
         arguments.addProperty("frameReplies", true);
+        arguments.addProperty("frameBatch", true);
+        arguments.addProperty("sendBatch", true);
+        arguments.addProperty("sendWindow", 4);
+        arguments.addProperty("pollCredit", true);
         return target.request("resync.open", "/", arguments).thenCompose(result -> {
-            CollaborationReSyncTransport transport = new CollaborationReSyncTransport(target, scheduler, CollaborationWire.string(result, "connection"),
+            CollaborationReSyncTransport transport = new CollaborationReSyncTransport((action, payload) -> target.request(action, "/", payload), target::active, target.maxMessageBytes(), scheduler, CollaborationWire.string(result, "connection"),
                     CollaborationWire.integer(result, "chunkBytes", 8192, 1, CHUNK_BYTES),
-                    CollaborationWire.integer(result, "replyBytes", CHUNK_BYTES, 1, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES));
+                    CollaborationWire.integer(result, "replyBytes", CHUNK_BYTES, 1, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES),
+                    result.has("frameBatch") && CollaborationWire.bool(result, "frameBatch"),
+                    result.has("sendBatch") && CollaborationWire.bool(result, "sendBatch"),
+                    result.has("pollCredit") && CollaborationWire.bool(result, "pollCredit"),
+                    CollaborationWire.integer(result, "sendBytes", CHUNK_BYTES, 1, CHUNK_BYTES),
+                    CollaborationWire.integer(result, "sendWindow", 1, 1, 4));
             target.reSync(transport, CollaborationWire.string(result, "serverId"));
-            return flows.openNetworkReSyncStudio(CollaborationWire.string(result, "serverId"), target.name(),
+            return flows.connectNetworkReSync(CollaborationWire.string(result, "serverId"),
                     CollaborationWire.string(result, "credential"), transport, target::active)
                     .whenComplete((ignored, failure) -> { if (failure != null) transport.close(); });
         });
@@ -67,6 +120,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
 
     @Override public synchronized void setFrameHandler(Consumer<byte[]> handler) { Objects.requireNonNull(handler); frames = frame -> { handler.accept(frame); return true; }; }
     @Override public synchronized void setFrameAdmissionHandler(Predicate<byte[]> handler) { frames = Objects.requireNonNull(handler); }
+    @Override public boolean retainsRejectedFrames() { return true; }
     @Override public synchronized void setCloseHandler(Runnable handler) { closed = Objects.requireNonNull(handler); }
     @Override public synchronized void setOpenHandler(Runnable handler) { opened = Objects.requireNonNull(handler); }
     @Override public synchronized void setErrorHandler(Consumer<Throwable> handler) { errors = Objects.requireNonNull(handler); }
@@ -74,14 +128,15 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     @Override public synchronized void setSendReadyHandler(Runnable handler) { sendReady = Objects.requireNonNull(handler); }
     @Override public synchronized State state() { return state; }
     @Override public synchronized String closeReason() { return reason; }
-    @Override public synchronized boolean isOpen() { return state == State.OPEN && target.active(); }
+    @Override public synchronized boolean isOpen() { return state == State.OPEN && active.getAsBoolean(); }
     @Override public boolean reusableAfterDisconnect() { return false; }
+    @Override public Duration responseWaitBudget() { return Duration.ofSeconds(30); }
 
     @Override public void connect() {
         Runnable callback;
         synchronized (this) {
             if (state != State.NEW) return;
-            if (!target.active()) { fail(new IllegalStateException("Collaboration Session Has Ended")); return; }
+            if (!active.getAsBoolean()) { fail(new IllegalStateException("Collaboration Session Has Ended")); return; }
             state = State.OPEN;
             callback = opened;
         }
@@ -105,18 +160,140 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             sends.addLast(new Pending(frame.clone(), callback, sends.size() + 1, queuedBytes + frame.length));
             queuedBytes += frame.length;
         }
-        drain();
+        scheduleDrain();
         return SendAdmission.ACCEPTED;
     }
 
-    private void drain() {
-        Pending pending;
+    private void scheduleDrain() {
         synchronized (this) {
-            if (sending || !isOpen() || sends.isEmpty()) return;
-            sending = true;
-            pending = sends.peekFirst();
+            if (drainScheduled || draining || !isOpen() || sends.isEmpty()) return;
+            if (sendBatch ? batches.size() >= sendWindow || sends.peekLast().reserved == sends.peekLast().bytes.length : sending) return;
+            drainScheduled = true;
         }
-        sendPart(pending, 0);
+        try { scheduler.execute(this::drain); }
+        catch (Throwable failure) { fail(failure); }
+    }
+
+    private void drain() {
+        Pending pending = null;
+        boolean claimed = false;
+        List<Batch> dispatch = new ArrayList<>();
+        try {
+            synchronized (this) {
+                drainScheduled = false;
+                if (draining || !isOpen() || sends.isEmpty()) return;
+                draining = true;
+                claimed = true;
+                if (sendBatch) {
+                    while (batches.size() < sendWindow) {
+                        Batch batch = batch();
+                        if (batch == null) break;
+                        batches.addLast(batch);
+                        dispatch.add(batch);
+                    }
+                } else if (!sending) {
+                    sending = true;
+                    pending = sends.peekFirst();
+                }
+            }
+            for (Batch batch : dispatch) sendBatch(batch, 0);
+            if (pending != null) sendPart(pending, pending.offset);
+        } catch (Throwable failure) { fail(failure); }
+        finally {
+            if (claimed) {
+                synchronized (this) { draining = false; }
+                scheduleDrain();
+            }
+        }
+    }
+
+    private Batch batch() {
+        JsonObject arguments = arguments();
+        arguments.addProperty("batch", Long.toString(sendBatchSequence));
+        JsonArray values = new JsonArray();
+        List<Part> parts = new ArrayList<>();
+        int remaining = sendBytes;
+        long sequence = plannedSendSequence;
+        int finalOffset = 0;
+        for (Pending pending : sends) {
+            if (pending.reserved == pending.bytes.length) continue;
+            int end = Math.min(pending.bytes.length, pending.reserved + remaining);
+            JsonObject value = new JsonObject();
+            value.addProperty("sequence", Long.toString(sequence));
+            value.addProperty("offset", pending.reserved);
+            value.addProperty("content", Base64.getEncoder().encodeToString(Arrays.copyOfRange(pending.bytes, pending.reserved, end)));
+            value.addProperty("last", end == pending.bytes.length);
+            values.add(value);
+            parts.add(new Part(pending, end));
+            remaining -= end - pending.reserved;
+            pending.reserved = end;
+            finalOffset = end;
+            if (end == pending.bytes.length) {
+                sequence = Math.incrementExact(sequence);
+                finalOffset = 0;
+            }
+            if (remaining == 0 || end != pending.bytes.length || parts.size() == 32) break;
+        }
+        if (parts.isEmpty()) return null;
+        arguments.add("frames", values);
+        Batch batch = new Batch(arguments, parts, sendBatchSequence, sequence, finalOffset);
+        sendBatchSequence = Math.incrementExact(sendBatchSequence);
+        plannedSendSequence = sequence;
+        return batch;
+    }
+
+    private void sendBatch(Batch batch, int attempt) {
+        synchronized (this) { if (!isOpen() || !batches.contains(batch) || batch.acknowledged) return; }
+        Async<JsonObject> request;
+        try { request = requests.apply("resync.send", batch.arguments.deepCopy()); }
+        catch (Throwable failure) { retryBatch(batch, attempt, failure); return; }
+        synchronized (this) {
+            if (!isOpen() || !batches.contains(batch)) { request.cancel(); return; }
+            batch.request = request;
+        }
+        request.whenComplete((result, failure) -> {
+            synchronized (this) {
+                if (batch.request != request || !isOpen() || !batches.contains(batch)) return;
+                batch.request = null;
+            }
+            if (failure != null) { retryBatch(batch, attempt, failure); return; }
+            try {
+                if (result.size() != 3 || !Long.toString(batch.batch).equals(CollaborationWire.string(result, "batch"))
+                        || !Long.toString(batch.sequence).equals(CollaborationWire.string(result, "sequence"))
+                        || CollaborationWire.integer(result, "offset", -1, 0, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) != batch.offset) {
+                    throw new IllegalStateException("Shared ReSync Send Receipt Changed");
+                }
+                List<Pending> completed = new ArrayList<>();
+                Runnable available;
+                synchronized (this) {
+                    if (!isOpen() || !batches.contains(batch)) return;
+                    batch.acknowledged = true;
+                    while (!batches.isEmpty() && batches.peekFirst().acknowledged) {
+                        Batch admitted = batches.removeFirst();
+                        for (Part part : admitted.parts) {
+                            if (sends.peekFirst() != part.pending || part.end <= part.pending.offset) throw new IllegalStateException("Shared ReSync Send Queue Changed");
+                            part.pending.offset = part.end;
+                            if (part.end == part.pending.bytes.length) {
+                                sends.removeFirst();
+                                queuedBytes -= part.pending.bytes.length;
+                                completed.add(part.pending);
+                            }
+                        }
+                        sendSequence = admitted.sequence;
+                    }
+                    available = sendReady;
+                }
+                completed.forEach(value -> value.tracker.sentFrame());
+                available.run();
+                scheduleDrain();
+            } catch (Throwable problem) { fail(problem); }
+        });
+    }
+
+    private void retryBatch(Batch batch, int attempt, Throwable failure) {
+        if (attempt < 4 && retryable(failure, true)) {
+            retry(() -> sendBatch(batch, attempt + 1), attempt);
+        } else fail(failure);
     }
 
     private void sendPart(Pending pending, int offset) {
@@ -129,84 +306,172 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         arguments.addProperty("offset", offset);
         arguments.addProperty("content", Base64.getEncoder().encodeToString(Arrays.copyOfRange(pending.bytes, offset, end)));
         arguments.addProperty("last", end == pending.bytes.length);
-        target.request("resync.send", "/", arguments).whenComplete((result, failure) -> {
-            if (failure != null) { fail(failure); return; }
-            try {
-            if (CollaborationWire.integer(result, "offset", -1, 0, pending.bytes.length) != end) {
-                fail(new IllegalStateException("Shared ReSync Send Receipt Changed"));
-                return;
-            }
-            if (end < pending.bytes.length) { scheduler.execute(() -> sendPart(pending, end)); return; }
-            Runnable available;
+        sendPart(pending, end, arguments, 0);
+    }
+
+    private void sendPart(Pending pending, int end, JsonObject arguments, int attempt) {
+        synchronized (this) { if (!isOpen() || sends.peekFirst() != pending) return; }
+        Async<JsonObject> request;
+        try { request = requests.apply("resync.send", arguments.deepCopy()); }
+        catch (Throwable failure) { retryPart(pending, end, arguments, attempt, failure); return; }
+        synchronized (this) {
+            if (!isOpen() || sends.peekFirst() != pending) { request.cancel(); return; }
+            sendingRequest = request;
+        }
+        request.whenComplete((result, failure) -> {
             synchronized (this) {
-                if (sends.peekFirst() != pending) return;
-                sends.removeFirst();
-                queuedBytes -= pending.bytes.length;
-                sendSequence = Math.incrementExact(sendSequence);
-                sending = false;
-                available = sendReady;
+                if (sendingRequest != request || !isOpen() || sends.peekFirst() != pending) return;
+                sendingRequest = null;
             }
-            pending.tracker.sentFrame();
-            available.run();
-            scheduler.execute(this::drain);
+            if (failure != null) { retryPart(pending, end, arguments, attempt, failure); return; }
+            try {
+                if (result.size() != 1 || CollaborationWire.integer(result, "offset", -1, 0, pending.bytes.length) != end) {
+                    throw new IllegalStateException("Shared ReSync Send Receipt Changed");
+                }
+                if (end < pending.bytes.length) { scheduler.execute(() -> sendPart(pending, end)); return; }
+                Runnable available;
+                synchronized (this) {
+                    if (!isOpen() || sends.peekFirst() != pending) return;
+                    sends.removeFirst();
+                    queuedBytes -= pending.bytes.length;
+                    sendSequence = Math.incrementExact(sendSequence);
+                    sending = false;
+                    available = sendReady;
+                }
+                pending.tracker.sentFrame();
+                available.run();
+                scheduleDrain();
             } catch (Throwable problem) { fail(problem); }
         });
     }
 
+    private void retryPart(Pending pending, int end, JsonObject arguments, int attempt, Throwable failure) {
+        if (attempt < 4 && retryable(failure, false)) {
+            retry(() -> sendPart(pending, end, arguments, attempt + 1), attempt);
+        } else fail(failure);
+    }
+
     private void poll() {
         JsonObject arguments = arguments();
+        int bytes;
+        int count;
         synchronized (this) {
-            if (!isOpen() || polling != null || retainedFrame != null) return;
+            if (!isOpen() || pollActive || !pollCredit && !retainedFrames.isEmpty()) return;
+            bytes = (int) Math.min(replyBytes, 2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES - retainedBytes - received.size());
+            count = 32 - retainedFrames.size();
+            if (bytes < 1 || count < 1) return;
+            pollActive = true;
             arguments.addProperty("sequence", Long.toString(receiveSequence));
             arguments.addProperty("offset", received.size());
+            if (pollCredit) {
+                arguments.addProperty("maxBytes", bytes);
+                arguments.addProperty("maxFrames", count);
+            }
         }
-        Async<JsonObject> request = target.request("resync.poll", "/", arguments);
-        synchronized (this) { polling = request; }
+        poll(arguments, bytes, count, 0);
+    }
+
+    private void poll(JsonObject arguments, int bytes, int count, int attempt) {
+        synchronized (this) { if (!isOpen() || !pollActive) return; }
+        Async<JsonObject> request;
+        try { request = requests.apply("resync.poll", arguments.deepCopy()); }
+        catch (Throwable failure) { retryPoll(arguments, bytes, count, attempt, failure); return; }
+        synchronized (this) {
+            if (!isOpen()) { request.cancel(); return; }
+            polling = request;
+        }
         request.whenComplete((result, failure) -> {
-            synchronized (this) { if (polling == request) polling = null; if (!isOpen()) return; }
-            if (failure != null) { fail(failure); return; }
+            synchronized (this) {
+                if (polling != request || !isOpen()) return;
+                polling = null;
+            }
+            if (failure != null) { retryPoll(arguments, bytes, count, attempt, failure); return; }
             try {
-                byte[] complete = null;
+                boolean content;
                 synchronized (this) {
-                    if (result.has("content")) {
-                        if (!Long.toString(receiveSequence).equals(CollaborationWire.string(result, "sequence"))
-                                || CollaborationWire.integer(result, "offset", -1, 0, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) != received.size()) {
+                    JsonArray parts = new JsonArray();
+                    if (result.has("frames")) {
+                        if (!frameBatch || result.size() != 1 || !result.get("frames").isJsonArray()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
+                        parts = result.getAsJsonArray("frames");
+                        if (parts.isEmpty() || parts.size() > count) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
+                    } else if (result.has("content")) parts.add(result);
+                    else if (result.size() != 0) throw new IllegalArgumentException("Shared ReSync Poll Is Invalid");
+                    content = !parts.isEmpty();
+                    int total = 0;
+                    for (int index = 0; index < parts.size(); index++) {
+                        JsonObject part = parts.get(index).getAsJsonObject();
+                        if (part.size() != 4 || !Long.toString(receiveSequence).equals(CollaborationWire.string(part, "sequence"))
+                                || CollaborationWire.integer(part, "offset", -1, 0, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) != received.size()) {
                             throw new IllegalStateException("Shared ReSync Receive Cursor Changed");
                         }
-                        byte[] part = Base64.getDecoder().decode(CollaborationWire.string(result, "content"));
-                        if (part.length > replyBytes || (long) received.size() + part.length > ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) {
+                        String encoded = CollaborationWire.string(part, "content");
+                        if (encoded.length() > 4 * ((bytes + 2) / 3)) throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
+                        byte[] decoded = Base64.getDecoder().decode(encoded);
+                        total = Math.addExact(total, decoded.length);
+                        if (decoded.length == 0 || total > bytes || (long) received.size() + decoded.length > ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES
+                                || retainedBytes + received.size() + decoded.length > 2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) {
                             throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
                         }
-                        received.write(part, 0, part.length);
-                        if (CollaborationWire.bool(result, "last")) {
-                            complete = received.toByteArray();
-                            retainedFrame = complete;
+                        received.write(decoded, 0, decoded.length);
+                        if (CollaborationWire.bool(part, "last")) {
+                            if (received.size() < 12 || retainedFrames.size() >= 32) throw new IllegalArgumentException("Shared ReSync Frame Is Invalid");
+                            byte[] frame = received.toByteArray();
+                            retainedFrames.addLast(frame);
+                            retainedBytes += frame.length;
                             received.reset();
-                        }
+                            receiveSequence = Math.incrementExact(receiveSequence);
+                        } else if (index + 1 != parts.size()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
                     }
+                    pollActive = false;
                 }
-                if (complete != null) publishFrame();
-                else scheduler.schedule(this::poll, Duration.ofMillis(result.has("content") ? 1 : 10));
+                publishFrames();
+                scheduler.schedule(this::poll, Duration.ofMillis(content ? 1 : 10));
             } catch (Throwable problem) { fail(problem); }
         });
+    }
+
+    private void retryPoll(JsonObject arguments, int bytes, int count, int attempt, Throwable failure) {
+        if (attempt < 4 && retryable(failure, false)) {
+            retry(() -> poll(arguments, bytes, count, attempt + 1), attempt);
+        } else fail(failure);
+    }
+
+    private void retry(Runnable operation, int attempt) {
+        try { scheduler.schedule(operation, Duration.ofMillis(100L << attempt)); }
+        catch (Throwable failure) { fail(failure); }
+    }
+
+    private static boolean retryable(Throwable failure, boolean retained) {
+        if (!(failure instanceof Failure typed) || !typed.retryable()) return false;
+        if (Set.of("BUSY", "RATE_LIMIT").contains(typed.code())) return typed.operationId().isEmpty() && typed.requestIdentity().isEmpty();
+        return retained && "TIMEOUT".equals(typed.code());
+    }
+
+    private void publishFrames() {
+        synchronized (this) {
+            if (!isOpen() || publishing || retainedFrames.isEmpty()) return;
+            publishing = true;
+        }
+        scheduler.execute(this::publishFrame);
     }
 
     private void publishFrame() {
         byte[] frame;
         Predicate<byte[]> handler;
         synchronized (this) {
-            if (!isOpen() || retainedFrame == null) return;
-            frame = retainedFrame;
+            if (!isOpen() || retainedFrames.isEmpty()) { publishing = false; return; }
+            frame = retainedFrames.peekFirst();
             handler = frames;
         }
         try {
             if (!handler.test(frame.clone())) { scheduler.schedule(this::publishFrame, Duration.ofMillis(10)); return; }
             synchronized (this) {
-                if (!isOpen() || retainedFrame != frame) return;
-                retainedFrame = null;
-                receiveSequence = Math.incrementExact(receiveSequence);
+                if (!isOpen() || retainedFrames.peekFirst() != frame) return;
+                retainedFrames.removeFirst();
+                retainedBytes -= frame.length;
             }
             scheduler.execute(this::poll);
+            scheduler.execute(this::publishFrame);
         } catch (Throwable failure) { fail(failure); }
     }
 
@@ -230,6 +495,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         Consumer<String> reasonHandler;
         Pending[] pending;
         Async<JsonObject> poll;
+        List<Async<JsonObject>> pendingRequests = new ArrayList<>();
         synchronized (this) {
             if (state == State.CLOSED || state == State.FAILED) return;
             state = terminal;
@@ -240,20 +506,51 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             sends.clear();
             queuedBytes = 0;
             received.reset();
-            retainedFrame = null;
+            retainedFrames.clear();
+            retainedBytes = 0;
+            publishing = false;
+            pollActive = false;
+            for (Batch batch : batches) if (batch.request != null) pendingRequests.add(batch.request);
+            batches.clear();
+            if (sendingRequest != null) pendingRequests.add(sendingRequest);
+            sendingRequest = null;
             poll = polling;
             polling = null;
         }
         if (poll != null) poll.cancel();
-        for (Pending value : pending) value.tracker.fail(description);
-        if (target.active()) target.request("resync.close", "/", arguments());
+        pendingRequests.forEach(Async::cancel);
         try { reasonHandler.accept(description); }
-        finally { callback.run(); }
+        finally {
+            for (Pending value : pending) value.tracker.fail(description);
+            try { if (active.getAsBoolean()) requests.apply("resync.close", arguments()); }
+            finally { callback.run(); }
+        }
+    }
+
+    private record Part(Pending pending, int end) { }
+    private static final class Batch {
+        private final JsonObject arguments;
+        private final List<Part> parts;
+        private final long batch;
+        private final long sequence;
+        private final int offset;
+        private boolean acknowledged;
+        private Async<JsonObject> request;
+
+        private Batch(JsonObject arguments, List<Part> parts, long batch, long sequence, int offset) {
+            this.arguments = arguments;
+            this.parts = parts;
+            this.batch = batch;
+            this.sequence = sequence;
+            this.offset = offset;
+        }
     }
 
     private static final class Pending {
         private final byte[] bytes;
         private final SendTracker tracker;
+        private int offset;
+        private int reserved;
         private Pending(byte[] bytes, Consumer<SendResult> callback, int frames, long queuedBytes) {
             this.bytes = bytes;
             tracker = new SendTracker(System.nanoTime(), 1, bytes.length, frames, queuedBytes, callback);
