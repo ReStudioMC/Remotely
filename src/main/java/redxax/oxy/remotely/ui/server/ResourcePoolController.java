@@ -1356,6 +1356,10 @@ public final class ResourcePoolController {
                 refresh(false);
                 return;
             }
+            if (rejectedDraft(failure)) {
+                result.fail(failure);
+                return;
+            }
             timed(api.getDraft(creation.poolId(), creation.draftId())).whenComplete((draft, discoveryFailure) -> {
                 if (!currentAccount().equals(accountId)) {
                     result.fail(new IllegalStateException("Account Changed During Server Creation"));
@@ -1649,6 +1653,15 @@ public final class ResourcePoolController {
 
     private static IllegalStateException unknown(String action, Throwable failure) {
         return new IllegalStateException(action + " Outcome Is Unknown. Retry Uses The Same Request Identity: " + message(failure));
+    }
+
+    private static boolean rejectedDraft(Throwable failure) {
+        for (Throwable current = failure; current != null; current = current.getCause()) {
+            int status = current instanceof RemotelyCapabilityException capability ? capability.status()
+                    : current instanceof ReStudioApiException api ? api.getStatus() : 0;
+            if (status >= 400 && status < 500 && status != 408 && status != 409 && status != 429) return true;
+        }
+        return false;
     }
 
     private static boolean rejectedBeforeAdmission(Throwable failure) {
