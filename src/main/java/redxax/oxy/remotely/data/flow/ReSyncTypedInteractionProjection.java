@@ -858,6 +858,10 @@ public final class ReSyncTypedInteractionProjection {
         if (!(value instanceof Map<?, ?> raw)) {
             return Map.of();
         }
+        Map<String, Object> view = ReSyncGenericDescriptorProjection.canonicalView(raw);
+        if (view != null) {
+            return view;
+        }
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : raw.entrySet()) {
             if (!(entry.getKey() instanceof String key)) {

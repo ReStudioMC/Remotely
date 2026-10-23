@@ -3,6 +3,8 @@ package redxax.oxy.remotely.data.flow;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskIdentities;
 
+import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.flow.cache.CatalogCacheOpaque;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCacheState;
 import restudio.resync.flow.canonical.CanonicalJson;
@@ -12,19 +14,36 @@ import restudio.resync.flow.identity.InspectorFieldId;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
 
+import java.util.AbstractCollection;
+import java.util.AbstractList;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.RandomAccess;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 public final class ReSyncGenericDescriptorProjection {
+    private static final String DEFERRED_TEXT = new String();
+
     private ReSyncGenericDescriptorProjection() {
     }
 
@@ -49,17 +68,16 @@ public final class ReSyncGenericDescriptorProjection {
         if (entry.tombstone()) {
             return traced(entry, Optional.of(Projection.tombstone(entry)), startedAt, "tombstoned");
         }
-        String canonical = entry.data().canonicalText();
         try {
-            Object parsed = entry.data().canonicalValue().toJava();
-            if (!(parsed instanceof Map<?, ?> raw)) {
-                return traced(entry, Optional.of(Projection.invalid(entry, canonical,
+            JsonValue parsed = entry.data().canonicalValue();
+            if (!(parsed instanceof JsonValue.JsonObject object)) {
+                return traced(entry, Optional.of(Projection.invalid(entry,
                     "The catalog descriptor is not an object.")), startedAt, "descriptor_not_object");
             }
-            Map<String, Object> descriptor = readMap(raw);
+            Map<String, Object> descriptor = new CanonicalDescriptor(entry.data(), object.values());
             String descriptorId = text(descriptor.get("id"));
             if (!entry.definitionKey().id().value().equals(descriptorId)) {
-                return traced(entry, Optional.of(Projection.invalid(entry, canonical,
+                return traced(entry, Optional.of(Projection.invalid(entry,
                     "The catalog descriptor identity does not match its typed key.")), startedAt,
                     "typed_identity_mismatch");
             }
@@ -72,10 +90,10 @@ public final class ReSyncGenericDescriptorProjection {
             Status status = !usable ? status(entry) : editable ? Status.ACTIVE : Status.READ_ONLY;
             String reason = status == Status.ACTIVE ? "" : reason(status, fields);
             return traced(entry, Optional.of(new Projection(entry.definitionKey(), entry.revision(), status, !editable,
-                descriptor, canonical, fields, pins, inspector, entry.requiredCapabilities(), entry.unknown(), reason)),
+                descriptor, DEFERRED_TEXT, fields, pins, inspector, entry.requiredCapabilities(), entry.unknown(), reason)),
                 startedAt, status.name().toLowerCase(Locale.ROOT));
         } catch (RuntimeException exception) {
-            return traced(entry, Optional.of(Projection.invalid(entry, canonical,
+            return traced(entry, Optional.of(Projection.invalid(entry,
                 "The catalog descriptor cannot be interpreted by this client.")), startedAt,
                 "descriptor_interpretation_failed:" + TaskIdentities.failureName(exception));
         }
@@ -523,7 +541,15 @@ public final class ReSyncGenericDescriptorProjection {
         return value instanceof String string ? string : "";
     }
 
+    static Map<String, Object> canonicalView(Map<?, ?> source) {
+        return source instanceof CanonicalMap view ? view : null;
+    }
+
     private static Map<String, Object> readMap(Map<?, ?> source) {
+        Map<String, Object> view = canonicalView(source);
+        if (view != null) {
+            return view;
+        }
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : source.entrySet()) {
             if (!(entry.getKey() instanceof String key)) {
@@ -535,6 +561,10 @@ public final class ReSyncGenericDescriptorProjection {
     }
 
     private static Map<String, Object> freezeMap(Map<?, ?> source) {
+        Map<String, Object> view = canonicalView(source);
+        if (view != null) {
+            return view;
+        }
         LinkedHashMap<String, Object> result = new LinkedHashMap<>();
         for (Map.Entry<?, ?> entry : source.entrySet()) {
             if (!(entry.getKey() instanceof String key)) {
@@ -546,6 +576,9 @@ public final class ReSyncGenericDescriptorProjection {
     }
 
     private static Object freeze(Object value) {
+        if (value instanceof CanonicalMap || value instanceof CanonicalList) {
+            return value;
+        }
         if (value instanceof Map<?, ?> map) {
             return freezeMap(map);
         }
@@ -555,6 +588,282 @@ public final class ReSyncGenericDescriptorProjection {
             return Collections.unmodifiableList(result);
         }
         return value;
+    }
+
+    private static Object canonicalView(JsonValue value) {
+        if (value instanceof JsonValue.JsonObject object) {
+            return new CanonicalMap(object.values());
+        }
+        if (value instanceof JsonValue.JsonArray array) {
+            return new CanonicalList(array.values());
+        }
+        return value.toJava();
+    }
+
+    private static boolean container(JsonValue value) {
+        return value instanceof JsonValue.JsonObject || value instanceof JsonValue.JsonArray;
+    }
+
+    private static class CanonicalMap extends AbstractMap<String, Object> {
+        private final Map<String, JsonValue> values;
+        private Set<String> keys;
+        private Set<Entry<String, Object>> entries;
+        private Collection<Object> members;
+        private Map<String, Object> children;
+
+        private CanonicalMap(Map<String, JsonValue> values) {
+            this.values = values;
+        }
+
+        @Override
+        public Object get(Object key) {
+            if (key != null && !(key instanceof String)) {
+                for (String name : values.keySet()) {
+                    if (key.equals(name)) {
+                        return get(name);
+                    }
+                }
+                return null;
+            }
+            JsonValue value = values.get(key);
+            if (value == null) {
+                return null;
+            }
+            if (!container(value)) {
+                return value.toJava();
+            }
+            synchronized (this) {
+                if (children == null) {
+                    children = new HashMap<>();
+                }
+                return children.computeIfAbsent((String) key, ignored -> canonicalView(value));
+            }
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return values.containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return values.size();
+        }
+
+        @Override
+        public synchronized Set<Entry<String, Object>> entrySet() {
+            if (entries == null) {
+                entries = Collections.unmodifiableSet(new AbstractSet<>() {
+                    @Override
+                    public Iterator<Entry<String, Object>> iterator() {
+                        Iterator<String> keys = values.keySet().iterator();
+                        return new Iterator<>() {
+                            @Override
+                            public boolean hasNext() {
+                                return keys.hasNext();
+                            }
+
+                            @Override
+                            public Entry<String, Object> next() {
+                                String key = keys.next();
+                                return new SimpleImmutableEntry<>(key, get(key));
+                            }
+                        };
+                    }
+
+                    @Override
+                    public int size() {
+                        return values.size();
+                    }
+
+                    @Override
+                    public Spliterator<Entry<String, Object>> spliterator() {
+                        return Spliterators.spliterator(iterator(), size(), Spliterator.ORDERED | Spliterator.DISTINCT);
+                    }
+                });
+            }
+            return entries;
+        }
+
+        @Override
+        public synchronized Set<String> keySet() {
+            if (keys == null) {
+                keys = Collections.unmodifiableSet(values.keySet());
+            }
+            return keys;
+        }
+
+        @Override
+        public synchronized Collection<Object> values() {
+            if (members == null) {
+                members = Collections.unmodifiableCollection(new AbstractCollection<>() {
+                    @Override
+                    public Iterator<Object> iterator() {
+                        Iterator<Entry<String, Object>> iterator = entrySet().iterator();
+                        return new Iterator<>() {
+                            @Override
+                            public boolean hasNext() {
+                                return iterator.hasNext();
+                            }
+
+                            @Override
+                            public Object next() {
+                                return iterator.next().getValue();
+                            }
+                        };
+                    }
+
+                    @Override
+                    public int size() {
+                        return values.size();
+                    }
+
+                    @Override
+                    public Spliterator<Object> spliterator() {
+                        return Spliterators.spliterator(iterator(), size(), Spliterator.ORDERED);
+                    }
+                });
+            }
+            return members;
+        }
+
+        @Override
+        public Object put(String key, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object remove(Object key) { throw new UnsupportedOperationException(); }
+        @Override
+        public void putAll(Map<? extends String, ?> values) { throw new UnsupportedOperationException(); }
+        @Override
+        public void clear() { throw new UnsupportedOperationException(); }
+        @Override
+        public Object putIfAbsent(String key, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean remove(Object key, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean replace(String key, Object oldValue, Object newValue) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object replace(String key, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public void replaceAll(BiFunction<? super String, ? super Object, ?> function) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object computeIfAbsent(String key, Function<? super String, ?> function) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object computeIfPresent(String key, BiFunction<? super String, ? super Object, ?> function) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object compute(String key, BiFunction<? super String, ? super Object, ?> function) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object merge(String key, Object value, BiFunction<? super Object, ? super Object, ?> function) { throw new UnsupportedOperationException(); }
+    }
+
+    private static final class CanonicalDescriptor extends CanonicalMap {
+        private final CatalogCacheOpaque data;
+        private String text;
+
+        private CanonicalDescriptor(CatalogCacheOpaque data, Map<String, JsonValue> values) {
+            super(values);
+            this.data = data;
+        }
+
+        private synchronized String canonicalText() {
+            if (text == null) {
+                text = data.canonicalText();
+            }
+            return text;
+        }
+    }
+
+    private static final class CanonicalList extends AbstractList<Object> implements RandomAccess {
+        private final List<JsonValue> values;
+        private List<Object> immutable;
+        private Object[] children;
+
+        private CanonicalList(List<JsonValue> values) {
+            this.values = values;
+        }
+
+        private synchronized List<Object> immutable() {
+            if (immutable == null) {
+                immutable = Collections.unmodifiableList(new AbstractList<>() {
+                    @Override
+                    public Object get(int index) {
+                        return CanonicalList.this.get(index);
+                    }
+
+                    @Override
+                    public int size() {
+                        return values.size();
+                    }
+                });
+            }
+            return immutable;
+        }
+
+        @Override
+        public Object get(int index) {
+            JsonValue value = values.get(index);
+            if (!container(value)) {
+                return value.toJava();
+            }
+            synchronized (this) {
+                if (children == null) {
+                    children = new Object[values.size()];
+                }
+                if (children[index] == null) {
+                    children[index] = canonicalView(value);
+                }
+                return children[index];
+            }
+        }
+
+        @Override
+        public int size() {
+            return values.size();
+        }
+
+        @Override
+        public List<Object> subList(int fromIndex, int toIndex) {
+            return immutable().subList(fromIndex, toIndex);
+        }
+
+        @Override
+        public Iterator<Object> iterator() {
+            return immutable().iterator();
+        }
+
+        @Override
+        public ListIterator<Object> listIterator(int index) {
+            return immutable().listIterator(index);
+        }
+
+        @Override
+        public List<Object> reversed() {
+            return immutable().reversed();
+        }
+
+        @Override
+        public Object set(int index, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public void add(int index, Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean addAll(Collection<?> values) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean addAll(int index, Collection<?> values) { throw new UnsupportedOperationException(); }
+        @Override
+        public Object remove(int index) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean remove(Object value) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean removeAll(Collection<?> values) { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean retainAll(Collection<?> values) { throw new UnsupportedOperationException(); }
+        @Override
+        public void clear() { throw new UnsupportedOperationException(); }
+        @Override
+        public boolean removeIf(Predicate<? super Object> filter) { throw new UnsupportedOperationException(); }
+        @Override
+        public void replaceAll(UnaryOperator<Object> operator) { throw new UnsupportedOperationException(); }
+        @Override
+        public void sort(Comparator<? super Object> comparator) { throw new UnsupportedOperationException(); }
     }
 
     public enum Status {
@@ -804,6 +1113,9 @@ public final class ReSyncGenericDescriptorProjection {
             status = Objects.requireNonNull(status, "Projection status is required");
             descriptor = descriptor == null ? Map.of() : freezeMap(descriptor);
             canonicalData = canonicalData == null ? "" : canonicalData;
+            if (canonicalData == DEFERRED_TEXT && !(descriptor instanceof CanonicalDescriptor)) {
+                canonicalData = "";
+            }
             fields = fields == null ? List.of() : List.copyOf(fields);
             pins = pins == null ? List.of() : List.copyOf(pins);
             inspector = inspector == null ? Inspector.empty() : inspector;
@@ -812,15 +1124,68 @@ public final class ReSyncGenericDescriptorProjection {
             reason = reason == null ? "" : reason;
         }
 
+        @Override
+        public String canonicalData() {
+            return canonicalData == DEFERRED_TEXT ? ((CanonicalDescriptor) descriptor).canonicalText() : canonicalData;
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            if (this == value) {
+                return true;
+            }
+            if (!(value instanceof Projection other)) {
+                return false;
+            }
+            return Objects.equals(definitionKey, other.definitionKey)
+                && revision == other.revision
+                && status == other.status
+                && readOnly == other.readOnly
+                && Objects.equals(descriptor, other.descriptor)
+                && Objects.equals(canonicalData(), other.canonicalData())
+                && Objects.equals(fields, other.fields)
+                && Objects.equals(pins, other.pins)
+                && Objects.equals(inspector, other.inspector)
+                && Objects.equals(requiredCapabilities, other.requiredCapabilities)
+                && Objects.equals(unknown, other.unknown)
+                && Objects.equals(reason, other.reason);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = definitionKey.hashCode();
+            result = 31 * result + Long.hashCode(revision);
+            result = 31 * result + status.hashCode();
+            result = 31 * result + Boolean.hashCode(readOnly);
+            result = 31 * result + descriptor.hashCode();
+            result = 31 * result + canonicalData().hashCode();
+            result = 31 * result + fields.hashCode();
+            result = 31 * result + pins.hashCode();
+            result = 31 * result + inspector.hashCode();
+            result = 31 * result + requiredCapabilities.hashCode();
+            result = 31 * result + unknown.hashCode();
+            result = 31 * result + reason.hashCode();
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "Projection[definitionKey=" + definitionKey + ", revision=" + revision + ", status=" + status
+                + ", readOnly=" + readOnly + ", descriptor=" + descriptor + ", canonicalData=" + canonicalData()
+                + ", fields=" + fields + ", pins=" + pins + ", inspector=" + inspector
+                + ", requiredCapabilities=" + requiredCapabilities + ", unknown=" + unknown + ", reason=" + reason + "]";
+        }
+
         private static Projection tombstone(CatalogCachePublication.Entry entry) {
             return new Projection(entry.definitionKey(), entry.revision(), Status.TOMBSTONED, true,
                 Map.of(), "", List.of(), List.of(), Inspector.empty(), Set.of(), entry.unknown(),
                 "The catalog entry was removed by the server.");
         }
 
-        private static Projection invalid(CatalogCachePublication.Entry entry, String canonical, String reason) {
+        private static Projection invalid(CatalogCachePublication.Entry entry, String reason) {
             return new Projection(entry.definitionKey(), entry.revision(), Status.INVALID, true,
-                Map.of(), canonical, List.of(), List.of(), Inspector.empty(), entry.requiredCapabilities(), entry.unknown(), reason);
+                new CanonicalDescriptor(entry.data(), Collections.emptyMap()), DEFERRED_TEXT, List.of(), List.of(), Inspector.empty(),
+                entry.requiredCapabilities(), entry.unknown(), reason);
         }
 
         public Optional<Pin> pin(String id, boolean input) {
