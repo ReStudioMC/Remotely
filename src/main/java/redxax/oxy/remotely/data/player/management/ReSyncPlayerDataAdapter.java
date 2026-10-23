@@ -2,6 +2,7 @@ package redxax.oxy.remotely.data.player.management;
 
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 import restudio.rebase.minecraft.player.PlayerAttributeValue;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerEffect;
@@ -21,26 +22,41 @@ public final class ReSyncPlayerDataAdapter {
     }
 
     public static PlayerDataContribution adapt(PlayerDossier dossier, long connectionGeneration) {
+        return adapt(dossier, connectionGeneration, null);
+    }
+
+    public static PlayerDataContribution adapt(PlayerDossier dossier, long connectionGeneration, PlayerDataContribution previous) {
         if (dossier == null) return null;
         PlayerFacetState facet = dossier.getFacets().get("playerData");
         if (facet == null || facet.getData().isEmpty()) return null;
-        return adapt(facet.getData(), facet.getUpdatedAt(), connectionGeneration);
+        PlayerFacetState location = dossier.getFacets().get("worldLocation");
+        return adapt(facet.getData(), location == null ? null : location.getData(), facet.getUpdatedAt(), connectionGeneration, previous, facet.getInventoryStreamId());
     }
 
     public static PlayerDataContribution adapt(Map<String, Object> data, long observedAt, long connectionGeneration) {
+        return adapt(data, null, observedAt, connectionGeneration, null, null);
+    }
+
+    private static PlayerDataContribution adapt(Map<String, Object> data, Map<String, Object> worldLocation, long observedAt,
+                                                long connectionGeneration, PlayerDataContribution previous, String inventoryStreamId) {
         if (data == null || data.isEmpty()) return null;
+        long inventoryRevision = PlayerTrackingJson.revision(data, "inventoryRevision", -1L);
+        long stateRevision = PlayerTrackingJson.revision(data, "stateRevision", 0L);
+        PlayerData inventory = previous != null && inventoryRevision >= 0 && previous.inventoryRevision() == inventoryRevision
+                && inventoryStreamId != null && inventoryStreamId.equals(previous.inventoryStreamId()) ? previous.data() : null;
         PlayerData playerData = new PlayerData(number(data.get("health"), -1d), integer(data.get("food"), -1), decimal(data.get("saturation"), -1f),
             integer(data.get("experienceLevel"), -1), decimal(data.get("experienceProgress"), -1f), integer(data.get("totalExperience"), -1),
-            location(map(data.get("location"))), text(data.get("gameMode")), bool(data.get("flying")), bool(data.get("fallFlying")),
-            items(data.get("inventory"), true), items(data.get("armor")), items(data.get("offhand")), new PlayerEnderChest(items(data.get("enderChest"))),
+            location(worldLocation == null ? map(data.get("location")) : worldLocation), text(data.get("gameMode")), bool(data.get("flying")), bool(data.get("fallFlying")),
+            inventory == null ? items(data.get("inventory"), true) : inventory.inventory(),
+            inventory == null ? items(data.get("armor")) : inventory.armor(), inventory == null ? items(data.get("offhand")) : inventory.offhand(),
+            inventory == null ? new PlayerEnderChest(items(data.get("enderChest"))) : inventory.enderChest(),
             effects(data.get("effects")), attributes(data.get("attributes")), Collections.emptyMap(), Collections.emptyList(), observedAt, true, selectedSlot(data.get("selectedSlot")), number(data.get("absorption"), 0));
-        long inventoryRevision = longValue(data.get("inventoryRevision"), -1L);
-        long revision = Math.max(longValue(data.get("stateRevision"), 0L), longValue(data.get("inventoryRevision"), 0L));
+        long revision = Math.max(stateRevision, Math.max(0L, inventoryRevision));
         EnumSet<PlayerSection> sections = EnumSet.of(PlayerSection.OVERVIEW);
         if (data.containsKey("inventory")) sections.add(PlayerSection.INVENTORY);
         if (data.containsKey("enderChest")) sections.add(PlayerSection.ENDER_CHEST);
         if (data.containsKey("effects")) sections.add(PlayerSection.EFFECTS);
-        return new PlayerDataContribution(playerData, sections, "resync", observedAt, connectionGeneration, revision, inventoryRevision);
+        return new PlayerDataContribution(playerData, sections, "resync", observedAt, connectionGeneration, revision, inventoryRevision, inventoryStreamId);
     }
 
     private static PlayerLocation location(Map<String, Object> value) {
@@ -117,10 +133,6 @@ public final class ReSyncPlayerDataAdapter {
 
     private static int integer(Object value, int fallback) {
         return value instanceof Number number ? number.intValue() : fallback;
-    }
-
-    private static long longValue(Object value, long fallback) {
-        return value instanceof Number number ? number.longValue() : fallback;
     }
 
     private static float decimal(Object value, float fallback) {

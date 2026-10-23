@@ -13,6 +13,9 @@ import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.logging.LogSource;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -65,8 +68,11 @@ public final class PlayerManagementService {
         if (entry.snapshot != null) dispatch(entry, listener, entry.snapshot);
         refresh(player, true);
         return () -> {
-            entry.listeners.remove(listener);
-            if (entry.listeners.isEmpty()) entries.remove(player.getUuid(), entry);
+            synchronized (entry) {
+                entry.listeners.remove(listener);
+                entry.pending.remove(listener);
+                if (entry.listeners.isEmpty()) entries.remove(player.getUuid(), entry);
+            }
             stopPollingIfIdle();
         };
     }
@@ -194,9 +200,10 @@ public final class PlayerManagementService {
         PlayerDossier cached = dossierGetter.apply(entry.player.getUuid());
         PlayerDossier dossier = cached == null ? entry.dossier : cached;
         entry.blockedFacet = dossier == null ? null : dossier.getFacets().get("playerData");
+        entry.facetOwner = entry.blockedFacet == null ? null : entry.blockedFacet.getInventoryStreamId();
         entry.facetFloor = entry.blockedFacet == null ? 0L : Math.max(0L, entry.blockedFacet.getUpdatedAt());
         entry.reSyncBlocked = true;
-        entry.projection = new Projection(null, null);
+        entry.projection = new Projection(null, null, null);
     }
 
     public boolean currentReSync(UnifiedPlayer player) {
@@ -217,6 +224,7 @@ public final class PlayerManagementService {
                 entry.generation.incrementAndGet();
                 entry.forceAfterRefresh.set(false);
                 entry.listeners.clear();
+                entry.pending.clear();
             }
         }
         entries.clear();
@@ -269,20 +277,29 @@ public final class PlayerManagementService {
             admitData(entry);
             PlayerDossier dossier = entry.dossier;
             PlayerFacetState facet = dossier == null ? null : dossier.getFacets().get("playerData");
+            String owner = facet == null ? null : facet.getInventoryStreamId();
+            boolean changedOwner = owner != null && !owner.equals(entry.facetOwner);
             if (entry.reSyncBlocked) {
                 if (!reSyncReady.get() || facet == null || facet == entry.blockedFacet
-                        || facet.getUpdatedAt() <= entry.facetFloor) return null;
+                        || !changedOwner && facet.getUpdatedAt() <= entry.facetFloor) return null;
                 entry.reSyncBlocked = false;
                 entry.blockedFacet = null;
             }
+            if (changedOwner) entry.facetFloor = 0L;
             if (facet != null && facet.getUpdatedAt() < entry.facetFloor) return null;
-            if (facet != null) entry.facetFloor = Math.max(entry.facetFloor, facet.getUpdatedAt());
+            if (facet != null) {
+                entry.facetFloor = Math.max(entry.facetFloor, facet.getUpdatedAt());
+                entry.facetOwner = owner;
+            }
+            PlayerFacetState location = dossier == null ? null : dossier.getFacets().get("worldLocation");
             Projection projection = entry.projection;
-            if (projection.facet() != facet) projection = new Projection(facet, ReSyncPlayerDataAdapter.adapt(dossier, generation));
+            if (projection.facet() != facet || projection.location() != location) {
+                projection = new Projection(facet, location, ReSyncPlayerDataAdapter.adapt(dossier, generation, projection.contribution()));
+            }
             PlayerDataContribution contribution = projection.contribution();
             if (contribution != null && contribution.connectionGeneration() != generation) {
-                contribution = new PlayerDataContribution(contribution.data(), contribution.sections(), contribution.source(), contribution.updatedAt(), generation, contribution.revision(), contribution.inventoryRevision());
-                projection = new Projection(facet, contribution);
+                contribution = new PlayerDataContribution(contribution.data(), contribution.sections(), contribution.source(), contribution.updatedAt(), generation, contribution.revision(), contribution.inventoryRevision(), contribution.inventoryStreamId());
+                projection = new Projection(facet, location, contribution);
             }
             entry.projection = projection;
             return contribution;
@@ -413,11 +430,38 @@ public final class PlayerManagementService {
     }
 
     private void dispatch(Entry entry, Consumer<PlayerManagementSnapshot> listener, PlayerManagementSnapshot snapshot) {
-        ScreenManager.getInstance().execute(() -> {
-            synchronized (entry) {
-                if (entry.listeners.contains(listener) && entry.dataEpoch == dataEpoch.get() && snapshot.generation() == entry.generation.get()) listener.accept(snapshot);
-            }
-        });
+        synchronized (entry) {
+            entry.pending.put(listener, snapshot);
+            if (entry.deliveryQueued) return;
+            entry.deliveryQueued = true;
+        }
+        try {
+            ScreenManager.getInstance().execute(() -> {
+                synchronized (entry) {
+                    Map<Consumer<PlayerManagementSnapshot>, PlayerManagementSnapshot> pending = new LinkedHashMap<>(entry.pending);
+                    entry.pending.clear();
+                    entry.deliveryQueued = false;
+                    Throwable firstFailure = null;
+                    int failures = 0;
+                    for (Map.Entry<Consumer<PlayerManagementSnapshot>, PlayerManagementSnapshot> delivery : pending.entrySet()) {
+                        Consumer<PlayerManagementSnapshot> recipient = delivery.getKey();
+                        PlayerManagementSnapshot value = delivery.getValue();
+                        if (!entry.listeners.contains(recipient) || entry.dataEpoch != dataEpoch.get() || value.generation() != entry.generation.get()) continue;
+                        try {
+                            recipient.accept(value);
+                        } catch (RuntimeException | Error failure) {
+                            failures++;
+                            if (firstFailure == null) firstFailure = failure;
+                        }
+                    }
+                    if (firstFailure != null) ReLog.logger(LogTypes.USER_INTERFACE).source(LogSource.application("Remotely"))
+                        .component(PlayerManagementService.class).operation("Deliver Player Snapshot").with("failures", failures).error("Player listener failed", firstFailure);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            synchronized (entry) { entry.deliveryQueued = false; }
+            throw failure;
+        }
     }
 
     public interface Subscription extends AutoCloseable {
@@ -425,7 +469,7 @@ public final class PlayerManagementService {
         void close();
     }
 
-    private record Projection(PlayerFacetState facet, PlayerDataContribution contribution) {}
+    private record Projection(PlayerFacetState facet, PlayerFacetState location, PlayerDataContribution contribution) {}
 
     private static final class Entry {
         private volatile UnifiedPlayer player;
@@ -433,16 +477,19 @@ public final class PlayerManagementService {
         private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue();
         private final BrowserSafeState.BooleanValue forceAfterRefresh = new BrowserSafeState.BooleanValue();
         private final List<Consumer<PlayerManagementSnapshot>> listeners = BrowserSafeState.list();
+        private final Map<Consumer<PlayerManagementSnapshot>, PlayerManagementSnapshot> pending = new LinkedHashMap<>();
+        private boolean deliveryQueued;
         private volatile PlayerManagementSnapshot snapshot;
         private volatile PlayerData localData;
         private volatile String localSource;
         private volatile long localUpdatedAt;
         private volatile PlayerDossier dossier;
-        private Projection projection = new Projection(null, null);
+        private Projection projection = new Projection(null, null, null);
         private PlayerFacetState blockedFacet;
         private boolean reSyncBlocked;
         private long dataEpoch;
         private long facetFloor;
+        private String facetOwner;
         private volatile List<PlayerSession> sessions = new ArrayList<>();
         private volatile String dataFailure;
         private volatile String historyFailure;

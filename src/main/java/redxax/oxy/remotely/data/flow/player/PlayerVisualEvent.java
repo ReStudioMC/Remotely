@@ -38,11 +38,19 @@ public record PlayerVisualEvent(UUID playerId, long sequence, long timestamp, St
     }
 
     public static PlayerVisualEvent read(JsonObject json, long received, long batchTick, int generation) {
+        return read(json, received, batchTick, generation, Long.MIN_VALUE);
+    }
+
+    public boolean replaceable() {
+        return "pose".equals(action) && !swing && container == null;
+    }
+
+    public static PlayerVisualEvent read(JsonObject json, long received, long batchTick, int generation, long sampledNanos) {
         UUID id = UUID.fromString(FlowJson.string(json, "playerId", ""));
         String action = FlowJson.string(json, "action", "");
         long serverTick = FlowJson.longValue(json, "serverTick", batchTick);
         long age = batchTick < 0 || serverTick < 0 ? 0 : Math.clamp(batchTick - serverTick, 0, 4);
-        long sampled = received - age * 50_000_000L;
+        long sampled = sampledNanos == Long.MIN_VALUE ? received - age * 50_000_000L : sampledNanos;
         MinecraftPlayerAnimation.Pose pose = "pose".equals(action) ? new MinecraftPlayerAnimation.Pose(sampled,
                 (float) FlowJson.decimal(json, "walkPosition", 0), (float) FlowJson.decimal(json, "walkSpeed", 0),
                 (float) FlowJson.decimal(json, "speedValue", 1), FlowJson.bool(json, "crouching", false),

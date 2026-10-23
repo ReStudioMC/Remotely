@@ -75,12 +75,16 @@ public class StandardFileSource implements IPlayerSource {
     }
 
     @Override
-    public void init(PlayerService context) {
+    public synchronized void init(PlayerService context) {
+        if (service != context) {
+            enabled = false;
+            watchedFiles.forEach(WatchedFile::stop);
+        }
         this.service = context;
     }
 
     @Override
-    public void enable() {
+    public synchronized void enable() {
         if (!enabled) {
             enabled = true;
             refreshAll();
@@ -88,7 +92,7 @@ public class StandardFileSource implements IPlayerSource {
     }
 
     @Override
-    public void disable() {
+    public synchronized void disable() {
         enabled = false;
         watchedFiles.forEach(WatchedFile::stop);
     }
@@ -103,29 +107,34 @@ public class StandardFileSource implements IPlayerSource {
         return 20;
     }
 
-    public void refreshAll() {
+    public synchronized void refreshAll() {
         if (!enabled) return;
         List<Long> generations = new ArrayList<>(watchedFiles.size());
         for (WatchedFile<?> file : watchedFiles) generations.add(file.refresh());
         api.listDirectory(instancePath).whenComplete((entries, failure) -> {
-            if (!enabled) return;
-            if (failure != null || entries == null) {
-                watchedFiles.getFirst().reject(generations.getFirst(), PlayerFileSnapshotState.MAX_RETRY_ATTEMPT,
-                        failure == null ? new IllegalStateException("Player Data Directory Is Unavailable") : failure);
-                return;
-            }
-            Set<String> names = new HashSet<>();
-            for (RebaseAPI.FileEntry entry : entries) {
-                if (entry != null && !entry.isDirectory && entry.displayName != null) names.add(entry.displayName);
-            }
-            for (int i = 0; i < watchedFiles.size(); i++) {
-                WatchedFile<?> file = watchedFiles.get(i);
-                if (names.contains(file.name)) file.read(generations.get(i), 0);
+            synchronized (StandardFileSource.this) {
+                if (!enabled) return;
+                if (failure != null || entries == null) {
+                    watchedFiles.getFirst().reject(generations.getFirst(), PlayerFileSnapshotState.MAX_RETRY_ATTEMPT,
+                            failure == null ? new IllegalStateException("Player Data Directory Is Unavailable") : failure);
+                    return;
+                }
+                Set<String> names = new HashSet<>();
+                for (RebaseAPI.FileEntry entry : entries) {
+                    if (entry != null && !entry.isDirectory && entry.displayName != null) names.add(entry.displayName);
+                }
+                for (int i = 0; i < watchedFiles.size(); i++) {
+                    WatchedFile<?> file = watchedFiles.get(i);
+                    long generation = generations.get(i);
+                    if (!file.state.current(generation)) continue;
+                    if (names.contains(file.name)) file.read(generation, 0);
+                    else file.parse("[]", generation, 0);
+                }
             }
         });
     }
 
-    public void updateFromContent(String fileName, String content) {
+    public synchronized void updateFromContent(String fileName, String content) {
         if (!enabled || fileName == null || content == null) return;
         watchedFiles.stream().filter(file -> fileName.endsWith(file.name)).findFirst().ifPresent(file -> file.observe(content));
     }
@@ -261,6 +270,7 @@ public class StandardFileSource implements IPlayerSource {
         private final Consumer<List<T>> consumer;
         private final PlayerFileSnapshotState state = new PlayerFileSnapshotState();
         private TaskScheduler.ScheduledTask pendingRetry;
+        private boolean projected;
 
         private WatchedFile(String name, Path path, Type type, Consumer<List<T>> consumer) {
             this.name = name;
@@ -282,15 +292,19 @@ public class StandardFileSource implements IPlayerSource {
         }
 
         private void read(long generation, int attempt) {
-            if (!enabled || !state.current(generation)) return;
-            readContent().whenComplete((content, failure) -> {
+            synchronized (StandardFileSource.this) {
                 if (!enabled || !state.current(generation)) return;
-                if (failure != null) {
-                    reject(generation, PlayerFileSnapshotState.MAX_RETRY_ATTEMPT, failure);
-                } else if (content != null) {
-                    parse(content, generation, attempt);
-                }
-            });
+                readContent().whenComplete((content, failure) -> {
+                    synchronized (StandardFileSource.this) {
+                        if (!enabled || !state.current(generation)) return;
+                        if (failure != null) {
+                            reject(generation, PlayerFileSnapshotState.MAX_RETRY_ATTEMPT, failure);
+                        } else if (content != null) {
+                            parse(content, generation, attempt);
+                        }
+                    }
+                });
+            }
         }
 
         private Async<String> readContent() {
@@ -299,7 +313,7 @@ public class StandardFileSource implements IPlayerSource {
 
         private void parse(String content, long generation, int attempt) {
             if (!enabled || !state.current(generation)) return;
-            if (content.equals(state.acceptedContent())) {
+            if (projected && content.equals(state.acceptedContent())) {
                 state.accept(generation, content);
                 return;
             }
@@ -316,7 +330,8 @@ public class StandardFileSource implements IPlayerSource {
                 return;
             }
             PlayerFileSnapshotState.Accepted accepted = state.accept(generation, content);
-            if (accepted.current() && accepted.changed()) {
+            if (accepted.current() && (accepted.changed() || !projected)) {
+                projected = true;
                 consumer.accept(values);
                 BiConsumer<String, String> listener = contentListener;
                 if (listener != null) listener.accept(name, content);
@@ -371,7 +386,8 @@ public class StandardFileSource implements IPlayerSource {
         }
 
         private void stop() {
-            state.observe();
+            state.accept(state.observe(), "");
+            projected = false;
             cancelRetry();
         }
     }

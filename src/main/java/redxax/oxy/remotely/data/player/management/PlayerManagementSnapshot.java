@@ -2,6 +2,7 @@ package redxax.oxy.remotely.data.player.management;
 
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.minecraft.player.PlayerData;
@@ -30,5 +31,15 @@ public record PlayerManagementSnapshot(UnifiedPlayer player, PlayerData playerDa
 
     public boolean supports(PlayerSection section) {
         return section(section).supported();
+    }
+
+    public String inventoryStreamId(PlayerSection section) {
+        if (section != PlayerSection.INVENTORY && section != PlayerSection.ENDER_CHEST) return null;
+        PlayerSectionState<?> state = section(section);
+        if (playerData == null || state.value() != playerData || !"resync".equals(state.source()) || dossier == null) return null;
+        PlayerFacetState facet = dossier.getFacets().get("playerData");
+        if (facet == null || state.updatedAt() != facet.getUpdatedAt()
+                || state.revision() != PlayerTrackingJson.revision(facet.getData(), "inventoryRevision", -1L)) return null;
+        return facet.getInventoryStreamId();
     }
 }
