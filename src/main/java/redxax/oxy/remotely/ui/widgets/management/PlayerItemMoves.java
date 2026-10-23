@@ -138,7 +138,7 @@ public final class PlayerItemMoves {
         initialized = false;
     }
 
-    private boolean moving() {
+    boolean moving() {
         if (moves.isEmpty()) return false;
         if (System.nanoTime() - started < DURATION) return true;
         stop();

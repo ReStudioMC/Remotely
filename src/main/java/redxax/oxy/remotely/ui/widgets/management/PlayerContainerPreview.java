@@ -12,6 +12,7 @@ import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
+import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.text.rich.RichStyle;
 import restudio.rescreen.text.rich.RichText;
@@ -54,7 +55,7 @@ public final class PlayerContainerPreview {
     private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item) {}
     private record TitleGlyph(RichText.Glyph glyph, int width) {}
     private record Region(String path, int u, int v, int width, int height, int textureWidth, int textureHeight) {}
-    private record Texture(Object nativeId, Identifier image) {}
+    private record Texture(Identifier image, PaintFragment fallback, PaintFragment.NativeDraw.Texture draw) {}
     private record Layout(String menu, String texture, int width, int height, int inventoryX, int inventoryY, int titleX, int titleY,
                           boolean centeredTitle, Map<Integer, PlayerItemMoves.Point> positions) {}
 
@@ -262,10 +263,27 @@ public final class PlayerContainerPreview {
             MinecraftAssetReference reference = assets.asset("minecraft", path);
             Object nativeId = assets.getNativeIdentifier(reference);
             Identifier image = assets.getImageRegionId(reference, u, v, width, height);
-            return new Texture(nativeId, image);
+            PaintFragment fallback = image == null ? null : new PaintFragment();
+            PaintFragment.NativeDraw.Texture draw = nativeId == null ? null
+                : new PaintFragment.NativeDraw.Texture(nativeId, 0, 0, width, height, u, v, width, height,
+                    textureWidth, textureHeight, fallback);
+            return new Texture(image, fallback, draw);
         });
-        if (texture.nativeId() != null && context.drawNativeTexture(texture.nativeId(), x, y, width, height, u, v, width, height, textureWidth, textureHeight)) return;
-        if (texture.image() != null) context.drawPixelArt(texture.image(), x, y, width, height);
+        if (texture.draw() == null) {
+            if (texture.image() != null) context.drawPixelArt(texture.image(), x, y, width, height);
+            return;
+        }
+        if (texture.fallback() != null) {
+            texture.fallback().prepare(context, 1, 0, 0, width, height,
+                paint -> paint.drawPixelArt(texture.image(), 0, 0, width, height));
+        }
+        context.getMatrices().push();
+        try {
+            context.getMatrices().translate(x, y, 0);
+            PaintFragment.drawNative(context, texture.draw());
+        } finally {
+            context.getMatrices().pop();
+        }
     }
 
     private void syncAssets() {

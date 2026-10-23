@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.ui.server.management;
 
+import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import redxax.oxy.remotely.data.player.management.PlayerSection;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.ui.widgets.management.InventoryWidget;
@@ -34,6 +36,7 @@ public final class PlayerInventorySections implements AutoCloseable {
         private String failure;
         private PlayerData data;
         private long revision = -1L;
+        private String owner;
         private String feedback;
 
         private View(Container container, InventoryWidget inventory, MountableButtonWidget status, InventoryWidget.Mode mode) {
@@ -63,6 +66,7 @@ public final class PlayerInventorySections implements AutoCloseable {
                 view.failure = null;
                 view.data = null;
                 view.revision = -1L;
+                view.owner = null;
                 view.inventory.setVisible(false);
                 view.feedback = null;
             }
@@ -78,6 +82,7 @@ public final class PlayerInventorySections implements AutoCloseable {
             view.failure = null;
             view.data = null;
             view.revision = -1L;
+            view.owner = null;
             view.feedback = null;
         }
         updateFeedback();
@@ -88,8 +93,12 @@ public final class PlayerInventorySections implements AutoCloseable {
     }
 
     public void render(Container container, PlayerData data, long revision, InventoryWidget.Mode mode, String searchQuery, String failure) {
+        render(container, data, revision, null, mode, searchQuery, failure);
+    }
+
+    public void render(Container container, PlayerData data, long revision, String owner, InventoryWidget.Mode mode, String searchQuery, String failure) {
         View view = views.computeIfAbsent(mode, ignored -> {
-            InventoryWidget inventory = new InventoryWidget(0, 0, container.getEffectiveWidth(), container.getHeight(), player, controller, data, mode, canManipulate, interactionListener, refreshScheduler);
+            InventoryWidget inventory = new InventoryWidget(0, 0, container.getEffectiveWidth(), container.getHeight(), player, controller, null, mode, canManipulate, interactionListener, refreshScheduler);
             MountableButtonWidget status = emptyRowFactory.apply("Waiting For Inventory Data");
             container.layout(new ManagedLayout()).columns(1).enableSelecting(false);
             container.replaceWidgets(List.of(inventory, status));
@@ -99,12 +108,13 @@ public final class PlayerInventorySections implements AutoCloseable {
         if (view.unavailable != unavailable || !Objects.equals(view.failure, failure)) view.feedback = null;
         view.unavailable = unavailable;
         view.failure = failure;
-        if (!view.inventory.isInteractionActive()) {
+        if (!Objects.equals(view.owner, owner) || revision < 0 || revision >= view.revision) {
             view.data = data;
             view.revision = revision;
+            view.owner = owner;
         }
         view.inventory.setVisible(!unavailable);
-        view.inventory.setData(data, revision);
+        view.inventory.setData(data, revision, owner);
         view.inventory.setSearchQuery(searchQuery);
         updateFeedback(view);
         resize(view);
@@ -122,9 +132,12 @@ public final class PlayerInventorySections implements AutoCloseable {
             feedback = view.revision < 0L ? "Waiting For Inventory Revision" : controller.inventoryEditReason(player);
             if (feedback == null || feedback.isBlank()) feedback = "Inventory Is Read Only";
             if (view.inventory.isInteractionActive()) {
-                view.inventory.suspend();
-                view.inventory.retarget(player);
-                view.inventory.setData(view.data, view.revision);
+                PlayerManagementSnapshot snapshot = controller.getPlayerManagementService().getSnapshot(player);
+                PlayerSection section = view.mode == InventoryWidget.Mode.ENDER_CHEST ? PlayerSection.ENDER_CHEST : PlayerSection.INVENTORY;
+                view.data = snapshot.playerData();
+                view.revision = snapshot.section(section).revision();
+                view.owner = snapshot.inventoryStreamId(section);
+                view.inventory.cancelInteraction(view.data, view.revision, view.owner);
             }
         }
         if (Objects.equals(view.feedback, feedback)) return;

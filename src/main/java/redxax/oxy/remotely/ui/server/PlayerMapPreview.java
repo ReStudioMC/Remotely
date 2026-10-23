@@ -3,6 +3,9 @@ package redxax.oxy.remotely.ui.server;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
+import redxax.oxy.remotely.data.flow.player.PlayerDossier;
+import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.minecraft.player.PlayerLocation;
@@ -25,6 +28,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 import static restudio.rescreen.config.Config.deltaTime;
 
@@ -61,6 +65,10 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         PlayerLocation next = snapshot == null || snapshot.playerData() == null ? null : snapshot.playerData().location();
         boolean online = screen.controller.isReSyncPlayerManagementAvailable();
         String dimension = next == null || next.dimension() == null ? "" : next.dimension();
+        FlowManager flows = manager();
+        ReSyncFlowClient flow = !online || flows == null ? null : flows.ensureReSyncFlowClient(screen.controller.getReSyncServerId());
+        if (online) dimension = liveWorld(dimension, snapshot == null ? null : snapshot.dossier(),
+            name -> flow != null && flow.hasWorld(name));
         if (!target.equals(player) || !dimension.equals(world) || connected != online) {
             release();
             player = target;
@@ -77,6 +85,13 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
             source = new WorldMapSource(screen.controller.getInstance(), live);
         }
         session = WorldMapProvider.current().open(source, world, null, null);
+    }
+
+    static String liveWorld(String dimension, PlayerDossier dossier, Predicate<String> known) {
+        PlayerFacetState location = dossier == null ? null : dossier.getFacets().get("worldLocation");
+        Object name = location == null ? null : location.getData().get("world");
+        if (name instanceof String value && !value.isBlank()) return value;
+        return known.test(dimension) ? dimension : "";
     }
 
     void active(boolean value) {

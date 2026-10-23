@@ -1,6 +1,15 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerHistory;
+import restudio.rebase.backend.player.PlayerCommand;
+import restudio.rebase.backend.player.PlayerActionResult;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.data.player.management.PlayerOperation;
@@ -12,6 +21,8 @@ import restudio.rescreen.ui.core.ScreenManager;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.Set;
+import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import com.google.gson.JsonParser;
@@ -21,13 +32,35 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlayerManagerControllerCapabilityTest {
+    private Async.Snapshot previousAsync;
+    private TaskScheduler previousScheduler;
+    private JvmTaskScheduler scheduler;
+
+    @BeforeEach
+    void prepare() {
+        previousAsync = Async.snapshot();
+        Async.installExecutor(Runnable::run, ignored -> { });
+        previousScheduler = TaskSchedulers.current();
+        scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
+    }
+
+    @AfterEach
+    void restore() {
+        Async.restore(previousAsync);
+        TaskSchedulers.configure(previousScheduler);
+        scheduler.close();
+    }
+
     @Test
     void loadsWhenPlayerCapabilityBecomesReady() {
         ServerModels.ClientServerView server = server("capability-ready");
         MutablePlayerCapabilities capabilities = new MutablePlayerCapabilities();
         PlayerManagerController controller = PlayerManagerController.getOrCreate(server, capabilities);
 
+        controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
+        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
 
         assertEquals(PlayerManagerController.LoadState.LOADING, controller.getLoadState());
         assertEquals(0, capabilities.requests);
@@ -35,7 +68,7 @@ class PlayerManagerControllerCapabilityTest {
         capabilities.supported = true;
         ScreenManager screenManager = ScreenManager.getInstance();
         var runtime = screenManager.runtime();
-        screenManager.restoreRuntimeReference(null);
+        screenManager.restoreRuntimeReference(screenManager);
         try {
             capabilities.notifyListeners();
             for (int attempt = 0; attempt < 100 && capabilities.requests == 0; attempt++) screenManager.processTasks();
@@ -55,7 +88,9 @@ class PlayerManagerControllerCapabilityTest {
         capabilities.failure = new IllegalStateException("Player Snapshot Timed Out");
         PlayerManagerController controller = PlayerManagerController.getOrCreate(server, capabilities);
 
+        controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
+        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
 
         assertEquals(PlayerManagerController.LoadState.FAILED, controller.getLoadState());
         assertEquals("Player Snapshot Timed Out", controller.getLoadFailure());
@@ -76,7 +111,9 @@ class PlayerManagerControllerCapabilityTest {
         UnifiedPlayer player = new UnifiedPlayer(UUID.fromString("123e4567-e89b-12d3-a456-426614174000"), "Player_1");
         capabilities.whitelist = "[{\"uuid\":\"" + player.getUuid() + "\",\"name\":\"Player_1\"}]";
         PlayerManagerController controller = PlayerManagerController.getOrCreate(server("whitelist-gate"), capabilities);
+        controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
+        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
         assertTrue(controller.isWhitelistEnabled());
         assertTrue(controller.isWhitelisted(player));
         assertTrue(controller.canExecutePlayerAction("unwhitelist"));
@@ -97,6 +134,7 @@ class PlayerManagerControllerCapabilityTest {
         capabilities.stopped = true;
         capabilities.files.put("ops.json", "[{\"uuid\":\"123e4567-e89b-12d3-a456-426614174001\",\"name\":\"Owner\",\"level\":2,\"custom\":true}]");
         controller.fullRefresh();
+        ScreenManager.getInstance().processTasks();
         assertTrue(controller.canExecutePlayerAction("op"));
         assertFalse(controller.canExecutePlayerAction("kick"));
         assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.OP, "", false).join().success());
@@ -172,6 +210,25 @@ class PlayerManagerControllerCapabilityTest {
         @Override
         public Availability availability(ServerModels.ClientServerView server, Capability capability) {
             return supported ? Availability.supported() : Availability.missing("Server Capabilities Are Loading");
+        }
+
+        @Override
+        public Async<PlayerSnapshot> playerSnapshot(Object server) {
+            if (!supported) return Async.pending();
+            requests++;
+            if (failure != null) return Async.failed(failure);
+            long now = System.currentTimeMillis();
+            return Async.completed(new PlayerSnapshot("test", "session", "1", "1", now, now + 60000,
+                new PlayerSnapshot.Availability(PlayerSnapshot.Status.AVAILABLE, ""), true, List.of(),
+                PlayerHistory.Coverage.unknown(), Set.of(PlayerCommand.Action.values())));
+        }
+
+        @Override
+        public Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) {
+            PlayerCommand.Moderation payload = (PlayerCommand.Moderation) command.payload();
+            return playerAction((ServerModels.ClientServerView) server, new RemotelyServerApi.PlayerAction(
+                payload.action().name().toLowerCase(Locale.ROOT), command.playerId(), payload.name(), payload.reason(), false))
+                .thenApply(ignored -> new PlayerActionResult(command.operationId(), PlayerActionResult.Outcome.CONFIRMED, "", command.expected()));
         }
 
         @Override

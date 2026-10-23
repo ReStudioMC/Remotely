@@ -25,6 +25,7 @@ import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -40,11 +41,15 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private static final float SETTLE_DISTANCE = 0.5f;
     private final UnifiedPlayer player;
     private final PlayerManagerController controller;
-    private ReSyncFlowClient visualClient;
+    private volatile ReSyncFlowClient visualClient;
+    private final Object visualDeliveryLock = new Object();
+    private final ArrayDeque<VisualDelivery> visualDeliveries = new ArrayDeque<>();
+    private boolean visualDeliveryQueued;
+    private record VisualDelivery(ReSyncFlowClient source, long ticket, PlayerVisualEvent event) {}
     private AutoCloseable visualWatch;
     private boolean visualsActive;
     private long visualSequence;
-    private long visualGeneration;
+    private volatile long visualGeneration;
     private long visualRetryAt;
     private long visualTick = -1;
     private long motionEpoch = -1;
@@ -117,7 +122,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         PlayerSectionState<?> state = snapshot.section(PlayerSection.INVENTORY);
         hasInventory = data != null && state.supported() && state.status() != PlayerSectionState.Status.FAILED;
         inventoryState.setMessage(state.status() == PlayerSectionState.Status.LOADING ? "Loading Inventory" : "Inventory Unavailable");
-        inventory.setData(data, state.revision(), playerOnline && visualClient != null);
+        inventory.setData(data, state.revision(), snapshot.inventoryStreamId(PlayerSection.INVENTORY), playerOnline && visualClient != null);
         hud.update(data);
         updateEffects(data);
         updateView();
@@ -203,21 +208,84 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         visualClient = next;
         long ticket = visualGeneration;
         try {
-            visualWatch = next.watchPlayerVisuals(player.getUuid(), event -> ScreenManager.getInstance().execute(() -> {
-                if (closed || !visible || !visualsActive || visualGeneration != ticket || visualClient != next || controller.playerVisualClient() != next
-                        || !player.getUuid().equals(event.playerId()) || event.connectionGeneration() >= 0 && !next.isPlayerStreamCurrent(event.connectionGeneration())) return;
-                if (event.connectionGeneration() >= 0 && event.connectionGeneration() != visualConnectionGeneration) {
-                    resetVisualState();
-                    visualConnectionGeneration = event.connectionGeneration();
-                }
-                if (event.sequence() <= visualSequence) return;
-                visualSequence = event.sequence();
-                applyVisual(event);
-            }));
+            visualWatch = next.watchPlayerVisuals(player.getUuid(), event -> enqueueVisual(next, ticket, event));
         } catch (RuntimeException failure) {
             releaseVisuals();
             visualRetryAt = System.currentTimeMillis() + 2000;
         }
+    }
+
+    private void enqueueVisual(ReSyncFlowClient source, long ticket, PlayerVisualEvent event) {
+        synchronized (visualDeliveryLock) {
+            if (visualGeneration != ticket || visualClient != source) return;
+            VisualDelivery tail = visualDeliveries.peekLast();
+            if (event.replaceable() && tail != null && tail.event().replaceable()
+                    && tail.ticket() == ticket && tail.event().connectionGeneration() == event.connectionGeneration()
+                    && tail.event().motionEpoch() == event.motionEpoch()) visualDeliveries.removeLast();
+            if (visualDeliveries.size() >= 256) {
+                source.rejectPlayerStreamDelivery(event.connectionGeneration());
+                throw new IllegalStateException("Player Preview Delivery Is Full");
+            }
+            visualDeliveries.addLast(new VisualDelivery(source, ticket, event));
+            if (visualDeliveryQueued) return;
+            visualDeliveryQueued = true;
+        }
+        scheduleVisualDrain();
+    }
+
+    private void scheduleVisualDrain() {
+        try {
+            ScreenManager.getInstance().execute(this::drainVisuals);
+        } catch (RuntimeException | Error failure) {
+            VisualDelivery rejected;
+            synchronized (visualDeliveryLock) {
+                rejected = visualDeliveries.peekFirst();
+                visualDeliveries.clear();
+                visualDeliveryQueued = false;
+            }
+            if (rejected != null) rejected.source().rejectPlayerStreamDelivery(rejected.event().connectionGeneration());
+            throw failure;
+        }
+    }
+
+    private void drainVisuals() {
+        long started = System.nanoTime();
+        for (int count = 0; count < 32; count++) {
+            VisualDelivery delivery;
+            synchronized (visualDeliveryLock) {
+                delivery = visualDeliveries.pollFirst();
+                if (delivery == null) {
+                    visualDeliveryQueued = false;
+                    return;
+                }
+            }
+            PlayerVisualEvent event = delivery.event();
+            ReSyncFlowClient source = delivery.source();
+            if (!closed && visible && visualsActive && visualGeneration == delivery.ticket() && visualClient == source
+                    && controller.playerVisualClient() == source && player.getUuid().equals(event.playerId())
+                    && (event.connectionGeneration() < 0 || source.isPlayerStreamCurrent(event.connectionGeneration()))) {
+                try {
+                    if (event.connectionGeneration() >= 0 && event.connectionGeneration() != visualConnectionGeneration) {
+                        resetVisualState();
+                        visualConnectionGeneration = event.connectionGeneration();
+                    }
+                    if (event.sequence() > visualSequence) {
+                        visualSequence = event.sequence();
+                        applyVisual(event);
+                    }
+                } catch (RuntimeException | Error failure) {
+                    source.rejectPlayerStreamDelivery(event.connectionGeneration());
+                }
+            }
+            if (System.nanoTime() - started >= 4_000_000L) break;
+        }
+        synchronized (visualDeliveryLock) {
+            if (visualDeliveries.isEmpty()) {
+                visualDeliveryQueued = false;
+                return;
+            }
+        }
+        scheduleVisualDrain();
     }
 
     private void applyVisual(PlayerVisualEvent event) {
@@ -315,8 +383,11 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     private void releaseVisuals() {
-        visualGeneration++;
-        visualClient = null;
+        synchronized (visualDeliveryLock) {
+            visualGeneration++;
+            visualClient = null;
+            visualDeliveries.clear();
+        }
         if (visualWatch != null) {
             try { visualWatch.close(); } catch (Exception ignored) {}
         }

@@ -101,9 +101,12 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private SearchMode inventorySearch;
     private PlayerManagementService owner;
     private PlayerManagementService.Subscription subscription;
+    private UUID boundPlayer;
     private PlayerManagementSnapshot snapshot;
     private PlayerManagementSnapshot pending;
     private PlayerData displayedInventory;
+    private String inventoryOwner;
+    private String enderOwner;
     private PlayerSectionState<?> inventoryState;
     private PlayerSectionState<?> enderState;
     private AutoCloseable watch;
@@ -228,13 +231,32 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         else inventorySections.retarget(player);
         if (!extensions.getWidgets().contains(extensionNotice)) extensions.addWidget(extensionNotice);
         displayedInventory = null;
-        snapshot = null;
-        pending = null;
+        if (!player.getUuid().equals(boundPlayer)) {
+            snapshot = null;
+            pending = null;
+        }
         updateTitle();
         bind();
     }
 
     private void bind() {
+        PlayerManagementService nextOwner = controller.getPlayerManagementService();
+        boolean nextConnected = controller.isReSyncPlayerManagementAvailable();
+        if (subscription != null && owner == nextOwner && player.getUuid().equals(boundPlayer)) {
+            closeWatch();
+            if (connected != nextConnected && inventorySections != null) {
+                inventorySections.suspend();
+                inventorySections.retarget(player);
+                displayedInventory = null;
+                inventoryOwner = null;
+                enderOwner = null;
+            }
+            connected = nextConnected;
+            if (connected) watch = controller.watchPlayer(player.getUuid());
+            if (inventorySections != null) inventorySections.updateFeedback();
+            owner.refresh(player, true);
+            return;
+        }
         long ticket = ++generation;
         rosterPreviews.values().forEach(preview -> preview.setVisualsActive(false));
         if (subscription != null) subscription.close();
@@ -242,13 +264,12 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         snapshot = null;
         pending = null;
         displayedInventory = null;
-        PlayerManagementService nextOwner = controller.getPlayerManagementService();
-        boolean nextConnected = controller.isReSyncPlayerManagementAvailable();
         if (inventorySections != null && (owner != nextOwner || connected != nextConnected)) {
             inventorySections.suspend();
             inventorySections.retarget(player);
         }
         owner = nextOwner;
+        boundPlayer = player.getUuid();
         subscription = owner.subscribe(player, value -> {
             if (!disposed && generation == ticket && value != null) {
                 snapshot = value;
@@ -266,11 +287,26 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (dashboard != null && analyticsTab()) dashboard.refresh(false);
     }
 
+    private final Object rosterDeliveryLock = new Object();
+    private PlayerManagerController.PlayerListSnapshot pendingRoster;
+    private boolean rosterDeliveryQueued;
+
     private void acceptRoster(PlayerManagerController.PlayerListSnapshot value) {
-        if (disposed) return;
-        ScreenManager.getInstance().execute(() -> {
+        synchronized (rosterDeliveryLock) {
             if (disposed) return;
-            players = value.players().stream().sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed().thenComparing(entry -> entry.getName() == null ? "" : entry.getName(), String.CASE_INSENSITIVE_ORDER).thenComparing(entry -> entry.getUuid().toString())).toList();
+            pendingRoster = value;
+            if (rosterDeliveryQueued) return;
+            rosterDeliveryQueued = true;
+        }
+        ScreenManager.getInstance().execute(() -> {
+            PlayerManagerController.PlayerListSnapshot latest;
+            synchronized (rosterDeliveryLock) {
+                latest = pendingRoster;
+                pendingRoster = null;
+                rosterDeliveryQueued = false;
+            }
+            if (disposed || latest == null) return;
+            players = latest.players().stream().sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed().thenComparing(entry -> entry.getName() == null ? "" : entry.getName(), String.CASE_INSENSITIVE_ORDER).thenComparing(entry -> entry.getUuid().toString())).toList();
             UnifiedPlayer current = players.stream().filter(valuePlayer -> valuePlayer.getUuid().equals(player.getUuid())).findFirst().orElse(player);
             if (current != player) adoptPlayer(current);
             renderRoster();
@@ -364,7 +400,6 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private void adoptPlayer(UnifiedPlayer selected) {
         boolean changed = !player.getUuid().equals(selected.getUuid());
-        generation++;
         player = selected;
         if (changed) serverSelected = false;
         dashboard.selectionChanged();
@@ -426,16 +461,29 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     private void renderInventory() {
-        if (snapshot == null || inventorySections == null || interacting()) return;
+        if (snapshot == null || inventorySections == null) return;
+        String nextInventoryOwner = snapshot.inventoryStreamId(PlayerSection.INVENTORY);
+        String nextEnderOwner = snapshot.inventoryStreamId(PlayerSection.ENDER_CHEST);
+        boolean ownerChanged = !Objects.equals(inventoryOwner, nextInventoryOwner) || !Objects.equals(enderOwner, nextEnderOwner);
+        if (interacting() && !ownerChanged) return;
+        if (owner != null) {
+            snapshot = owner.getSnapshot(player);
+            nextInventoryOwner = snapshot.inventoryStreamId(PlayerSection.INVENTORY);
+            nextEnderOwner = snapshot.inventoryStreamId(PlayerSection.ENDER_CHEST);
+            ownerChanged = !Objects.equals(inventoryOwner, nextInventoryOwner) || !Objects.equals(enderOwner, nextEnderOwner);
+            if (interacting() && !ownerChanged) return;
+        }
+        if (ownerChanged) displayedInventory = null;
         PlayerData data = snapshot.playerData();
         PlayerSectionState<?> nextInventory = snapshot.section(PlayerSection.INVENTORY);
         PlayerSectionState<?> nextEnder = snapshot.section(PlayerSection.ENDER_CHEST);
-        if (displayedInventory != null && data != null && displayedInventory.inventory().equals(data.inventory()) && displayedInventory.armor().equals(data.armor())
-                && displayedInventory.offhand().equals(data.offhand()) && displayedInventory.selectedSlot() == data.selectedSlot() && Objects.equals(displayedInventory.enderChest(), data.enderChest())
+        if (!ownerChanged && displayedInventory == data
                 && sameState(inventoryState, nextInventory) && sameState(enderState, nextEnder)) { pending = null; return; }
-        inventorySections.render(inventory, data, nextInventory.revision(), InventoryWidget.Mode.INVENTORY, inventoryQuery, inventoryFeedback(nextInventory));
-        inventorySections.render(enderChest, data, nextEnder.revision(), InventoryWidget.Mode.ENDER_CHEST, inventoryQuery, inventoryFeedback(nextEnder));
+        inventorySections.render(inventory, data, nextInventory.revision(), nextInventoryOwner, InventoryWidget.Mode.INVENTORY, inventoryQuery, inventoryFeedback(nextInventory));
+        inventorySections.render(enderChest, data, nextEnder.revision(), nextEnderOwner, InventoryWidget.Mode.ENDER_CHEST, inventoryQuery, inventoryFeedback(nextEnder));
         displayedInventory = data;
+        inventoryOwner = nextInventoryOwner;
+        enderOwner = nextEnderOwner;
         inventoryState = nextInventory;
         enderState = nextEnder;
         pending = null;
@@ -494,7 +542,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             pendingInventoryIndex = -1;
             inventoryView.setActiveIndex(index);
         }
-        if (pending != null && !interacting()) renderInventory();
+        if (pending != null) renderInventory();
         if (refreshAt > 0 && refreshAt <= System.currentTimeMillis() && !interacting()) { refreshAt = 0; owner.refresh(player, true); }
         if (analyticsTab() && System.currentTimeMillis() >= analyticsAt) { analyticsAt = System.currentTimeMillis() + 10000; dashboard.refresh(false); }
         boolean changedFace = false;
@@ -533,12 +581,15 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         boolean editable = inventory && canEditInventory();
         boolean running = controller.isServerRunning();
         String reason = inventory && !editable ? controller.inventoryEditReason(player) : "";
-        String label = connected ? "Connected" : "Disconnected";
+        String label = connected ? stream.receivedAt() > 0 ? "Connected" : "Connecting" : "Disconnected";
         if (!label.equals(connectionStatus.getMessage())) connectionStatus.setMessage(label);
-        long now = System.currentTimeMillis();
-        long age = stream.receivedAt() > 0 ? Math.max(0L, now - stream.receivedAt()) : -1L;
+        long now = System.nanoTime();
+        PlayerStreamStatus.Freshness freshness = stream.freshness();
+        long age = freshness.sourceAge(now);
+        long uncertainty = freshness.clockUncertainty(now);
         String state = !connected ? running && stream.receivedAt() > 0 ? "Reconnecting" : "Disconnected"
-                : age < 0 ? "Waiting" : age >= 12000L ? "Stale" : "Live";
+                : stream.receivedAt() <= 0 ? "Waiting" : freshness.pendingResync() > 0 ? "Syncing Player Data" : !freshness.clockKnown(now) ? "Timing Unknown"
+                : age < 0 ? "Waiting" : age + uncertainty >= 12000L ? "Stale" : uncertainty > 1000 ? "Timing Uncertain" : "Live";
         int flags = (connected ? 1 : 0) | (inventory ? 2 : 0) | (editable ? 4 : 0) | (stream.visuals() ? 8 : 0)
                 | (stream.containers() ? 16 : 0) | (stream.inventoryEditing() ? 32 : 0) | (stream.metrics().available() ? 64 : 0) | (stream.diagnostics() ? 128 : 0);
         long tick = System.nanoTime();
@@ -551,12 +602,21 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             connectionHintReason = reason;
             connectionStatus.setHint(connectionHint(stream, state, age, inventory, editable, reason));
         }
-        connectionStatus.setAccent(ThemeManager.getAccent(connected ? "nice" : "calm"));
+        connectionStatus.setAccent(ThemeManager.getAccent("Live".equals(state) ? "nice" : "calm"));
     }
 
     private String connectionHint(PlayerStreamStatus stream, String state, long age, boolean inventory, boolean editable, String reason) {
         StringBuilder hint = new StringBuilder("Connection: ").append(state);
-        hint.append("\nLast Server Update: ").append(age < 0 ? "Waiting" : updateAge(age));
+        PlayerStreamStatus.Freshness freshness = stream.freshness();
+        long uncertainty = freshness.clockUncertainty(System.nanoTime());
+        hint.append("\nSource Sample: ").append(age < 0 ? "Unknown" : updateAge(age));
+        hint.append("\nClock Uncertainty: ").append(uncertainty < 0 ? "Unknown" : uncertainty + "ms");
+        if (!freshness.sequence().isEmpty()) {
+            hint.append("\nBatch: ").append(freshness.sequence());
+            hint.append("\nRound Trip: ").append(freshness.rttMillis()).append("ms · Clock Offset: ").append(freshness.offsetMillis()).append("ms");
+            hint.append("\nQueued Frames: ").append(freshness.queuedFrames()).append(" · Queued Callbacks: ").append(freshness.queuedCallbacks());
+            hint.append("\nRejected Batches: ").append(freshness.rejectedBatches()).append(" · Waiting For Baseline: ").append(freshness.pendingResync());
+        }
         if (inventory) hint.append('\n').append(editable ? "Live Inventory Editing" : "Read Only" + (reason == null || reason.isBlank() ? "" : " · " + reason));
         hint.append("\nLive Preview: ").append(stream.visuals() ? "Available" : "Unavailable");
         hint.append("\nContainer Preview: ").append(stream.containers() ? "Available" : "Unavailable");
@@ -719,6 +779,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         controller.removePlayerListener(rosterListener);
         if (subscription != null) subscription.close();
         subscription = null;
+        boundPlayer = null;
         closeWatch();
         if (profile != null) profile.close();
         profile = null;
