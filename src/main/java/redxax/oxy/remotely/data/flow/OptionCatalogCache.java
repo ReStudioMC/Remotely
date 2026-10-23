@@ -12,6 +12,7 @@ import restudio.rescreen.util.JsonTreeParser;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
+import restudio.resync.flow.canonical.CanonicalJson.StringSharing;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.diagnostic.Diagnostic;
 import restudio.resync.flow.identity.CapabilityId;
@@ -24,12 +25,17 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.OptionItem;
 import restudio.resync.flow.protocol.OptionInvalidation;
+import restudio.resync.flow.type.TypedValue;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -215,9 +221,10 @@ public class OptionCatalogCache {
                 return CoreSettlement.REJECTED;
             }
             CompletedCoreCatalog previous = entry.catalog;
-            boolean changed = previous == null || !previous.equals(catalog) || entry.stale;
+            boolean sameContent = previous != null && previous.equals(catalog);
+            boolean changed = !sameContent || entry.stale;
             coreItems += catalog.items().size() - entry.itemCount();
-            entry.catalog = catalog;
+            entry.catalog = sameContent ? previous : catalog;
             entry.inFlight = false;
             entry.startedAtMillis = 0L;
             entry.stale = false;
@@ -535,9 +542,14 @@ public class OptionCatalogCache {
                     return previous;
                 }
                 accepted.set(true);
-                changed.set(stale || previous == null || !previous.sameContent(next));
-                projectionChanged.set(previous == null || !previous.sameContent(next));
-                persistenceChanged.set(previous == null || !previous.equals(next));
+                boolean sameContent = previous != null && previous.sameContent(next) && previous.sameMetadata(next);
+                changed.set(stale || !sameContent);
+                projectionChanged.set(!sameContent);
+                persistenceChanged.set(!sameContent || !previous.revision().equals(next.revision())
+                    || previous.sequence() != next.sequence());
+                if (!persistenceChanged.get()) {
+                    return previous;
+                }
                 return next;
             });
             if (projectionChanged.get()) {
@@ -940,10 +952,8 @@ public class OptionCatalogCache {
                 for (Map.Entry<String, Catalog> entry : state.catalogs.entrySet()) {
                     if (entry.getKey() != null && entry.getValue() != null) {
                         Catalog catalog = entry.getValue();
-                        Catalog candidate = new Catalog(catalog.revision(), catalog.sequence(), catalog.values(), catalog.items(), catalog.status(),
-                            catalog.diagnostic(), catalog.resources());
                         String restoredKey = state.schemaVersion == 1 ? migrateLegacyKey(entry.getKey()) : entry.getKey();
-                        if (validStoredKey(restoredKey) && catalogs.putIfAbsent(restoredKey, candidate) == null) {
+                        if (validStoredKey(restoredKey) && catalogs.putIfAbsent(restoredKey, catalog) == null) {
                             restored.add(restoredKey);
                         }
                     }
@@ -1282,7 +1292,29 @@ public class OptionCatalogCache {
             if (invalidationKey == null || invalidationKey.isBlank()) {
                 throw new IllegalArgumentException("Completed Core option invalidation key is required");
             }
-            items = items == null ? List.of() : List.copyOf(items);
+            StringSharing strings = new StringSharing();
+            invalidationKey = strings.share(invalidationKey);
+            if (items == null) {
+                items = List.of();
+            } else {
+                ArrayList<OptionItem> admitted = new ArrayList<>(items.size());
+                for (OptionItem item : items) {
+                    Objects.requireNonNull(item, "Core option item is required");
+                    String label = strings.share(item.label());
+                    String description = strings.share(item.description());
+                    String reason = strings.share(item.reason());
+                    TypedValue value = item.value();
+                    if (value.value() instanceof String text) {
+                        String shared = strings.share(text);
+                        if (shared != text) {
+                            value = new TypedValue(value.type(), value.state(), value.variantId(), shared, value.locator(), value.unknown());
+                        }
+                    }
+                    admitted.add(label == item.label() && description == item.description() && reason == item.reason() && value == item.value()
+                        ? item : new OptionItem(value, label, description, item.available(), reason, item.presentation()));
+                }
+                items = List.copyOf(admitted);
+            }
             diagnostics = diagnostics == null ? List.of() : List.copyOf(diagnostics);
         }
     }
@@ -1370,15 +1402,67 @@ public class OptionCatalogCache {
         }
     }
 
+    private static OptionCatalogItem shareItem(OptionCatalogItem item, StringSharing strings) {
+        OptionCatalogItem copy = item.copy();
+        String itemValue = copy.getValue();
+        copy.setValue("");
+        String explicitLabel = copy.getLabel();
+        copy.setValue(strings.share(itemValue));
+        if (!explicitLabel.isEmpty()) {
+            copy.setLabel(strings.share(explicitLabel));
+        }
+        if (!copy.getDescription().isEmpty()) {
+            copy.setDescription(strings.share(copy.getDescription()));
+        }
+        if (!copy.getIcon().isEmpty()) {
+            copy.setIcon(strings.share(copy.getIcon()));
+        }
+        if (!copy.getGroup().isEmpty()) {
+            copy.setGroup(strings.share(copy.getGroup()));
+        }
+        Map<String, Object> metadata = copy.getMetadata();
+        IdentityHashMap<Object, Object> copies = new IdentityHashMap<>();
+        copies.put(item.getMetadata(), metadata);
+        metadata.clear();
+        item.getMetadata().forEach((key, value) -> metadata.put(strings.share(key), shareValue(value, strings, copies)));
+        return copy;
+    }
+
+    private static Object shareValue(Object value, StringSharing strings, IdentityHashMap<Object, Object> copies) {
+        if (value instanceof String text) {
+            return strings.share(text);
+        }
+        Object previous = copies.get(value);
+        if (previous != null) {
+            return previous;
+        }
+        if (value instanceof Map<?, ?> map) {
+            LinkedHashMap<Object, Object> copy = new LinkedHashMap<>();
+            copies.put(value, copy);
+            map.forEach((key, member) -> copy.put(key instanceof String text ? strings.share(text) : key, shareValue(member, strings, copies)));
+            return copy;
+        }
+        if (value instanceof Collection<?> collection && (value instanceof List<?> || value instanceof Set<?>)) {
+            Collection<Object> copy = value instanceof Set<?> ? new LinkedHashSet<>() : new ArrayList<>(collection.size());
+            copies.put(value, copy);
+            collection.forEach(member -> copy.add(shareValue(member, strings, copies)));
+            return copy;
+        }
+        return value;
+    }
+
     private record Catalog(String revision, long sequence, List<String> values, List<OptionCatalogItem> items,
                            String status, String diagnostic, boolean resources) {
         private Catalog {
             revision = revision != null ? revision : "";
             sequence = Math.max(0L, sequence);
-            values = values != null ? List.copyOf(values) : List.of();
-            items = items != null ? items.stream().filter(item -> item != null).map(OptionCatalogItem::copy).toList() : List.of();
+            StringSharing strings = new StringSharing();
+            revision = strings.share(revision);
+            values = values != null ? values.stream().map(value -> strings.share(Objects.requireNonNull(value))).toList() : List.of();
+            items = items != null ? items.stream().filter(Objects::nonNull).map(item -> shareItem(item, strings)).toList() : List.of();
             status = status != null && !status.isBlank() ? status : "available";
-            diagnostic = diagnostic != null ? diagnostic : "";
+            status = strings.share(status);
+            diagnostic = strings.share(diagnostic != null ? diagnostic : "");
         }
 
         private Catalog retain(Catalog previous) {
@@ -1392,19 +1476,33 @@ public class OptionCatalogCache {
             for (OptionCatalogItem item : items) {
                 retained.put(identity(item), item);
             }
+            boolean unchangedItems = retained.size() == items.size();
             Set<String> presentValues = new HashSet<>(values);
             for (OptionCatalogItem item : previous.items) {
                 Object identity = identity(item);
                 if (retained.containsKey(identity)) {
                     continue;
                 }
+                unchangedItems = false;
                 if (!resources && item.getValue() != null && presentValues.contains(item.getValue())) {
                     retained.put(identity, item);
                 } else {
                     retained.put(identity, item.unavailable("No Longer Available"));
                 }
             }
+            if (unchangedItems) {
+                return this;
+            }
             return new Catalog(revision, sequence, values, List.copyOf(retained.values()), status, diagnostic, resources);
+        }
+
+        private boolean sameMetadata(Catalog other) {
+            for (int index = 0; index < items.size(); index++) {
+                if (!items.get(index).getMetadata().equals(other.items.get(index).getMetadata())) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static Object identity(OptionCatalogItem item) {

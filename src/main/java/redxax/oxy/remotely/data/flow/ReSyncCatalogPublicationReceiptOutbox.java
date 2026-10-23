@@ -123,6 +123,10 @@ public final class ReSyncCatalogPublicationReceiptOutbox {
         return true;
     }
 
+    public synchronized void clear() {
+        entries.clear();
+    }
+
     public synchronized int size() {
         return entries.size();
     }

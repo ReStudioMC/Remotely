@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.util.JsonTreeParser;
 import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -15,7 +16,15 @@ import restudio.resync.flow.cache.CatalogCachePublicationCodec;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ResourceOperationKind;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import redxax.oxy.remotely.flow.data.FlowJson;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -30,6 +39,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -46,9 +57,7 @@ public final class ReSyncCatalogPublicationCache {
     private static final int MAX_CACHE_BYTES = CanonicalLimits.catalog().inputBytes();
     private static final String STORE_REJECTED = "CATALOG_PUBLICATION.CACHE_STORE_REJECTED";
     private static final String STORE_QUEUE_FULL = "CATALOG_PUBLICATION.CACHE_STORE_QUEUE_FULL";
-    private static final Map<String, WeakReference<StoreState>> PATH_STATES = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<StoreState, Async<Map<String, Map<String, CachedPublication>>>> SHARED_LOADS =
-        Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<ReSyncStorage, WeakReference<StoreState>> PATH_STATES = Collections.synchronizedMap(new WeakHashMap<>());
     private static final BrowserWork.Executor CACHE_IO = BrowserWork.executor();
     private static final BrowserWork.Executor CACHE_CONTINUATIONS = BrowserWork.executor();
 
@@ -57,12 +66,17 @@ public final class ReSyncCatalogPublicationCache {
     private final StoreState pathState;
     private final Object pathLock;
     private final int maxSnapshots;
-    private final CatalogCachePublicationCodec codec = new CatalogCachePublicationCodec();
-    private final CatalogAuthoringPublicationCodec authoringCodec = new CatalogAuthoringPublicationCodec();
+    private static final CatalogCachePublicationCodec codec = new CatalogCachePublicationCodec();
+    private static final CatalogAuthoringPublicationCodec authoringCodec = new CatalogAuthoringPublicationCodec();
     private final ArrayDeque<PendingStore> pendingStores = new ArrayDeque<>();
     private volatile Map<String, Map<String, CachedPublication>> snapshots = Map.of();
     private volatile boolean loaded;
+    private final Map<String, CachedPublication> attached = new LinkedHashMap<>();
+    private final Map<String, AttachmentState> attachments = new LinkedHashMap<>();
+    private long attachmentGeneration;
     private boolean storeDrainScheduled;
+    private boolean residentOnly;
+    private long accessGeneration = Long.MIN_VALUE;
     private final BrowserSafeState.LongValue exactReplayStores = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue validatedStores = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue durableWrites = new BrowserSafeState.LongValue();
@@ -86,8 +100,11 @@ public final class ReSyncCatalogPublicationCache {
             throw new IllegalArgumentException("Maximum catalog publication snapshots must be positive");
         }
         this.maxSnapshots = maxSnapshots;
-        this.pathState = pathState(storageIdentity, maxSnapshots);
+        this.pathState = pathState(this.storage, maxSnapshots);
         this.pathLock = pathState.lock();
+        synchronized (pathLock) {
+            pathState.owners.put(this, Boolean.TRUE);
+        }
         if (loadImmediately) {
             load();
         }
@@ -102,17 +119,398 @@ public final class ReSyncCatalogPublicationCache {
         return new ReSyncCatalogPublicationCache(storage, maxSnapshots, false);
     }
 
+    public static ReSyncCatalogPublicationCache deferred(ReSyncStorage storage) {
+        return new ReSyncCatalogPublicationCache(Objects.requireNonNull(storage), DEFAULT_MAX_SNAPSHOTS, false);
+    }
+
+    public enum MutationPhase { LEGACY, PREPARED, DISPATCHING }
+
+    public record RetainedMutation(UUID requestId, UUID mutationId, ServerResourceLocator resource,
+                                   long expectedRevision, ResourceOperationKind operation, String envelope, String clientId, String catalogKey, MutationPhase phase) {
+        public RetainedMutation {
+            Objects.requireNonNull(requestId);
+            Objects.requireNonNull(mutationId);
+            Objects.requireNonNull(resource);
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(phase);
+            if (phase != MutationPhase.LEGACY && (envelope == null || envelope.isBlank() || envelope.length() > 1048576
+                    || clientId == null || clientId.isBlank() || clientId.length() > 2048 || catalogKey == null || catalogKey.length() > 2048)) throw new IllegalArgumentException("Retained Mutation Request Is Invalid");
+            if (resource.canonicalText().length() > 2048 || expectedRevision < 0 || expectedRevision == Long.MAX_VALUE
+                || !Set.of(ResourceOperationKind.CREATE, ResourceOperationKind.SAVE, ResourceOperationKind.DELETE,
+                    ResourceOperationKind.DUPLICATE, ResourceOperationKind.ACTIVATE, ResourceOperationKind.RENAME,
+                    ResourceOperationKind.MOVE).contains(operation)) throw new IllegalArgumentException("Retained Mutation Is Invalid");
+        }
+        public RetainedMutation withPhase(MutationPhase next) {
+            return new RetainedMutation(requestId, mutationId, resource, expectedRevision, operation, envelope, clientId, catalogKey, next);
+        }
+        public boolean sameRequest(RetainedMutation other) {
+            return other != null && withPhase(other.phase()).equals(other);
+        }
+    }
+
+    public Async<Optional<RetainedMutation>> retainedMutation(UUID mutationId) {
+        return mutationWork(() -> Optional.ofNullable(retained().get(mutationId)));
+    }
+
+    public Async<List<RetainedMutation>> retainedMutations(ServerId server) {
+        return mutationWork(() -> retained().values().stream().filter(value -> value.resource().serverId().equals(server)).toList());
+    }
+
+    public Async<Void> retainMutation(RetainedMutation mutation) {
+        return mutationWork(() -> {
+            Map<UUID, RetainedMutation> current = retained();
+            RetainedMutation previous = current.get(mutation.mutationId());
+            if (mutation.sameRequest(previous)) return null;
+            if (previous != null) throw new IllegalStateException("Retained Mutation Identity Changed");
+            if (current.size() >= 256) throw new IllegalStateException("Too Many Unfinished Resource Changes. Reconnect To Recover Them");
+            Map<UUID, RetainedMutation> next = new LinkedHashMap<>(current);
+            next.put(mutation.mutationId(), mutation);
+            writeRetained(next);
+            return null;
+        });
+    }
+
+    public Async<Void> dispatchMutation(RetainedMutation mutation) {
+        return mutationWork(() -> {
+            Map<UUID, RetainedMutation> current = retained();
+            RetainedMutation original = current.get(mutation.mutationId());
+            if (mutation.phase() == MutationPhase.LEGACY) throw new IllegalStateException("Original Resource Change Request Was Not Retained By This Version");
+            RetainedMutation dispatching = mutation.withPhase(MutationPhase.DISPATCHING);
+            if (dispatching.equals(original)) return null;
+            if (!mutation.equals(original) || mutation.phase() != MutationPhase.PREPARED) throw new IllegalStateException("Retained Mutation Identity Changed");
+            Map<UUID, RetainedMutation> next = new LinkedHashMap<>(current);
+            next.put(mutation.mutationId(), dispatching);
+            writeRetained(next);
+            return null;
+        });
+    }
+
+    public Async<Void> settleMutation(RetainedMutation mutation) {
+        return mutationWork(() -> {
+            Map<UUID, RetainedMutation> current = retained();
+            RetainedMutation original = current.get(mutation.mutationId());
+            if (original == null) return null;
+            if (!mutation.sameRequest(original)) throw new IllegalStateException("Retained Mutation Identity Changed");
+            Map<UUID, RetainedMutation> next = new LinkedHashMap<>(current);
+            next.remove(mutation.mutationId());
+            writeRetained(next);
+            return null;
+        });
+    }
+
+    private <T> Async<T> mutationWork(Supplier<T> work) {
+        Async<T> result = Async.pending();
+        MutationState state = pathState.mutations();
+        long generation = storage.generation();
+        Async<Void> previous;
+        Async<Void> next = Async.pending();
+        synchronized (state.admission) {
+            if (state.pending >= 32) return Async.failed(new IllegalStateException("Resource Recovery Storage Is Busy"));
+            state.pending++;
+            previous = state.tail;
+            state.tail = next;
+        }
+        previous.whenComplete((ignored, previousFailure) -> {
+            try {
+                CACHE_IO.execute(() -> storage.transactionAsync(() -> {
+                    synchronized (pathLock) {
+                        requireAccess();
+                        if (generation != storage.generation()) throw new IllegalStateException("Resource Storage Ownership Changed");
+                        return work.get();
+                    }
+                }).whenComplete((value, failure) -> {
+                    if (failure != null) {
+                        synchronized (pathLock) { state.values = null; }
+                    }
+                    synchronized (state.admission) { state.pending--; }
+                    if (failure == null) result.complete(value);
+                    else result.fail(failure);
+                    next.complete(null);
+                }));
+            } catch (RuntimeException failure) {
+                synchronized (state.admission) { state.pending--; }
+                result.fail(failure);
+                next.complete(null);
+            }
+        });
+        return result;
+    }
+
+    private Map<UUID, RetainedMutation> retained() {
+        return retained(true);
+    }
+
+    private Map<UUID, RetainedMutation> retained(boolean migrate) {
+        MutationState state = pathState.mutations();
+        Object observed = storage.mutationStamp(state.bodies);
+        if (state.values != null && Objects.equals(state.stamp, observed)) return state.values;
+        state.values = null;
+        state.stamp = null;
+        Object sourceStamp = storage.mutationStamp(Set.of());
+        String legacy = storage.readLegacyMutationJournal();
+        String saved = storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY);
+        MutationJournal journal = readRetained(saved == null ? legacy : saved);
+        if (legacy != null) {
+            if (!migrate) throw new IllegalStateException("Original Resource Recovery Storage Changed");
+            MutationJournal original = readRetained(legacy);
+            if (original.version() != 1 && original.version() != 2) throw new IllegalStateException("Legacy Resource Recovery Storage Is Invalid");
+            if (!original.values().equals(journal.values())) throw new IllegalStateException("Original Resource Recovery Storage Changed");
+        }
+        Set<String> bodies = new LinkedHashSet<>();
+        Map<UUID, Integer> sizes = new LinkedHashMap<>();
+        for (RetainedMutation mutation : journal.values().values()) {
+            if (mutation.envelope() != null) {
+                sizes.put(mutation.mutationId(), envelopeSize(mutation.envelope()));
+                if (journal.version() == 3) bodies.add(ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId());
+            }
+        }
+        long totalSize = saved == null ? legacy == null ? 0L : legacy.length() : saved.length();
+        if (journal.version() == 3) for (int size : sizes.values()) totalSize += size;
+        if (totalSize > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+        storage.requireMutationStamp(sourceStamp, Set.of());
+        storage.requireMutationStamp(journal.stamp(), journal.bodies());
+        state.stamp = journal.stamp();
+        state.readVersion = journal.version();
+        state.bodies = Set.copyOf(bodies);
+        state.sizes = Map.copyOf(sizes);
+        state.values = journal.values();
+        if (legacy != null) {
+            try {
+                writeRetained(state.values);
+                storage.retireLegacyMutationJournal(legacy, state.stamp, state.bodies);
+                state.values = null;
+                state.stamp = null;
+                return retained(false);
+            } catch (RuntimeException failure) {
+                state.values = null;
+                throw failure;
+            }
+        }
+        storage.compactMutationBodies(state.bodies, state.stamp, state.bodies);
+        storage.requireMutationStamp(state.stamp, state.bodies);
+        return state.values;
+    }
+
+    private record MutationJournal(int version, Map<UUID, RetainedMutation> values, Set<String> bodies, Object stamp) { }
+
+    private MutationJournal readRetained(String saved) {
+        Map<UUID, RetainedMutation> values = new LinkedHashMap<>();
+        int version = 0;
+        Set<String> bodies = new LinkedHashSet<>();
+        Object observed = storage.mutationStamp(bodies);
+        if (saved != null) {
+            if (saved.length() > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+            checkJournalDepth(saved);
+            JsonObject root = JsonTreeParser.parseStrict(saved).getAsJsonObject();
+            if (!root.keySet().equals(Set.of("version", "mutations"))) throw new IllegalStateException("Resource Recovery Storage Is Invalid");
+            JsonElement encodedVersion = root.get("version");
+            if (!encodedVersion.isJsonPrimitive() || !encodedVersion.getAsJsonPrimitive().isNumber()
+                    || !Set.of("1", "2", "3").contains(encodedVersion.getAsString())) throw new IllegalStateException("Resource Recovery Storage Version Is Unavailable");
+            version = encodedVersion.getAsInt();
+            if (version != 1 && version != 2 && version != 3) throw new IllegalStateException("Resource Recovery Storage Version Is Unavailable");
+            JsonArray entries = root.getAsJsonArray("mutations");
+            if (entries == null || entries.size() > 256) throw new IllegalStateException("Resource Recovery Storage Is Invalid");
+            if (version == 3) {
+                for (JsonElement item : entries) {
+                    String body = retainedBodyKey(item.getAsJsonObject());
+                    if (body != null) bodies.add(body);
+                }
+            }
+            observed = storage.mutationStamp(bodies);
+            for (JsonElement item : entries) {
+                RetainedMutation mutation;
+                try {
+                    JsonObject value = item.getAsJsonObject();
+                    Set<String> fields = version == 1 ? Set.of("requestId", "mutationId", "resource", "expectedRevision", "operation")
+                        : Set.of("requestId", "mutationId", "resource", "expectedRevision", "operation", version == 3 ? "envelopeRef" : "envelope", "clientId", "catalogKey", "phase");
+                    if (!value.keySet().equals(fields)) throw new IllegalStateException("Retained Mutation Request Is Invalid");
+                    mutation = new RetainedMutation(journalId(value, "requestId"), journalId(value, "mutationId"),
+                        ServerResourceLocator.parseCanonicalText(journalString(value, "resource", false)),
+                        Long.parseLong(journalString(value, "expectedRevision", false)), ResourceOperationKind.valueOf(journalString(value, "operation", false)),
+                        version == 1 ? null : version == 3 ? retainedEnvelope(value)
+                            : journalString(value, "envelope", true),
+                        version == 1 ? null : journalString(value, "clientId", true),
+                        version == 1 ? null : journalString(value, "catalogKey", true),
+                        version == 1 ? MutationPhase.LEGACY : MutationPhase.valueOf(journalString(value, "phase", false)));
+                } catch (RuntimeException malformed) {
+                    throw new IllegalStateException("Retained Mutation Request Is Invalid", malformed);
+                }
+                if (values.putIfAbsent(mutation.mutationId(), mutation) != null) throw new IllegalStateException("Retained Mutation Is Duplicated");
+            }
+        }
+        storage.requireMutationStamp(observed, bodies);
+        return new MutationJournal(version, Map.copyOf(values), Set.copyOf(bodies), observed);
+    }
+
+    private static String journalString(JsonObject value, String key, boolean nullable) {
+        JsonElement field = value.get(key);
+        if (field != null && field.isJsonNull() && nullable) return null;
+        if (field == null || !field.isJsonPrimitive() || !field.getAsJsonPrimitive().isString()) throw new IllegalStateException("Retained Mutation Request Is Invalid");
+        return field.getAsString();
+    }
+
+    private static UUID journalId(JsonObject value, String key) {
+        String text = journalString(value, key, false);
+        UUID id = UUID.fromString(text);
+        if (!id.toString().equals(text)) throw new IllegalStateException("Retained Mutation Identity Is Invalid");
+        return id;
+    }
+
+    private static void checkJournalDepth(String text) {
+        int depth = 0;
+        boolean quoted = false;
+        boolean escaped = false;
+        for (int index = 0; index < text.length(); index++) {
+            char value = text.charAt(index);
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (value == '\\') escaped = true;
+                else if (value == '"') quoted = false;
+            } else if (value == '"') quoted = true;
+            else if (value == '{' || value == '[') {
+                if (++depth > 3) throw new IllegalStateException("Resource Recovery Storage Is Invalid");
+            } else if (value == '}' || value == ']') depth--;
+        }
+    }
+
+    private void requireAccess() {
+        storage.requireAccess();
+        long generation = storage.generation();
+        if (accessGeneration != generation) {
+            accessGeneration = generation;
+            snapshots = Map.of();
+            attached.clear();
+            loaded = false;
+        }
+        MutationState state = pathState.mutations();
+        if (state.generation != generation) {
+            state.generation = generation;
+            state.values = null;
+            state.stamp = null;
+            state.bodies = Set.of();
+            state.sizes = Map.of();
+            state.readVersion = 0;
+            pathState.residents.values().forEach(value -> value.encoded().clearResident());
+            pathState.residents.clear();
+            clearUnpinned(pathState.snapshots);
+            pathState.snapshots = null;
+            pathState.durableSnapshots = null;
+            for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
+                owner.attached.clear();
+                owner.snapshots = Map.of();
+                owner.loaded = false;
+            }
+        }
+    }
+
+    private static String retainedBodyKey(JsonObject value) {
+        JsonElement reference = value.get("envelopeRef");
+        if (reference == null || reference.isJsonNull()) return null;
+        String key = journalString(value, "envelopeRef", false);
+        if (!key.equals(ReSyncStorage.MUTATION_BODY_PREFIX + journalId(value, "mutationId"))) {
+            throw new IllegalStateException("Retained Mutation Identity Changed");
+        }
+        return key;
+    }
+
+    private String retainedEnvelope(JsonObject value) {
+        String key = retainedBodyKey(value);
+        if (key == null) return null;
+        String body = storage.read(key);
+        if (body == null) throw new IllegalStateException("Original Resource Change Request Is Missing");
+        return body;
+    }
+
+    private static int envelopeSize(String value) {
+        return FlowJson.write(new JsonPrimitive(value)).length();
+    }
+
+    private void writeRetained(Map<UUID, RetainedMutation> values) {
+        MutationState state = pathState.mutations();
+        storage.requireMutationStamp(state.stamp, state.bodies);
+        JsonArray entries = new JsonArray();
+        Set<String> bodies = new LinkedHashSet<>();
+        Map<UUID, Integer> sizes = new LinkedHashMap<>();
+        long bodySize = 0;
+        for (RetainedMutation mutation : values.values()) {
+            JsonObject value = new JsonObject();
+            value.addProperty("requestId", mutation.requestId().toString());
+            value.addProperty("mutationId", mutation.mutationId().toString());
+            value.addProperty("resource", mutation.resource().canonicalText());
+            value.addProperty("expectedRevision", Long.toString(mutation.expectedRevision()));
+            value.addProperty("operation", mutation.operation().name());
+            String body = mutation.envelope() == null ? null : ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
+            value.addProperty("envelopeRef", body);
+            value.addProperty("clientId", mutation.clientId());
+            value.addProperty("catalogKey", mutation.catalogKey());
+            value.addProperty("phase", mutation.phase().name());
+            entries.add(value);
+            if (body != null) {
+                bodies.add(body);
+                int size = state.sizes.getOrDefault(mutation.mutationId(), 0);
+                if (size == 0) size = envelopeSize(mutation.envelope());
+                sizes.put(mutation.mutationId(), size);
+                bodySize += size;
+            }
+        }
+        JsonObject root = new JsonObject();
+        root.addProperty("version", 3);
+        root.add("mutations", entries);
+        String saved = FlowJson.write(root);
+        if (saved.length() + bodySize > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+        boolean changedBodies = !state.bodies.equals(bodies);
+        for (RetainedMutation mutation : values.values()) {
+            String body = ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
+            if (mutation.envelope() == null || state.bodies.contains(body)) continue;
+            String original = storage.read(body);
+            if (original != null && !original.equals(mutation.envelope())) throw new IllegalStateException("Retained Mutation Identity Changed");
+            if (original == null) storage.write(body, mutation.envelope());
+            if (!mutation.envelope().equals(storage.read(body))) throw new IllegalStateException("Original Resource Change Request Could Not Be Confirmed");
+        }
+        Set<String> observedBodies = new LinkedHashSet<>(state.bodies);
+        observedBodies.addAll(bodies);
+        Object preparedStamp = storage.mutationStamp(observedBodies);
+        for (RetainedMutation mutation : values.values()) {
+            String body = ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
+            if (mutation.envelope() != null && !state.bodies.contains(body)
+                    && !mutation.envelope().equals(storage.read(body))) {
+                throw new IllegalStateException("Original Resource Change Request Could Not Be Confirmed");
+            }
+        }
+        storage.requireMutationStamp(state.stamp, state.bodies);
+        Object committedStamp = storage.replaceMutationJournal(saved, preparedStamp, observedBodies, bodies);
+        if (!saved.equals(storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY))) throw new IllegalStateException("Resource Recovery Storage Could Not Be Confirmed");
+        storage.requireMutationStamp(committedStamp, bodies);
+        Map<UUID, RetainedMutation> committed = Map.copyOf(values);
+        Set<String> committedBodies = Set.copyOf(bodies);
+        if (changedBodies) storage.compactMutationBodies(committedBodies, committedStamp, committedBodies);
+        Map<UUID, Integer> committedSizes = Map.copyOf(sizes);
+        long generation = storage.generation();
+        storage.afterCommit(() -> {
+            synchronized (pathLock) {
+                storage.requireAccess();
+                if (generation != storage.generation()) return;
+                storage.requireMutationStamp(committedStamp, committedBodies);
+                state.stamp = committedStamp;
+                state.values = committed;
+                state.bodies = committedBodies;
+                state.sizes = committedSizes;
+                state.readVersion = 3;
+            }
+        });
+    }
+
     private static String storageIdentity(ReSyncStorage storage) {
         return Integer.toHexString(System.identityHashCode(storage));
     }
 
-    private static StoreState pathState(String identity, int maxSnapshots) {
+    private static StoreState pathState(ReSyncStorage storage, int maxSnapshots) {
         synchronized (PATH_STATES) {
-            WeakReference<StoreState> reference = PATH_STATES.get(identity);
+            WeakReference<StoreState> reference = PATH_STATES.get(storage);
             StoreState state = reference == null ? null : reference.get();
             if (state == null) {
-                state = new StoreState(identity, new Object(), maxSnapshots);
-                PATH_STATES.put(state.identity(), new WeakReference<>(state));
+                state = new StoreState(storageIdentity(storage), storage.transactionLock(), maxSnapshots);
+                PATH_STATES.put(storage, new WeakReference<>(state));
             } else if (state.maxSnapshots() != maxSnapshots) {
                 throw new IllegalArgumentException("Catalog cache path already uses a different retention policy");
             }
@@ -124,43 +522,86 @@ public final class ReSyncCatalogPublicationCache {
         return loaded;
     }
 
-    public synchronized Optional<CachedPublication> latest(ServerId serverId) {
-        Objects.requireNonNull(serverId, "Server ID is required");
-        Map<String, Map<String, CachedPublication>> shared = completedSharedSnapshots();
-        if (shared != null) {
-            installSnapshots(shared);
-        } else if (!loaded) {
-            synchronized (pathLock) {
-                installSnapshots(currentSnapshots());
+    Attachment attach(ServerId serverId) {
+        String server = Objects.requireNonNull(serverId, "Server ID is required").canonicalText();
+        synchronized (pathLock) {
+            storage.retainReadResidency();
+            AttachmentState state = attachments.get(server);
+            attachments.put(server, state == null ? new AttachmentState(1, ++attachmentGeneration)
+                : new AttachmentState(state.count() + 1, state.generation()));
+        }
+        return new Attachment(this, server);
+    }
+
+    private void release(String server) {
+        synchronized (pathLock) {
+            AttachmentState state = attachments.get(server);
+            if (state == null) {
+                return;
+            }
+            if (state.count() > 1) {
+                attachments.put(server, new AttachmentState(state.count() - 1, state.generation()));
+            } else {
+                attachments.remove(server);
+                attached.remove(server);
+            }
+            try {
+                refreshResidency();
+            } finally {
+                storage.releaseReadResidency();
             }
         }
-        return latestLoaded(serverId);
+    }
+
+    private long loadGeneration(ServerId serverId) {
+        AttachmentState state = attachments.get(serverId.canonicalText());
+        return state == null ? 0L : state.generation();
+    }
+
+    public synchronized Optional<CachedPublication> latest(ServerId serverId) {
+        Objects.requireNonNull(serverId, "Server ID is required");
+        synchronized (pathLock) {
+            requireAccess();
+            installSnapshots(currentSnapshots());
+            return latestLoaded(serverId);
+        }
     }
 
     Async<Optional<CachedPublication>> latestAsync(ServerId serverId) {
         Objects.requireNonNull(serverId, "Server ID is required");
-        synchronized (this) {
-            if (loaded) {
-                return Async.supplyAsync(() -> {
-                    synchronized (this) {
-                        Map<String, Map<String, CachedPublication>> shared = completedSharedSnapshots();
-                        if (shared != null) {
-                            installSnapshots(shared);
+        long generation;
+        long storageGeneration;
+        synchronized (pathLock) {
+            generation = loadGeneration(serverId);
+            storageGeneration = storage.generation();
+        }
+        Async<Optional<CachedPublication>> result = Async.pending();
+        storage.ready().whenComplete((ignored, readinessFailure) -> {
+            try {
+                CACHE_IO.execute(() -> {
+                    Optional<CachedPublication> value = Optional.empty();
+                    try {
+                        synchronized (this) {
+                            synchronized (pathLock) {
+                                if (!result.isCancelled() && generation == loadGeneration(serverId)
+                                    && storageGeneration == storage.generation()) {
+                                    if (readinessFailure != null && pathState.snapshots == null) {
+                                        throw new IllegalStateException("Resource Storage Could Not Be Read", readinessFailure);
+                                    }
+                                    value = latest(serverId);
+                                }
+                            }
                         }
-                        return latestLoaded(serverId);
+                        result.complete(value);
+                    } catch (RuntimeException failure) {
+                        result.fail(failure);
                     }
                 });
-            }
-        }
-        return sharedLoad().thenApplyAsync(values -> {
-            synchronized (this) {
-                if (!loaded) {
-                    Map<String, Map<String, CachedPublication>> shared = completedSharedSnapshots();
-                    installSnapshots(shared == null ? values : shared);
-                }
-                return latestLoaded(serverId);
+            } catch (RuntimeException failure) {
+                result.fail(failure);
             }
         });
+        return result;
     }
 
     <T> void continueAsync(Async<T> source, BooleanSupplier admission,
@@ -188,14 +629,27 @@ public final class ReSyncCatalogPublicationCache {
 
     synchronized Optional<CachedPublication> latestLoaded(ServerId serverId) {
         Objects.requireNonNull(serverId, "Server ID is required");
-        Map<String, CachedPublication> serverSnapshots = snapshots.get(serverId.canonicalText());
-        if (serverSnapshots == null || serverSnapshots.isEmpty()) {
-            return Optional.empty();
+        synchronized (pathLock) {
+            requireAccess();
+            Map<String, CachedPublication> serverSnapshots = currentSnapshots().get(serverId.canonicalText());
+            if (serverSnapshots == null || serverSnapshots.isEmpty()) {
+                return Optional.empty();
+            }
+            CachedPublication encoded = serverSnapshots.values().stream().max(Comparator
+                .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
+                .thenComparingLong(CachedPublication::revision)
+                .thenComparing(value -> value.key().canonicalText())).orElseThrow();
+            try {
+                CachedPublication resolved = resolveCurrent(encoded);
+                if (attachments.containsKey(serverId.canonicalText())) {
+                    attached.put(serverId.canonicalText(), resolved);
+                    refreshResidency();
+                }
+                return Optional.of(resolved);
+            } catch (RuntimeException failure) {
+                return Optional.empty();
+            }
         }
-        return serverSnapshots.values().stream().max(Comparator
-            .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
-            .thenComparingLong(value -> value.publication().revision())
-            .thenComparing(value -> value.key().canonicalText()));
     }
 
     public boolean store(ServerId serverId, CatalogCachePublication publication, byte[] canonicalBytes,
@@ -224,6 +678,7 @@ public final class ReSyncCatalogPublicationCache {
 
     private boolean store(CachedPublication candidate) {
         synchronized (pathLock) {
+            requireAccess();
             Map<String, Map<String, CachedPublication>> current = currentSnapshots();
             String serverKey = candidate.serverId().canonicalText();
             String cacheKey = candidate.key().canonicalText();
@@ -245,13 +700,18 @@ public final class ReSyncCatalogPublicationCache {
             }
             CachedPublication previous = serverSnapshots.get(cacheKey);
             if (previous != null) {
+                try {
+                    previous = resolveCurrent(previous);
+                } catch (RuntimeException failure) {
+                    return false;
+                }
                 if (candidate.publication().revision() < previous.publication().revision()) {
                     return false;
                 }
                 if (candidate.publication().revision() == previous.publication().revision()) {
                     if (sameCachedPublication(previous, candidate)) {
                         snapshots = current;
-                        return true;
+                        return durable(candidate) || replaceSnapshots(current);
                     }
                     if (!sameNodePublication(previous, candidate)
                         || previous.authoringPublication() != null && candidate.authoringPublication() == null
@@ -272,7 +732,7 @@ public final class ReSyncCatalogPublicationCache {
             while (serverSnapshots.size() > maxSnapshots) {
                 String oldest = serverSnapshots.entrySet().stream()
                     .filter(entry -> !entry.getKey().equals(cacheKey))
-                    .min(Comparator.comparingLong((Map.Entry<String, CachedPublication> entry) -> entry.getValue().publication().revision())
+                    .min(Comparator.comparingLong((Map.Entry<String, CachedPublication> entry) -> entry.getValue().revision())
                         .thenComparing(Map.Entry::getKey))
                     .map(Map.Entry::getKey)
                     .orElseThrow();
@@ -337,28 +797,33 @@ public final class ReSyncCatalogPublicationCache {
                                             List<String> authoringCapabilities, boolean prepared) {
         CatalogCachePublication publication = snapshot.publication();
         synchronized (pathLock) {
+            requireAccess();
             Map<String, CachedPublication> serverSnapshots = currentSnapshots().get(serverId.canonicalText());
             CachedPublication existing = serverSnapshots == null ? null
                 : serverSnapshots.get(publication.key().canonicalText());
-            if (existing != null && existing.publication().revision() == publication.revision()) {
+            if (existing != null && existing.revision() == publication.revision()) {
+                existing = resolveCurrent(existing);
                 boolean exact = existing.matches(snapshot, authoring, authoringCapabilities);
                 if (exact) {
-                    exactReplayStores.incrementAndGet();
-                    ReSyncFlowClient.traceLifecycle(serverId.canonicalText(), "catalog_cache_persistence_skipped",
-                        "catalogKey", publication.key().canonicalText(), "revision", publication.revision());
-                    return true;
+                    if (durable(existing)) {
+                        exactReplayStores.incrementAndGet();
+                        ReSyncFlowClient.traceLifecycle(serverId.canonicalText(), "catalog_cache_persistence_skipped",
+                            "catalogKey", publication.key().canonicalText(), "revision", publication.revision());
+                        return true;
+                    }
+                    return replaceSnapshots(currentSnapshots());
                 }
             }
-            byte[] canonicalBytes = snapshot.canonicalBytes();
+            byte[] canonicalBytes = prepared ? null : snapshot.canonicalBytes();
             long started = System.nanoTime();
             ReSyncFlowClient.traceLifecycle(serverId.canonicalText(), "catalog_cache_persistence_started",
                 "catalogKey", publication.key().canonicalText(), "revision", publication.revision(),
-                "bytes", canonicalBytes.length);
+                "bytes", snapshot.byteValue().length());
             CatalogAuthoringPublication authoringPublication = authoring == null ? null : authoring.publication();
             boolean stored;
             if (prepared) {
                 validatedStores.incrementAndGet();
-                CachedPublication candidate = validatePrepared(serverId, snapshot, canonicalBytes,
+                CachedPublication candidate = validatePrepared(serverId, snapshot,
                     authoring, authoringCapabilities);
                 stored = candidate != null && store(candidate);
             } else {
@@ -366,9 +831,9 @@ public final class ReSyncCatalogPublicationCache {
                     authoringPublication, authoringCapabilities);
             }
             ReSyncFlowClient.traceLifecycle(serverId.canonicalText(), stored
-                    ? "catalog_cache_persistence_stored" : "catalog_cache_persistence_rejected",
+                    ? "catalog_cache_persistence_prepared" : "catalog_cache_persistence_rejected",
                 "catalogKey", publication.key().canonicalText(), "revision", publication.revision(),
-                "bytes", canonicalBytes.length, "elapsedMs", ((System.nanoTime() - started) / 1_000_000L));
+                "bytes", snapshot.byteValue().length(), "elapsedMs", ((System.nanoTime() - started) / 1_000_000L));
             return stored;
         }
     }
@@ -380,7 +845,10 @@ public final class ReSyncCatalogPublicationCache {
             completion.complete(Persistence.rejected(key, revision, STORE_QUEUE_FULL));
             return completion;
         }
-        PendingStore pending = new PendingStore(key, revision, transaction, completion);
+        PendingStore pending;
+        synchronized (pathLock) {
+            pending = new PendingStore(key, revision, transaction, completion, loadGeneration(key.serverId()), storage.generation());
+        }
         pendingStores.addLast(pending);
         if (!storeDrainScheduled) {
             storeDrainScheduled = true;
@@ -396,25 +864,63 @@ public final class ReSyncCatalogPublicationCache {
     }
 
     private void drainStores() {
-        while (true) {
-            PendingStore pending;
-            synchronized (this) {
-                pending = pendingStores.pollFirst();
-                if (pending == null) {
-                    storeDrainScheduled = false;
-                    return;
+        PendingStore pending;
+        synchronized (this) {
+            pending = pendingStores.pollFirst();
+            if (pending == null) {
+                storeDrainScheduled = false;
+                return;
+            }
+        }
+        boolean[] invoked = {false};
+        Async<Boolean> operation;
+        try {
+            operation = storage.transactionAsync(() -> {
+                synchronized (pathLock) {
+                    requireAccess();
+                    if (pending.loadGeneration() != loadGeneration(pending.key().serverId())
+                        || pending.storageGeneration() != storage.generation()) return false;
+                    invoked[0] = true;
+                    return pending.transaction().getAsBoolean();
+                }
+            });
+        } catch (RuntimeException failure) {
+            operation = Async.failed(failure);
+        }
+        operation.whenComplete((stored, failure) -> {
+            if (failure != null && !invoked[0]) {
+                synchronized (pathLock) {
+                    try {
+                        requireAccess();
+                        if (pending.loadGeneration() == loadGeneration(pending.key().serverId())
+                            && pending.storageGeneration() == storage.generation()) {
+                            residentOnly = true;
+                            pending.transaction().getAsBoolean();
+                        }
+                    } catch (RuntimeException ignored) {
+                    } finally {
+                        residentOnly = false;
+                    }
                 }
             }
-            boolean stored;
-            try {
-                stored = pending.transaction().getAsBoolean();
-            } catch (RuntimeException exception) {
-                stored = false;
-            }
-            pending.completion().complete(stored
+            ReSyncFlowClient.traceLifecycle(pending.key().serverId().canonicalText(),
+                failure == null && Boolean.TRUE.equals(stored) ? "catalog_cache_persistence_stored" : "catalog_cache_persistence_rejected",
+                "catalogKey", pending.key().canonicalText(), "revision", pending.revision());
+            pending.completion().complete(failure == null && Boolean.TRUE.equals(stored)
                 ? Persistence.stored(pending.key(), pending.revision())
                 : Persistence.rejected(pending.key(), pending.revision(), STORE_REJECTED));
-        }
+            try {
+                CACHE_IO.execute(this::drainStores);
+            } catch (RuntimeException rejected) {
+                synchronized (this) {
+                    storeDrainScheduled = false;
+                    PendingStore waiting;
+                    while ((waiting = pendingStores.pollFirst()) != null) {
+                        waiting.completion().complete(Persistence.rejected(waiting.key(), waiting.revision(), STORE_QUEUE_FULL));
+                    }
+                }
+            }
+        });
     }
 
     public ReSyncStorage storage() {
@@ -428,8 +934,14 @@ public final class ReSyncCatalogPublicationCache {
     public synchronized State snapshotState() {
         synchronized (pathLock) {
             installSnapshots(currentSnapshots());
+            Map<String, Map<String, CachedPublication>> decoded = new LinkedHashMap<>();
+            snapshots.forEach((server, values) -> {
+                Map<String, CachedPublication> entries = new LinkedHashMap<>();
+                values.forEach((key, value) -> entries.put(key, value.resolve()));
+                decoded.put(server, entries);
+            });
+            return new State(decoded);
         }
-        return new State(snapshots);
     }
 
     public synchronized boolean restore(State state) {
@@ -451,7 +963,7 @@ public final class ReSyncCatalogPublicationCache {
             if (sameSnapshots(current, restored)) {
                 installSnapshots(restored);
                 publishShared(restored);
-                return true;
+                return durable(restored) || replaceSnapshots(restored);
             }
             return replaceSnapshots(restored);
         }
@@ -501,14 +1013,14 @@ public final class ReSyncCatalogPublicationCache {
                 }
             }
             return new CachedPublication(serverId, nodePublication.key(), nodePublication, nodeHydrationProjection,
-                nodeCanonicalBytes, authoringPublication, capabilities);
+                new CatalogPublicationBytes(nodeCanonicalBytes), authoringPublication, capabilities, true);
         } catch (RuntimeException exception) {
             return null;
         }
     }
 
     private CachedPublication validatePrepared(ServerId serverId, ReSyncCatalogPublicationProjection.Snapshot snapshot,
-                                               byte[] canonicalBytes, ReSyncCatalogAuthoringProjection.Snapshot authoring,
+                                               ReSyncCatalogAuthoringProjection.Snapshot authoring,
                                                List<String> authoringCapabilities) {
         try {
             CatalogCachePublication publication = snapshot.publication();
@@ -530,7 +1042,7 @@ public final class ReSyncCatalogPublicationCache {
                 return null;
             }
             return new CachedPublication(serverId, publication.key(), publication, hydrationProjection,
-                canonicalBytes, authoringPublication, canonicalCapabilities(authoringCapabilities));
+                snapshot.byteValue(), authoringPublication, canonicalCapabilities(authoringCapabilities), true);
         } catch (RuntimeException exception) {
             return null;
         }
@@ -544,7 +1056,7 @@ public final class ReSyncCatalogPublicationCache {
         }
     }
 
-    private boolean canonicalAuthoring(CatalogAuthoringPublication publication) {
+    private static boolean canonicalAuthoring(CatalogAuthoringPublication publication) {
         try {
             byte[] bytes = authoringCodec.encodeBytes(publication);
             CatalogAuthoringPublication decoded = authoringCodec.decodeBytes(bytes);
@@ -568,11 +1080,11 @@ public final class ReSyncCatalogPublicationCache {
         return validated.stream().distinct().sorted().toList();
     }
 
-    private CatalogCachePublication nodePublication(CatalogCachePublication publication) {
+    private static CatalogCachePublication nodePublication(CatalogCachePublication publication) {
         return publication.authoringPublication() == null ? publication : publication.withAuthoringPublication(null);
     }
 
-    private boolean sameProjectionEntries(CatalogCachePublication publication, CatalogCachePublication hydrationProjection) {
+    private static boolean sameProjectionEntries(CatalogCachePublication publication, CatalogCachePublication hydrationProjection) {
         Map<ContractRef<NodeId>, CatalogCachePublication.Entry> projected = new LinkedHashMap<>();
         for (CatalogCachePublication.Entry entry : hydrationProjection.entries()) {
             if (projected.put(entry.definitionKey(), entry) != null) {
@@ -600,87 +1112,101 @@ public final class ReSyncCatalogPublicationCache {
 
     private void load() {
         synchronized (pathLock) {
-            Map<String, Map<String, CachedPublication>> values = readDisk();
-            installSnapshots(values == null ? Map.of() : values);
-            publishShared(snapshots);
+            requireAccess();
+            installSnapshots(currentSnapshots());
         }
-    }
-
-    private Async<Map<String, Map<String, CachedPublication>>> sharedLoad() {
-        Async<Map<String, Map<String, CachedPublication>>> shared;
-        synchronized (SHARED_LOADS) {
-            shared = SHARED_LOADS.get(pathState);
-            if (shared == null) {
-                shared = Async.pending();
-                Async<Map<String, Map<String, CachedPublication>>> result = shared;
-                SHARED_LOADS.put(pathState, result);
-                try {
-                    CACHE_IO.execute(() -> {
-                        Map<String, Map<String, CachedPublication>> values;
-                        synchronized (pathLock) {
-                            values = readDisk();
-                        }
-                        result.complete(values == null ? Map.of() : values);
-                    });
-                } catch (RuntimeException exception) {
-                    result.fail(exception);
-                }
-            }
-        }
-        Async<Map<String, Map<String, CachedPublication>>> current = shared;
-        shared.whenComplete((value, failure) -> {
-            if (failure != null) {
-                synchronized (SHARED_LOADS) {
-                    SHARED_LOADS.remove(pathState, current);
-                }
-            }
-        });
-        return shared;
     }
 
     private Map<String, Map<String, CachedPublication>> currentSnapshots() {
-        Map<String, Map<String, CachedPublication>> shared = completedSharedSnapshots();
-        if (shared != null) {
-            return shared;
+        requireAccess();
+        if (pathState.snapshots == null) {
+            Map<String, Map<String, CachedPublication>> values = readDisk();
+            pathState.snapshots = values == null ? Map.of() : encodedSnapshots(values);
+            pathState.durableSnapshots = residentOnly ? null : durableSnapshots(pathState.snapshots);
         }
-        if (loaded) {
-            return snapshots;
-        }
-        Map<String, Map<String, CachedPublication>> values = readDisk();
-        Map<String, Map<String, CachedPublication>> resolved = values == null ? Map.of() : values;
-        publishShared(resolved);
-        return resolved;
-    }
-
-    private Map<String, Map<String, CachedPublication>> completedSharedSnapshots() {
-        Async<Map<String, Map<String, CachedPublication>>> shared;
-        synchronized (SHARED_LOADS) {
-            shared = SHARED_LOADS.get(pathState);
-        }
-        return shared != null && shared.isDone() && !BrowserWork.failed(shared) && !shared.isCancelled()
-            ? shared.join() : null;
+        return pathState.snapshots;
     }
 
     private void installSnapshots(Map<String, Map<String, CachedPublication>> values) {
-        snapshots = values == null ? Map.of() : immutableSnapshots(values);
+        snapshots = values == null ? Map.of() : encodedSnapshots(values);
+        invalidateAttachments(snapshots);
         loaded = true;
     }
 
-    private void publishShared(Map<String, Map<String, CachedPublication>> values) {
-        Map<String, Map<String, CachedPublication>> immutable = immutableSnapshots(values == null ? Map.of() : values);
-        synchronized (SHARED_LOADS) {
-            SHARED_LOADS.put(pathState, Async.completed(immutable));
+    private void invalidateAttachments(Map<String, Map<String, CachedPublication>> values) {
+        for (String server : List.copyOf(attached.keySet())) {
+            Map<String, CachedPublication> entries = values.get(server);
+            CachedPublication previous = attached.get(server);
+            CachedPublication replacement = entries == null ? null : entries.get(previous.key().canonicalText());
+            if (replacement == null || !sameEncoded(replacement, previous)) {
+                attached.remove(server);
+            }
         }
+    }
+
+    private static boolean sameEncoded(CachedPublication first, CachedPublication second) {
+        CachedPublication left = first.encoded();
+        CachedPublication right = second.encoded();
+        return left == right || left.key().equals(right.key()) && left.revision() == right.revision()
+            && Arrays.equals(left.encodedEntry, right.encodedEntry);
+    }
+
+    private void publishShared(Map<String, Map<String, CachedPublication>> values) {
+        pathState.snapshots = encodedSnapshots(values == null ? Map.of() : values);
+        for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
+            owner.invalidateAttachments(pathState.snapshots);
+        }
+        refreshResidency();
+    }
+
+    private CachedPublication resolveCurrent(CachedPublication encoded) {
+        ResidentPublication value = pathState.residents.get(encoded.key());
+        return value != null && sameEncoded(value.encoded(), encoded) ? value.decoded() : encoded.resolve();
+    }
+
+    private void refreshResidency() {
+        Map<CatalogCacheKey, ResidentPublication> pinned = new LinkedHashMap<>();
+        for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
+            for (String server : List.copyOf(owner.attached.keySet())) {
+                CachedPublication value = owner.attached.get(server);
+                Map<String, CachedPublication> entries = pathState.snapshots == null ? null : pathState.snapshots.get(server);
+                CachedPublication current = entries == null ? null : entries.get(value.key().canonicalText());
+                if (!owner.attachments.containsKey(server) || current == null || !sameEncoded(current, value)) {
+                    owner.attached.remove(server);
+                } else {
+                    ResidentPublication shared = pinned.get(current.key());
+                    if (shared == null) {
+                        shared = pathState.residents.get(current.key());
+                        if (shared == null || !sameEncoded(shared.encoded(), current)) {
+                            shared = new ResidentPublication(current, value);
+                        }
+                        pinned.put(current.key(), shared);
+                    }
+                    current.remember(shared.decoded());
+                    owner.attached.put(server, shared.decoded());
+                }
+            }
+        }
+        pathState.residents.forEach((key, value) -> {
+            ResidentPublication current = pinned.get(key);
+            if (current == null || current.encoded() != value.encoded()) value.encoded().clearResident();
+        });
+        pathState.residents.clear();
+        pathState.residents.putAll(pinned);
+        for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) clearUnpinned(owner.snapshots);
+        clearUnpinned(pathState.snapshots);
+    }
+
+    private void clearUnpinned(Map<String, Map<String, CachedPublication>> values) {
+        if (values == null) return;
+        values.values().forEach(entries -> entries.values().forEach(value -> {
+            ResidentPublication pinned = pathState.residents.get(value.key());
+            if (pinned == null || pinned.encoded() != value) value.clearResident();
+        }));
     }
 
     private Map<String, Map<String, CachedPublication>> readDisk() {
         try {
-            if (storage instanceof ReSyncStorage.Memory) {
-                MemorySnapshots memory = storage.readObject("payload", MemorySnapshots.class);
-                if (memory != null) {
-                    return memory.values();
-                }
-            }
             String persisted = storage.read("payload");
             if (persisted == null || persisted.isBlank()) {
                 return Map.of();
@@ -710,54 +1236,65 @@ public final class ReSyncCatalogPublicationCache {
                 throw new IllegalArgumentException("Catalog publication cache server key is not canonical");
             }
             JsonValue.JsonObject cacheValues = object(serverEntry.getValue(), "Catalog publication cache snapshots");
-            Map<String, CachedPublication> serverSnapshots = new LinkedHashMap<>();
-            for (Map.Entry<String, JsonValue> cacheEntry : cacheValues.fields().entrySet()) {
-                CatalogCacheKey key = CatalogCacheKey.parseCanonicalText(cacheEntry.getKey());
-                if (!key.canonicalText().equals(cacheEntry.getKey()) || !serverId.equals(key.serverId())) {
-                    throw new IllegalArgumentException("Catalog publication cache key is not bound to its server");
-                }
-                JsonValue.JsonObject value = object(cacheEntry.getValue(), "Catalog publication cache snapshot");
-                requireFields(value, Set.of("publication", "projection"), "authoring");
-                JsonValue publicationValue = value.value("publication");
-                JsonValue projectionValue = value.value("projection");
-                CatalogCachePublication publication = codec.decode(publicationValue);
-                CatalogCachePublication hydrationProjection;
-                if (projectionValue instanceof JsonValue.JsonString projectionReference) {
-                    if (!"publication".equals(projectionReference.value())
-                        || publication.kind() != CatalogCachePublication.Kind.FULL) {
-                        throw new IllegalArgumentException("Catalog publication cache projection reference is invalid");
-                    }
-                    hydrationProjection = publication;
-                } else {
-                    hydrationProjection = codec.decode(projectionValue);
-                }
-                if (!key.equals(publication.key()) || !key.equals(hydrationProjection.key())) {
-                    throw new IllegalArgumentException("Catalog publication cache snapshot key mismatch");
-                }
-                CatalogAuthoringPublication authoringPublication = null;
-                List<String> authoringCapabilities = List.of();
-                JsonValue authoringValue = value.value("authoring");
-                if (authoringValue instanceof JsonValue.JsonObject authoringObject
-                    && authoringObject.fields().containsKey("publication")) {
-                    requireFields(authoringObject, Set.of("publication", "capabilities"));
-                    authoringPublication = authoringCodec.decode(authoringObject.value("publication"));
-                    authoringCapabilities = stringList(authoringObject.value("capabilities"),
-                        "Catalog authoring capabilities");
-                }
-                CachedPublication checked = validateDecoded(serverId, publication, publicationValue,
-                    hydrationProjection, authoringPublication, authoringCapabilities);
-                if (checked == null) {
-                    throw new IllegalArgumentException("Catalog publication cache snapshot is invalid");
-                }
-                serverSnapshots.put(cacheEntry.getKey(), checked);
-            }
-            rejectConflictingGenerations(serverSnapshots);
-            if (serverSnapshots.size() > Math.max(maxSnapshots, LEGACY_MAX_SNAPSHOTS)) {
+            if (cacheValues.fields().size() > Math.max(maxSnapshots, LEGACY_MAX_SNAPSHOTS)) {
                 throw new IllegalArgumentException("Catalog publication cache retention is invalid");
             }
+            Map<String, CachedPublication> serverSnapshots = new LinkedHashMap<>();
+            for (Map.Entry<String, JsonValue> cacheEntry : cacheValues.fields().entrySet()) {
+                try {
+                    CatalogCacheKey key = CatalogCacheKey.parseCanonicalText(cacheEntry.getKey());
+                    if (!key.canonicalText().equals(cacheEntry.getKey()) || !serverId.equals(key.serverId())) {
+                        throw new IllegalArgumentException("Catalog publication cache key is not bound to its server");
+                    }
+                    byte[] entry = cacheEntry.getValue().canonicalBytes(CanonicalLimits.catalog());
+                    CachedPublication admitted = decodeSnapshot(serverId, key, entry);
+                    CachedPublication checked = new CachedPublication(serverId, key, admitted.revision(), entry);
+                    serverSnapshots.put(cacheEntry.getKey(), checked);
+                } catch (RuntimeException invalid) {
+                    continue;
+                }
+            }
+            rejectConflictingGenerations(serverSnapshots);
             loaded.put(serverEntry.getKey(), Map.copyOf(trimSnapshots(serverSnapshots, maxSnapshots)));
         }
         return immutableSnapshots(loaded);
+    }
+
+    private static CachedPublication decodeSnapshot(ServerId serverId, CatalogCacheKey key, byte[] encoded) {
+        JsonValue.JsonObject value = object(CanonicalCodec.decode(encoded, CanonicalLimits.catalog()),
+            "Catalog publication cache snapshot");
+        requireFields(value, Set.of("publication", "projection"), "authoring");
+        JsonValue publicationValue = value.value("publication");
+        JsonValue projectionValue = value.value("projection");
+        CatalogCachePublication publication = codec.decode(publicationValue);
+        CatalogCachePublication hydrationProjection;
+        if (projectionValue instanceof JsonValue.JsonString projectionReference) {
+            if (!"publication".equals(projectionReference.value())
+                || publication.kind() != CatalogCachePublication.Kind.FULL) {
+                throw new IllegalArgumentException("Catalog publication cache projection reference is invalid");
+            }
+            hydrationProjection = publication;
+        } else {
+            hydrationProjection = codec.decode(projectionValue);
+        }
+        if (!key.equals(publication.key()) || !key.equals(hydrationProjection.key())) {
+            throw new IllegalArgumentException("Catalog publication cache snapshot key mismatch");
+        }
+        CatalogAuthoringPublication authoringPublication = null;
+        List<String> authoringCapabilities = List.of();
+        JsonValue authoringValue = value.value("authoring");
+        if (value.fields().containsKey("authoring")) {
+            JsonValue.JsonObject authoringObject = object(authoringValue, "Catalog authoring publication");
+            requireFields(authoringObject, Set.of("publication", "capabilities"));
+            authoringPublication = authoringCodec.decode(authoringObject.value("publication"));
+            authoringCapabilities = stringList(authoringObject.value("capabilities"), "Catalog authoring capabilities");
+        }
+        CachedPublication checked = validateDecoded(serverId, publication, publicationValue,
+            hydrationProjection, authoringPublication, authoringCapabilities);
+        if (checked == null) {
+            throw new IllegalArgumentException("Catalog publication cache snapshot is invalid");
+        }
+        return checked;
     }
 
     private static Map<String, CachedPublication> trimSnapshots(Map<String, CachedPublication> values, int limit) {
@@ -766,7 +1303,7 @@ public final class ReSyncCatalogPublicationCache {
             String oldest = retained.entrySet().stream().min(Comparator
                 .comparingLong((Map.Entry<String, CachedPublication> entry) ->
                     entry.getValue().key().catalogGeneration())
-                .thenComparingLong(entry -> entry.getValue().publication().revision())
+                .thenComparingLong(entry -> entry.getValue().revision())
                 .thenComparing(Map.Entry::getKey)).map(Map.Entry::getKey).orElseThrow();
             retained.remove(oldest);
         }
@@ -791,10 +1328,10 @@ public final class ReSyncCatalogPublicationCache {
     }
 
     private static long latestRevision(Map<String, CachedPublication> values) {
-        return values.values().stream().mapToLong(value -> value.publication().revision()).max().orElse(-1L);
+        return values.values().stream().mapToLong(value -> value.revision()).max().orElse(-1L);
     }
 
-    private CachedPublication validateDecoded(ServerId serverId, CatalogCachePublication publication,
+    private static CachedPublication validateDecoded(ServerId serverId, CatalogCachePublication publication,
                                               JsonValue publicationValue,
                                               CatalogCachePublication hydrationProjection,
                                               CatalogAuthoringPublication authoringPublication,
@@ -818,9 +1355,12 @@ public final class ReSyncCatalogPublicationCache {
                     || !canonicalAuthoring(authoringPublication))) {
                 return null;
             }
+            if (nodePublication.kind() == CatalogCachePublication.Kind.FULL) {
+                nodeHydration = nodePublication;
+            }
             byte[] canonicalBytes = codec.encodeBytes(nodePublication);
             return new CachedPublication(serverId, nodePublication.key(), nodePublication, nodeHydration,
-                canonicalBytes, authoringPublication, canonicalCapabilities(authoringCapabilities));
+                new CatalogPublicationBytes(canonicalBytes), authoringPublication, canonicalCapabilities(authoringCapabilities), true);
         } catch (RuntimeException exception) {
             return null;
         }
@@ -886,37 +1426,40 @@ public final class ReSyncCatalogPublicationCache {
     }
 
     private byte[] encode(Map<String, Map<String, CachedPublication>> values) {
-        Map<String, Object> servers = new LinkedHashMap<>();
-        values.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(serverEntry -> {
-            Map<String, Object> serverSnapshots = new LinkedHashMap<>();
-            serverEntry.getValue().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(cacheEntry -> {
-                CachedPublication value = cacheEntry.getValue();
-                Map<String, Object> snapshot = new LinkedHashMap<>();
-                snapshot.put("publication", codec.encode(value.publication()));
-                if (value.publication().kind() == CatalogCachePublication.Kind.FULL
-                    && value.publication().equals(value.hydrationProjection())) {
-                    snapshot.put("projection", "publication");
-                } else {
-                    snapshot.put("projection", codec.encode(value.hydrationProjection()));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        append(output, "{\"schemaVersion\":1,\"servers\":{".getBytes(StandardCharsets.UTF_8));
+        boolean firstServer = true;
+        for (String server : values.keySet().stream().sorted().toList()) {
+            if (!firstServer) output.write(',');
+            firstServer = false;
+            append(output, JsonValue.of(server).canonicalBytes());
+            output.write(':');
+            output.write('{');
+            boolean firstSnapshot = true;
+            for (String key : values.get(server).keySet().stream().sorted().toList()) {
+                if (!firstSnapshot) output.write(',');
+                firstSnapshot = false;
+                append(output, JsonValue.of(key).canonicalBytes());
+                output.write(':');
+                append(output, values.get(server).get(key).encoded().encodedEntry);
+                if (output.size() > MAX_CACHE_BYTES) {
+                    throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
                 }
-                if (value.authoringPublication() != null) {
-                    snapshot.put("authoring", Map.of(
-                        "publication", authoringCodec.encode(value.authoringPublication()),
-                        "capabilities", value.authoringCapabilities()
-                    ));
-                }
-                serverSnapshots.put(cacheEntry.getKey(), snapshot);
-            });
-            servers.put(serverEntry.getKey(), serverSnapshots);
-        });
-        byte[] encoded = JsonValue.fromJava(Map.of(
-            "schemaVersion", SCHEMA_VERSION,
-            "servers", servers
-        )).canonicalBytes(CanonicalLimits.catalog());
-        if (encoded.length > MAX_CACHE_BYTES) {
+            }
+            output.write('}');
+        }
+        append(output, "}}".getBytes(StandardCharsets.UTF_8));
+        if (output.size() > MAX_CACHE_BYTES) {
             throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
         }
-        return encoded;
+        return output.toByteArray();
+    }
+
+    private static void append(ByteArrayOutputStream output, byte[] bytes) {
+        if (bytes.length > MAX_CACHE_BYTES - output.size()) {
+            throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
+        }
+        output.write(bytes, 0, bytes.length);
     }
 
     private PreparedReplacement fitSnapshots(Map<String, Map<String, CachedPublication>> values,
@@ -927,9 +1470,6 @@ public final class ReSyncCatalogPublicationCache {
         while (true) {
             try {
                 Map<String, Map<String, CachedPublication>> immutable = immutableSnapshots(fitted);
-                if (storage instanceof ReSyncStorage.Memory && fitsMemoryCache(immutable)) {
-                    return new PreparedReplacement(immutable, null);
-                }
                 return new PreparedReplacement(immutable, encode(immutable));
             } catch (RuntimeException exception) {
                 if (evictions.isEmpty()) {
@@ -947,26 +1487,6 @@ public final class ReSyncCatalogPublicationCache {
         }
     }
 
-    private boolean fitsMemoryCache(Map<String, Map<String, CachedPublication>> values) {
-        long bytes = 0L;
-        for (Map<String, CachedPublication> server : values.values()) {
-            for (CachedPublication snapshot : server.values()) {
-                if (snapshot.publication().kind() != CatalogCachePublication.Kind.FULL
-                    || !snapshot.publication().equals(snapshot.hydrationProjection())) {
-                    return false;
-                }
-                bytes += snapshot.canonicalLength();
-                if (snapshot.authoringPublication() != null) {
-                    bytes += authoringCodec.encodeBytes(snapshot.authoringPublication()).length;
-                }
-                if (bytes > MAX_CACHE_BYTES - 1_048_576L) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
     private List<SnapshotIdentity> evictionOrder(Map<String, Map<String, CachedPublication>> values,
                                                   String protectedServer, String protectedKey) {
         Map<String, String> newestByServer = new LinkedHashMap<>();
@@ -974,13 +1494,13 @@ public final class ReSyncCatalogPublicationCache {
             server.getValue().entrySet().stream().max(Comparator
                 .comparingLong((Map.Entry<String, CachedPublication> entry) ->
                     entry.getValue().key().catalogGeneration())
-                .thenComparingLong(entry -> entry.getValue().publication().revision())
+                .thenComparingLong(entry -> entry.getValue().revision())
                 .thenComparing(Map.Entry::getKey)).ifPresent(entry -> newestByServer.put(server.getKey(),
                     entry.getKey()));
         }
         Comparator<SnapshotIdentity> oldestFirst = Comparator
             .comparingLong((SnapshotIdentity value) -> value.publication().key().catalogGeneration())
-            .thenComparingLong(value -> value.publication().publication().revision())
+            .thenComparingLong(value -> value.publication().revision())
             .thenComparing(SnapshotIdentity::server)
             .thenComparing(SnapshotIdentity::key);
         List<SnapshotIdentity> older = new ArrayList<>();
@@ -1007,9 +1527,6 @@ public final class ReSyncCatalogPublicationCache {
 
     private boolean replaceSnapshots(Map<String, Map<String, CachedPublication>> values) {
         synchronized (pathLock) {
-            if (storage instanceof ReSyncStorage.Memory && fitsMemoryCache(values)) {
-                return replaceSnapshots(values, null);
-            }
             byte[] encoded;
             try {
                 encoded = encode(values);
@@ -1022,21 +1539,63 @@ public final class ReSyncCatalogPublicationCache {
 
     private boolean replaceSnapshots(Map<String, Map<String, CachedPublication>> values, byte[] encoded) {
         synchronized (pathLock) {
-            if (storage instanceof ReSyncStorage.Memory) {
-                storage.writeObject("payload", new MemorySnapshots(immutableSnapshots(values)));
-                durableWrites.incrementAndGet();
-                installSnapshots(values);
-                publishShared(snapshots);
-                return true;
-            }
-            if (!replace(encoded)) {
-                return false;
-            }
-            durableWrites.incrementAndGet();
+            requireAccess();
             installSnapshots(values);
+            for (String server : attachments.keySet()) {
+                Map<String, CachedPublication> entries = values.get(server);
+                if (entries == null || entries.isEmpty()) {
+                    continue;
+                }
+                CachedPublication newest = entries.values().stream().max(Comparator
+                    .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
+                    .thenComparingLong(CachedPublication::revision)
+                    .thenComparing(value -> value.key().canonicalText())).orElseThrow();
+                if (newest.encodedEntry == null) {
+                    attached.put(server, newest);
+                }
+            }
             publishShared(snapshots);
+            if (residentOnly || !replace(encoded)) return false;
+            Map<String, Map<String, CachedPublication>> committed = pathState.snapshots;
+            long generation = storage.generation();
+            storage.afterCommit(() -> {
+                synchronized (pathLock) {
+                    storage.requireAccess();
+                    if (generation != storage.generation()) return;
+                    pathState.durableSnapshots = durableSnapshots(committed);
+                    durableWrites.incrementAndGet();
+                }
+            });
             return true;
         }
+    }
+
+    private boolean durable(CachedPublication candidate) {
+        if (pathState.durableSnapshots == null) return false;
+        Map<String, WeakReference<CachedPublication>> server = pathState.durableSnapshots.get(candidate.serverId().canonicalText());
+        WeakReference<CachedPublication> reference = server == null ? null : server.get(candidate.key().canonicalText());
+        CachedPublication committed = reference == null ? null : reference.get();
+        return committed != null && sameEncoded(committed, candidate);
+    }
+
+    private boolean durable(Map<String, Map<String, CachedPublication>> values) {
+        if (pathState.durableSnapshots == null || !values.keySet().equals(pathState.durableSnapshots.keySet())) return false;
+        for (Map.Entry<String, Map<String, CachedPublication>> server : values.entrySet()) {
+            if (!server.getValue().keySet().equals(pathState.durableSnapshots.get(server.getKey()).keySet())) return false;
+            for (CachedPublication publication : server.getValue().values()) if (!durable(publication)) return false;
+        }
+        return true;
+    }
+
+    private static Map<String, Map<String, WeakReference<CachedPublication>>> durableSnapshots(
+        Map<String, Map<String, CachedPublication>> values) {
+        Map<String, Map<String, WeakReference<CachedPublication>>> stamps = new LinkedHashMap<>();
+        values.forEach((server, publications) -> {
+            Map<String, WeakReference<CachedPublication>> entries = new LinkedHashMap<>();
+            publications.forEach((key, publication) -> entries.put(key, new WeakReference<>(publication.encoded())));
+            stamps.put(server, Map.copyOf(entries));
+        });
+        return Map.copyOf(stamps);
     }
 
     private boolean replace(byte[] encoded) {
@@ -1045,6 +1604,7 @@ public final class ReSyncCatalogPublicationCache {
                 return false;
             }
             String payload = encoded == null ? "" : new String(encoded, StandardCharsets.ISO_8859_1);
+            if (storage.readLegacyMutationJournal() != null) retained();
             storage.write("payload", payload);
             return payload.equals(storage.read("payload"));
         } catch (RuntimeException exception) {
@@ -1183,7 +1743,7 @@ public final class ReSyncCatalogPublicationCache {
             && first.key().equals(second.key())
             && first.publication().equals(second.publication())
             && first.hydrationProjection().equals(second.hydrationProjection())
-            && Arrays.equals(first.canonicalBytes(), second.canonicalBytes())
+            && first.byteValue().equals(second.byteValue())
             && Objects.equals(first.authoringPublication(), second.authoringPublication())
             && first.authoringCapabilities().equals(second.authoringCapabilities());
     }
@@ -1193,7 +1753,18 @@ public final class ReSyncCatalogPublicationCache {
             && first.key().equals(second.key())
             && first.publication().equals(second.publication())
             && first.hydrationProjection().equals(second.hydrationProjection())
-            && Arrays.equals(first.canonicalBytes(), second.canonicalBytes());
+            && first.byteValue().equals(second.byteValue());
+    }
+
+    private static Map<String, Map<String, CachedPublication>> encodedSnapshots(
+        Map<String, Map<String, CachedPublication>> values) {
+        Map<String, Map<String, CachedPublication>> encoded = new LinkedHashMap<>();
+        values.forEach((server, snapshots) -> {
+            Map<String, CachedPublication> entries = new LinkedHashMap<>();
+            snapshots.forEach((key, value) -> entries.put(key, value.encoded()));
+            encoded.put(server, Map.copyOf(entries));
+        });
+        return Map.copyOf(encoded);
     }
 
     private static Map<String, Map<String, CachedPublication>> immutableSnapshots(Map<String, Map<String, CachedPublication>> values) {
@@ -1247,26 +1818,54 @@ public final class ReSyncCatalogPublicationCache {
         return canonical;
     }
 
-    public record CachedPublication(ServerId serverId, CatalogCacheKey key, CatalogCachePublication publication,
-                                    CatalogCachePublication hydrationProjection, byte[] canonicalBytes,
-                                    CatalogAuthoringPublication authoringPublication,
-                                    List<String> authoringCapabilities) {
+    public static final class CachedPublication {
+        private final ServerId serverId;
+        private final CatalogCacheKey key;
+        private final CatalogCachePublication publication;
+        private final CatalogCachePublication hydrationProjection;
+        private final CatalogPublicationBytes canonicalBytes;
+        private final CatalogAuthoringPublication authoringPublication;
+        private final List<String> authoringCapabilities;
+        private final long revision;
+        private final byte[] encodedEntry;
+        private final boolean admitted;
+        private WeakReference<CachedPublication> resident = new WeakReference<>(null);
+        private CachedPublication encoded;
+
         public CachedPublication(ServerId serverId, CatalogCacheKey key, CatalogCachePublication publication,
                                  CatalogCachePublication hydrationProjection, byte[] canonicalBytes) {
             this(serverId, key, publication, hydrationProjection, canonicalBytes, null, List.of());
         }
 
-        public CachedPublication {
-            serverId = Objects.requireNonNull(serverId, "Server ID is required");
-            key = Objects.requireNonNull(key, "Catalog cache key is required");
-            publication = Objects.requireNonNull(publication, "Catalog publication is required");
-            hydrationProjection = Objects.requireNonNull(hydrationProjection, "Catalog hydration projection is required");
+        public CachedPublication(ServerId serverId, CatalogCacheKey key, CatalogCachePublication publication,
+                                 CatalogCachePublication hydrationProjection, byte[] canonicalBytes,
+                                 CatalogAuthoringPublication authoringPublication, List<String> authoringCapabilities) {
+            this(serverId, key, publication, hydrationProjection, new CatalogPublicationBytes(canonicalBytes),
+                authoringPublication, authoringCapabilities);
+        }
+
+        private CachedPublication(ServerId serverId, CatalogCacheKey key, CatalogCachePublication publication,
+                                  CatalogCachePublication hydrationProjection, CatalogPublicationBytes canonicalBytes,
+                                  CatalogAuthoringPublication authoringPublication, List<String> authoringCapabilities) {
+            this(serverId, key, publication, hydrationProjection, canonicalBytes, authoringPublication, authoringCapabilities, false);
+        }
+
+        private CachedPublication(ServerId serverId, CatalogCacheKey key, CatalogCachePublication publication,
+                                  CatalogCachePublication hydrationProjection, CatalogPublicationBytes canonicalBytes,
+                                  CatalogAuthoringPublication authoringPublication, List<String> authoringCapabilities,
+                                  boolean admitted) {
+            this.admitted = admitted;
+            this.serverId = Objects.requireNonNull(serverId, "Server ID is required");
+            this.key = Objects.requireNonNull(key, "Catalog cache key is required");
+            this.publication = Objects.requireNonNull(publication, "Catalog publication is required");
+            this.hydrationProjection = Objects.requireNonNull(hydrationProjection, "Catalog hydration projection is required");
             if (publication.authoringPublication() != null || hydrationProjection.authoringPublication() != null) {
                 throw new IllegalArgumentException("Catalog publication cache accepts node publication only");
             }
-            canonicalBytes = Objects.requireNonNull(canonicalBytes, "Catalog publication bytes are required").clone();
-            authoringCapabilities = canonicalCapabilities(authoringCapabilities);
-            if (authoringPublication == null && !authoringCapabilities.isEmpty()) {
+            this.canonicalBytes = Objects.requireNonNull(canonicalBytes, "Catalog publication bytes are required");
+            this.authoringCapabilities = canonicalCapabilities(authoringCapabilities);
+            this.authoringPublication = authoringPublication;
+            if (authoringPublication == null && !this.authoringCapabilities.isEmpty()) {
                 throw new IllegalArgumentException("Catalog authoring capabilities require a publication");
             }
             if (authoringPublication != null && (!key.hasCatalogBinding()
@@ -1274,60 +1873,180 @@ public final class ReSyncCatalogPublicationCache {
                 || !key.projectionVersion().equals(authoringPublication.projectionVersion()))) {
                 throw new IllegalArgumentException("Catalog authoring publication does not match its cache key");
             }
+            revision = publication.revision();
+            encodedEntry = null;
         }
 
-        @Override
+        private CachedPublication(ServerId serverId, CatalogCacheKey key, long revision, byte[] encodedEntry) {
+            this.serverId = serverId;
+            this.key = key;
+            this.revision = revision;
+            this.encodedEntry = encodedEntry;
+            admitted = false;
+            publication = null;
+            hydrationProjection = null;
+            canonicalBytes = null;
+            authoringPublication = null;
+            authoringCapabilities = null;
+        }
+
+        public ServerId serverId() {
+            return serverId;
+        }
+
+        public CatalogCacheKey key() {
+            return key;
+        }
+
+        long revision() {
+            return revision;
+        }
+
+        public CatalogCachePublication publication() {
+            return resolve().publication;
+        }
+
+        public CatalogCachePublication hydrationProjection() {
+            return resolve().hydrationProjection;
+        }
+
         public byte[] canonicalBytes() {
-            return canonicalBytes.clone();
+            return resolve().canonicalBytes.copy();
+        }
+
+        public CatalogAuthoringPublication authoringPublication() {
+            return resolve().authoringPublication;
+        }
+
+        public List<String> authoringCapabilities() {
+            return resolve().authoringCapabilities;
+        }
+
+        private synchronized void remember(CachedPublication value) {
+            resident = new WeakReference<>(value);
+        }
+
+        private synchronized void clearResident() {
+            resident.clear();
+        }
+
+        private synchronized CachedPublication resolve() {
+            if (encodedEntry == null) {
+                return this;
+            }
+            CachedPublication value = resident.get();
+            if (value == null) {
+                value = decodeSnapshot(serverId, key, encodedEntry);
+                if (revision != value.revision()) {
+                    throw new IllegalArgumentException("Catalog publication cache revision mismatch");
+                }
+                value.encoded = this;
+                resident = new WeakReference<>(value);
+            }
+            return value;
+        }
+
+        private synchronized CachedPublication encoded() {
+            if (encodedEntry != null) {
+                return this;
+            }
+            if (encoded == null) {
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                output.write('{');
+                if (authoringPublication != null) {
+                    append(output, "\"authoring\":".getBytes(StandardCharsets.UTF_8));
+                    append(output, JsonValue.fromJava(Map.of("publication", authoringCodec.encode(authoringPublication),
+                        "capabilities", authoringCapabilities)).canonicalBytes(CanonicalLimits.catalog()));
+                    output.write(',');
+                }
+                append(output, "\"projection\":".getBytes(StandardCharsets.UTF_8));
+                if (publication.kind() == CatalogCachePublication.Kind.FULL && publication.equals(hydrationProjection)) {
+                    append(output, "\"publication\"".getBytes(StandardCharsets.UTF_8));
+                } else {
+                    append(output, codec.encodeBytes(hydrationProjection));
+                }
+                append(output, ",\"publication\":".getBytes(StandardCharsets.UTF_8));
+                if (admitted) {
+                    if (canonicalBytes.length() > MAX_CACHE_BYTES - output.size()) {
+                        throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
+                    }
+                    canonicalBytes.appendTo(output);
+                } else {
+                    append(output, codec.encodeBytes(publication));
+                }
+                output.write('}');
+                if (output.size() > MAX_CACHE_BYTES) throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
+                encoded = new CachedPublication(serverId, key, revision, output.toByteArray());
+                encoded.resident = new WeakReference<>(this);
+            }
+            return encoded;
+        }
+
+        CatalogPublicationBytes byteValue() {
+            return resolve().canonicalBytes;
         }
 
         int canonicalLength() {
-            return canonicalBytes.length;
-        }
-
-        boolean matches(ReSyncCatalogPublicationProjection.Snapshot snapshot,
-                        ReSyncCatalogAuthoringProjection.Snapshot authoring,
-                        List<String> capabilities) {
-            if (snapshot == null || !key.equals(snapshot.publication().key())
-                || publication.revision() != snapshot.publication().revision()
-                || !publication.equals(snapshot.publication())
-                || !hydrationProjection.equals(snapshot.hydrationPublication())
-                || !snapshot.canonicalBytesEqual(canonicalBytes)) {
-                return false;
-            }
-            return authoring == null
-                ? authoringPublication == null
-                : authoring.key().equals(key) && authoring.revision() == publication.revision()
-                    && authoring.publication().equals(authoringPublication)
-                    && authoringCapabilities.equals(canonicalCapabilities(capabilities));
+            return resolve().canonicalBytes.length();
         }
 
         int canonicalByteLength() {
-            return canonicalBytes.length;
+            return canonicalLength();
+        }
+
+        boolean matches(ReSyncCatalogPublicationProjection.Snapshot snapshot,
+                        ReSyncCatalogAuthoringProjection.Snapshot authoring, List<String> capabilities) {
+            CachedPublication value = resolve();
+            if (snapshot == null || !key.equals(snapshot.publication().key())
+                || revision != snapshot.publication().revision()
+                || !value.publication.equals(snapshot.publication())
+                || !value.hydrationProjection.equals(snapshot.hydrationPublication())
+                || !snapshot.byteValue().equals(value.canonicalBytes)) {
+                return false;
+            }
+            return authoring == null
+                ? value.authoringPublication == null
+                : authoring.key().equals(key) && authoring.revision() == revision
+                    && authoring.publication().equals(value.authoringPublication)
+                    && value.authoringCapabilities.equals(canonicalCapabilities(capabilities));
         }
 
         @Override
         public boolean equals(Object object) {
-            if (this == object) {
-                return true;
-            }
-            if (!(object instanceof CachedPublication other)) {
-                return false;
-            }
-            return serverId.equals(other.serverId)
-                && key.equals(other.key)
-                && publication.equals(other.publication)
-                && hydrationProjection.equals(other.hydrationProjection)
-                && Arrays.equals(canonicalBytes, other.canonicalBytes)
-                && Objects.equals(authoringPublication, other.authoringPublication)
-                && authoringCapabilities.equals(other.authoringCapabilities);
+            return this == object || object instanceof CachedPublication other && sameCachedPublication(this, other);
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(serverId, key, publication, hydrationProjection, authoringPublication,
-                authoringCapabilities);
-            return 31 * result + Arrays.hashCode(canonicalBytes);
+            CachedPublication value = resolve();
+            int result = Objects.hash(serverId, key, value.publication, value.hydrationProjection,
+                value.authoringPublication, value.authoringCapabilities);
+            return 31 * result + value.canonicalBytes.hashCode();
+        }
+    }
+
+    private record AttachmentState(int count, long generation) {
+    }
+
+    static final class Attachment implements AutoCloseable {
+        private ReSyncCatalogPublicationCache owner;
+        private final String server;
+
+        private Attachment(ReSyncCatalogPublicationCache owner, String server) {
+            this.owner = owner;
+            this.server = server;
+        }
+
+        @Override
+        public void close() {
+            ReSyncCatalogPublicationCache current;
+            synchronized (this) {
+                current = owner;
+                owner = null;
+            }
+            if (current != null) {
+                current.release(server);
+            }
         }
     }
 
@@ -1389,11 +2108,8 @@ public final class ReSyncCatalogPublicationCache {
     private record PreparedReplacement(Map<String, Map<String, CachedPublication>> snapshots, byte[] encoded) {
     }
 
-    private record MemorySnapshots(Map<String, Map<String, CachedPublication>> values) {
-    }
-
     private record PendingStore(CatalogCacheKey key, long revision, BooleanSupplier transaction,
-                                Async<Persistence> completion) {
+                                Async<Persistence> completion, long loadGeneration, long storageGeneration) {
         private PendingStore {
             key = Objects.requireNonNull(key, "Catalog cache key is required");
             if (revision < 0) {
@@ -1404,13 +2120,84 @@ public final class ReSyncCatalogPublicationCache {
         }
     }
 
-    private record StoreState(String identity, Object lock, int maxSnapshots) {
-        private StoreState {
-            identity = Objects.requireNonNull(identity, "Catalog cache identity is required");
-            lock = Objects.requireNonNull(lock, "Catalog cache path lock is required");
+    private record ResidentPublication(CachedPublication encoded, CachedPublication decoded) {
+    }
+
+    private static final class MutationState {
+        private long generation = Long.MIN_VALUE;
+        private final Object admission = new Object();
+        private Map<UUID, RetainedMutation> values;
+        private Object stamp;
+        private Set<String> bodies = Set.of();
+        private Map<UUID, Integer> sizes = Map.of();
+        private int readVersion;
+        private int pending;
+        private Async<Void> tail = Async.completed(null);
+    }
+
+    private static final class StoreState {
+        private final String identity;
+        private final Object lock;
+        private final int maxSnapshots;
+        private final MutationState mutations = new MutationState();
+        private final Map<ReSyncCatalogPublicationCache, Boolean> owners = new WeakHashMap<>();
+        private final Map<CatalogCacheKey, ResidentPublication> residents = new LinkedHashMap<>();
+        private Map<String, Map<String, CachedPublication>> snapshots;
+        private Map<String, Map<String, WeakReference<CachedPublication>>> durableSnapshots;
+
+        private StoreState(String identity, Object lock, int maxSnapshots) {
+            this.identity = Objects.requireNonNull(identity, "Catalog cache identity is required");
+            this.lock = Objects.requireNonNull(lock, "Catalog cache path lock is required");
             if (maxSnapshots < 1) {
                 throw new IllegalArgumentException("Maximum catalog publication snapshots must be positive");
             }
+            this.maxSnapshots = maxSnapshots;
         }
+
+        private Object lock() {
+            return lock;
+        }
+
+        private int maxSnapshots() {
+            return maxSnapshots;
+        }
+
+        private MutationState mutations() {
+            return mutations;
+        }
+    }
+}
+
+final class CatalogPublicationBytes {
+    private final byte[] value;
+
+    CatalogPublicationBytes(byte[] value) {
+        this.value = Objects.requireNonNull(value, "Catalog publication bytes are required").clone();
+    }
+
+    byte[] copy() {
+        return value.clone();
+    }
+
+    int length() {
+        return value.length;
+    }
+
+    void appendTo(ByteArrayOutputStream output) {
+        output.write(value, 0, value.length);
+    }
+
+    boolean matches(byte[] bytes) {
+        return Arrays.equals(value, bytes);
+    }
+
+    @Override
+    public boolean equals(Object object) {
+        return this == object || object instanceof CatalogPublicationBytes other && Arrays.equals(value, other.value);
+    }
+
+    @Override
+    public int hashCode() {
+        return Arrays.hashCode(value);
     }
 }

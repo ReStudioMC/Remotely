@@ -25,6 +25,7 @@ public final class ReSyncCatalogPublicationProjection {
     private final ServerId expectedServerId;
     private final String identityDiagnostic;
     private final ReSyncCatalogPublicationCache durableCache;
+    private final ReSyncCatalogPublicationCache.Attachment cacheAttachment;
     private final BrowserSafeState.ReferenceValue<CatalogCacheKey> acknowledgedKey = new BrowserSafeState.ReferenceValue<>();
     private final BrowserSafeState.ReferenceValue<Snapshot> active = new BrowserSafeState.ReferenceValue<>();
 
@@ -41,6 +42,7 @@ public final class ReSyncCatalogPublicationProjection {
         this.expectedServerId = expectedServerId;
         this.identityDiagnostic = identityDiagnostic;
         this.durableCache = durableCache;
+        this.cacheAttachment = durableCache == null || expectedServerId == null ? null : durableCache.attach(expectedServerId);
     }
 
     public static ReSyncCatalogPublicationProjection forConfiguredServerId(String configuredServerId) {
@@ -294,7 +296,9 @@ public final class ReSyncCatalogPublicationProjection {
                 return Optional.empty();
             }
         }
-        Snapshot candidate = new Snapshot(nodePublication, entries, nodeCanonicalBytes);
+        Snapshot candidate = nodePublication == cached.publication()
+            ? new Snapshot(nodePublication, entries, cached.byteValue())
+            : new Snapshot(nodePublication, entries, nodeCanonicalBytes);
         return Optional.of(new PreparedHydration(previous, expected, candidate));
     }
 
@@ -335,6 +339,12 @@ public final class ReSyncCatalogPublicationProjection {
 
     public synchronized Optional<Snapshot> active() {
         return Optional.ofNullable(active.get());
+    }
+
+    void releaseCache() {
+        if (cacheAttachment != null) {
+            cacheAttachment.close();
+        }
     }
 
     public synchronized void clear() {
@@ -378,7 +388,13 @@ public final class ReSyncCatalogPublicationProjection {
             }
         }
         if (publication.kind() == CatalogCachePublication.Kind.FULL) {
-            return publication.entries().equals(hydrationProjection.entries()) ? entries : null;
+            if (!publication.entries().equals(hydrationProjection.entries())) {
+                return null;
+            }
+            for (CatalogCachePublication.Entry entry : publication.entries()) {
+                entries.put(entry.definitionKey(), entry);
+            }
+            return entries;
         }
         return validatedEntries(publication, entries);
     }
@@ -488,12 +504,17 @@ public final class ReSyncCatalogPublicationProjection {
                 publicationEntries.put(entry.definitionKey(), entry);
             }
             if (publication.kind() == CatalogCachePublication.Kind.FULL) {
-                return entries.equals(publicationEntries) ? entries : null;
+                if (!entries.equals(publicationEntries)) {
+                    return null;
+                }
+                entries.replaceAll((key, entry) -> publicationEntries.get(key));
+                return entries;
             }
             for (Map.Entry<ContractRef<NodeId>, CatalogCachePublication.Entry> entry : publicationEntries.entrySet()) {
                 if (!entry.getValue().equals(entries.get(entry.getKey()))) {
                     return null;
                 }
+                entries.put(entry.getKey(), entry.getValue());
             }
             for (Map.Entry<ContractRef<NodeId>, CatalogCachePublication.Entry> entry : entries.entrySet()) {
                 if (!publicationEntries.containsKey(entry.getKey())
@@ -517,23 +538,48 @@ public final class ReSyncCatalogPublicationProjection {
             && publication.unknown().equals(hydrationProjection.unknown());
     }
 
-    public record Snapshot(CatalogCachePublication publication,
-                           Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries,
-                           byte[] canonicalBytes) {
-        public Snapshot {
-            publication = Objects.requireNonNull(publication, "Catalog publication is required");
-            Objects.requireNonNull(entries, "Catalog publication entries are required");
-            entries = Collections.unmodifiableMap(new LinkedHashMap<>(entries));
-            Objects.requireNonNull(canonicalBytes, "Catalog publication bytes are required");
-            if (canonicalBytes.length == 0) {
-                throw new IllegalArgumentException("Catalog publication bytes cannot be empty");
-            }
-            canonicalBytes = canonicalBytes.clone();
+    public static final class Snapshot {
+        private final CatalogCachePublication publication;
+        private final Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries;
+        private final CatalogPublicationBytes canonicalBytes;
+        private CatalogCachePublication hydrationPublication;
+
+        public Snapshot(CatalogCachePublication publication,
+                        Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries,
+                        byte[] canonicalBytes) {
+            this(publication, entries, new CatalogPublicationBytes(canonicalBytes));
         }
 
-        @Override
+        private Snapshot(CatalogCachePublication publication,
+                         Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries,
+                         CatalogPublicationBytes canonicalBytes) {
+            this.publication = Objects.requireNonNull(publication, "Catalog publication is required");
+            Objects.requireNonNull(entries, "Catalog publication entries are required");
+            this.entries = Collections.unmodifiableMap(new LinkedHashMap<>(entries));
+            Objects.requireNonNull(canonicalBytes, "Catalog publication bytes are required");
+            if (canonicalBytes.length() == 0) {
+                throw new IllegalArgumentException("Catalog publication bytes cannot be empty");
+            }
+            this.canonicalBytes = canonicalBytes;
+            if (publication.kind() == CatalogCachePublication.Kind.FULL && matchesPublication()) {
+                hydrationPublication = publication;
+            }
+        }
+
+        public CatalogCachePublication publication() {
+            return publication;
+        }
+
+        public Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries() {
+            return entries;
+        }
+
         public byte[] canonicalBytes() {
-            return canonicalBytes.clone();
+            return canonicalBytes.copy();
+        }
+
+        CatalogPublicationBytes byteValue() {
+            return canonicalBytes;
         }
 
         public Optional<CatalogCachePublication.Entry> entry(ContractRef<NodeId> key) {
@@ -541,7 +587,7 @@ public final class ReSyncCatalogPublicationProjection {
         }
 
         public boolean canonicalBytesEqual(byte[] bytes) {
-            return Arrays.equals(canonicalBytes, bytes);
+            return canonicalBytes.matches(bytes);
         }
 
         @Override
@@ -554,19 +600,34 @@ public final class ReSyncCatalogPublicationProjection {
             }
             return publication.equals(other.publication)
                 && entries.equals(other.entries)
-                && Arrays.equals(canonicalBytes, other.canonicalBytes);
+                && canonicalBytes.equals(other.canonicalBytes);
         }
 
         @Override
         public int hashCode() {
             int result = Objects.hash(publication, entries);
-            return 31 * result + Arrays.hashCode(canonicalBytes);
+            return 31 * result + canonicalBytes.hashCode();
         }
 
-        public CatalogCachePublication hydrationPublication() {
-            return new CatalogCachePublication(CatalogCachePublication.Kind.FULL, publication.key(),
-                publication.catalogBinding(), publication.revision(), List.copyOf(entries.values()),
-                publication.authoringPublication(), publication.unknown());
+        public synchronized CatalogCachePublication hydrationPublication() {
+            if (hydrationPublication == null) {
+                hydrationPublication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL, publication.key(),
+                    publication.catalogBinding(), publication.revision(), List.copyOf(entries.values()),
+                    publication.authoringPublication(), publication.unknown());
+            }
+            return hydrationPublication;
+        }
+
+        private boolean matchesPublication() {
+            if (entries.size() != publication.entries().size()) {
+                return false;
+            }
+            for (CatalogCachePublication.Entry entry : publication.entries()) {
+                if (!entry.equals(entries.get(entry.definitionKey()))) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
