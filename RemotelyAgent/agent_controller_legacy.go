@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -60,11 +61,16 @@ type controllerLegacyDrain struct {
 	Epoch    string `json:"epoch"`
 	Complete bool   `json:"complete"`
 }
+type controllerLegacyShutdown struct {
+	Acknowledged bool `json:"acknowledged"`
+}
 type controllerLegacyRetirement struct {
 	SchemaVersion               int                        `json:"schemaVersion"`
 	State                       string                     `json:"state"`
 	Original                    controllerLegacyInspection `json:"original"`
 	Drain                       controllerLegacyDrain      `json:"drain"`
+	Shutdown                    *controllerLegacyShutdown  `json:"shutdown,omitempty"`
+	Recovery                    bool                       `json:"recovery,omitempty"`
 	ProcessTerminal             bool                       `json:"processTerminal"`
 	OriginalRuntimeLockAcquired bool                       `json:"originalRuntimeLockAcquired"`
 	Settlement                  *controllerRetirement      `json:"settlement,omitempty"`
@@ -85,19 +91,20 @@ func cmdControllerLegacy(args []string) {
 	if err != nil {
 		var unavailable *controllerHostUnavailable
 		if errors.As(err, &unavailable) {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail})
+			_ = writeControllerResult(map[string]string{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail})
 			return
 		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+	if err := writeControllerResult(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
 func controllerLegacyAction(mode, digest, expected string, expires int64, staged string) (any, error) {
+	defer controllerPhase("legacy.total")()
 	if !controllerDigest(digest) || mode != "inspect" && mode != "retire" && mode != "retire-stopped" {
 		return nil, errors.New("Controller Legacy Action Identity Is Invalid")
 	}
@@ -105,15 +112,18 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 	if err != nil {
 		return nil, err
 	}
+	admitted := controllerPhase("legacy.admission")
+	defer admitted()
 	root, evidence, manifestPath, err := controllerLegacyAdmission(account, staged, digest)
 	if err != nil {
 		return nil, err
 	}
+	admitted()
 	gate, err := controllerAccountLock(account)
 	if err != nil {
 		return nil, err
 	}
-	defer gate()
+	defer func() { if gate != nil { gate() } }()
 	if err := controllerLegacyRevalidate(account); err != nil {
 		return nil, err
 	}
@@ -121,9 +131,23 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 	if err != nil {
 		return nil, err
 	}
-	defer install()
+	defer func() { if install != nil { install() } }()
 	if _, _, err := readControllerManifest(manifestPath, digest); err != nil {
 		return nil, err
+	}
+	recovering, err := controllerLegacyRecoveryPending(root)
+	if err != nil { return nil, err }
+	if !recovering {
+	if err := recoverControllerPublications(root, account, func() {
+		gate()
+		gate = nil
+	}, func() error {
+		var failure error
+		gate, failure = controllerAccountLock(account)
+		return failure
+	}); err != nil {
+		return nil, err
+	}
 	}
 	if mode == "retire-stopped" {
 		if staged == "" || !controllerDigest(expected) || expires <= time.Now().UnixMilli() || expires > time.Now().Add(5*time.Minute).UnixMilli() {
@@ -135,16 +159,21 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 	if err != nil {
 		return nil, err
 	}
-	resuming := false
-	if prior != nil && prior.State == "PREPARED" {
-		abandoned, err := abandonControllerPreparedRetirement(root, prior)
+	resuming := prior != nil && prior.State != "TERMINAL"
+	if prior != nil && prior.State == "PREPARED" && prior.Original.Modern == nil && prior.Original.Kind != "SOURCE_PROTOCOL6_IDLE" {
+		gone, err := controllerOriginalProcessGone(prior.Original.Process)
 		if err != nil {
 			return nil, err
 		}
-		if abandoned {
-			prior = nil
-		} else {
-			resuming = true
+		if gone {
+			abandoned, err := abandonControllerPreparedRetirement(root, prior)
+			if err != nil {
+				return nil, err
+			}
+			if abandoned {
+				prior = nil
+				resuming = false
+			}
 		}
 	}
 	if resuming && mode == "inspect" {
@@ -156,17 +185,12 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		if err := json.Unmarshal(raw, &record); err != nil {
 			return nil, err
 		}
-		if record.OperationID != prior.Original.OperationID {
+		if !reflect.DeepEqual(record, prior.Original) {
 			return nil, errors.New("Prepared Original Retirement Changed")
 		}
-		return map[string]any{"state": "LEGACY", "operationId": record.OperationID, "observationSha256": controllerBytesDigest(raw), "observation": record, "serverTimeMillis": time.Now().UnixMilli()}, nil
+		return map[string]any{"state": "LEGACY", "operationId": record.OperationID, "observationSha256": controllerBytesDigest(raw), "observation": record, "phase": prior.State, "serverTimeMillis": time.Now().UnixMilli()}, nil
 	}
-	if prior != nil && prior.State != "TERMINAL" && !resuming {
-		if mode != "inspect" {
-			return nil, errors.New("Original Owner Retirement Evidence Requires Recovery Before Another Operation")
-		}
-		return map[string]any{"state": "RECOVERY", "operationId": prior.Original.OperationID, "observation": prior.Original}, nil
-	}
+
 	if mode == "inspect" {
 		layout, processes, err := controllerOriginalLayout(root, account)
 		if err != nil {
@@ -183,14 +207,18 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 			copy := candidate
 			process = &copy
 		}
-        if process == nil {
-            if prior != nil {
-                if prior.Original.Layout != *layout { return nil, errors.New("Original Retirement Layout Changed") }
-                if err := controllerOriginalReceipt(account, layout); err != nil { return nil, err }
-                return map[string]string{"state": "TERMINAL", "operationId": prior.Original.OperationID}, nil
-            }
-            return map[string]string{"state": "NONE"}, nil
-        }
+		if process == nil {
+			if prior != nil {
+				if prior.Original.Layout != *layout {
+					return nil, errors.New("Original Retirement Layout Changed")
+				}
+				if err := controllerOriginalReceipt(account, layout); err != nil {
+					return nil, err
+				}
+				return map[string]string{"state": "TERMINAL", "operationId": prior.Original.OperationID}, nil
+			}
+			return map[string]string{"state": "NONE"}, nil
+		}
 		discovery, err := readControllerLegacyDiscovery(layout.RuntimePath)
 		if err != nil {
 			return nil, err
@@ -203,7 +231,9 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		if !sameControllerProcess(*process, watch.identity()) {
 			return nil, errors.New("Legacy Controller Process Changed During Inspection")
 		}
-        if err := controllerOriginalPorts(discovery); err != nil { return nil, err }
+		if err := controllerOriginalPorts(discovery); err != nil {
+			return nil, err
+		}
 		var features controllerLegacyFeatures
 		if err := controllerLegacyRequest(context.Background(), discovery, http.MethodGet, "/features", nil, &features); err != nil {
 			return nil, err
@@ -222,12 +252,17 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		kind := "SOURCE_PROTOCOL6"
 		if modern != nil {
 			kind = "SOURCE_PROTOCOL7"
+		} else if !features.UpgradeDrain {
+			kind = "SOURCE_PROTOCOL6_IDLE"
 		}
 		lockIdentity, err := controllerFileIdentity(filepath.Join(layout.RuntimePath, "service.lock"))
 		if err != nil {
 			return nil, err
 		}
 		record := controllerLegacyInspection{LockIdentity: lockIdentity, SchemaVersion: 1, Kind: kind, ManifestSHA256: digest, Layout: *layout, Process: *process, DiscoverySHA256: discovery.SHA256, Epoch: discovery.Epoch, BuildID: features.BuildID, Protocol: features.Protocol, MinimumProtocol: features.MinimumProtocol, OperationID: operation, Modern: modern}
+		if err := archiveControllerLegacyInspection(root); err != nil {
+			return nil, err
+		}
 		if err := writeControllerLegacyJSON(root, "legacy-inspection.json", record); err != nil {
 			return nil, err
 		}
@@ -268,26 +303,67 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 	if (!resuming && approved.ManifestSHA256 != digest) || approved.Layout.AccountID != account.ID || approved.Layout.InstallPath != root || approved.Process.RuntimePath != approved.Layout.RuntimePath {
 		return nil, errors.New("Approval Does Not Match The Original Owner")
 	}
-	if resuming && (prior.Original.OperationID != approved.OperationID || prior.Original.ManifestSHA256 != approved.ManifestSHA256) {
+	if resuming && !reflect.DeepEqual(prior.Original, approved) {
 		return nil, errors.New("Prepared Original Retirement Changed")
 	}
 	if prior != nil && prior.State == "TERMINAL" && prior.Original.OperationID == approved.OperationID {
+		if !reflect.DeepEqual(prior.Original, approved) {
+			return nil, errors.New("Terminal Original Retirement Changed")
+		}
+		if err := controllerOriginalReceipt(account, &approved.Layout); err != nil {
+			return nil, err
+		}
 		return map[string]string{"state": "TERMINAL", "operationId": approved.OperationID, "observationSha256": expected}, nil
 	}
-    if err := retireControllerLegacy(root, account, &approved, expires); err != nil {
-        return nil, err
-    }
-    if err := controllerOriginalReceipt(account, &approved.Layout); err != nil { return nil, err }
+	handoff := func(work func() error) error {
+		install()
+		install = nil
+		gate()
+		gate = nil
+		result := work()
+		gate, err = controllerAccountLock(account)
+		if err != nil { return err }
+		install, err = controllerFileLock(filepath.Join(evidence, "install.lock"))
+		if err != nil { return err }
+		if err := controllerLegacyRevalidate(account); err != nil { return err }
+		if _, _, err := readControllerManifest(manifestPath, digest); err != nil { return err }
+		retained, err := readControllerLegacyRetirement(root)
+		if err != nil { return err }
+		if retained == nil || !reflect.DeepEqual(retained.Original, approved) || !retained.Recovery { return errors.New("Original Recovery Handoff Changed") }
+		return result
+	}
+	if err := retireControllerLegacy(root, digest, account, &approved, expires, prior, handoff); err != nil {
+		var pending *controllerLegacyPending
+		if errors.As(err, &pending) {
+			return map[string]any{"state": "UPDATE_PENDING", "phase": "PREPARED", "operationId": approved.OperationID, "observationSha256": expected, "ownerRunning": true, "detail": pending.Detail}, nil
+		}
+		return nil, err
+	}
+	if err := controllerOriginalReceipt(account, &approved.Layout); err != nil {
+		return nil, err
+	}
 	return map[string]string{"state": "TERMINAL", "operationId": approved.OperationID, "observationSha256": expected}, nil
 }
 
 func controllerLegacyRuntime(runtimeDir string) error {
+	publication, err := controllerDocumentPublication(filepath.Join(runtimeDir, "retirement.json"))
+	if err != nil { return err }
+	if pending, err := publication.pending(); err != nil {
+		return err
+	} else if pending {
+		return errors.New("Modern Controller Publication Requires Its Original Owner Recovery")
+	}
 	for _, name := range []string{"controller-state", "retirement.json"} {
 		if _, err := os.Lstat(filepath.Join(runtimeDir, name)); err == nil {
 			return errors.New("Modern Controller Authority Requires Its Original Retirement Receipt")
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if pending, err := publication.pending(); err != nil {
+		return err
+	} else if pending {
+		return errors.New("Modern Controller Publication Requires Its Original Owner Recovery")
 	}
 	return controllerSecurePath(runtimeDir, true)
 }
@@ -360,8 +436,8 @@ func readControllerLegacyDiscovery(runtimeDir string) (*controllerLegacyDiscover
 }
 
 func verifyControllerLegacyFeatures(features controllerLegacyFeatures) error {
-	if !features.OK || features.Error != "" || features.Protocol != 6 || features.MinimumProtocol != 6 || !features.UpgradeDrain || !controllerToken(features.BuildID) || features.ActiveProcesses < 0 {
-		return errors.New("Original Controller Is Not The Source-Qualified Protocol6 Drain Owner")
+	if !features.OK || features.Error != "" || features.Protocol != 6 || features.MinimumProtocol != 6 || !controllerToken(features.BuildID) || features.ActiveProcesses < 0 {
+		return errors.New("Original Controller Is Not The Source-Qualified Protocol6 Owner")
 	}
 	return nil
 }
@@ -382,6 +458,7 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 	}
 	var header struct {
 		State    string `json:"state"`
+		Recovery bool `json:"recovery"`
 		Original struct {
 			Kind string `json:"kind"`
 		} `json:"original"`
@@ -390,8 +467,15 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 		return nil, err
 	}
 	fields := []string{"schemaVersion", "state", "original"}
-	if header.State != "PREPARED" {
-		fields = append(fields, "drain")
+	idle := header.Original.Kind == "SOURCE_PROTOCOL6_IDLE"
+	if header.Recovery {
+		fields = append(fields, "recovery")
+	} else if header.State != "PREPARED" {
+		if idle {
+			fields = append(fields, "shutdown")
+		} else {
+			fields = append(fields, "drain")
+		}
 	}
 	if header.State == "TERMINAL" {
 		fields = append(fields, "processTerminal", "originalRuntimeLockAcquired")
@@ -399,8 +483,14 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 			fields = append(fields, "settlement")
 		}
 	}
-	if header.State != "PREPARED" && header.State != "DRAINED" && header.State != "SHUTDOWN_REQUESTED" && header.State != "TERMINAL" {
+	if header.State != "PREPARED" && header.State != "DRAINED" && header.State != "SHUTDOWN_REQUESTED" && header.State != "TERMINAL" && header.State != "RECOVERY_REQUESTED" {
 		return nil, errors.New("Original Legacy Retirement State Requires Recovery")
+	}
+	if header.State == "RECOVERY_REQUESTED" && !header.Recovery || header.Recovery && (header.Original.Kind != "SOURCE_PROTOCOL7" || header.State != "RECOVERY_REQUESTED" && header.State != "TERMINAL") {
+		return nil, errors.New("Original Controller Recovery Handoff Is Invalid")
+	}
+	if idle && header.State == "DRAINED" {
+		return nil, errors.New("Original Idle Controller Cannot Have A Drain Receipt")
 	}
 	var record controllerLegacyRetirement
 	if err := decodeControllerRecord(raw, &record, fields); err != nil {
@@ -417,8 +507,14 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 			return nil, err
 		}
 	}
-	if record.State != "PREPARED" && (!record.Drain.OK || !record.Drain.Complete || record.Drain.Error != "" || record.Drain.Epoch != record.Original.Epoch) {
-		return nil, errors.New("Original Legacy Drain Receipt Is Not Terminal")
+	if record.State != "PREPARED" && !record.Recovery {
+		if idle {
+			if record.Shutdown == nil || record.State == "SHUTDOWN_REQUESTED" && !record.Shutdown.Acknowledged {
+				return nil, errors.New("Original Idle Controller Shutdown Was Not Accepted")
+			}
+		} else if !record.Drain.OK || !record.Drain.Complete || record.Drain.Error != "" || record.Drain.Epoch != record.Original.Epoch {
+			return nil, errors.New("Original Legacy Drain Receipt Is Not Terminal")
+		}
 	}
 	if record.State == "TERMINAL" && (!record.ProcessTerminal || !record.OriginalRuntimeLockAcquired) {
 		return nil, errors.New("Original Legacy Process Retirement Is Unconfirmed")
@@ -427,17 +523,34 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 }
 
 func abandonControllerPreparedRetirement(root string, prior *controllerLegacyRetirement) (bool, error) {
-	unlock, err := controllerFileLock(filepath.Join(prior.Original.Layout.RuntimePath, "service.lock"))
+	lock, err := retainControllerRuntimeLock(filepath.Join(prior.Original.Layout.RuntimePath, "service.lock"), prior.Original.LockIdentity)
 	if err != nil {
+		return false, err
+	}
+	defer lock.close()
+	if err := lock.acquire(); err != nil {
 		return false, nil
 	}
-	defer unlock()
+	gone, err := controllerOriginalProcessGone(prior.Original.Process)
+	if err != nil {
+		return false, err
+	}
+	if !gone {
+		return false, nil
+	}
 	path := filepath.Join(controllerLegacyEvidence(root), "legacy-retirement.json")
 	raw, err := readControllerBytes(path, 65536)
 	if err != nil {
 		return false, err
 	}
-	if err := writeControllerLegacyJSON(root, "legacy-retirement-abandoned-"+prior.Original.OperationID+".json", json.RawMessage(raw)); err != nil {
+	retained := filepath.Join(controllerLegacyEvidence(root), "legacy-retirement-abandoned-"+prior.Original.OperationID+".json")
+	if original, err := readControllerBytes(retained, 65536); err == nil {
+		if !bytes.Equal(original, raw) {
+			return false, errors.New("Original Abandoned Retirement Evidence Changed")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	} else if err := writeControllerLegacyJSON(root, filepath.Base(retained), json.RawMessage(raw)); err != nil {
 		return false, err
 	}
 	if err := os.Remove(path); err != nil {
@@ -450,6 +563,7 @@ func controllerLegacyRequest(ctx context.Context, discovery *controllerLegacyDis
 	if path != "/features" && path != "/drain" && path != "/shutdown" {
 		return errors.New("Legacy Controller Route Is Invalid")
 	}
+	defer controllerPhase("legacy.http."+strings.TrimPrefix(path, "/"))()
 	raw := []byte("{}")
 	var err error
 	if body != nil {
@@ -478,9 +592,9 @@ func controllerLegacyRequest(ctx context.Context, discovery *controllerLegacyDis
 		}
 		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		if json.Unmarshal(detail, &refusal) == nil && refusal.Error != "" && len(refusal.Error) <= 512 && !strings.ContainsAny(refusal.Error, "\r\n") {
-			return errors.New("Original Legacy Owner Refused The Request: " + refusal.Error)
+			return &controllerLegacyRefusal{Detail: "Original Legacy Owner Refused The Request: " + refusal.Error, Status: response.StatusCode, Reason: refusal.Error}
 		}
-		return errors.New("Original Legacy Owner Refused The Request")
+		return &controllerLegacyRefusal{Detail: "Original Legacy Owner Refused The Request", Status: response.StatusCode}
 	}
 	payload, err := io.ReadAll(io.LimitReader(response.Body, 4194305))
 	if err != nil || len(payload) > 4194304 {
@@ -496,112 +610,277 @@ func controllerLegacyRequest(ctx context.Context, discovery *controllerLegacyDis
 	return nil
 }
 
-func retireControllerLegacy(root string, account *controllerAccountIdentity, approved *controllerLegacyInspection, expires int64) error {
-	discovery, err := readControllerLegacyDiscovery(approved.Layout.RuntimePath)
-	if err != nil {
-		return err
-	}
-	if discovery.SHA256 != approved.DiscoverySHA256 || discovery.Epoch != approved.Epoch || discovery.PID != approved.Process.PID {
-		return errors.New("Approved Original Legacy Discovery Changed")
-	}
+type controllerLegacyPending struct{ Detail string }
+
+func (pending *controllerLegacyPending) Error() string { return pending.Detail }
+
+type controllerLegacyRefusal struct {
+	Detail string
+	Status int
+	Reason string
+}
+
+func (refusal *controllerLegacyRefusal) Error() string { return refusal.Detail }
+
+func retireControllerLegacy(root, helperDigest string, account *controllerAccountIdentity, approved *controllerLegacyInspection, expires int64, prior *controllerLegacyRetirement, handoff func(func() error) error) error {
+	defer controllerPhase("legacy.retire")()
 	originalLock, err := retainControllerRuntimeLock(filepath.Join(approved.Layout.RuntimePath, "service.lock"), approved.LockIdentity)
 	if err != nil {
 		return err
 	}
 	defer originalLock.close()
-	watch, err := observeControllerProcess(discovery.PID)
+	state := "PREPARED"
+	var drain controllerLegacyDrain
+	var shutdown *controllerLegacyShutdown
+	idle := approved.Kind == "SOURCE_PROTOCOL6_IDLE"
+	recovery := false
+	if prior != nil && prior.State != "TERMINAL" {
+		if !reflect.DeepEqual(prior.Original, *approved) {
+			return errors.New("Prepared Original Retirement Changed")
+		}
+		state, drain = prior.State, prior.Drain
+		shutdown = prior.Shutdown
+		recovery = prior.Recovery
+	}
+	gone, err := controllerOriginalProcessGone(approved.Process)
 	if err != nil {
 		return err
 	}
-	defer watch.close()
-	if !sameControllerProcess(approved.Process, watch.identity()) {
-		return errors.New("Approved Original Legacy Process Changed")
+	var watch controllerProcessWatch
+	var discovery *controllerLegacyDiscovery
+	if !gone {
+		watch, err = observeControllerProcess(approved.Process.PID)
+		if err != nil {
+			gone, terminalErr := controllerOriginalProcessGone(approved.Process)
+			if terminalErr != nil {
+				return terminalErr
+			}
+			if !gone {
+				return err
+			}
+		} else {
+			defer watch.close()
+			if !sameControllerProcess(approved.Process, watch.identity()) {
+				return errors.New("Approved Original Legacy Process Changed")
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 190*time.Second)
 	defer cancel()
-    if err := controllerOriginalPorts(discovery); err != nil { return err }
-	var features controllerLegacyFeatures
-	if err := controllerLegacyRequest(ctx, discovery, http.MethodGet, "/features", nil, &features); err != nil {
-		return err
-	}
-	modern, err := verifyControllerOriginalOwner(root, account, &approved.Layout, discovery, features)
-	if err != nil {
-		return err
-	}
-	if !sameControllerModernActivation(approved.Modern, modern) {
-		return errors.New("Approved Original Activation Changed")
-	}
-	if features.BuildID != approved.BuildID || time.Now().UnixMilli() >= expires {
-		return errors.New("Approved Original Legacy Build Or Deadline Changed")
-	}
-	if err := watch.current(); err != nil {
-		return err
-	}
-	if err := archiveControllerOriginalRetirement(controllerLegacyEvidence(root)); err != nil {
-		return err
-	}
-	if time.Now().UnixMilli() >= expires {
-		return errors.New("Original Owner Approval Expired Before Drain")
-	}
-	if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "PREPARED", "original": approved}); err != nil {
-		return err
-	}
-	var drain controllerLegacyDrain
-	for {
-		if err := watch.current(); err != nil {
-			return err
-		}
-		drain = controllerLegacyDrain{}
-		if err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/drain", map[string]string{"epoch": approved.Epoch, "operationId": approved.OperationID}, &drain); err != nil {
-			return err
-		}
-		if !drain.OK || drain.Error != "" || drain.Epoch != approved.Epoch {
-			return errors.New("Original Owner Effects Require Recovery")
-		}
-		if drain.Complete {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("Original Owner Drain Requires Recovery")
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "DRAINED", "original": approved, "drain": drain}); err != nil {
-		return err
-	}
-	if err := watch.current(); err != nil {
-		return err
-	}
-	var shutdown struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/shutdown", nil, &shutdown); err != nil {
-		return err
-	}
-	if !shutdown.OK || shutdown.Error != "" {
-		return errors.New("Original Legacy Shutdown Request Was Refused")
-	}
-	if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "SHUTDOWN_REQUESTED", "original": approved, "drain": drain}); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		terminal, err := watch.terminal()
+	if watch != nil && state != "SHUTDOWN_REQUESTED" {
+		discovery, err = readControllerLegacyDiscovery(approved.Layout.RuntimePath)
 		if err != nil {
 			return err
 		}
-		if terminal {
-			break
+		if discovery.SHA256 != approved.DiscoverySHA256 || discovery.Epoch != approved.Epoch || discovery.PID != approved.Process.PID || discovery.Protocol != approved.Protocol || discovery.Protocol == 7 && (discovery.ServiceID != approved.Modern.ServiceID || discovery.BuildID != approved.BuildID) {
+			return errors.New("Approved Original Legacy Discovery Changed")
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return errors.New("Original Legacy Process Exit Requires Recovery")
+		if err := controllerOriginalPorts(discovery); err != nil {
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+	}
+	if recovery {
+		if err := recoverControllerLegacy(root, helperDigest, approved, watch, originalLock, handoff); err != nil { return err }
+		state = "SHUTDOWN_REQUESTED"
+	}
+	if state == "PREPARED" {
+		if watch == nil {
+			if idle {
+				shutdown = &controllerLegacyShutdown{}
+			} else {
+				if approved.Modern == nil {
+					return errors.New("Original Legacy Drain Requires Its Original Owner")
+				}
+				settlement, _, err := readControllerRetirement(approved.Layout.RuntimePath)
+				if err != nil {
+					return err
+				}
+				if err := verifyControllerModernSettlement(approved, settlement); err != nil {
+					return err
+				}
+				drain = controllerLegacyDrain{OK: true, Complete: true, Epoch: approved.Epoch}
+			}
+		} else {
+			var features controllerLegacyFeatures
+			if err := controllerLegacyRequest(ctx, discovery, http.MethodGet, "/features", nil, &features); err != nil {
+				return err
+			}
+			modern, err := verifyControllerOriginalOwner(root, account, &approved.Layout, discovery, features)
+			if err != nil {
+				return err
+			}
+			if !sameControllerModernActivation(approved.Modern, modern) {
+				return errors.New("Approved Original Activation Changed")
+			}
+			if features.BuildID != approved.BuildID || features.Protocol != approved.Protocol || features.MinimumProtocol != approved.MinimumProtocol || time.Now().UnixMilli() >= expires {
+				return errors.New("Approved Original Legacy Build Or Deadline Changed")
+			}
+			if idle != !features.UpgradeDrain {
+				return errors.New("Approved Original Controller Shutdown Capability Changed")
+			}
+			if err := watch.current(); err != nil {
+				return err
+			}
+			if prior == nil || prior.State == "TERMINAL" {
+				if err := archiveControllerOriginalRetirement(controllerLegacyEvidence(root)); err != nil {
+					return err
+				}
+				if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "PREPARED", "original": approved}); err != nil {
+					return err
+				}
+			}
+			if time.Now().UnixMilli() >= expires {
+				return errors.New("Original Owner Approval Expired Before Drain")
+			}
+			if idle {
+				if features.ActiveProcesses != 0 {
+					return &controllerLegacyPending{Detail: "The Older Controller Is Running Servers. Stop Them Before Updating"}
+				}
+				if err := watch.current(); err != nil {
+					return err
+				}
+				if err := originalLock.current(); err != nil {
+					return err
+				}
+				if err := controllerOriginalPorts(discovery); err != nil {
+					return err
+				}
+				var response struct {
+					OK    bool   `json:"ok"`
+					Error string `json:"error"`
+				}
+				if err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/shutdown", nil, &response); err != nil {
+					var refusal *controllerLegacyRefusal
+					if errors.As(err, &refusal) && refusal.Status == http.StatusConflict {
+						return &controllerLegacyPending{Detail: "The Older Controller Is Running Servers. Stop Them Before Updating"}
+					}
+					return err
+				}
+				if !response.OK || response.Error != "" {
+					return errors.New("Original Idle Controller Shutdown Was Refused")
+				}
+				shutdown = &controllerLegacyShutdown{Acknowledged: true}
+				if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "SHUTDOWN_REQUESTED", "original": approved, "shutdown": shutdown}); err != nil {
+					return err
+				}
+				state = "SHUTDOWN_REQUESTED"
+			}
+			for !idle {
+				if err := watch.current(); err != nil {
+					return err
+				}
+				if err := originalLock.current(); err != nil {
+					return err
+				}
+				drain = controllerLegacyDrain{}
+				err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/drain", map[string]string{"epoch": approved.Epoch, "operationId": approved.OperationID}, &drain)
+				if err != nil {
+					var refusal *controllerLegacyRefusal
+					if approved.Modern != nil && errors.As(err, &refusal) && refusal.Status == http.StatusConflict {
+						if err := watch.current(); err != nil {
+							return err
+						}
+						if refusal.Reason == "Controller Effects Require Recovery" && controllerLegacyRecoverySupported(approved) {
+							if err := controllerLegacyRecoveryReady(approved); err != nil { return err }
+							if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "RECOVERY_REQUESTED", "original": approved, "recovery": true}); err != nil { return err }
+							if err := recoverControllerLegacy(root, helperDigest, approved, watch, originalLock, handoff); err != nil { return err }
+							recovery = true
+							state = "SHUTDOWN_REQUESTED"
+							break
+						}
+						return &controllerLegacyPending{Detail: refusal.Detail}
+					}
+					return err
+				}
+				if !drain.OK || drain.Error != "" {
+					if approved.Modern != nil && drain.Epoch == approved.Epoch {
+						if err := watch.current(); err != nil {
+							return err
+						}
+						return &controllerLegacyPending{Detail: "Original Owner Cannot Drain Yet"}
+					}
+					return errors.New("Original Owner Effects Require Recovery")
+				}
+				if drain.Epoch != approved.Epoch {
+					return errors.New("Original Owner Drain Epoch Changed")
+				}
+				if drain.Complete {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return errors.New("Original Owner Drain Requires Recovery")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+		}
+		if !idle && !recovery {
+			if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "DRAINED", "original": approved, "drain": drain}); err != nil {
+				return err
+			}
+			state = "DRAINED"
+		}
+	}
+	if state == "DRAINED" {
+		if watch != nil {
+			terminal, err := watch.terminal()
+			if err != nil {
+				return err
+			}
+			if !terminal {
+				if err := watch.current(); err != nil {
+					return err
+				}
+				if err := originalLock.current(); err != nil {
+					return err
+				}
+				if err := controllerOriginalPorts(discovery); err != nil {
+					return err
+				}
+				var shutdown struct {
+					OK    bool   `json:"ok"`
+					Error string `json:"error"`
+				}
+				if err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/shutdown", nil, &shutdown); err != nil {
+					return err
+				}
+				if !shutdown.OK || shutdown.Error != "" {
+					return errors.New("Original Legacy Shutdown Request Was Refused")
+				}
+			}
+		}
+		if err := writeControllerLegacyJSON(root, "legacy-retirement.json", map[string]any{"schemaVersion": 1, "state": "SHUTDOWN_REQUESTED", "original": approved, "drain": drain}); err != nil {
+			return err
+		}
+	}
+	if watch != nil {
+		finished := controllerPhase("legacy.exit")
+		defer finished()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			terminal, err := watch.terminal()
+			if err != nil {
+				return err
+			}
+			if terminal {
+				break
+			}
+			if time.Now().After(deadline) || ctx.Err() != nil {
+				return errors.New("Original Legacy Process Exit Requires Recovery")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		finished()
 	}
 	if err := originalLock.acquire(); err != nil {
 		return err
+	}
+	gone, err = controllerOriginalProcessGone(approved.Process)
+	if err != nil {
+		return err
+	}
+	if !gone {
+		return errors.New("Original Legacy Process Retirement Is Unconfirmed")
 	}
 	var settlement *controllerRetirement
 	if approved.Modern == nil {
@@ -631,12 +910,23 @@ func retireControllerLegacy(root string, account *controllerAccountIdentity, app
 	} else if err != nil {
 		return err
 	} else {
+		if err := resumeControllerAccountLayout(root, account); err != nil {
+			return err
+		}
 		current, err := readControllerAccountLayout(root)
 		if err != nil || *current != approved.Layout {
 			return errors.New("Original Legacy Layout Changed Before Adoption")
 		}
 	}
 	terminal := map[string]any{"schemaVersion": 1, "state": "TERMINAL", "original": approved, "drain": drain, "processTerminal": true, "originalRuntimeLockAcquired": true}
+	if idle {
+		delete(terminal, "drain")
+		terminal["shutdown"] = shutdown
+	}
+	if recovery {
+		delete(terminal, "drain")
+		terminal["recovery"] = true
+	}
 	if settlement != nil {
 		terminal["settlement"] = settlement
 	}
@@ -644,4 +934,43 @@ func retireControllerLegacy(root string, account *controllerAccountIdentity, app
 		return err
 	}
 	return writeControllerLegacyJSON(root, "legacy-retirement.json", terminal)
+}
+
+func archiveControllerLegacyInspection(root string) error {
+	evidence := controllerLegacyEvidence(root)
+	path := filepath.Join(evidence, "legacy-inspection.json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := controllerSecretPath(path); err != nil {
+		return err
+	}
+	raw, err := readControllerBytes(path, 65536)
+	if err != nil {
+		return err
+	}
+	var prior controllerLegacyInspection
+	if err := json.Unmarshal(raw, &prior); err != nil {
+		return err
+	}
+	if err := validateControllerOriginalObservation(&prior); err != nil {
+		return err
+	}
+	history := filepath.Join(evidence, "inspection-history")
+	if err := controllerPrivateDirectory(history); err != nil {
+		return err
+	}
+	retained := filepath.Join(history, prior.OperationID+".json")
+	if original, err := readControllerBytes(retained, 65536); err == nil {
+		if !bytes.Equal(original, raw) {
+			return errors.New("Original Inspection History Changed")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if err := publishControllerNewFile(retained, raw); err != nil {
+		return err
+	}
+	return syncControllerDirectory(history)
 }

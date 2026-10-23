@@ -433,7 +433,7 @@ final class DesktopAgentFiles {
     }
 
     private static int mode(Path path) throws IOException {
-        if (!Files.getFileStore(path).supportsFileAttributeView("posix")) return Files.isExecutable(path) ? 1 : 0;
+        if (!path.getFileSystem().supportedFileAttributeViews().contains("posix") || !Files.getFileStore(path).supportsFileAttributeView("posix")) return Files.isExecutable(path) ? 1 : 0;
         int value = 0;
         for (PosixFilePermission permission : Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)) value |= 1 << permission.ordinal();
         return value;

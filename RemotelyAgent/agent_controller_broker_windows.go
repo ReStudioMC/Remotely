@@ -1,12 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-    "os"
+	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf16"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -32,7 +40,84 @@ type controllerWindowsRun struct {
 	Epoch          string `json:"epoch"`
 }
 
+type controllerPowerShellSession struct {
+	command *exec.Cmd
+	input io.WriteCloser
+	output *bufio.Reader
+	closed bool
+}
+
+func openControllerPowerShellSession() (*controllerPowerShellSession, error) {
+	defer controllerPhase("powershell.open")()
+	directory, err := windows.GetSystemDirectory()
+	if err != nil { return nil, err }
+	executable := filepath.Join(directory, "WindowsPowerShell", "v1.0", "powershell.exe")
+	if err := controllerSecurePath(executable, false); err != nil { return nil, err }
+	environment, err := controllerWindowsEnvironment(executable, true)
+	if err != nil { return nil, err }
+	script := `$ProgressPreference='SilentlyContinue'
+while($null -ne ($line=[Console]::In.ReadLine())) {
+    try {
+        $code=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+        $values=@(& ([ScriptBlock]::Create($code)))
+        $reply=@{output=($values -join [Environment]::NewLine);error=$false}
+    } catch {$reply=@{output='Controller Task Query Failed';error=$true}}
+    [Console]::Out.WriteLine(($reply|ConvertTo-Json -Compress))
+}`
+	units := utf16.Encode([]rune(script))
+	encoded := make([]byte, len(units)*2)
+	for index, value := range units { binary.LittleEndian.PutUint16(encoded[index*2:], value) }
+	command := exec.Command(executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(encoded))
+	command.Env = environment
+	command.Stderr = io.Discard
+	input, err := command.StdinPipe()
+	if err != nil { return nil, err }
+	output, err := command.StdoutPipe()
+	if err != nil { input.Close(); return nil, err }
+	if err := command.Start(); err != nil { input.Close(); output.Close(); return nil, err }
+	return &controllerPowerShellSession{command: command, input: input, output: bufio.NewReaderSize(output, 65537)}, nil
+}
+
+func (session *controllerPowerShellSession) query(script string) ([]byte, error) {
+	defer controllerPhase("powershell.query")()
+	if session.closed { return nil, errors.New("Controller Task Query Session Is Closed") }
+	timer := time.AfterFunc(30*time.Second, func() { _ = session.command.Process.Kill() })
+	defer timer.Stop()
+	if _, err := io.WriteString(session.input, base64.StdEncoding.EncodeToString([]byte(script))+"\n"); err != nil {
+		session.close()
+		return nil, err
+	}
+	raw, err := session.output.ReadSlice('\n')
+	if err != nil || len(raw) > 65536 {
+		session.close()
+		return nil, errors.New("Controller Task Query Response Is Incomplete Or Too Large")
+	}
+	var result struct {
+		Output string `json:"output"`
+		Error bool `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		session.close()
+		return nil, err
+	}
+	if result.Error { return nil, errors.New("Controller Task Query Failed") }
+	return []byte(result.Output), nil
+}
+
+func (session *controllerPowerShellSession) close() {
+	if session.closed { return }
+	session.closed = true
+	_ = session.input.Close()
+	_ = session.command.Process.Kill()
+	_ = session.command.Wait()
+}
+
 func inspectControllerWindowsTask(root string, pid int64, creation string) (*controllerWindowsTask, error) {
+	return inspectControllerWindowsTaskWith(root, pid, creation, controllerPowerShell)
+}
+
+func inspectControllerWindowsTaskWith(root string, pid int64, creation string, query func(string) ([]byte, error)) (*controllerWindowsTask, error) {
+	defer controllerPhase("broker.task")()
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
@@ -44,11 +129,14 @@ func inspectControllerWindowsTask(root string, pid int64, creation string) (*con
 	}
 	java := strings.ReplaceAll(selected.JavaPath, "'", "''")
 	script := `$ErrorActionPreference='Stop'
-$service=New-Object -ComObject 'Schedule.Service'
-$service.Connect()
+if($null -eq $global:controllerScheduler) {
+    $global:controllerScheduler=New-Object -ComObject 'Schedule.Service'
+    $global:controllerScheduler.Connect()
+}
+$service=$global:controllerScheduler
 $task=$null
-foreach($item in $service.GetFolder('\').GetTasks(0)) {if($item.Name -eq '` + name + `') {$task=$item; break}}
-if($null -eq $task) {Write-Output '{"exists":false,"state":0,"verified":false}'; exit 0}
+try {$task=$service.GetFolder('\').GetTask('` + name + `')} catch {if($_.Exception.HResult -ne -2147024894 -and ($null -eq $_.Exception.InnerException -or $_.Exception.InnerException.HResult -ne -2147024894)) {throw}}
+if($null -eq $task) {Write-Output '{"exists":false,"state":0,"verified":false}'; return}
 $verified=$false
 $history=$false
 $instanceGuid=''
@@ -56,6 +144,7 @@ $enginePidValue=0
 $engineStart=''
 $parentPidValue=0
 `
+	var watch controllerProcessWatch
 	if pid > 0 {
 		if _, err := strconv.ParseUint(creation, 10, 64); err != nil {
 			return nil, errors.New("Controller Kernel Creation Identity Is Invalid")
@@ -63,17 +152,28 @@ $parentPidValue=0
 		if !controllerActivationPattern.MatchString(selected.LaunchID) {
 			return nil, errors.New("Controller Task Launch Identity Is Missing")
 		}
+		watch, err = observeControllerProcess(pid)
+		if err != nil { return nil, err }
+		defer watch.close()
+		process := watch.identity()
+		if process.Start != creation || process.LaunchID != selected.LaunchID || !strings.EqualFold(process.Executable, selected.JavaPath) {
+			return nil, errors.New("Controller Task Kernel Identity Changed")
+		}
+		native := watch.(*controllerWindowsProcess)
+		var basic windows.PROCESS_BASIC_INFORMATION
+		if err := windows.NtQueryInformationProcess(native.handle, windows.ProcessBasicInformation, unsafe.Pointer(&basic), uint32(unsafe.Sizeof(basic)), nil); err != nil { return nil, err }
+		var session uint32
+		if err := windows.ProcessIdToSessionId(uint32(pid), &session); err != nil { return nil, err }
 		script += `$pidValue=` + strconv.FormatInt(pid, 10) + `
 $expectedStart=[DateTime]::FromFileTimeUtc(` + creation + `)
-$process=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$pidValue)
-if($null -eq $process -or [Math]::Abs($process.CreationDate.ToFileTimeUtc()-$expectedStart.ToFileTimeUtc()) -gt 10) {throw 'Controller Kernel Process Creation Changed'}
-$owner=Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
-if($owner.ReturnValue -ne 0 -or $owner.Sid -ne '` + user.User.Sid.String() + `') {throw 'Controller Process User Changed'}
-$principal=[string]$task.Definition.Principal.UserId
+$parentPidNative=` + strconv.FormatUint(uint64(basic.InheritedFromUniqueProcessId), 10) + `
+$sessionNative=` + strconv.FormatUint(uint64(session), 10) + `
+$definition=$task.Definition
+$principal=[string]$definition.Principal.UserId
 if($principal.StartsWith('S-1-')) {$sid=$principal} else {$sid=(New-Object System.Security.Principal.NTAccount($principal)).Translate([System.Security.Principal.SecurityIdentifier]).Value}
-if($sid -ne '` + user.User.Sid.String() + `' -or ([int]$task.Definition.Principal.LogonType -ne 2 -and [int]$task.Definition.Principal.LogonType -ne 3) -or $task.Definition.Actions.Count -ne 1) {throw 'Controller Task Principal Or Action Changed'}
-if([int]$task.Definition.Principal.LogonType -eq 3 -and [int]$process.SessionId -le 0) {throw 'Controller Interactive Session Changed'}
-$action=$task.Definition.Actions.Item(1)
+if($sid -ne '` + user.User.Sid.String() + `' -or ([int]$definition.Principal.LogonType -ne 2 -and [int]$definition.Principal.LogonType -ne 3) -or $definition.Actions.Count -ne 1) {throw 'Controller Task Principal Or Action Changed'}
+if([int]$definition.Principal.LogonType -eq 3 -and $sessionNative -le 0) {throw 'Controller Interactive Session Changed'}
+$action=$definition.Actions.Item(1)
 if([int]$action.Type -ne 0 -or -not [string]::Equals([IO.Path]::GetFullPath($action.Path),[IO.Path]::GetFullPath('` + java + `'),[StringComparison]::OrdinalIgnoreCase)) {throw 'Controller Task Action Image Changed'}
 $noncePattern='(?:^| )-Drestudio\.controller\.launchId=` + selected.LaunchID + `(?: |$)'
 if([regex]::Matches([string]$action.Arguments,$noncePattern).Count -ne 1) {throw 'Controller Task Launch Argument Changed'}
@@ -84,13 +184,16 @@ try {
         $running.Refresh()
         $instanceGuid=([Guid]$running.InstanceGuid).ToString('D')
         $enginePidValue=[long]$running.EnginePID
-        $parentPidValue=[long]$process.ParentProcessId
+        $parentPidValue=$parentPidNative
         if($instanceGuid -ne [Guid]::Empty.ToString('D') -and $running.Path -eq '\` + name + `' -and [int]$running.State -eq 4 -and $enginePidValue -gt 0 -and ($enginePidValue -eq $pidValue -or $parentPidValue -eq $enginePidValue)) {
-            $engine=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$enginePidValue)
-            if($null -ne $engine -and $engine.CreationDate.ToFileTimeUtc() -le $expectedStart.ToFileTimeUtc()) {
-                $engineStart=$engine.CreationDate.ToFileTimeUtc().ToString()
-                $verified=$true
-            }
+            $engine=[Diagnostics.Process]::GetProcessById($enginePidValue)
+            try {
+                $created=$engine.StartTime.ToUniversalTime().ToFileTimeUtc()
+                if(-not $engine.HasExited -and $created -le $expectedStart.ToFileTimeUtc()) {
+                    $engineStart=$created.ToString()
+                    $verified=$true
+                }
+            } finally {$engine.Dispose()}
         }
     }
 } catch {$verified=$false}
@@ -124,9 +227,12 @@ if(-not $verified) {
 `
 	}
 	script += `@{exists=$true;state=[int]$task.State;verified=$verified;history=$history;instanceGuid=$instanceGuid;enginePid=$enginePidValue;engineStart=$engineStart;parentPid=$parentPidValue}|ConvertTo-Json -Compress`
-	raw, err := controllerPowerShell(script)
+	raw, err := query(script)
 	if err != nil {
 		return nil, controllerUnavailable("WINDOWS_TASK_IDENTITY", "Task Scheduler S4U Access And Readable Same-Account Process Identity Are Required")
+	}
+	if watch != nil {
+		if err := watch.current(); err != nil { return nil, err }
 	}
 	var result controllerWindowsTask
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -136,11 +242,15 @@ if(-not $verified) {
 }
 
 func startControllerHostBroker(root string, selected *controllerSelection, java string, arguments []string, directory string) error {
+	defer controllerPhase("broker.start")()
 	previous, err := readControllerStartupReceipt(root)
 	if err != nil {
 		return err
 	}
-	task, err := inspectControllerWindowsTask(root, 0, "")
+	session, err := openControllerPowerShellSession()
+	if err != nil { return err }
+	defer session.close()
+	task, err := inspectControllerWindowsTaskWith(root, 0, "", session.query)
 	if err != nil {
 		return err
 	}
@@ -157,8 +267,8 @@ func startControllerHostBroker(root string, selected *controllerSelection, java 
         if len(detail) > 160 { detail = detail[:160] }
         return controllerUnavailable("WINDOWS_USER_TASK", "Could Not Register Controller Task: " + detail)
 	}
-	script := `$ErrorActionPreference='Stop'; $service=New-Object -ComObject 'Schedule.Service'; $service.Connect(); $task=$service.GetFolder('\').GetTask('` + controllerStartupName(root) + `'); $running=$task.Run($null); if($null -eq $running) {throw 'Controller Task Did Not Return Its Running Instance'}; @{instanceGuid=([Guid]$running.InstanceGuid).ToString('D')}|ConvertTo-Json -Compress`
-	raw, err := controllerPowerShell(script)
+	script := `$ErrorActionPreference='Stop'; $service=$global:controllerScheduler; $task=$service.GetFolder('\').GetTask('` + controllerStartupName(root) + `'); $running=$task.Run($null); if($null -eq $running) {throw 'Controller Task Did Not Return Its Running Instance'}; @{instanceGuid=([Guid]$running.InstanceGuid).ToString('D')}|ConvertTo-Json -Compress`
+	raw, err := session.query(script)
 	if err != nil {
 		return controllerBrokerFailure(err)
 	}
@@ -175,6 +285,7 @@ func startControllerHostBroker(root string, selected *controllerSelection, java 
 }
 
 func verifyControllerHostBroker(root string, receipt *controllerStartupReceipt, discovery *controllerDiscovery) error {
+	defer controllerPhase("broker.verify")()
 	if receipt.Kind != "windows-user-task" || receipt.Target != "\\"+controllerStartupName(root) {
 		return errors.New("Controller Task Identity Changed")
 	}
@@ -212,7 +323,10 @@ func verifyControllerHostBroker(root string, receipt *controllerStartupReceipt, 
 	if process.ExecutableIdentity != image || !strings.EqualFold(process.Executable, selected.JavaPath) || process.RuntimePath != runtimeDir || process.LaunchID != selected.LaunchID || discovery.LaunchID != selected.LaunchID {
 		return errors.New("Controller Task JVM Does Not Match The Selected Kernel Image And Runtime")
 	}
-	task, err := inspectControllerWindowsTask(root, discovery.PID, process.Start)
+	session, err := openControllerPowerShellSession()
+	if err != nil { return err }
+	defer session.close()
+	task, err := inspectControllerWindowsTaskWith(root, discovery.PID, process.Start, session.query)
 	if err != nil {
 		return err
 	}
@@ -259,7 +373,7 @@ func verifyControllerHostBroker(root string, receipt *controllerStartupReceipt, 
 		if difference > 10 || actualStart > childStart {
 			return errors.New("Controller Task Engine Creation Changed")
 		}
-		repeated, err := inspectControllerWindowsTask(root, discovery.PID, process.Start)
+		repeated, err := inspectControllerWindowsTaskWith(root, discovery.PID, process.Start, session.query)
 		if err != nil {
 			return err
 		}
@@ -338,6 +452,7 @@ func controllerHostEnvironment(executable string) ([]string, error) {
 }
 
 func controllerWindowsEnvironment(executable string, enrolled bool) ([]string, error) {
+	defer controllerPhase("windows.environment")()
 	token := windows.GetCurrentProcessToken()
 	home, err := token.GetUserProfileDirectory()
 	if err != nil {
@@ -384,7 +499,15 @@ func controllerWindowsEnvironment(executable string, enrolled bool) ([]string, e
 		return nil, err
 	}
 	powershell := filepath.Join(system, "WindowsPowerShell", "v1.0")
-	return []string{"SystemRoot=" + root, "WINDIR=" + root, "USERPROFILE=" + home, "APPDATA=" + roaming, "LOCALAPPDATA=" + local, "TEMP=" + temporary, "TMP=" + temporary, "ComSpec=" + filepath.Join(system, "cmd.exe"), "PATH=" + system + ";" + powershell + ";" + filepath.Join(system, "wbem"), "PSModulePath=" + filepath.Join(powershell, "Modules")}, nil
+	programData := filepath.Dir(account.AnchorDirectory)
+	return []string{
+		"SystemRoot=" + root, "SystemDrive=" + filepath.VolumeName(root), "WINDIR=" + root, "USERPROFILE=" + home,
+		"ProgramData=" + programData, "ALLUSERSPROFILE=" + programData,
+		"APPDATA=" + roaming, "LOCALAPPDATA=" + local, "TEMP=" + temporary, "TMP=" + temporary,
+		"ComSpec=" + filepath.Join(system, "cmd.exe"),
+		"PATH=" + system + ";" + powershell + ";" + filepath.Join(system, "wbem"),
+		"PSModulePath=" + filepath.Join(powershell, "Modules"),
+	}, nil
 }
 
 func controllerUnstartedBroker(root string, selected *controllerSelection) (bool, error) {

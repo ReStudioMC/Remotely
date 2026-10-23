@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -127,7 +128,9 @@ func controllerAccountData(account *controllerAccountIdentity) (string, error) {
 	return filepath.Join(account.Home, ".local", "share", "restudio"), nil
 }
 
-func controllerAccountPrepare(account *controllerAccountIdentity) error                   { return nil }
+func controllerAccountPrepare(account *controllerAccountIdentity) error {
+	return resumeControllerAccountLayout(filepath.Join(account.LocatorDirectory, "installation"), account)
+}
 func controllerAccountVerifyLayout(root string, raw []byte) error                         { return nil }
 func controllerAccountPublishLayout(account *controllerAccountIdentity, raw []byte) error { return nil }
 
@@ -165,22 +168,42 @@ func controllerAccountResidentLayout(root string) (*controllerAccountLayout, boo
 func controllerPrepareUploadFile(path string) error { return nil }
 
 func controllerOriginalLayout(root string, account *controllerAccountIdentity) (*controllerAccountLayout, []controllerProcessIdentity, error) {
-    return controllerCandidateLayout(root, account)
+	return controllerCandidateLayout(root, account)
 }
 
 func controllerOriginalDiscovery(path string) error { return controllerSecretPath(path) }
-func controllerOriginalBrokers(account *controllerAccountIdentity) error { return controllerPersistentInventory(account) }
+func controllerOriginalBrokers(account *controllerAccountIdentity) error {
+	return controllerPersistentInventory(account)
+}
 
-func controllerOriginalReceipt(account *controllerAccountIdentity, layout *controllerAccountLayout) error { return nil }
+func controllerOriginalReceipt(account *controllerAccountIdentity, layout *controllerAccountLayout) error {
+	return nil
+}
 
 func controllerRetireStoppedDiscovery(account *controllerAccountIdentity, root, digest, expected string, expires int64) (any, error) {
-    return nil, errors.New("Stopped Discovery Recovery Requires Windows Private Enrollment")
+	return nil, errors.New("Stopped Discovery Recovery Requires Windows Private Enrollment")
 }
 
 func controllerOriginalPorts(discovery *controllerLegacyDiscovery) error { return nil }
 
-func controllerUnstartedBroker(root string, selected *controllerSelection) (bool, error) { return false, nil }
+func controllerUnstartedBroker(root string, selected *controllerSelection) (bool, error) {
+	return false, nil
+}
 
 func controllerAdoptStoppedRuntime(root, runtimeDir string) (bool, error) {
 	return false, nil
+}
+
+func controllerLayoutRootIdentity(path string) (string, error) {
+	if err := controllerSecurePath(path, true); err != nil {
+		return "", err
+	}
+	var info unix.Stat_t
+	if err := unix.Lstat(path, &info); err != nil {
+		return "", err
+	}
+	if uint32(info.Mode)&unix.S_IFMT != unix.S_IFDIR {
+		return "", errors.New("Controller Layout Root Type Changed")
+	}
+	return fmt.Sprintf("%d:%d", info.Dev, info.Ino), nil
 }

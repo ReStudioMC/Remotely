@@ -15,6 +15,9 @@ import restudio.rebase.account.AccountManager;
 import restudio.rebase.backup.BackupManager;
 import restudio.rebase.backup.ControllerBackupManager;
 import restudio.rebase.backup.DesktopControllerBackups;
+import restudio.rebase.controller.ControllerScope;
+import restudio.rebase.backend.RemotePath;
+import restudio.rebase.util.ssh.SshControllerInstaller;
 import restudio.rebase.content.app.DesktopPackRuntime;
 import restudio.rebase.content.app.DesktopContentPacks;
 import restudio.rebase.cache.CacheManager;
@@ -56,9 +59,13 @@ import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.util.UserDataPaths;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.function.Function;
 import restudio.rebase.backend.BackendFactory;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.impl.LocalBackend;
@@ -102,12 +109,26 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private record SshOwner(SSHManager.ConnectionBinding binding, DesktopSshController controller) { }
     private final Map<String, SshOwner> sshControllers = new HashMap<>();
     private final Runnable controllerInstances = this::enrollLocalServers;
+    private final AtomicBoolean controllerChangePending = new AtomicBoolean();
+    private final Runnable controllerChanges = this::controllerProjectionChanged;
     private volatile boolean controllerStarted;
     private CompletableFuture<Void> controllerStartup;
     private CompletableFuture<Void> controllerConnection;
+    private CompletableFuture<Void> controllerInventory;
+    private ControllerBinding controllerProfile;
+    private long controllerGeneration;
+    private long controllerUsableStart;
+    private boolean controllerUsablePublished;
+    private boolean controllerBackupsStarted;
+    private Consumer<CompletableFuture<Void>> controllerObserver;
+    private boolean controllerRetryPending;
+    private long controllerRetryDelay;
     private boolean servicesClosed;
     private boolean servicesDraining;
     private CompletableFuture<Void> drainingServices;
+    private CompletableFuture<Void> closingServices;
+    private final Map<String, CompletableFuture<Void>> drains = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<Void>> closes = new ConcurrentHashMap<>();
     private final OptionsPresetManager optionsPresetManager;
     private final PlaytimeManager playtimeManager;
     private final ResourceListManager resourceListManager;
@@ -171,7 +192,17 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             this.controller = session(applicationDir);
             this.controller.serverOwners(controllerOwners);
             this.javaManager = controller.java();
-            this.backupManager = new ControllerBackupManager(new BackupManager(applicationDir, false), new DesktopControllerBackups(controller, () -> instanceManager));
+            this.backupManager = new ControllerBackupManager(new BackupManager(applicationDir, false), new DesktopControllerBackups(controller, () -> instanceManager, new DesktopControllerBackups.RestoreHost() {
+                public String actor() { return restoreActor(); }
+                public CompletableFuture<Void> read(ControllerBackupManager.Restore original) { return sshController(restoreHost(original), ignored -> { }).attachRestored(original); }
+                public CompletableFuture<Void> verify(ControllerBackupManager.Restore original) { return sshController(restoreHost(original), ignored -> { }).verifyRestore(original); }
+                public CompletableFuture<ControllerBackupManager.ArchiveSource> prove(ControllerBackupManager.Restore original) {
+                    return sshController(restoreHost(original), ignored -> { }).proveRestore(original, Instant.now().plusSeconds(300));
+                }
+                public CompletableFuture<Void> prepare(ControllerBackupManager.Restore original, Consumer<ControllerScope> bound, boolean readOnly) {
+                    return prepareRestore(original, bound, readOnly);
+                }
+            }));
             this.optionsPresetManager = new OptionsPresetManager(applicationDir);
             this.playtimeManager = new PlaytimeManager(applicationDir);
             this.resourceListManager = new ResourceListManager(applicationDir);
@@ -194,6 +225,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             instanceManager.installPackRuntime(new DesktopPackRuntime(controller, applicationDir, instanceManager, javaManager, resourceMetadataManager, resourceProviders, ignored -> content.packs()), isServerEnvironment());
             init();
             instanceManager.addChangeListener(controllerInstances);
+            controller.serverAvailabilityChanged(this::controllerProjectionChanged);
+            controller.projection().addChangeListener(controllerChanges);
             if (bootstrap.start()) start();
             StartupTiming.mark("remotely.manager.ready");
         } catch (RuntimeException | Error failure) {
@@ -219,62 +252,204 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         synchronized (this) {
             requireServicesOpen();
             if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
-            if (controllerStartup == null) controllerStartup = startController();
-            connecting = controllerConnection;
+            if (controllerStartup == null || controllerStartup.isDone() && (controllerStartup.isCompletedExceptionally()
+                    || !controllerConnected() || !controller.serversReady(instanceManager))) startController();
+            connecting = controllerStartup;
         }
-        long started = Profiler.start();
-        try { connecting.join(); }
-        finally { Profiler.end("remotely.controller.wait", started); }
+        connecting.whenComplete((ignored, failure) -> {
+            synchronized (this) {
+                if (connecting != controllerStartup || servicesClosed || servicesDraining) return;
+                if (failure != null) retryController();
+                else controllerRetryDelay = 0;
+            }
+        });
     }
 
-    private CompletableFuture<Void> startController() {
-        StartupTiming.mark("remotely.java-runtimes.begin");
-        CompletableFuture<Void> starting;
-        try {
-            long connecting = Profiler.start();
-            controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), Instant.now().plus(CONTROLLER_START))
-                    .thenApply(ignored -> (Void) null).whenComplete((ignored, failure) -> Profiler.end("controller.profile.enroll", connecting));
-            CompletableFuture<Void> inventory = controllerConnection.thenCompose(ignored -> {
-                synchronized (this) {
-                    requireServicesOpen();
-                    if (servicesDraining) return CompletableFuture.completedFuture(null);
-                    long detecting = Profiler.start();
-                    return javaManager.ensureRuntimes().whenComplete((result, failure) -> Profiler.end("controller.java.inventory", detecting));
-                }
-            });
-            CompletableFuture<Void> enrollment = controllerConnection.thenCompose(ignored -> {
-                synchronized (this) {
-                    requireServicesOpen();
-                    if (servicesDraining) return CompletableFuture.completedFuture(null);
-                    controllerStarted = true;
-                    long enrolling = Profiler.start();
-                    return controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, Instant.now().plus(CONTROLLER_START))
-                            .whenComplete((result, failure) -> Profiler.end("controller.servers.enroll", enrolling));
-                }
-            }).handle((ignored, failure) -> {
-                synchronized (this) {
-                    if (!servicesClosed && !servicesDraining && controllerStarted) backupManager.start();
-                }
-                if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
-                return (Void) null;
-            });
-            starting = CompletableFuture.allOf(enrollment, inventory);
-        } catch (RuntimeException failure) {
-            starting = CompletableFuture.failedFuture(failure);
-            controllerConnection = starting;
+    public synchronized boolean controllerConnected() {
+        if (servicesClosed || servicesDraining || controllerProfile == null || controllerConnection == null
+                || !controllerConnection.isDone() || controllerConnection.isCompletedExceptionally()) return false;
+        return controller.profileReady(controllerProfile);
+    }
+
+    public synchronized Runnable observeController(Consumer<CompletableFuture<Void>> observer) {
+        controllerObserver = Objects.requireNonNull(observer);
+        if (controllerStartup != null) observer.accept(controllerStartup.copy());
+        return () -> {
+            synchronized (RemotelyManager.this) {
+                if (controllerObserver == observer) controllerObserver = null;
+            }
+        };
+    }
+
+    private void retryController() {
+        long delay;
+        synchronized (this) {
+            if (servicesClosed || servicesDraining || controllerRetryPending) return;
+            controllerRetryPending = true;
+            controllerRetryDelay = controllerRetryDelay == 0 ? 15_000 : Math.min(300_000, controllerRetryDelay * 2);
+            delay = controllerRetryDelay;
         }
-        StartupTiming.mark("remotely.java-runtimes.requested");
-        return starting.whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
+        CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS).execute(() -> {
+            CompletableFuture<Void> connecting;
+            synchronized (this) {
+                controllerRetryPending = false;
+                if (servicesClosed || servicesDraining || controllerStartup == null || !controllerStartup.isCompletedExceptionally()) return;
+                startController();
+                connecting = controllerStartup;
+            }
+            connecting.whenComplete((ignored, failure) -> {
+                synchronized (this) {
+                    if (connecting != controllerStartup || servicesClosed || servicesDraining) return;
+                    if (failure != null) retryController();
+                    else controllerRetryDelay = 0;
+                }
+            });
+        });
+    }
+
+    private void startController() {
+        long generation = ++controllerGeneration;
+        long started = Profiler.start();
+        if (controllerStartup == null) {
+            controllerUsableStart = started;
+            StartupTiming.mark("remotely.controller-first-usable.begin");
+        }
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        controllerStartup = result;
+        controllerStarted = false;
+        StartupTiming.mark("remotely.controller-operation.begin");
+        CompletableFuture<Void> work;
+        try {
+            if (!controllerConnected()) {
+                controllerInventory = null;
+                controllerProfile = null;
+                long connecting = Profiler.start();
+                controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), Instant.now().plus(CONTROLLER_START))
+                        .thenAcceptAsync(workspace -> {
+                            synchronized (this) {
+                                requireControllerAttempt(generation);
+                                if (!workspace.binding().equals(controller.profile().binding())) throw new IllegalStateException("The Controller Profile Changed Before Connection");
+                                controllerProfile = workspace.binding();
+                            }
+                        }).whenComplete((ignored, failure) -> {
+                            Profiler.end("controller.profile.enroll", connecting);
+                            StartupTiming.mark(failure == null ? "remotely.controller-profile.ready" : "remotely.controller-profile.failed");
+                        });
+            }
+            CompletableFuture<Void> inventory = controllerConnection.thenComposeAsync(ignored -> {
+                synchronized (this) {
+                    requireControllerAttempt(generation);
+                    if (!controllerConnected()) throw new IllegalStateException("The Controller Profile Changed Before Java Inventory");
+                    if (controllerInventory == null || controllerInventory.isCompletedExceptionally()) {
+                        long detecting = Profiler.start();
+                        StartupTiming.mark("remotely.java-runtimes.begin");
+                        controllerInventory = javaManager.ensureRuntimes().whenComplete((value, failure) -> {
+                            Profiler.end("controller.java.inventory", detecting);
+                            StartupTiming.mark(failure == null ? "remotely.java-runtimes.ready" : "remotely.java-runtimes.failed");
+                        });
+                    }
+                    return controllerInventory.copy();
+                }
+            });
+            CompletableFuture<Void> enrollment = controllerConnection.thenComposeAsync(ignored -> {
+                long enrolling = Profiler.start();
+                StartupTiming.mark("remotely.controller-servers.begin");
+                return enrollControllerServers(generation, Instant.now().plus(CONTROLLER_START)).whenComplete((value, failure) -> {
+                    Profiler.end("controller.servers.enroll", enrolling);
+                    StartupTiming.mark(failure == null ? "remotely.controller-servers.ready" : "remotely.controller-servers.failed");
+                });
+            });
+            work = all(List.of(inventory, enrollment), "Controller Startup Is Still Incomplete").thenRunAsync(() -> {
+                synchronized (this) {
+                    requireControllerAttempt(generation);
+                    if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
+                    if (controllerBackupsStarted) return;
+                }
+                backupManager.start();
+                synchronized (this) { controllerBackupsStarted = true; }
+            });
+        } catch (RuntimeException failure) {
+            work = CompletableFuture.failedFuture(failure);
+        }
+        work.whenCompleteAsync((ignored, failure) -> {
+            Throwable outcome = failure;
+            boolean firstUsable = false;
+            synchronized (this) {
+                if (outcome == null) {
+                    try {
+                        requireControllerAttempt(generation);
+                        if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
+                        controllerStarted = true;
+                        if (!controllerUsablePublished) {
+                            controllerUsablePublished = true;
+                            firstUsable = true;
+                        }
+                    } catch (RuntimeException changed) { outcome = changed; }
+                }
+            }
+            try {
+                Profiler.end("controller.startup.attempt", started);
+                if (firstUsable) {
+                    Profiler.end("controller.first-usable-operation", controllerUsableStart);
+                    StartupTiming.mark("remotely.controller-first-usable.ready");
+                }
+                StartupTiming.mark(outcome == null ? "remotely.controller-operation.ready" : "remotely.controller-operation.failed");
+                if (outcome != null) controllerFailed(outcome);
+            } finally {
+                finish(result, outcome);
+                if (outcome == null) controllerProjectionChanged();
+            }
+        });
+        if (controllerObserver != null) {
+            try { controllerObserver.accept(result.copy()); }
+            catch (RuntimeException failure) {
+                ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Controller Startup Could Not Be Displayed", failure);
+            }
+        }
+    }
+
+    private CompletableFuture<Void> enrollControllerServers(long generation, Instant deadline) {
+        synchronized (this) {
+            requireControllerAttempt(generation);
+            if (!controllerConnected()) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Profile Changed Before Server Enrollment"));
+            if (!Instant.now().isBefore(deadline)) return CompletableFuture.failedFuture(new IllegalStateException("Local Server Enrollment Timed Out"));
+        }
+        return controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, deadline).thenComposeAsync(ignored -> {
+            synchronized (this) {
+                requireControllerAttempt(generation);
+                if (!controllerConnected()) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Profile Changed During Server Enrollment"));
+                if (controller.serversReady(instanceManager)) return CompletableFuture.completedFuture(null);
+            }
+            return enrollControllerServers(generation, deadline);
+        });
+    }
+
+    private void requireControllerAttempt(long generation) {
+        requireServicesOpen();
+        if (servicesDraining || generation != controllerGeneration) throw new CancellationException("Controller Startup Was Superseded Or Closed");
     }
 
     private void requireServicesOpen() {
         if (servicesClosed) throw new IllegalStateException("Remotely Services Are Closed");
     }
 
+    private void controllerProjectionChanged() {
+        if (!controllerChangePending.compareAndSet(false, true)) return;
+        CompletableFuture.runAsync(() -> {
+            synchronized (this) {
+                controllerChangePending.set(false);
+                if (servicesClosed || servicesDraining || controllerStartup == null || !controllerStartup.isDone() || controllerStartup.isCompletedExceptionally()) return;
+                if (!controllerConnected() || !controller.serversReady(instanceManager)) {
+                    controllerStarted = false;
+                    start();
+                }
+            }
+        });
+    }
+
     private synchronized void enrollLocalServers() {
         if (servicesClosed || servicesDraining) return;
-        if (controllerStarted) controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, Instant.now().plus(CONTROLLER_START))
-                .whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
+        if (controllerStartup != null && controllerStartup.isDone()) start();
         for (SshOwner owner : List.copyOf(sshControllers.values())) if (owner.binding().current() && owner.controller().ready()) {
             owner.controller().enrollServers(Instant.now().plus(CONTROLLER_START))
                     .whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
@@ -292,96 +467,133 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     public CompletableFuture<Void> drain() {
         CompletableFuture<Void> result;
-        CompletableFuture<Void> starting;
-        List<CompletableFuture<Void>> remotes = new ArrayList<>();
-        Instant deadline = Instant.now().plus(CONTROLLER_DRAIN);
+        List<CompletableFuture<?>> pending = new ArrayList<>();
         synchronized (this) {
             if (servicesClosed) return CompletableFuture.completedFuture(null);
-            if (drainingServices != null && !drainingServices.isCompletedExceptionally()) {
-                return drainingServices.copy().orTimeout(CONTROLLER_DRAIN.toMillis(), TimeUnit.MILLISECONDS);
-            }
             servicesDraining = true;
             controllerStarted = false;
+            if (drainingServices != null && !drainingServices.isCompletedExceptionally()) return drainingServices.copy();
+            CompletableFuture<Void> starting = controllerStartup != null ? controllerStartup : controllerConnection;
+            CompletableFuture<Void> setup = starting == null ? CompletableFuture.completedFuture(null) : starting.handle((ignored, failure) -> null);
+            Instant deadline = Instant.now().plus(CONTROLLER_DRAIN);
+            pending.add(step(drains, "setup", () -> setup));
+            List<CompletableFuture<?>> remoteWork = new ArrayList<>();
+            for (var entry : Map.copyOf(sshControllers).entrySet()) remoteWork.add(step(drains, "ssh:" + entry.getKey(), () -> entry.getValue().controller().drain()));
+            pending.addAll(remoteWork);
+            CompletableFuture<Void> sources = all(remoteWork);
+            CompletableFuture<Void> admitted = all(List.of(setup, sources));
+            pending.add(step(drains, "controller", () -> admitted.thenCompose(ignored -> controller == null ? CompletableFuture.completedFuture(null) : controller.drain(deadline))));
+            pending.add(step(drains, "backends", () -> admitted.thenCompose(ignored -> drainBackends(deadline))));
+            pending.add(step(drains, "packs", () -> admitted.thenCompose(ignored -> instanceManager == null ? CompletableFuture.completedFuture(null) : instanceManager.quiescePacks(deadline))));
+            pending.add(step(drains, "backups", () -> admitted.thenCompose(ignored -> backupManager == null ? CompletableFuture.completedFuture(null) : backupManager.quiesce(deadline))));
             result = new CompletableFuture<>();
             drainingServices = result;
-            starting = controllerConnection == null ? CompletableFuture.completedFuture(null) : controllerConnection;
-            sshControllers.values().forEach(owner -> remotes.add(owner.controller().drain()));
         }
-        CompletableFuture<Throwable> settling = starting.<Throwable>handle((ignored, failure) -> null);
-        for (CompletableFuture<Void> remote : remotes) settling = settle(settling, () -> remote);
-        if (controller != null) settling = settle(settling, () -> controller.drain(deadline));
-        if (instanceManager != null) settling = settle(settling, () -> drainBackends(deadline));
-        if (instanceManager != null) settling = settle(settling, () -> instanceManager.quiescePacks(deadline));
-        if (backupManager != null) settling = settle(settling, () -> backupManager.quiesce(deadline));
-        settling.whenComplete((failure, unexpected) -> {
-            if (unexpected != null) result.completeExceptionally(unexpected);
-            else if (failure != null) result.completeExceptionally(failure);
-            else result.complete(null);
-        });
-        return result.copy().orTimeout(CONTROLLER_DRAIN.toMillis(), TimeUnit.MILLISECONDS);
+        all(pending).whenComplete((ignored, failure) -> finish(result, failure));
+        return result.copy();
     }
 
     private CompletableFuture<Void> drainBackends(Instant deadline) {
-        CompletableFuture<Throwable> settling = CompletableFuture.completedFuture(null);
+        List<CompletableFuture<?>> pending = new ArrayList<>();
+        if (instanceManager == null) return CompletableFuture.completedFuture(null);
         for (Instance instance : instanceManager.getAllInstances()) {
-            settling = settle(settling, () -> {
+            pending.add(step(drains, "backend:" + instance.getInstanceId(), () -> {
                 ServerBackend backend = instance.currentBackend();
-                if (!(backend instanceof LocalBackend) && !(backend instanceof SshBackend)) return CompletableFuture.completedFuture(null);
-                CompletableFuture<Throwable> pending = CompletableFuture.completedFuture(null);
-                ServerScheduleFeature schedules = backend.getFeature(ServerScheduleFeature.class).orElse(null);
-                if (schedules instanceof ServerScheduleEngine engine) pending = settle(pending, () -> engine.quiesce(deadline));
-                if (backend instanceof LocalBackend local) pending = settle(pending, () -> local.quiesceController(deadline));
-                else if (backend instanceof SshBackend ssh) pending = settle(pending, () -> ssh.quiesceOriginalTrash(deadline));
-                return pending.thenAccept(failure -> {
-                    if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
-                });
-            });
+                List<CompletableFuture<?>> work = new ArrayList<>();
+                ServerScheduleFeature schedules = backend == null ? null : backend.getFeature(ServerScheduleFeature.class).orElse(null);
+                if (schedules instanceof ServerScheduleEngine engine) work.add(engine.quiesce(deadline));
+                Instance.Binding binding = instance.catalogBinding();
+                if (binding != null && binding.metadata().server() && (binding.metadata().backend().equals("LOCAL") || binding.metadata().backend().equals("SSH"))) {
+                    work.add(controllerOwners.proxy(binding, deadline));
+                }
+                if (backend instanceof LocalBackend local) work.add(local.quiesceController(deadline));
+                else if (backend instanceof SshBackend ssh) work.add(ssh.quiesceOriginalTrash(deadline));
+                return all(work);
+            }));
         }
-        return settling.thenAccept(failure -> {
-            if (failure != null) throw failure instanceof CompletionException wrapped ? wrapped : new CompletionException(failure);
-        });
+        return all(pending);
     }
 
-    private static CompletableFuture<Throwable> settle(CompletableFuture<Throwable> previous, Supplier<CompletableFuture<?>> work) {
-        return previous.thenCompose(original -> {
-            CompletableFuture<?> pending;
-            try { pending = work.get(); }
-            catch (RuntimeException failure) { pending = CompletableFuture.failedFuture(failure); }
-            return pending.handle((ignored, failure) -> {
-                if (original == null) return failure;
-                if (failure == null || failure == original) return original;
-                CompletionException combined = new CompletionException(original);
-                combined.addSuppressed(failure);
-                return combined;
-            });
-        });
-    }
-
-    private void closeServices() {
-        drain().join();
+    public CompletableFuture<Void> closeAsync() {
+        CompletableFuture<Void> attempt;
         synchronized (this) {
-            servicesClosed = true;
+            servicesDraining = true;
             controllerStarted = false;
+            if (servicesClosed) return CompletableFuture.completedFuture(null);
+            if (closingServices != null && !closingServices.isCompletedExceptionally()) return closingServices.copy();
+            attempt = new CompletableFuture<>();
+            closingServices = attempt;
         }
-        instanceManager.removeChangeListener(controllerInstances);
-        try {
-            backupManager.close();
-        } finally {
-            try {
-                if (accountManager != null) accountManager.shutdown();
-            } finally {
-                closeController();
-            }
+        CompletableFuture<Void> drained = drain();
+        CompletableFuture<Void> listener = step(closes, "listener", () -> CompletableFuture.runAsync(() -> {
+            if (instanceManager != null) instanceManager.removeChangeListener(controllerInstances);
+            if (controller != null) controller.projection().removeChangeListener(controllerChanges);
+        }));
+        CompletableFuture<Void> dependencies;
+        Map<String, SshOwner> remotes;
+        synchronized (this) {
+            dependencies = all(List.of(drains.get("setup"), drains.get("backends"), drains.get("packs"), drains.get("backups")));
+            remotes = Map.copyOf(sshControllers);
         }
+        CompletableFuture<Void> backups = step(closes, "backups", () -> dependencies.thenRun(() -> { if (backupManager != null) backupManager.close(); }));
+        CompletableFuture<Void> accountsDrained = step(drains, "accounts", () -> drains.get("setup").thenCompose(ignored -> accountManager == null
+                ? CompletableFuture.completedFuture(null) : accountManager.drainForService()));
+        CompletableFuture<Void> accounts = step(closes, "accounts", () -> accountsDrained.thenRun(() -> { if (accountManager != null) accountManager.shutdown(); }));
+        List<CompletableFuture<?>> remoteCloses = new ArrayList<>();
+        for (var entry : remotes.entrySet()) {
+            remoteCloses.add(step(closes, "ssh:" + entry.getKey(), () -> all(List.of(dependencies, drains.get("ssh:" + entry.getKey())))
+                    .thenCompose(ignored -> entry.getValue().controller().closeAsync()).thenRun(() -> {
+                        synchronized (this) { sshControllers.remove(entry.getKey(), entry.getValue()); }
+                    })));
+        }
+        CompletableFuture<Void> remoteClosed = all(remoteCloses);
+        CompletableFuture<Void> local = step(closes, "controller", () -> all(List.of(dependencies, backups, accounts, remoteClosed, drains.get("controller")))
+                .thenCompose(ignored -> controller == null ? CompletableFuture.completedFuture(null) : controller.closeAsync()));
+        all(List.of(drained, listener, backups, accountsDrained, accounts, remoteClosed, local)).whenComplete((ignored, failure) -> {
+            if (failure == null) synchronized (this) { servicesClosed = true; }
+            finish(attempt, failure);
+        });
+        return attempt.copy();
     }
 
-    private void closeController() {
-        if (controller == null) return;
+    private void closeServices() { closeAsync().join(); }
+
+    private CompletableFuture<Void> step(Map<String, CompletableFuture<Void>> steps, String id, Supplier<CompletableFuture<?>> action) {
+        CompletableFuture<Void> result;
         synchronized (this) {
-            sshControllers.values().forEach(owner -> owner.controller().close());
-            sshControllers.clear();
+            CompletableFuture<Void> prior = steps.get(id);
+            if (prior != null && !prior.isCompletedExceptionally()) return prior.copy();
+            result = new CompletableFuture<>();
+            steps.put(id, result);
         }
-        controller.close();
+        try {
+            CompletableFuture.supplyAsync(action).thenCompose(work -> work).whenComplete((ignored, failure) -> finish(result, failure));
+        } catch (Throwable failure) { result.completeExceptionally(failure); }
+        return result.copy();
+    }
+
+    static CompletableFuture<Void> all(List<CompletableFuture<?>> work) {
+        return all(work, "Cleanup Is Still Incomplete");
+    }
+
+    private static CompletableFuture<Void> all(List<CompletableFuture<?>> work, String message) {
+        return CompletableFuture.allOf(work.stream().map(operation -> operation.handle((ignored, failure) -> null))
+                .toArray(CompletableFuture[]::new)).thenRun(() -> {
+            CompletionException errors = null;
+            for (CompletableFuture<?> operation : work) {
+                try { operation.join(); }
+                catch (Throwable failure) {
+                    if (errors == null) errors = new CompletionException(message, failure);
+                    else if (errors.getCause() != failure) errors.addSuppressed(failure);
+                }
+            }
+            if (errors != null) throw errors;
+        });
+    }
+
+    static void finish(CompletableFuture<Void> result, Throwable failure) {
+        if (failure == null) result.complete(null);
+        else result.completeExceptionally(failure);
     }
 
     private void init() {
@@ -506,6 +718,46 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     @Override
     public Path getInstancesDir() {
         return instanceManager.getInstancesDir();
+    }
+
+    public interface RestoreConsent {
+        CompletableFuture<Void> setup(RemoteHost host, DesktopSshController controller, ControllerBackupManager.Restore request, Consumer<ControllerScope> bound, boolean install);
+    }
+    private volatile RestoreConsent restoreConsent;
+    public void restoreConsent(RestoreConsent consent) { restoreConsent = consent; }
+    public void clearRestoreConsent(RestoreConsent consent) { if (restoreConsent == consent) restoreConsent = null; }
+    public void requireRestoreInstall(ControllerBackupManager.Restore request) { requireRestore(request); ((ControllerBackupManager) backupManager).requireRestoreInstall(request); }
+    public void requireRestore(ControllerBackupManager.Restore request) {
+        requireServicesOpen();
+        if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+        ((ControllerBackupManager) backupManager).requireRestore(request);
+    }
+    public void restoreFolder(ControllerBackupManager.Restore request, RemotePath root) { ((ControllerBackupManager) backupManager).restoreFolder(request.id(), root.asString()); }
+    private String restoreActor() {
+        String user = ReStudio.getInstance().getUserId();
+        return controller.projection().clientId() + ":" + (user == null ? "" : user);
+    }
+    private RemoteHost restoreHost(ControllerBackupManager.Restore request) {
+        return instanceManager.getRemoteHosts().stream().filter(host -> Objects.equals(host.hostId, request.target().hostId())).findFirst().orElseThrow();
+    }
+    private CompletableFuture<Void> prepareRestore(ControllerBackupManager.Restore request, Consumer<ControllerScope> bound, boolean readOnly) {
+        RemoteHost host = restoreHost(request);
+        DesktopSshController selected = sshController(host, ignored -> { });
+        RemotePath root = request.profileRoot() == null ? null : RemotePath.of(request.profileRoot());
+        return selected.connectRestore(root, request, bound, readOnly, Instant.now().plusSeconds(300)).handle((ignored, failure) -> {
+            if (failure == null) return CompletableFuture.<Void>completedFuture(null);
+            Throwable cause = failure;
+            while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+            boolean retainedSetup = request.owner() == null && request.installManifest() != null;
+            if (readOnly || request.owner() != null && cause instanceof SshControllerInstaller.ControllerAbsent
+                    || !retainedSetup && !(cause instanceof SshControllerInstaller.ControllerAbsent || cause instanceof DesktopSshController.ProfileRequired)) {
+                return CompletableFuture.<Void>failedFuture(cause);
+            }
+            RestoreConsent consent = restoreConsent;
+            if (consent == null) return CompletableFuture.<Void>failedFuture(new IllegalStateException("Open The Server Manager To Continue Controller Setup"));
+            requireRestore(request);
+            return consent.setup(host, selected, request, bound, retainedSetup || cause instanceof SshControllerInstaller.ControllerAbsent);
+        }).thenCompose(Function.identity());
     }
 
     public DesktopControllerSession controller() { return controller; }

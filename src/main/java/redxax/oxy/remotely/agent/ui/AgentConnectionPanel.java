@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder;
 import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.agent.AgentProfile;
 import redxax.oxy.remotely.agent.AgentSession;
+import redxax.oxy.remotely.agent.AgentTargets;
 import redxax.oxy.remotely.agent.catalog.AgentDirectory;
 import redxax.oxy.remotely.agent.transport.AgentControls;
 import redxax.oxy.remotely.agent.transport.AgentTransport.Login;
@@ -62,6 +63,8 @@ final class AgentConnectionPanel {
     private long revision = -1;
     private volatile boolean active;
     private AgentContext contextStamp;
+    private String unavailableDetail = "";
+    private AgentControls.View unavailableControls;
     private String attention = "";
     private String attentionTab = "Connection";
     private final Map<String, MessageRow> messages = new LinkedHashMap<>();
@@ -245,19 +248,26 @@ final class AgentConnectionPanel {
         } finally { syncingAccess = false; }
         AgentControls.View controls = owner == null ? AgentControls.View.unavailable("Connect A Saved Agent Profile") : owner.controls();
         AgentContext captured = null;
-        if (owner != null) {
-            try { captured = owner.context(); }
+        AgentTargets.Availability availability = owner == null ? null : owner.availability();
+        String failure = availability == null || availability.available() ? "" : availability.detail();
+        if (!failure.isEmpty()) {
+            if (unavailableControls == null || !failure.equals(unavailableDetail)) unavailableControls = AgentControls.View.unavailable(failure);
+            controls = unavailableControls;
+        }
+        if (owner != null && failure.isEmpty()) {
+            try { captured = owner.observedContext(); }
             catch (RuntimeException unavailable) { controls = AgentControls.View.unavailable("Agent Access Requires A Current Sign-In And Context"); }
         }
         long nextGeneration = owner == null ? 0 : owner.snapshot().generation();
         updateLogin(owner, captured, nextGeneration);
-        if (owner == session && generation == nextGeneration && revision == controls.revision() && Objects.equals(captured, contextStamp)
+        if (owner == session && generation == nextGeneration && revision == controls.revision() && Objects.equals(captured, contextStamp) && failure.equals(unavailableDetail)
                 && (captured == null || captured.authority().current())) return;
         closeAuthReview();
         session = owner;
         generation = nextGeneration;
         revision = controls.revision();
         contextStamp = captured;
+        unavailableDetail = failure;
         attentionTab = controls.permissions().isEmpty() ? "Connection" : "Approvals";
         attention = owner == null ? "" : !controls.permissions().isEmpty() ? owner.snapshot().id() + ":" + nextGeneration + ":" + controls.permissions().stream().map(Permission::id).sorted().toList()
                 : controls.authentication() == AgentControls.Authentication.REQUIRED ? owner.snapshot().id() + ":" + nextGeneration + ":auth" : "";
@@ -267,7 +277,7 @@ final class AgentConnectionPanel {
         List<PopupRow> rows = new ArrayList<>();
         rows.add(sendModeRow);
         rows.add(accessRow);
-        String status = controls.connected() ? "Connected" : controls.authentication() == AgentControls.Authentication.IN_PROGRESS ? "Signing In"
+        String status = !failure.isEmpty() ? failure : controls.connected() ? "Connected" : controls.authentication() == AgentControls.Authentication.IN_PROGRESS ? "Signing In"
                 : controls.authentication() == AgentControls.Authentication.REQUIRED ? "Sign In To Continue" : owner == null ? "Choose An Agent" : switch (owner.snapshot().state()) {
                     case NEW -> "Not Connected";
                     case CONNECTING -> "Connecting";
@@ -672,7 +682,7 @@ final class AgentConnectionPanel {
         try {
             AgentService service = services.get();
             return active && owner != null && service != null && service.session() == owner && owner.snapshot().generation() == expected
-                    && captured != null && captured.authority().current() && captured.equals(owner.context());
+                    && captured != null && captured.authority().current() && captured.equals(owner.observedContext());
         } catch (RuntimeException unavailable) { return false; }
     }
 

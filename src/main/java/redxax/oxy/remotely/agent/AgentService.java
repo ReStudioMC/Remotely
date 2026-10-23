@@ -100,6 +100,8 @@ public final class AgentService implements AutoCloseable {
     private final Map<String, SessionEntry> sessions = new LinkedHashMap<>();
     private boolean publishingProfiles;
     private long sessionsRevision;
+    private long retainedRevision = -1;
+    private List<AgentSession> retainedSessions = List.of();
     private long visibleRevision = -1;
     private String visibleUser = "";
     private List<AgentSession> visibleSessions = List.of();
@@ -356,7 +358,13 @@ public final class AgentService implements AutoCloseable {
 
     public List<AgentSession> sessions() {
         List<AgentSession> retained;
-        synchronized (this) { retained = sessions.values().stream().map(SessionEntry::session).toList(); }
+        synchronized (this) {
+            if (retainedRevision != sessionsRevision) {
+                retainedSessions = sessions.values().stream().map(SessionEntry::session).toList();
+                retainedRevision = sessionsRevision;
+            }
+            retained = retainedSessions;
+        }
         retained.forEach(AgentSession::refreshConnection);
         AgentThreadStore.Owner owner;
         try { owner = currentOwner(); }
@@ -985,6 +993,7 @@ public final class AgentService implements AutoCloseable {
             sessions.clear();
             journalStamps.clear();
             sessionsRevision++;
+            retainedSessions = List.of();
             visibleSessions = List.of();
             session = null;
             owned = List.copyOf(resources);

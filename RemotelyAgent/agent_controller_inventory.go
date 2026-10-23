@@ -58,6 +58,9 @@ func controllerKnownRuntimes(account *controllerAccountIdentity) ([]string, erro
 }
 
 func controllerCandidateLayout(root string, account *controllerAccountIdentity) (*controllerAccountLayout, []controllerProcessIdentity, error) {
+	if err := resumeControllerAccountLayout(root, account); err != nil {
+		return nil, nil, err
+	}
 	if _, err := os.Lstat(filepath.Join(account.LocatorDirectory, "layout.json")); err == nil {
 		selected, err := readControllerAccountLayout(root)
 		if err != nil {
@@ -142,7 +145,7 @@ func controllerRecordedProcesses(layout *controllerAccountLayout) ([]controllerP
 }
 
 func controllerRuntimeReleased(layout *controllerAccountLayout) bool {
-	unlock, err := controllerFileLock(filepath.Join(layout.RuntimePath, "service.lock"))
+	unlock, err := controllerFileLockWait(filepath.Join(layout.RuntimePath, "service.lock"), false)
 	if err != nil {
 		return false
 	}
@@ -165,25 +168,41 @@ func publishControllerAccountLayout(account *controllerAccountIdentity, layout *
 			return err
 		}
 	}
-	observed := append([]controllerProcessIdentity(nil), processes...)
-	sort.Slice(observed, func(i, j int) bool { return observed[i].PID < observed[j].PID })
-	if err := writeControllerJSON(layout.InstallPath, "layout-claim.json", map[string]any{"schemaVersion": 1, "accountId": account.ID, "layout": layout, "observedProcesses": observed, "ownershipScope": "SELECTED_RUNTIME", "claimedAt": controllerNow()}); err != nil {
+	if claim, err := readControllerLayoutClaim(layout.InstallPath); err != nil {
 		return err
+	} else if claim != nil {
+		if claim.Layout != *layout {
+			return errors.New("Original Controller Layout Claim Must Remain Unchanged")
+		}
+		return resumeControllerAccountLayout(layout.InstallPath, account)
 	}
 	raw, err := json.Marshal(layout)
 	if err != nil {
 		return err
 	}
-	if err := writeControllerFile(filepath.Join(account.LocatorDirectory, "layout.json"), raw, 0600); err != nil {
+	if _, err := parseControllerAccountLayout(layout.InstallPath, raw); err != nil {
 		return err
 	}
-	if err := controllerAccountPublishLayout(account, raw); err != nil {
+	roots, err := controllerLayoutRoots(layout)
+	if err != nil {
+		return err
+	}
+	observed := append([]controllerProcessIdentity{}, processes...)
+	sort.Slice(observed, func(i, j int) bool { return observed[i].PID < observed[j].PID })
+	claim := controllerLayoutClaim{SchemaVersion: 2, AccountID: account.ID, Layout: *layout, ObservedProcesses: observed, OwnershipScope: "SELECTED_RUNTIME", ClaimedAt: controllerNow(), LayoutBytes: raw, Roots: roots}
+	if err := writeControllerJSON(layout.InstallPath, "layout-claim.json", claim); err != nil {
+		return err
+	}
+	if err := resumeControllerAccountLayout(layout.InstallPath, account); err != nil {
 		return err
 	}
 	return syncControllerDirectory(account.LocatorDirectory)
 }
 
 func ensureControllerAccountLayout(root string, account *controllerAccountIdentity) (*controllerAccountLayout, error) {
+	if err := resumeControllerAccountLayout(root, account); err != nil {
+		return nil, err
+	}
 	if _, err := os.Lstat(filepath.Join(account.LocatorDirectory, "layout.json")); err == nil {
 		return readControllerAccountLayout(root)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -222,29 +241,18 @@ func controllerAdoptRuntime(root, runtimeDir string) (string, error) {
 		if err := controllerPrivateRoot(modern); err != nil {
 			return "", err
 		}
-		path := filepath.Join(modern, "registry.json")
-		if err := controllerSecretPath(path); err != nil {
-			return "", err
-		}
-		raw, err := readControllerBytes(path, 16777216)
+		_, serviceID, err := readControllerRegistryIdentity(runtimeDir)
 		if err != nil {
-			return "", err
-		}
-		var document struct {
-			Version   int    `json:"version"`
-			ServiceID string `json:"serviceId"`
-		}
-		if err := json.Unmarshal(raw, &document); err != nil {
 			return "", err
 		}
 		receipt, _, err := readControllerRetirement(runtimeDir)
 		if err != nil {
 			return "", err
 		}
-		if document.Version != 2 || document.ServiceID == "" || receipt == nil || receipt.State != "SETTLED" || receipt.ServiceID != document.ServiceID || receipt.OperationID == "" || receipt.Epoch == "" {
+		if receipt == nil || receipt.State != "SETTLED" && receipt.State != "PARKED" || receipt.ServiceID != serviceID || receipt.OperationID == "" || receipt.Epoch == "" {
 			return "", errors.New("Existing Modern Controller Requires Its Original Settled Retirement And Registry Identity")
 		}
-		return document.ServiceID, nil
+		return serviceID, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}

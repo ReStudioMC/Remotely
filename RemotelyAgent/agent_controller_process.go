@@ -25,6 +25,7 @@ type controllerProcessWatch interface {
     identity() controllerProcessIdentity
     current() error
     terminal() (bool,error)
+    terminate() error
     close()
 }
 

@@ -289,10 +289,10 @@ func controllerWindowsSameSecurity(left, right *windows.SECURITY_DESCRIPTOR) boo
 	return true
 }
 func controllerWindowsPrivateHandle(handle windows.Handle, sid string, directory bool) error {
-    return controllerWindowsPrivateAccess(handle, sid, directory, true)
+	return controllerWindowsPrivateAccess(handle, sid, directory, true)
 }
 func controllerWindowsPrivateAccess(handle windows.Handle, sid string, directory, protected bool) error {
-    return controllerWindowsStorageAccess(handle, sid, directory, protected, false)
+	return controllerWindowsStorageAccess(handle, sid, directory, protected, false)
 }
 func controllerWindowsStorageAccess(handle windows.Handle, sid string, directory, protected, coordination bool) error {
 	descriptor, err := controllerWindowsDescriptor(handle)
@@ -719,6 +719,9 @@ func controllerWindowsAccount() (*controllerAccountIdentity, error) {
 	return account, nil
 }
 func controllerWindowsGate(path string, create bool) (func(), error) {
+	return controllerWindowsGateWait(path, create, true)
+}
+func controllerWindowsGateWait(path string, create, wait bool) (func(), error) {
 	disposition := uint32(windows.OPEN_EXISTING)
 	var attributes *windows.SecurityAttributes
 	if create {
@@ -755,6 +758,9 @@ func controllerWindowsGate(path string, create bool) (func(), error) {
 		err = windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlap)
 		if err == nil {
 			break
+		}
+		if !wait {
+			return fail(err)
 		}
 		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) || time.Now().After(deadline) {
 			return fail(errors.New("Controller Original Owner Is Still Active"))
@@ -1002,20 +1008,22 @@ func controllerWindowsMakePath(path string, created map[string]bool) error {
 	return nil
 }
 func controllerWindowsCredentialLock(data, path string, directory bool, size uint64) bool {
-    return data != "" && !directory && size == 0 && (strings.EqualFold(path, filepath.Join(data, "shared", "credentials.store.lock")) || strings.EqualFold(path, filepath.Join(data, "shared", "credentials.operation.lock")))
+	return data != "" && !directory && size == 0 && (strings.EqualFold(path, filepath.Join(data, "shared", "credentials.store.lock")) || strings.EqualFold(path, filepath.Join(data, "shared", "credentials.operation.lock")))
 }
 
 func controllerWindowsCapture(account *controllerAccountIdentity, bindings []controllerAnchorBinding, version int, created map[string]bool, pins map[string]*controllerWindowsProof) ([]controllerPrivacyEntry, error) {
 	entries := []controllerPrivacyEntry{}
 	roots := []string{}
 	mutableRoots := map[string]bool{}
-    credentialData := ""
+	credentialData := ""
 	data, err := controllerAccountData(account)
 	if err != nil {
 		return nil, err
 	}
 	for _, binding := range bindings {
-        if binding.Role == "userData" { credentialData = binding.Path }
+		if binding.Role == "userData" {
+			credentialData = binding.Path
+		}
 		if binding.Role == "anchor" || version == 2 && binding.Role == "userData" {
 			continue
 		}
@@ -1080,8 +1088,8 @@ func controllerWindowsCapture(account *controllerAccountIdentity, bindings []con
 			proof.close()
 			return err
 		}
-        native := proof.information
-        coordination := controllerWindowsCredentialLock(credentialData, path, information.IsDir(), uint64(native.FileSizeHigh)<<32|uint64(native.FileSizeLow))
+		native := proof.information
+		coordination := controllerWindowsCredentialLock(credentialData, path, information.IsDir(), uint64(native.FileSizeHigh)<<32|uint64(native.FileSizeLow))
 		owner, _, err := descriptor.Owner()
 		if err != nil || owner.String() != account.ID && ((!information.IsDir() && !coordination) || owner.String() != "S-1-5-18" && owner.String() != "S-1-5-32-544") {
 			proof.close()
@@ -1162,6 +1170,17 @@ func controllerWindowsCheckJournal(account *controllerAccountIdentity, record *c
 	for _, entry := range observed {
 		byPath[entry.Path] = entry
 	}
+	credentialData := ""
+	emptyLocks := map[string]bool{filepath.Join(account.LocatorDirectory, "account.gate"): true}
+	for _, binding := range record.RootBindings {
+		if binding.Role == "userData" {
+			credentialData = binding.Path
+		}
+		if binding.Role == "runtime" {
+			emptyLocks[filepath.Join(binding.Path, "service.lock")] = true
+			emptyLocks[filepath.Join(binding.Path, "launch.lock")] = true
+		}
+	}
 	deadline := time.Now().Add(2 * time.Minute)
 	for _, entry := range journal.Entries {
 		current, exists := byPath[entry.Path]
@@ -1169,8 +1188,12 @@ func controllerWindowsCheckJournal(account *controllerAccountIdentity, record *c
 			return errors.New("Controller Enrollment Journal Has Duplicate Or Unknown Membership")
 		}
 		delete(byPath, entry.Path)
-		if current.Path != entry.Path || current.Identity != entry.Identity || current.Directory != entry.Directory || current.Size != entry.Size || current.Modified != entry.Modified {
+		if current.Path != entry.Path || current.Identity != entry.Identity || current.Directory != entry.Directory {
 			return errors.New("Controller Product Data Identity Changed During Enrollment")
+		}
+		emptyLock := entry.Size == "0" && (emptyLocks[entry.Path] || controllerWindowsCredentialLock(credentialData, entry.Path, entry.Directory, 0))
+		if emptyLock && current.Size != "0" {
+			return errors.New("Controller Coordination Lock Content Changed During Enrollment")
 		}
 		original, originalRaw, err := controllerWindowsDecodeSecurity(entry.OriginalSecurity)
 		if err != nil {
@@ -1198,10 +1221,10 @@ func controllerWindowsCheckJournal(account *controllerAccountIdentity, record *c
 			if err != nil {
 				return err
 			}
-			info := proof.information
-			if strconv.FormatUint(uint64(info.FileSizeHigh)<<32|uint64(info.FileSizeLow), 10) != entry.Size || strconv.FormatUint(uint64(info.LastWriteTime.HighDateTime)<<32|uint64(info.LastWriteTime.LowDateTime), 10) != entry.Modified {
+
+			if emptyLock && (proof.information.FileSizeHigh != 0 || proof.information.FileSizeLow != 0) {
 				proof.close()
-				return errors.New("Controller Privacy Object Content Stamp Changed Before Transition")
+				return errors.New("Controller Coordination Lock Content Changed Before Transition")
 			}
 			if proof.identity != entry.Identity {
 				proof.close()
@@ -1424,7 +1447,10 @@ func controllerWindowsEnsure(account *controllerAccountIdentity) error {
 	return controllerWindowsWrite(filepath.Join(account.AnchorDirectory, "anchor.json"), record, true)
 }
 func controllerAccountPrepare(account *controllerAccountIdentity) error {
-	return controllerWindowsEnsure(account)
+	if err := controllerWindowsEnsure(account); err != nil {
+		return err
+	}
+	return resumeControllerAccountLayout(filepath.Join(account.LocatorDirectory, "installation"), account)
 }
 func controllerAccountVerifyLayout(root string, raw []byte) error {
 	if capability := controllerWindowsLegacy; capability != nil && capability.root == root {
@@ -1457,6 +1483,16 @@ func controllerAccountPublishLayout(account *controllerAccountIdentity, raw []by
 	}
 	if record == nil || record.State != "READY" {
 		return errors.New("Controller Layout Requires READY Account Admission")
+	}
+	layout, err := parseControllerAccountLayout(filepath.Join(account.LocatorDirectory, "installation"), raw)
+	if err != nil {
+		return err
+	}
+	expected := map[string]string{"anchor": account.AnchorDirectory, "locator": account.LocatorDirectory, "runtime": layout.RuntimePath, "userData": layout.UserDataPath}
+	for _, binding := range record.RootBindings {
+		if binding.Path != expected[binding.Role] {
+			return errors.New("Controller Anchor Layout Root Bindings Changed")
+		}
 	}
 	if record.LayoutSHA256 != "" && record.LayoutSHA256 != controllerBytesDigest(raw) {
 		return errors.New("The Original Anchored Controller Layout Must Remain Unchanged")
@@ -1605,15 +1641,19 @@ func controllerLegacyAdmission(account *controllerAccountIdentity, staged, diges
 	return capability.root, capability.evidence, staged, nil
 }
 func controllerOriginalLayout(root string, account *controllerAccountIdentity) (*controllerAccountLayout, []controllerProcessIdentity, error) {
-    if controllerWindowsLegacy == nil { return controllerCandidateLayout(root, account) }
-    layout := controllerWindowsLegacy.layout
-    if layout.LayoutID == "" {
-        id, err := controllerUUID()
-        if err != nil { return nil, nil, err }
-        layout.LayoutID = id
-    }
-    processes, err := controllerRecordedProcesses(&layout)
-    return &layout, processes, err
+	if controllerWindowsLegacy == nil {
+		return controllerCandidateLayout(root, account)
+	}
+	layout := controllerWindowsLegacy.layout
+	if layout.LayoutID == "" {
+		id, err := controllerUUID()
+		if err != nil {
+			return nil, nil, err
+		}
+		layout.LayoutID = id
+	}
+	processes, err := controllerRecordedProcesses(&layout)
+	return &layout, processes, err
 }
 
 func controllerLegacyEvidence(root string) string {
@@ -1964,7 +2004,10 @@ func controllerWindowsRecoverStage(account *controllerAccountIdentity, identity 
 			return errors.New("Private Staging Temporary Identity Changed")
 		}
 		if candidate != "" {
-			return errors.New("Multiple Original Staging Temporaries Require Recovery")
+			if !bytes.Equal(candidateRaw, raw) {
+				return errors.New("Multiple Original Staging Temporaries Require Recovery")
+			}
+			continue
 		}
 		candidate = path
 		candidateRaw = raw
@@ -2036,45 +2079,83 @@ func controllerWindowsPromoteStage(source, destination string, expected []byte) 
 }
 
 func controllerOriginalBrokers(account *controllerAccountIdentity) error {
-    if controllerWindowsLegacy != nil { return nil }
-    return controllerPersistentInventory(account)
+	if controllerWindowsLegacy != nil {
+		return nil
+	}
+	return controllerPersistentInventory(account)
 }
 
 func controllerOriginalDiscovery(path string) error {
-    capability := controllerWindowsLegacy
-    if capability == nil { return controllerSecretPath(path) }
-    if path != filepath.Join(capability.layout.RuntimePath, "controller.properties") { return errors.New("Original Discovery Is Outside Its Selected Runtime") }
-    proof, err := controllerWindowsObjectAccess(path, false, true, true)
-    if err != nil { return err }
-    defer proof.close()
-    descriptor, err := controllerWindowsDescriptor(proof.handle())
-    if err != nil { return err }
-    owner, _, err := descriptor.Owner()
-    if err != nil || owner.String() != controllerCurrentAccountID() { return errors.New("Original Discovery Account Owner Changed") }
-    if err := controllerWindowsPrivateHandle(proof.handle(), owner.String(), false); err == nil { return nil }
-    original, err := controllerWindowsSecurity(descriptor)
-    if err != nil { return err }
-    intended, err := controllerWindowsIntended(descriptor, owner.String(), false)
-    if err != nil { return err }
-    journal := map[string]any{"schemaVersion": 1, "path": path, "identity": proof.identity, "originalSecurity": original, "intendedSecurity": intended}
-    evidence := filepath.Join(capability.evidence, "discovery-security-"+controllerBytesDigest([]byte(proof.identity))+".json")
-    raw, err := json.Marshal(journal)
-    if err != nil { return err }
-    if prior, err := controllerWindowsRead(evidence, 65536); err == nil {
-        var recorded struct { SchemaVersion int `json:"schemaVersion"`; Path string `json:"path"`; Identity string `json:"identity"`; Original string `json:"originalSecurity"`; Intended string `json:"intendedSecurity"` }
-        if err := decodeControllerRecord(prior, &recorded, []string{"schemaVersion", "path", "identity", "originalSecurity", "intendedSecurity"}); err != nil { return err }
-        before, _, err := controllerWindowsDecodeSecurity(recorded.Original)
-        if err != nil || recorded.SchemaVersion != 1 || recorded.Path != path || recorded.Identity != proof.identity || !controllerWindowsSameSecurity(before, descriptor) || recorded.Intended != intended { return errors.New("Original Discovery Security Journal Changed") }
-    } else if errors.Is(err, os.ErrNotExist) {
-        if err := controllerWindowsWriteBytes(evidence, raw, false); err != nil { return err }
-    } else { return err }
-    if err := controllerWindowsSetSecurity(proof.handle(), intended); err != nil { return err }
-    return controllerWindowsPrivateHandle(proof.handle(), owner.String(), false)
+	capability := controllerWindowsLegacy
+	if capability == nil {
+		return controllerSecretPath(path)
+	}
+	if path != filepath.Join(capability.layout.RuntimePath, "controller.properties") {
+		return errors.New("Original Discovery Is Outside Its Selected Runtime")
+	}
+	proof, err := controllerWindowsObjectAccess(path, false, true, true)
+	if err != nil {
+		return err
+	}
+	defer proof.close()
+	descriptor, err := controllerWindowsDescriptor(proof.handle())
+	if err != nil {
+		return err
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil || owner.String() != controllerCurrentAccountID() {
+		return errors.New("Original Discovery Account Owner Changed")
+	}
+	if err := controllerWindowsPrivateHandle(proof.handle(), owner.String(), false); err == nil {
+		return nil
+	}
+	original, err := controllerWindowsSecurity(descriptor)
+	if err != nil {
+		return err
+	}
+	intended, err := controllerWindowsIntended(descriptor, owner.String(), false)
+	if err != nil {
+		return err
+	}
+	journal := map[string]any{"schemaVersion": 1, "path": path, "identity": proof.identity, "originalSecurity": original, "intendedSecurity": intended}
+	evidence := filepath.Join(capability.evidence, "discovery-security-"+controllerBytesDigest([]byte(proof.identity))+".json")
+	raw, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	if prior, err := controllerWindowsRead(evidence, 65536); err == nil {
+		var recorded struct {
+			SchemaVersion int    `json:"schemaVersion"`
+			Path          string `json:"path"`
+			Identity      string `json:"identity"`
+			Original      string `json:"originalSecurity"`
+			Intended      string `json:"intendedSecurity"`
+		}
+		if err := decodeControllerRecord(prior, &recorded, []string{"schemaVersion", "path", "identity", "originalSecurity", "intendedSecurity"}); err != nil {
+			return err
+		}
+		before, _, err := controllerWindowsDecodeSecurity(recorded.Original)
+		if err != nil || recorded.SchemaVersion != 1 || recorded.Path != path || recorded.Identity != proof.identity || !controllerWindowsSameSecurity(before, descriptor) || recorded.Intended != intended {
+			return errors.New("Original Discovery Security Journal Changed")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := controllerWindowsWriteBytes(evidence, raw, false); err != nil {
+			return err
+		}
+	} else {
+		return err
+	}
+	if err := controllerWindowsSetSecurity(proof.handle(), intended); err != nil {
+		return err
+	}
+	return controllerWindowsPrivateHandle(proof.handle(), owner.String(), false)
 }
 
 func controllerOriginalReceipt(account *controllerAccountIdentity, layout *controllerAccountLayout) error {
-    if controllerWindowsLegacy == nil { return nil }
-    return controllerWindowsPublishRetirement(account, layout, map[string]bool{})
+	if controllerWindowsLegacy == nil {
+		return nil
+	}
+	return controllerWindowsPublishRetirement(account, layout, map[string]bool{})
 }
 
 func controllerRetireStoppedDiscovery(account *controllerAccountIdentity, root, digest, expected string, expires int64) (any, error) {
@@ -2237,13 +2318,13 @@ func controllerAdoptStoppedRuntime(root, runtimeDir string) (bool, error) {
 		return false, errors.New("Stopped Controller Enrollment Receipt Changed")
 	}
 	var receipt struct {
-		SchemaVersion int `json:"schemaVersion"`
-		State string `json:"state"`
-		AccountID string `json:"accountId"`
-		RuntimePath string `json:"runtimePath"`
+		SchemaVersion   int    `json:"schemaVersion"`
+		State           string `json:"state"`
+		AccountID       string `json:"accountId"`
+		RuntimePath     string `json:"runtimePath"`
 		DiscoverySHA256 string `json:"discoverySha256"`
-		Identity string `json:"identity"`
-		ManifestSHA256 string `json:"manifestSha256"`
+		Identity        string `json:"identity"`
+		ManifestSHA256  string `json:"manifestSha256"`
 	}
 	if err := decodeControllerRecord(raw, &receipt, []string{"schemaVersion", "state", "accountId", "runtimePath", "discoverySha256", "identity", "manifestSha256"}); err != nil {
 		return false, err
@@ -2288,13 +2369,35 @@ func controllerAdoptStoppedRuntime(root, runtimeDir string) (bool, error) {
 		}
 		switch entry.Name() {
 		case "controller-classpath", "logs":
-			if info.IsDir() { continue }
+			if info.IsDir() {
+				continue
+			}
 		case "controller.args", "controller-child.args", "controller.log":
-			if info.Mode().IsRegular() { continue }
+			if info.Mode().IsRegular() {
+				continue
+			}
 		case "launch.lock", "service.lock", "controller-launch.log":
-			if info.Mode().IsRegular() && info.Size() == 0 { continue }
+			if info.Mode().IsRegular() && info.Size() == 0 {
+				continue
+			}
 		}
 		return false, errors.New("Stopped Controller Runtime Has Unrecognized Authority. Preserve Owner Recovery")
 	}
 	return true, nil
+}
+
+func controllerLayoutRootIdentity(path string) (string, error) {
+	proof, err := controllerWindowsObject(path, true, false)
+	if err != nil {
+		return "", err
+	}
+	defer proof.close()
+	if err := controllerSecurePath(path, true); err != nil {
+		return "", err
+	}
+	return proof.identity, nil
+}
+
+func controllerCommitNewFile(source, destination string) error {
+	return windows.MoveFileEx(windows.StringToUTF16Ptr(source), windows.StringToUTF16Ptr(destination), windows.MOVEFILE_WRITE_THROUGH)
 }

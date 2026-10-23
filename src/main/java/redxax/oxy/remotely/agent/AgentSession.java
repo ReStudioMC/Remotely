@@ -176,6 +176,10 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
     private String userId;
     private AgentToolProvider provider;
     private volatile AgentContext context;
+    private long contextGeneration = -1;
+    private long contextPolicy = -1;
+    private String contextProtocol;
+    private AgentProfile contextProfile;
     private volatile PromptGate promptGate;
     private final Map<Long, Queued> queued = new LinkedHashMap<>();
     private static final Queue EMPTY_QUEUE = new Queue(-1, List.of());
@@ -415,20 +419,22 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
 
     private Async<Void> control(long revision, BiFunction<AgentTransport, Long, Async<Void>> operation) {
         try {
-            refreshConnection();
+            AgentContext captured = context();
             AgentTransport transport;
             long capturedGeneration;
             long sourceRevision;
             synchronized (this) {
-                if (!(connection instanceof AgentTransport value) || !connectionCurrent(generation)
+                captured.authority().requireCurrent();
+                if (!captured.sameAccess(context) || !(connection instanceof AgentTransport value) || !connectionCurrent(generation)
                         || controls().revision() != revision) return Async.failed(new IllegalStateException("Agent Controls Changed. Review The Current State"));
                 transport = value;
                 capturedGeneration = generation;
                 sourceRevision = transportControlsRevision;
             }
             return operation.apply(transport, sourceRevision).thenRun(() -> {
+                AgentContext live = context();
                 synchronized (this) {
-                    if (connection != transport || generation != capturedGeneration || !connectionCurrent(capturedGeneration)) throw new IllegalStateException("Agent Control Response Is No Longer Current");
+                    if (!captured.sameAccess(live) || connection != transport || generation != capturedGeneration || !connectionCurrent(capturedGeneration)) throw new IllegalStateException("Agent Control Response Is No Longer Current");
                 }
                 publish();
             });
@@ -596,6 +602,15 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         publish();
     }
 
+    public AgentTargets.Availability availability() {
+        refreshConnection();
+        return targets.availability();
+    }
+
+    public AgentContext observedContext() {
+        return availability().available() ? context() : null;
+    }
+
     public AgentContext context() {
         return current(id);
     }
@@ -608,25 +623,32 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         AgentAccess.Identity identity = access.identity();
         AgentThreadStore.Owner admittedOwner = historyIdentity();
         if (!userId.equals(identity.userId())) throw new IllegalStateException("Agent Account Changed");
-        AuthorityFence.Stamp capturedAuthority = fence.capture(authorityEpoch, identity.deadlineNanos());
         Settings capturedSettings;
         long capturedRevision;
+        long capturedGeneration;
+        AgentProfile capturedProfile;
+        String capturedProtocol;
         synchronized (this) {
             capturedSettings = settings;
             capturedRevision = policyRevision;
+            capturedGeneration = generation;
+            capturedProfile = profile;
+            capturedProtocol = protocol == null ? "unavailable" : protocol.identity();
         }
         AgentTargets.Selection selection = targets.select(capturedSettings.targets());
         synchronized (this) {
-            AgentContext.Stamp liveStamp = new AgentContext.Stamp(capturedSettings.application(), protocol == null ? "unavailable" : protocol.identity(),
-                    profile.id() + ":" + capturedRevision, Long.toString(generation), Long.toString(capturedRevision),
-                    identity.grantRevision(), identity.policyRevision(), selection.revision());
-            if (policyRevision == capturedRevision && settings.equals(capturedSettings) && context != null && Objects.equals(contextOwner, admittedOwner)
-                    && context.targets().equals(selection.targets()) && context.grants().equals(identity.grants()) && context.stamp().equals(liveStamp) && context.authority().fence() == capturedAuthority.fence()
-                    && context.authority().epoch() == capturedAuthority.epoch() && context.authority().current()
-                    && capturedAuthority.deadlineNanos() - context.authority().deadlineNanos() >= 0) return context;
+            if (!retiring && state != State.CLOSED && policyRevision == capturedRevision && generation == capturedGeneration && profile.equals(capturedProfile)
+                    && capturedProtocol.equals(protocol == null ? "unavailable" : protocol.identity()) && settings.equals(capturedSettings) && context != null && Objects.equals(contextOwner, admittedOwner)
+                    && contextGeneration == capturedGeneration && contextPolicy == capturedRevision && capturedProfile.equals(contextProfile)
+                    && capturedProtocol.equals(contextProtocol) && context.stamp().grantRevision().equals(identity.grantRevision())
+                    && context.stamp().policyRevision().equals(identity.policyRevision()) && context.stamp().targetRevision().equals(selection.revision())
+                    && context.targets().equals(selection.targets()) && context.grants().equals(identity.grants())
+                    && context.authority().fence() == fence && context.authority().epoch() == authorityEpoch
+                    && context.authority().current() && identity.deadlineNanos() - context.authority().deadlineNanos() >= 0) return context;
         }
-        AgentContext probe = new AgentContext(userId, id, new AgentContext.Stamp(capturedSettings.application(), "definitions", profile.id(),
-                Long.toString(generation), Long.toString(capturedRevision), identity.grantRevision(), identity.policyRevision(), selection.revision()),
+        AuthorityFence.Stamp capturedAuthority = fence.capture(authorityEpoch, identity.deadlineNanos());
+        AgentContext probe = new AgentContext(userId, id, new AgentContext.Stamp(capturedSettings.application(), "definitions", capturedProfile.id(),
+                Long.toString(capturedGeneration), Long.toString(capturedRevision), identity.grantRevision(), identity.policyRevision(), selection.revision()),
                 capturedSettings.runtime(), selection.targets(), new AgentContext.PackScopes(Set.of(), Set.of(), Set.of(), Map.of()), identity.grants(), capturedAuthority);
         var definitions = provider.definitions(probe);
         access.capabilities(definitions.capabilities(), definitions.grants());
@@ -638,7 +660,9 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         synchronized (this) {
             requireOpen();
             capturedAuthority.requireCurrent();
-            if (policyRevision != capturedRevision || !settings.equals(capturedSettings)) throw new IllegalStateException("Agent Selection Changed");
+            if (policyRevision != capturedRevision || generation != capturedGeneration || !profile.equals(capturedProfile)
+                    || !capturedProtocol.equals(protocol == null ? "unavailable" : protocol.identity()) || !settings.equals(capturedSettings)
+                    || !selection.equals(targets.select(capturedSettings.targets()))) throw new IllegalStateException("Agent Selection Changed");
             AgentContext.Stamp stamp = new AgentContext.Stamp(settings.application(), protocol == null ? "unavailable" : protocol.identity(),
                     profile.id() + ":" + policyRevision, Long.toString(generation), Long.toString(policyRevision),
                     identity.grantRevision(), identity.policyRevision(), selection.revision());
@@ -652,6 +676,10 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
             AgentContext next = new AgentContext(userId, id, stamp, settings.runtime(), selection.targets(), packs, identity.grants(), capturedAuthority);
             if (!next.sameAccess(context) || !Objects.equals(contextOwner, admittedOwner)) clearApprovals();
             context = next;
+            contextGeneration = generation;
+            contextPolicy = policyRevision;
+            contextProtocol = capturedProtocol;
+            contextProfile = profile;
             contextOwner = admittedOwner;
             executionAuthority = capturedAuthority;
             activeTools = Set.of();
@@ -808,8 +836,9 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
 
     public Queue queue() {
         AgentContext live;
-        try { live = context(); }
+        try { live = observedContext(); }
         catch (RuntimeException unavailable) { return EMPTY_QUEUE; }
+        if (live == null) return EMPTY_QUEUE;
         synchronized (this) {
             synchronized (fence) {
                 if (!live.authority().current() || !live.sameAccess(context) || !userId.equals(live.userId()) || !id.equals(live.sessionId())) return EMPTY_QUEUE;
@@ -2020,6 +2049,8 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
                 context = null;
                 history.clear();
                 residentHistory = List.of();
+                residentTranscript = null;
+                continuation = null;
                 omittedHistory = null;
                 historyWeight = 0;
                 historyDirty = false;
@@ -2074,6 +2105,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
             historyAuthority = visibility;
             this.sequence = sequence;
             this.value = value;
+            frozen = new AgentUpdate(sequence, value.generation(), value.type(), value.text(), value.toolCallId(), value.status(), value.truncated(), value.payload(), value.turnId(), value.elapsedMillis());
             text = new StringBuilder(value.text());
             weight = value.weight();
         }
@@ -2092,7 +2124,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         }
 
         private AgentUpdate freeze() {
-            if (frozen == null) frozen = new AgentUpdate(sequence, value.generation(), value.type(), text.toString(), value.toolCallId(), value.status(), value.truncated(), value.payload(), value.turnId()).withElapsedMillis(value.elapsedMillis()).redacted();
+            if (frozen == null) frozen = new AgentUpdate(sequence, value.generation(), value.type(), text.toString(), value.toolCallId(), value.status(), value.truncated(), value.payload(), value.turnId(), value.elapsedMillis()).redactedText();
             return frozen;
         }
     }

@@ -19,7 +19,12 @@ public final class AgentTargets implements AgentServerRegistry {
         }
     }
 
+    public record Availability(String revision, Admission admission, String detail) {
+        public boolean available() { return admission == Admission.READY; }
+    }
+
     private final AgentServerRegistry source;
+    private Availability availability;
     private Snapshot resident;
     private Map<String, Server> servers = Map.of();
     private Map<String, AgentTarget> targets = Map.of();
@@ -30,8 +35,20 @@ public final class AgentTargets implements AgentServerRegistry {
         this.source = Objects.requireNonNull(source, "source");
     }
 
+    public synchronized Availability availability() {
+        Snapshot snapshot = source.snapshot();
+        Admission admission = source.admission();
+        String detail = admission == Admission.READY ? "" : admission == Admission.FAILED ? source.admissionFailure() : "Server Catalog Is Loading";
+        if (detail.isBlank() && admission != Admission.READY) detail = "Server Catalog Is Unavailable";
+        if (availability == null || !availability.revision().equals(snapshot.revision()) || availability.admission() != admission || !availability.detail().equals(detail)) {
+            availability = new Availability(snapshot.revision(), admission, detail);
+            selection = null;
+        }
+        return availability;
+    }
+
     @Override
-    public boolean ready() { return source.ready(); }
+    public boolean ready() { return availability().available(); }
 
     @Override
     public Admission admission() { return source.admission(); }
@@ -68,14 +85,14 @@ public final class AgentTargets implements AgentServerRegistry {
     public Selection select(Set<String> ids) {
         Snapshot admitted = snapshot();
         synchronized (this) {
-            if (!source.ready() && admitted.servers().isEmpty()) {
-                String failure = source.admissionFailure();
-                throw new IllegalStateException(failure.isBlank() ? "Server Catalog Is Changing. Try Again" : failure);
+            Availability state = availability();
+            if (!state.available() || !state.revision().equals(admitted.revision())) {
+                throw new IllegalStateException(state.detail().isBlank() ? "Server Catalog Is Changing. Try Again" : state.detail());
             }
             if (selection != null && selectedIds.equals(ids)) return selection;
             List<AgentTarget> selected = ids.stream().sorted().map(targets::get).filter(Objects::nonNull).toList();
             selectedIds = Set.copyOf(ids);
-            selection = new Selection(CanonicalDigests.hex(CanonicalDigests.sha256(String.join("\n", ids.stream().sorted().toList()).getBytes(StandardCharsets.UTF_8))), selected);
+            selection = new Selection(CanonicalDigests.hex(CanonicalDigests.sha256((admitted.revision() + "\n" + String.join("\n", ids.stream().sorted().toList())).getBytes(StandardCharsets.UTF_8))), selected);
             return selection;
         }
     }
@@ -83,7 +100,7 @@ public final class AgentTargets implements AgentServerRegistry {
     @Override
     public Workspace workspace(String sessionId, String targetId, AgentContext.Runtime runtime) {
         Target expected = resolve(targetId);
-        if (expected == null) return null;
+        if (expected == null || !ready()) return null;
         Workspace workspace = source.workspace(sessionId, targetId, runtime);
         Target after = resolve(targetId);
         return after != null && expected.server().equals(after.server()) ? workspace : null;
@@ -96,10 +113,10 @@ public final class AgentTargets implements AgentServerRegistry {
         synchronized (this) {
             expected = servers.get(serverId);
         }
-        if (expected == null) return null;
+        if (expected == null || !ready()) return null;
         Target live = source.resolve(serverId);
         if (live == null || !live.server().equals(expected)) return null;
         Snapshot after = snapshot();
-        return expected.equals(after.server(serverId)) ? live : null;
+        return ready() && expected.equals(after.server(serverId)) ? live : null;
     }
 }

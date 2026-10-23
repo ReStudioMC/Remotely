@@ -74,7 +74,7 @@ func configureControllerStartup() error {
 		}
 	}
 	if !enrolled { return errors.New("Controller Requires A Completed Service Enrollment Before Registering Startup") }
-	java, _, _, err := controllerJavaChoice(release, manifest, selection, "", "", 0)
+	java, _, _, err := controllerReleaseJava(release, manifest, selection, "", "", 0)
 	if err != nil { return err }
 	arguments := controllerArguments(release, layout, manifest, selection.LaunchID)
 	return registerControllerStartup(root, selection, java, arguments, release, true)

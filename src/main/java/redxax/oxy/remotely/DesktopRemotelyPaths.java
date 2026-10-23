@@ -72,7 +72,10 @@ public final class DesktopRemotelyPaths {
         if (!MIGRATION_STARTED.compareAndSet(false, true)) {
             return Async.completed(null);
         }
-        return AsyncTools.run(TaskSchedulers.current(), () -> migrateLegacyAppData(appDir()));
+        return AsyncTools.run(TaskSchedulers.current(), () -> {
+            try { migrateLegacyAppData(appDir()); }
+            finally { MIGRATION_STARTED.set(false); }
+        });
     }
 
     private static void migrateLegacyAppData(Path appDir) {

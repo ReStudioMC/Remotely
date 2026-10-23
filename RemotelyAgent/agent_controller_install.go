@@ -436,6 +436,7 @@ func extractControllerPayload(stage, archive string, manifest *controllerManifes
 }
 
 func verifyControllerRelease(release string, manifest *controllerManifest, raw []byte) error {
+	defer controllerPhase("release.verify")()
 	if err := controllerSecurePath(release, true); err != nil {
 		return err
 	}
@@ -496,6 +497,7 @@ func verifyControllerRelease(release string, manifest *controllerManifest, raw [
 }
 
 func verifyControllerFile(path, expected string, size int64) error {
+	defer controllerPhase("file.hash")()
 	input, err := os.Open(path)
 	if err != nil {
 		return err
@@ -575,6 +577,7 @@ func writeControllerFile(path string, raw []byte, mode os.FileMode) error {
 }
 
 func controllerInstallRoot() (string, error) {
+	defer controllerPhase("install.root")()
 	account, err := controllerAccount()
 	if err != nil {
 		return "", err

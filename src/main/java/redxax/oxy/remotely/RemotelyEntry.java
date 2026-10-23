@@ -6,6 +6,7 @@ import redxax.oxy.remotely.ui.widgets.ServerPulseTitleExtension;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
 import restudio.rebase.Rebase;
 import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.update.UpdateAvailablePopup;
 import restudio.rescreen.platform.IDrawContext;
@@ -27,6 +28,7 @@ import java.io.IOException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 public class RemotelyEntry extends ReStudioEntry {
     private List<WindowTitleExtension> windowTitleExtensions = List.of();
@@ -34,6 +36,7 @@ public class RemotelyEntry extends ReStudioEntry {
     private volatile DesktopStartup startup;
     private volatile MinecraftAssetSource assets;
     private volatile boolean closing;
+    private CompletableFuture<Void> exitAttempt;
     private final Object presentationLock = new Object();
     private Runnable pendingProfile;
     private boolean screenReady;
@@ -41,18 +44,42 @@ public class RemotelyEntry extends ReStudioEntry {
 
     @Override
     public Async<Void> requestExit() {
-        closing = true;
+        CompletableFuture<Void> attempt;
+        synchronized (this) {
+            closing = true;
+            if (exitAttempt != null && !exitAttempt.isCompletedExceptionally()) return observeExit(exitAttempt);
+            attempt = new CompletableFuture<>();
+            exitAttempt = attempt;
+        }
+        try { closeTitleExtensions(); }
+        catch (RuntimeException failure) {
+            attempt.completeExceptionally(failure);
+            return observeExit(attempt);
+        }
         DesktopStartup current = startup;
         discardProfile(current);
-        Async<?> stopped = current == null ? Async.completed(null) : current.stop();
-        return stopped.thenCompose(ignored -> RemotelyInit.drainCommon()).thenCompose(ignored -> {
+        CompletableFuture<?> stopped = current == null ? CompletableFuture.completedFuture(null) : JvmAsyncBridge.toFuture(current.stop());
+        stopped.thenCompose(ignored -> {
+            CompletableFuture<Void> common;
+            CompletableFuture<Void> client;
+            try { common = JvmAsyncBridge.toFuture(RemotelyInit.drainCommon()); }
+            catch (Throwable failure) { common = CompletableFuture.failedFuture(failure); }
             RemotelySession active = session;
-            return active == null ? Async.completed(null) : active.drainedClose();
-        }).thenCompose(ignored -> Async.supplyAsync(() -> {
-            RemotelyInit.closeCommon();
-            assets = null;
-            return null;
-        }));
+            try { client = active == null ? CompletableFuture.completedFuture(null) : JvmAsyncBridge.toFuture(active.drainedClose()); }
+            catch (Throwable failure) { client = CompletableFuture.failedFuture(failure); }
+            CompletableFuture<Void> closed = client.thenCompose(done -> RemotelyInit.closeCommonAsync()).thenRun(() -> assets = null);
+            return RemotelyManager.all(List.of(common, client, closed));
+        }).whenComplete((ignored, failure) -> RemotelyManager.finish(attempt, failure));
+        return observeExit(attempt);
+    }
+
+    private static Async<Void> observeExit(CompletableFuture<Void> operation) {
+        Async<Void> result = Async.pending();
+        operation.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
     }
 
     @Override
@@ -148,7 +175,9 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     private void finishStartup() {
+        if (closing) return;
         RemotelyClient client = session.client();
+        closeTitleExtensions();
         windowTitleExtensions = List.of(new ServerPulseTitleExtension(DesktopNetworkAccess.manager(client)));
 
         client.getHost().ensureTextRenderer();
@@ -165,6 +194,20 @@ public class RemotelyEntry extends ReStudioEntry {
             }
             showProfile(generation);
         }
+    }
+
+    private void closeTitleExtensions() {
+        List<WindowTitleExtension> previous = windowTitleExtensions;
+        windowTitleExtensions = List.of();
+        for (WindowTitleExtension extension : previous) {
+            if (extension instanceof ServerPulseTitleExtension pulse) pulse.close();
+        }
+    }
+
+    @Override
+    public void shutdown() {
+        closing = true;
+        closeTitleExtensions();
     }
 
     private void presentProfile(DesktopStartup generation, Runnable request) {

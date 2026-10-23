@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Collections;
+import java.util.regex.Pattern;
 
 public record AgentUpdate(long sequence, long generation, String type, String text, String toolCallId,
                           String status, boolean truncated, Payload payload, long turnId, long elapsedMillis) {
@@ -354,14 +355,50 @@ public record AgentUpdate(long sequence, long generation, String type, String te
         Payload safe = new Payload(redactText(payload.title()), payload.kind(), payload.toolName(), payload.messageId(), payload.content().stream()
                 .map(block -> new Block(block.type(), redactText(block.text()), block.mimeType(), redactUri(block.uri()), redactPath(block.path()), redactText(block.oldText()), redactText(block.newText()), redact(block.value()))).toList(),
                 payload.locations().stream().map(location -> new Location(redactPath(location.path()), location.line())).toList(), redact(payload.input()), redact(payload.output()), redact(payload.structured()), payload.size());
+        return redactedText(safe);
+    }
+
+    AgentUpdate redactedText() { return redactedText(payload); }
+
+    private AgentUpdate redactedText(Payload safe) {
         String safeText = redactText(text);
         boolean omitted = safeText.length() > MAX_TEXT;
         if (omitted) safeText = limit(safeText, MAX_TEXT - 25) + "\n[Agent Output Truncated]";
         return new AgentUpdate(sequence, generation, type, safeText, toolCallId, status, truncated || omitted, safe, turnId, elapsedMillis);
     }
 
+    private static final Pattern NUMBER = Pattern.compile("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
+    private static final AgentRedaction.Tree<Value> VALUES = new AgentRedaction.Tree<>() {
+        public String string(Value value) { return value instanceof ScalarValue scalar && "string".equals(scalar.type()) ? scalar.value() : null; }
+        public Map<String, Value> fields(Value value) { return value instanceof ObjectValue object ? object.fields() : null; }
+        public Iterable<Value> items(Value value) { return value instanceof ArrayValue array ? array.items() : null; }
+        public JsonPrimitive primitive(Value value) { return value instanceof ScalarValue ? json(value).getAsJsonPrimitive() : null; }
+        public Value object(Map<String, Value> fields) { return new ObjectValue(fields); }
+        public Value array(List<Value> items) { return new ArrayValue(items); }
+        public Value scalar(JsonPrimitive value) { return immutable(value); }
+    };
+
+    private static boolean canonical(Value value) {
+        if (value instanceof ObjectValue object) {
+            for (Map.Entry<String, Value> field : object.fields().entrySet()) {
+                if (field.getKey() == null || !canonical(field.getValue())) return false;
+            }
+        } else if (value instanceof ArrayValue array) {
+            for (Value item : array.items()) if (!canonical(item)) return false;
+        } else if (value instanceof ScalarValue scalar) {
+            if (scalar.value() == null) return false;
+            return switch (scalar.type() == null ? "" : scalar.type()) {
+                case "string" -> true;
+                case "boolean" -> "true".equals(scalar.value()) || "false".equals(scalar.value());
+                case "number" -> NUMBER.matcher(scalar.value()).matches();
+                default -> false;
+            };
+        }
+        return true;
+    }
+
     private static Value redact(Value value) {
-        return immutable(AgentRedaction.json(json(value)));
+        return canonical(value) ? AgentRedaction.redact(value, VALUES) : immutable(AgentRedaction.json(json(value)));
     }
 
     private static String redactPath(String value) { return value.contains("://") ? redactUri(value) : value; }

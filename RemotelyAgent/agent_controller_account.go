@@ -43,6 +43,10 @@ func readControllerAccountLayout(root string) (*controllerAccountLayout, error) 
 	if err := controllerAccountVerifyLayout(root, raw); err != nil {
 		return nil, err
 	}
+	return parseControllerAccountLayout(root, raw)
+}
+
+func parseControllerAccountLayout(root string, raw []byte) (*controllerAccountLayout, error) {
 	var layout controllerAccountLayout
 	if err := decodeControllerRecord(raw, &layout, []string{"schemaVersion", "accountId", "layoutId", "runtimePath", "userDataPath", "installPath"}); err != nil {
 		return nil, err
@@ -68,6 +72,10 @@ func readControllerAccountLayout(root string) (*controllerAccountLayout, error) 
 }
 
 func decodeControllerRecord(raw []byte, target any, fields []string) error {
+	return decodeControllerNullableRecord(raw, target, fields, nil)
+}
+
+func decodeControllerNullableRecord(raw []byte, target any, fields, nullable []string) error {
 	reader := json.NewDecoder(bytes.NewReader(raw))
 	token, err := reader.Token()
 	if err != nil || token != json.Delim('{') {
@@ -101,8 +109,12 @@ func decodeControllerRecord(raw []byte, target any, fields []string) error {
 	if len(values) != len(fields) {
 		return errors.New("Controller Account Record Fields Changed")
 	}
+	allowedNull := make(map[string]bool, len(nullable))
+	for _, field := range nullable {
+		allowedNull[field] = true
+	}
 	for _, field := range fields {
-		if value, exists := values[field]; !exists || string(value) == "null" {
+		if value, exists := values[field]; !exists || string(value) == "null" && !allowedNull[field] {
 			return errors.New("Controller Account Field Is Missing")
 		}
 	}

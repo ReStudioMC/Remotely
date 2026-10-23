@@ -122,6 +122,7 @@ public final class AgentSettingsController {
     private View view;
     private boolean active;
     private boolean requested;
+    private boolean accessRequested;
     private boolean loading;
     private boolean syncing;
     private boolean savingConfig;
@@ -249,6 +250,21 @@ public final class AgentSettingsController {
         sections.put("Tasks", List.of(tasks, recovery));
         sections.put("Activity", List.of(activity));
         return Map.copyOf(sections);
+    }
+
+    void requestSection(String id) {
+        if (accessRequested || !id.equals("Tools And Access")) return;
+        accessRequested = true;
+        try {
+            if (!current(view)) {
+                invalidateView();
+                return;
+            }
+        } catch (RuntimeException unavailable) {
+            invalidateView();
+            return;
+        }
+        renderTools();
     }
 
     public void activate(ReScreen screen, Runnable refresh) {
@@ -421,17 +437,22 @@ public final class AgentSettingsController {
             packStamp = null;
             toolSummary.setName("No Tools Enabled");
         }
+        renderTools();
+        renderApprovals();
+        renderActivity();
+        renderTasks();
+        renderRecoveries();
+        if (next != null && next.catalog() != null && !next.catalog().context().authority().current()) invalidateView();
+    }
+
+    private void renderTools() {
+        if (!accessRequested) return;
         renderServers();
         renderPacks();
         renderGrants();
         renderCatalog();
         renderAccess();
         renderServer();
-        renderApprovals();
-        renderActivity();
-        renderTasks();
-        renderRecoveries();
-        if (next != null && next.catalog() != null && !next.catalog().context().authority().current()) invalidateView();
     }
 
     private boolean current(View next) {

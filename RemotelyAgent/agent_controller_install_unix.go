@@ -71,13 +71,17 @@ func controllerSecretPath(path string) error {
 }
 
 func controllerFileLock(path string) (func(), error) {
+	return controllerFileLockWait(path, true)
+}
+
+func controllerFileLockWait(path string, wait bool) (func(), error) {
 	if err := controllerTrustedAncestors(filepath.Dir(path)); err != nil { return nil, err }
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil { return nil, err }
 	if err := controllerTrustedFD(fd, false); err != nil { unix.Close(fd); return nil, err }
 	deadline := time.Now().Add(10*time.Second)
 	for {
-		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil { break } else if err != unix.EWOULDBLOCK && err != unix.EAGAIN { unix.Close(fd); return nil, err }
+		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil { break } else if !wait || err != unix.EWOULDBLOCK && err != unix.EAGAIN { unix.Close(fd); return nil, err }
 		if time.Now().After(deadline) { unix.Close(fd); return nil, errors.New("Controller Installation Is Busy") }
 		time.Sleep(20*time.Millisecond)
 	}

@@ -23,12 +23,12 @@ import restudio.rescreen.config.Config;
 import restudio.rescreen.config.ConfigManager;
 import restudio.rescreen.logging.LogConsole;
 import restudio.rescreen.logging.LogSettings;
+import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.lang.Translation;
 import restudio.rescreen.platform.desktop.DesktopAwt;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.jvm.JvmProfiler;
-import restudio.rescreen.platform.RecoveryFailure;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.ui.text.TextController;
@@ -39,9 +39,15 @@ import java.lang.management.RuntimeMXBean;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.function.Consumer;
 
 public class RemotelyInit {
@@ -145,11 +151,26 @@ public class RemotelyInit {
         synchronized (current) {
             if (current.closed || current.stopping) throw new IllegalStateException("Common Services Are Closed");
             if (current.prepared) return;
-            if (current.started) throw new IllegalStateException("Common Preparation Has Already Started");
+            if (current.started) throw new IllegalStateException("Common Preparation Is Already Running");
             current.started = true;
         }
+        Deque<Runnable> acquired = new ArrayDeque<>();
+        try {
+            prepareOwners(current, profilePresenter, acquired);
+            synchronized (current) { current.prepared = true; }
+        } catch (RuntimeException | Error failure) {
+            try {
+                closeCommon();
+                synchronized (RemotelyInit.class) { if (common == current) common = null; }
+            } catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
+    private static void prepareOwners(Common current, Consumer<Runnable> profilePresenter, Deque<Runnable> acquired) {
         JvmIntegrationCatalog.initialize();
         current.translation = Translation.prepare("/assets/restudio/lang/", "en_us");
+        acquired.push(() -> { synchronized (current) { current.translation = null; } });
         Path remotelyDir = current.directory;
         RemotelyConfigManager configManager = current.config;
         CredentialsManager.init(remotelyDir.toFile());
@@ -162,9 +183,12 @@ public class RemotelyInit {
         JvmTaskScheduler scheduler = new JvmTaskScheduler();
         current.scheduler = scheduler;
         TaskSchedulers.configure(scheduler);
+        acquired.push(() -> { TaskSchedulers.clearIfCurrent(scheduler); scheduler.close(); synchronized (current) { if (current.scheduler == scheduler) current.scheduler = null; } });
         RemotelyManager remotelyManager = RemotelyManager.prepare(remotelyDir, configManager);
         current.manager = remotelyManager;
+        acquired.push(() -> { remotelyManager.close(); synchronized (current) { if (current.manager == remotelyManager) current.manager = null; } });
         Rebase.initialize(remotelyManager);
+        acquired.push(() -> Rebase.release(remotelyManager));
         StartupTiming.mark("remotely.platform.create.begin");
         Rebase.Platform platform = JvmRebasePlatform.create();
         StartupTiming.mark("remotely.platform.create.ready");
@@ -172,16 +196,12 @@ public class RemotelyInit {
         Rebase.installPlatform(platform);
         StartupTiming.mark("remotely.platform.install.ready");
         StartupTiming.mark("remotely.controller.begin");
-        try { remotelyManager.start(); }
-        catch (RuntimeException failure) {
-            Throwable detail = failure;
-            while (detail.getCause() != null && detail.getCause() != detail) detail = detail.getCause();
-            throw new RecoveryFailure("Could Not Connect Controller: " + detail.getMessage(), failure);
-        }
-        StartupTiming.mark("remotely.controller.ready");
+        remotelyManager.start();
+        StartupTiming.mark("remotely.controller.requested");
         StartupTiming.mark("remotely.schedules.begin");
         DesktopServerSchedules schedules = new DesktopServerSchedules(InstanceManager.getInstance());
         current.schedules = schedules;
+        acquired.push(() -> { schedules.close(); synchronized (current) { if (current.schedules == schedules) current.schedules = null; } });
         schedules.start();
         StartupTiming.mark("remotely.schedules.ready");
         StartupTiming.mark("remotely.restudio.instance.begin");
@@ -200,12 +220,13 @@ public class RemotelyInit {
         StartupTiming.mark("remotely.reproxy.begin");
         ReProxyAutoStartService reProxy = new ReProxyAutoStartService(InstanceManager.getInstance());
         current.reProxy = reProxy;
-        reProxy.start();
+        acquired.push(RemotelyInit::closeReProxy);
+        try { reProxy.start(); }
+        catch (RuntimeException failure) { ReLog.logger(LogTypes.APPLICATION).component(RemotelyInit.class).warn("ReProxy Auto Start Is Unavailable. Other Features Continue", failure); }
         StartupTiming.mark("remotely.reproxy.ready");
         StartupTiming.mark("remotely.pack-content.begin");
         RemotelyPackContentIntegration.install();
         StartupTiming.mark("remotely.pack-content.ready");
-        current.prepared = true;
         StartupTiming.mark("remotely.bootstrap.ready");
     }
 
@@ -248,51 +269,93 @@ public class RemotelyInit {
         }
     }
 
-    public static Async<Void> drainCommon() {
-        Common current = common;
-        if (current == null) return Async.completed(null);
-        RemotelyManager manager;
-        DesktopServerSchedules schedules;
+    public static Async<Void> drainCommon() { return observe(drain(common)); }
+
+    private static CompletableFuture<Void> drain(Common current) {
+        if (current == null) return CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> result;
+        CompletableFuture<Void> schedules;
+        CompletableFuture<Void> manager;
         synchronized (current) {
-            if (current.closed) return Async.completed(null);
+            if (current.closed) return CompletableFuture.completedFuture(null);
             current.stopping = true;
-            manager = current.manager;
-            schedules = current.schedules;
+            if (current.draining != null && !current.draining.isCompletedExceptionally()) return current.draining.copy();
+            schedules = step(current, current.drains, "schedules", () -> current.schedules == null
+                    ? CompletableFuture.completedFuture(null) : current.schedules.drain(Instant.now().plusSeconds(30)));
+            manager = step(current, current.drains, "manager", () -> current.manager == null
+                    ? CompletableFuture.completedFuture(null) : current.manager.drain());
+            result = new CompletableFuture<>();
+            current.draining = result;
         }
-        Async<Void> stopped = schedules == null ? Async.completed(null)
-                : JvmAsyncBridge.fromFuture(schedules.drain(Instant.now().plusSeconds(30)));
-        return stopped.thenCompose(ignored -> manager == null ? Async.completed(null) : JvmAsyncBridge.fromFuture(manager.drain()));
+        RemotelyManager.all(List.of(schedules, manager)).whenComplete((ignored, failure) -> RemotelyManager.finish(result, failure));
+        return result.copy();
     }
 
-    public static void closeCommon() {
+    public static void closeCommon() { closeCommonAsync().join(); }
+
+    public static CompletableFuture<Void> closeCommonAsync() {
         Common current = common;
-        if (current == null) return;
-        JvmAsyncBridge.toFuture(drainCommon()).join();
-        DesktopServerSchedules schedules;
-        RemotelyManager manager;
-        JvmTaskScheduler scheduler;
+        if (current == null) return CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> attempt;
         synchronized (current) {
-            if (current.closed) return;
             current.stopping = true;
             current.prepared = false;
-            schedules = current.schedules;
-            manager = current.manager;
-            scheduler = current.scheduler;
+            if (current.closed) return CompletableFuture.completedFuture(null);
+            if (current.closing != null && !current.closing.isCompletedExceptionally()) return current.closing.copy();
+            attempt = new CompletableFuture<>();
+            current.closing = attempt;
         }
-        Throwable failure = close(null, RemotelyInit::closeReProxy);
-        if (schedules != null) failure = close(failure, schedules::close);
-        if (manager != null) failure = close(failure, manager::close);
-        if (scheduler != null) failure = close(failure, () -> { TaskSchedulers.clearIfCurrent(scheduler); scheduler.close(); });
-        failure = close(failure, JvmProfiler::close);
-        if (failure instanceof RuntimeException error) throw error;
-        if (failure instanceof Error error) throw error;
+        CompletableFuture<Void> drained = drain(current);
+        CompletableFuture<Void> proxy = step(current, current.closes, "proxy", () -> CompletableFuture.runAsync(RemotelyInit::closeReProxy));
+        CompletableFuture<Void> schedules = step(current, current.closes, "schedules", () -> current.drains.get("manager").thenCompose(ignored -> current.schedules == null
+                ? CompletableFuture.completedFuture(null) : current.schedules.closeAsync()));
+        CompletableFuture<Void> manager = step(current, current.closes, "manager", () -> RemotelyManager.all(List.of(proxy, schedules)).thenCompose(ignored -> current.manager == null
+                ? CompletableFuture.completedFuture(null) : current.manager.closeAsync()));
+        CompletableFuture<Void> scheduler = step(current, current.closes, "scheduler", () -> RemotelyManager.all(List.of(proxy, schedules, manager)).thenRun(() -> {
+            if (current.scheduler != null) {
+                current.scheduler.close();
+                TaskSchedulers.clearIfCurrent(current.scheduler);
+            }
+        }));
+        CompletableFuture<Void> release = step(current, current.closes, "authority", () -> RemotelyManager.all(List.of(scheduler, manager)).thenRun(() -> {
+            if (current.manager != null) Rebase.release(current.manager);
+        }));
+        CompletableFuture<Void> profiler = step(current, current.closes, "profiler", () -> RemotelyManager.all(List.of(scheduler, release)).thenRun(JvmProfiler::close));
+        CompletableFuture<Void> closed = RemotelyManager.all(List.of(proxy, schedules, manager, scheduler, release, profiler));
+        closed.whenComplete((ignored, failure) -> {
+            if (failure == null) synchronized (current) {
+                current.closed = true;
+                current.schedules = null;
+                current.manager = null;
+                current.scheduler = null;
+                current.translation = null;
+            }
+        });
+        RemotelyManager.all(List.of(drained, closed)).whenComplete((ignored, failure) -> RemotelyManager.finish(attempt, failure));
+        return attempt.copy();
+    }
+
+    private static CompletableFuture<Void> step(Common current, Map<String, CompletableFuture<Void>> steps, String id, Supplier<CompletableFuture<?>> action) {
+        CompletableFuture<Void> result;
         synchronized (current) {
-            current.closed = true;
-            current.schedules = null;
-            current.manager = null;
-            current.scheduler = null;
-            current.translation = null;
+            CompletableFuture<Void> prior = steps.get(id);
+            if (prior != null && !prior.isCompletedExceptionally()) return prior.copy();
+            result = new CompletableFuture<>();
+            steps.put(id, result);
         }
+        try {
+            CompletableFuture.supplyAsync(action).thenCompose(work -> work).whenComplete((ignored, failure) -> RemotelyManager.finish(result, failure));
+        } catch (Throwable failure) { result.completeExceptionally(failure); }
+        return result.copy();
+    }
+
+    private static <T> Async<T> observe(CompletableFuture<T> operation) {
+        Async<T> result = Async.pending();
+        operation.whenComplete((value, failure) -> {
+            if (failure == null) result.complete(value);
+            else result.fail(failure);
+        });
+        return result;
     }
 
     private static Throwable close(Throwable failure, Runnable cleanup) {
@@ -318,6 +381,10 @@ public class RemotelyInit {
         private boolean started;
         private boolean stopping;
         private boolean closed;
+        private CompletableFuture<Void> draining;
+        private CompletableFuture<Void> closing;
+        private final Map<String, CompletableFuture<Void>> drains = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Void>> closes = new ConcurrentHashMap<>();
 
         private Common(RemotelyApplication application, Path directory, RemotelyConfigManager config) {
             this.application = application;

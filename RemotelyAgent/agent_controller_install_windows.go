@@ -185,10 +185,14 @@ func controllerProtectNewPath(path string, directory bool) error {
 }
 
 func controllerFileLock(path string) (func(), error) {
+	return controllerFileLockWait(path, true)
+}
+
+func controllerFileLockWait(path string, wait bool) (func(), error) {
 	if err := controllerTrustedAncestors(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	return controllerWindowsGate(path, true)
+	return controllerWindowsGateWait(path, true, wait)
 }
 
 func syncControllerDirectory(path string) error {

@@ -49,6 +49,7 @@ func controllerRuntimePath(root string, manifest *controllerManifest) string {
 }
 
 func verifyControllerRuntime(root string, manifest *controllerManifest) (bool,error) {
+	defer controllerPhase("runtime.verify")()
 	cache := controllerRuntimePath(root, manifest)
 	if _, err := os.Lstat(cache); os.IsNotExist(err) { return false,nil } else if err != nil { return false,err }
 	if err := controllerSecurePath(cache,true); err != nil { return false,err }

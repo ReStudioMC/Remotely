@@ -91,6 +91,35 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private int bottom;
     private boolean anchored;
     private boolean cleaned;
+    private boolean placed;
+    private long placementGeneration;
+    private long chipRevision;
+    private long placedChipRevision;
+    private long placedMetrics;
+    private int placedX;
+    private int placedY;
+    private int placedWidth;
+    private int placedHeight;
+    private int placedTargetHeight;
+    private int placedContentHeight;
+    private int placedLineHeight;
+    private int placedRetainedHeight;
+    private int placedPreferredHeight;
+    private boolean placedChipsVisible;
+    private boolean placedFooterVisible;
+    private boolean placedStatusVisible;
+    private RowWidget placedFooter;
+    private RowWidget placedStatus;
+    private long editorLayout;
+    private long editorPlacement;
+    private long completionsLayout;
+    private long completionsPlacement;
+    private long chipsLayout;
+    private long chipsPlacement;
+    private long footerLayout;
+    private long footerPlacement;
+    private long statusLayout;
+    private long statusPlacement;
 
     public AgentComposer(Consumer<String> changed, Consumer<Boolean> submit, Consumer<String> queryChanged, Consumer<String> choose) {
         super(0, 0, 280, 64, "");
@@ -464,38 +493,111 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
 
     private void layout() {
         if (editor == null) return;
-        int width = Math.max(1, getWidth() - PAD * 2);
+        long generation = ++placementGeneration;
+        int x = getX();
+        int y = getY();
+        int outerWidth = getWidth();
+        int height = getHeight();
+        int targetHeight = getTargetHeight();
+        int contentHeight = editor.getTotalContentHeight();
+        int lineHeight = editor.getLineHeight();
+        long metrics = TextRenderer.metricsRevision();
+        long revision = chipRevision;
+        int retainedHeight = completionList.retainedHeight();
+        int preferredHeight = completionList.preferredHeight();
+        boolean chipsVisible = chips.isVisible();
+        RowWidget currentFooter = footer;
+        RowWidget currentStatus = status;
+        boolean footerVisible = currentFooter != null && currentFooter.isVisible();
+        boolean statusVisible = currentStatus != null && currentStatus.isVisible();
+        if (placed && placedX == x && placedY == y && placedWidth == outerWidth && placedHeight == height
+                && placedTargetHeight == targetHeight && placedContentHeight == contentHeight && placedLineHeight == lineHeight
+                && placedMetrics == metrics && placedChipRevision == revision && placedChipsVisible == chipsVisible
+                && placedRetainedHeight == retainedHeight && placedPreferredHeight == preferredHeight
+                && placedFooter == currentFooter && placedStatus == currentStatus
+                && placedFooterVisible == footerVisible && placedStatusVisible == statusVisible
+                && editorLayout == editor.layoutRevision() && editorPlacement == editor.placementRevision()
+                && completionsLayout == completionList.layoutRevision() && completionsPlacement == completionList.placementRevision()
+                && chipsLayout == chips.layoutRevision() && chipsPlacement == chips.placementRevision()
+                && chips.placementCurrent()
+                && (currentFooter == null || footerLayout == currentFooter.layoutRevision() && footerPlacement == currentFooter.placementRevision())
+                && (currentStatus == null || statusLayout == currentStatus.layoutRevision() && statusPlacement == currentStatus.placementRevision())) return;
+        placed = false;
+        int width = Math.max(1, outerWidth - PAD * 2);
         int top = getY() + PAD;
         chips.setPosition(getX() + PAD, top);
+        if (generation != placementGeneration) return;
         chips.setWidth(width);
-        chips.position();
+        if (generation != placementGeneration) return;
+        chips.position(generation);
+        if (generation != placementGeneration) return;
         top += chipsHeight();
         int footerHeight = (footer == null ? 0 : 22) + statusHeight();
         int available = Math.max(1, getY() + getHeight() - PAD - footerHeight - top);
-        int lines = Math.clamp((editor.getTotalContentHeight() + editor.getLineHeight() - 1) / Math.max(1, editor.getLineHeight()), 1, 4);
-        int editorHeight = lines * editor.getLineHeight() + 10;
+        int lines = Math.clamp((contentHeight + lineHeight - 1) / Math.max(1, lineHeight), 1, 4);
+        int editorHeight = lines * lineHeight + 10;
         int baseHeight = Math.max(64, PAD * 2 + chipsHeight() + editorHeight + footerHeight);
         int suggestionHeight = Math.min(completionList.retainedHeight(), Math.max(0, getHeight() - baseHeight));
         int targetAvailable = Math.max(1, getTargetHeight() - PAD * 2 - chipsHeight() - footerHeight);
         int targetSuggestions = Math.min(completionList.preferredHeight(), Math.max(0, getTargetHeight() - baseHeight));
         completionList.setPosition(getX() + PAD, top);
+        if (generation != placementGeneration) return;
         completionList.setWidth(width);
+        if (generation != placementGeneration) return;
         completionList.setHeight(suggestionHeight);
+        if (generation != placementGeneration) return;
         completionList.setVisible(suggestionHeight > 0);
+        if (generation != placementGeneration) return;
         top += suggestionHeight;
         editor.setPosition(getX() + PAD - 4, top);
+        if (generation != placementGeneration) return;
         editor.setWidth(width + 8);
+        if (generation != placementGeneration) return;
         editor.setHeight(Math.max(1, available - suggestionHeight));
+        if (generation != placementGeneration) return;
         editor.setScrollViewportHeight(Math.max(1, targetAvailable - targetSuggestions));
+        if (generation != placementGeneration) return;
         if (status != null) {
             status.setPosition(getX() + PAD, getY() + getHeight() - PAD - (footer == null ? 0 : 22) - 18);
+            if (generation != placementGeneration) return;
             status.setWidth(width);
+            if (generation != placementGeneration) return;
         }
         if (footer != null) {
             footer.setPosition(getX() + PAD, getY() + getHeight() - PAD - 18);
+            if (generation != placementGeneration) return;
             footer.setWidth(width);
+            if (generation != placementGeneration) return;
             footer.setHeight(18);
+            if (generation != placementGeneration) return;
         }
+        placedX = x;
+        placedY = y;
+        placedWidth = outerWidth;
+        placedHeight = height;
+        placedTargetHeight = targetHeight;
+        placedContentHeight = contentHeight;
+        placedLineHeight = lineHeight;
+        placedMetrics = metrics;
+        placedChipRevision = revision;
+        placedChipsVisible = chipsVisible;
+        placedRetainedHeight = retainedHeight;
+        placedPreferredHeight = preferredHeight;
+        placedFooter = currentFooter;
+        placedStatus = currentStatus;
+        placedFooterVisible = footerVisible;
+        placedStatusVisible = statusVisible;
+        editorLayout = editor.layoutRevision();
+        editorPlacement = editor.placementRevision();
+        completionsLayout = completionList.layoutRevision();
+        completionsPlacement = completionList.placementRevision();
+        chipsLayout = chips.layoutRevision();
+        chipsPlacement = chips.placementRevision();
+        footerLayout = currentFooter == null ? 0 : currentFooter.layoutRevision();
+        footerPlacement = currentFooter == null ? 0 : currentFooter.placementRevision();
+        statusLayout = currentStatus == null ? 0 : currentStatus.layoutRevision();
+        statusPlacement = currentStatus == null ? 0 : currentStatus.placementRevision();
+        placed = true;
     }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
@@ -680,9 +782,12 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         return true;
     }
 
+    private record ChipPlacement(IconButton chip, String label, long layout, long placement) {}
+
     private final class Chips extends AnimatedWidget implements WidgetComposite, WidgetCleanup {
         private final Map<Object, IconButton> buttons = new LinkedHashMap<>();
         private List<Widget> children = List.of();
+        private List<ChipPlacement> placements = List.of();
         private Chips() {
             super(0, 0, 280, 0, "");
             transparent = true;
@@ -694,6 +799,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             setVisible(false);
         }
         private void rebuild() {
+            placements = List.of();
             Map<Object, IconButton> next = new LinkedHashMap<>();
             if (!contextLabel.isBlank()) {
                 IconButton chip = reuse("context", contextLabel, contextIcon, null);
@@ -719,6 +825,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             buttons.putAll(next);
             children = List.copyOf(buttons.values());
             setVisible(!buttons.isEmpty());
+            chipRevision++;
             AgentComposer.this.layout();
         }
         private IconButton reuse(Object key, String label, Identifier icon, Runnable remove) {
@@ -749,21 +856,39 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
                 return null;
             });
         }
-        private void position() {
+        private boolean placementCurrent() {
+            if (placements.size() != children.size()) return false;
+            for (int index = 0; index < placements.size(); index++) {
+                ChipPlacement placement = placements.get(index);
+                IconButton chip = placement.chip();
+                if (children.get(index) != chip || !Objects.equals(placement.label(), chip.getMessage())
+                        || placement.layout() != chip.layoutRevision() || placement.placement() != chip.placementRevision()) return false;
+            }
+            return true;
+        }
+        private void position(long generation) {
+            ArrayList<ChipPlacement> next = new ArrayList<>(children.size());
             int width = Math.max(1, getWidth());
             int x = getX();
             int y = getY();
             int lines = buttons.isEmpty() ? 0 : 1;
             for (IconButton chip : buttons.values()) {
-                int chipWidth = Math.min(width, TextRenderer.cachedWidth(chip.getMessage()) + 22);
+                String label = chip.getMessage();
+                int chipWidth = Math.min(width, TextRenderer.cachedWidth(label) + 22);
                 if (x > getX() && x + chipWidth > getX() + width) { x = getX(); y += 22; lines++; }
                 chip.setPosition(x, y);
+                if (generation != placementGeneration) return;
                 chip.setWidth(chipWidth);
+                if (generation != placementGeneration) return;
                 chip.setHeight(18);
+                if (generation != placementGeneration) return;
+                next.add(new ChipPlacement(chip, label, chip.layoutRevision(), chip.placementRevision()));
                 x += chipWidth + 4;
             }
             int height = lines == 0 ? 0 : lines * 22 - 4;
             if (getHeight() != height) setHeight(height);
+            if (generation != placementGeneration) return;
+            placements = List.copyOf(next);
         }
         @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
             for (IconButton chip : buttons.values()) chip.render(context, mouseX, mouseY, 0);
@@ -786,6 +911,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             buttons.values().forEach(button -> WidgetCleanup.cleanup(button));
             buttons.clear();
             children = List.of();
+            placements = List.of();
         }
     }
 

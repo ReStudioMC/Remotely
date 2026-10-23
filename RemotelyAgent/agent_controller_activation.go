@@ -1,0 +1,438 @@
+//go:build linux || darwin || windows
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type controllerActivation struct {
+	SchemaVersion int                        `json:"schemaVersion"`
+	State         string                     `json:"state"`
+	Epoch         string                     `json:"epoch,omitempty"`
+	Previous      *controllerSelection       `json:"previous"`
+	Next          *controllerSelection       `json:"next"`
+	Prior         string                     `json:"priorRetirementSha256,omitempty"`
+	Error         string                     `json:"error,omitempty"`
+	Owner         *controllerProcessIdentity `json:"owner,omitempty"`
+	LockIdentity  string                     `json:"lockIdentity,omitempty"`
+}
+
+func readControllerActivation(root string) (*controllerActivation, []byte, error) {
+	path := filepath.Join(root, "activation.pending.json")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	} else if err != nil {
+		return nil, nil, err
+	}
+	if err := controllerSecretPath(path); err != nil {
+		return nil, nil, err
+	}
+	raw, err := readControllerBytes(path, 65536)
+	if err != nil {
+		return nil, nil, err
+	}
+	var header struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return nil, nil, err
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, nil, err
+	}
+	terminal := header.State == "READY" || header.State == "ROLLED_BACK" || header.State == "RETIRED"
+	fields := []string{"schemaVersion", "state", "previous", "next"}
+	if header.State == "READY" {
+		fields = []string{"schemaVersion", "state", "next", "epoch"}
+	} else if !terminal {
+		for _, optional := range []string{"priorRetirementSha256", "error", "owner", "lockIdentity"} {
+			if _, exists := values[optional]; exists {
+				fields = append(fields, optional)
+			}
+		}
+	}
+	var pending controllerActivation
+	if err := decodeControllerNullableRecord(raw, &pending, fields, []string{"previous"}); err != nil {
+		return nil, nil, err
+	}
+	if pending.SchemaVersion != 1 || pending.State != "PREPARED" && pending.State != "SELECTED" && pending.State != "RECOVERY" && !terminal || pending.Next == nil {
+		return nil, nil, errors.New("Controller Activation Phase Changed")
+	}
+	for _, selected := range []*controllerSelection{pending.Next, pending.Previous} {
+		if selected == nil {
+			continue
+		}
+		encoded, err := json.Marshal(selected)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := parseControllerSelection(encoded); err != nil {
+			return nil, nil, err
+		}
+	}
+	if pending.State == "READY" {
+		if pending.Epoch == "" || pending.Epoch != pending.Next.Epoch {
+			return nil, nil, errors.New("Controller Ready Activation Epoch Changed")
+		}
+		return nil, raw, nil
+	}
+	if pending.Previous == nil && pending.Next.Previous != "" || pending.Previous != nil && (pending.Next.Previous != pending.Previous.ManifestSHA256 || pending.Previous.ServiceID != "" && pending.Next.ServiceID != pending.Previous.ServiceID) {
+		return nil, nil, errors.New("Controller Activation Handoff Identity Changed")
+	}
+	if terminal {
+		return nil, raw, nil
+	}
+	return &pending, raw, nil
+}
+
+func sameControllerActivationSelection(expected, current *controllerSelection) bool {
+	if expected == nil || current == nil {
+		return expected == nil && current == nil
+	}
+	left, right := *expected, *current
+	if left.ServiceID != "" && right.ServiceID != "" && left.ServiceID != right.ServiceID {
+		return false
+	}
+	left.ServiceID, right.ServiceID, left.Epoch, right.Epoch = "", "", "", ""
+	return reflect.DeepEqual(left, right)
+}
+
+func retainControllerActivation(root string, raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	history := filepath.Join(root, "activation-history")
+	if err := controllerPrivateDirectory(history); err != nil {
+		return err
+	}
+	path := filepath.Join(history, controllerBytesDigest(raw)+".json")
+	if existing, err := readControllerBytes(path, 65536); err == nil {
+		if !bytes.Equal(existing, raw) {
+			return errors.New("Interrupted Controller Evidence Changed")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if err := publishControllerNewFile(path, raw); err != nil {
+		return err
+	}
+	return syncControllerDirectory(history)
+}
+
+func archiveControllerActivation(root string) error {
+	pending, raw, err := readControllerActivation(root)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		return errors.New("Original Controller Activation Must Resume Before Replacement")
+	}
+	return retainControllerActivation(root, raw)
+}
+
+func controllerActivationPending(next *controllerSelection, phase, detail string) map[string]string {
+	return map[string]string{"state": "ACTIVATION_PENDING", "phase": phase, "launchId": next.LaunchID, "manifestSha256": next.ManifestSHA256, "buildId": next.BuildID, "serviceId": next.ServiceID, "epoch": next.Epoch, "detail": detail}
+}
+
+func controllerActivationOwner(root string, layout *controllerAccountLayout, pending *controllerActivation, discovery *controllerDiscovery) (*controllerRemoteInfo, string, error) {
+	next := pending.Next
+	if discovery.LaunchID != next.LaunchID || discovery.Build != next.BuildID || next.ServiceID != "" && discovery.ServiceID != next.ServiceID {
+		return nil, "", errors.New("Launched Controller Identity Does Not Match The Selected Release")
+	}
+	if err := verifyControllerFile(next.JavaPath, next.JavaSHA256, next.JavaBytes); err != nil {
+		return nil, "", err
+	}
+	identity, err := controllerFileIdentity(filepath.Join(layout.RuntimePath, "service.lock"))
+	if err != nil {
+		return nil, "", err
+	}
+	if pending.LockIdentity != "" && pending.LockIdentity != identity {
+		return nil, "", errors.New("Controller Activation Runtime Lock Changed")
+	}
+	pending.LockIdentity = identity
+	watch, err := observeControllerProcess(discovery.PID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer watch.close()
+	process := watch.identity()
+	executable := process.Executable == next.JavaPath
+	if runtime.GOOS == "windows" {
+		executable = strings.EqualFold(process.Executable, next.JavaPath)
+	}
+	if process.Kind != "PROCESS_CONTROLLER" || process.AccountID != layout.AccountID || process.RuntimePath != layout.RuntimePath || process.LaunchID != next.LaunchID || !executable {
+		return nil, "", errors.New("Launched Controller Native Owner Changed")
+	}
+	if pending.Owner != nil && !sameControllerProcess(*pending.Owner, process) {
+		gone, err := controllerOriginalProcessGone(*pending.Owner)
+		if err != nil {
+			return nil, "", err
+		}
+		if !gone {
+			return nil, "", errors.New("Original Controller Activation Owner Is Still Running")
+		}
+	}
+	info, err := inspectControllerOwner(discovery)
+	if err != nil {
+		return nil, "", err
+	}
+	if pending.Owner != nil && sameControllerProcess(*pending.Owner, process) && next.Epoch != "" && next.Epoch != info.Epoch {
+		return nil, "", errors.New("Controller Activation Owner Epoch Changed")
+	}
+	manifest, _, err := readControllerManifest(filepath.Join(root, "releases", next.ManifestSHA256, "manifest.json"), next.ManifestSHA256)
+	if err != nil {
+		return nil, "", err
+	}
+	if manifest.BuildID != info.Build || manifest.ReleaseID != next.ReleaseID || info.ProtocolVersion < manifest.MinimumProtocolVersion || info.MinimumProtocolVersion > manifest.ProtocolVersion {
+		return nil, "", errors.New("Launched Controller Protocol Or Release Changed")
+	}
+	active, _, err := readControllerRetirement(layout.RuntimePath)
+	if err != nil {
+		return nil, "", err
+	}
+	if active == nil || active.State != "ACTIVE" || active.ServiceID != info.ServiceID || active.Epoch != info.Epoch || active.BuildID != next.BuildID || active.ReleaseID != next.ReleaseID || active.ManifestSHA256 != next.ManifestSHA256 || active.OperationID != "" {
+		return nil, "", errors.New("Launched Controller Has No Matching Active Owner Receipt")
+	}
+	admitted := *next
+	admitted.ServiceID, admitted.Epoch = info.ServiceID, info.Epoch
+	broker, err := confirmControllerBroker(root, &admitted, discovery)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := watch.current(); err != nil {
+		return nil, "", err
+	}
+	if pending.Owner != nil && !sameControllerProcess(*pending.Owner, process) {
+		_, raw, err := readControllerActivation(root)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := retainControllerActivation(root, raw); err != nil {
+			return nil, "", err
+		}
+	}
+	pending.Next, pending.Owner, pending.State = &admitted, &process, "SELECTED"
+	if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
+		return nil, "", err
+	}
+	if err := writeControllerJSON(root, "selected.json", admitted); err != nil {
+		return nil, "", err
+	}
+	if controllerAttachable(info.Ready) {
+		if err := writeControllerJSON(root, "activation.pending.json", map[string]any{"schemaVersion": 1, "state": "READY", "next": admitted, "epoch": info.Epoch}); err != nil {
+			return nil, "", err
+		}
+	}
+	return info, broker, nil
+}
+
+func resumeControllerActivation(root string, layout *controllerAccountLayout, selected *controllerSelection, releaseAccount func()) (map[string]string, bool, error) {
+	pending, raw, err := readControllerActivation(root)
+	if err != nil || pending == nil {
+		return nil, false, err
+	}
+	if !sameControllerActivationSelection(pending.Next, selected) {
+		if pending.Owner != nil || !reflect.DeepEqual(pending.Previous, selected) {
+			return nil, true, errors.New("Interrupted Controller Selection Changed")
+		}
+	}
+	observe := func() (map[string]string, bool, error) {
+		discovery, err := readControllerDiscovery(layout.RuntimePath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if discovery.LaunchID != pending.Next.LaunchID {
+			return nil, false, nil
+		}
+		if _, err := inspectControllerOwner(discovery); err != nil {
+			return nil, false, nil
+		}
+		info, broker, err := controllerActivationOwner(root, layout, pending, discovery)
+		if err != nil {
+			return nil, false, err
+		}
+		if !controllerAttachable(info.Ready) {
+			return controllerActivationPending(pending.Next, "SELECTED", "Controller Is "+info.Ready), true, nil
+		}
+		return map[string]string{"state": "READY", "serviceId": info.ServiceID, "epoch": info.Epoch, "buildId": info.Build, "lifetime": "SSH_INDEPENDENT", "broker": broker, "features": info.Ready}, true, nil
+	}
+	if sameControllerActivationSelection(pending.Next, selected) {
+		if result, handled, err := observe(); err != nil || handled {
+			return result, true, err
+		}
+	}
+	identity, err := controllerFileIdentity(filepath.Join(layout.RuntimePath, "service.lock"))
+	if err != nil {
+		return nil, true, err
+	}
+	if pending.LockIdentity != "" && pending.LockIdentity != identity {
+		return nil, true, errors.New("Controller Activation Runtime Lock Changed")
+	}
+	pending.LockIdentity = identity
+	lock, err := retainControllerRuntimeLock(filepath.Join(layout.RuntimePath, "service.lock"), identity)
+	if err != nil {
+		return nil, true, err
+	}
+	if err := lock.acquire(); err != nil {
+		currentErr := lock.current()
+		lock.close()
+		if currentErr != nil {
+			return nil, true, currentErr
+		}
+		return controllerActivationPending(pending.Next, pending.State, "Controller Owner Is Still Starting Or Running"), true, nil
+	}
+	ownerHeld := true
+	defer func() {
+		if ownerHeld {
+			lock.close()
+		}
+	}()
+	if pending.Owner != nil {
+		gone, err := controllerOriginalProcessGone(*pending.Owner)
+		if err != nil {
+			return nil, true, err
+		}
+		if !gone {
+			return controllerActivationPending(pending.Next, pending.State, "Original Controller Owner Is Still Running"), true, nil
+		}
+	}
+	receipt, stamp, err := readControllerRetirement(layout.RuntimePath)
+	if err != nil {
+		return nil, true, err
+	}
+	discovery, discoveryErr := readControllerDiscovery(layout.RuntimePath)
+	if discoveryErr != nil && !errors.Is(discoveryErr, os.ErrNotExist) {
+		return nil, true, discoveryErr
+	}
+	discovered := discoveryErr == nil && discovery.LaunchID == pending.Next.LaunchID && receipt != nil && discovery.ServiceID == receipt.ServiceID && discovery.Epoch == receipt.Epoch && discovery.Build == pending.Next.BuildID
+	nextOwner := receipt != nil && receipt.ServiceID != "" && (pending.Next.ServiceID == "" || receipt.ServiceID == pending.Next.ServiceID) && receipt.BuildID == pending.Next.BuildID && receipt.ReleaseID == pending.Next.ReleaseID && receipt.ManifestSHA256 == pending.Next.ManifestSHA256 && (discovered || pending.Next.Epoch != "" && receipt.Epoch == pending.Next.Epoch)
+	if nextOwner {
+		if err := controllerModernRegistry(layout.RuntimePath, receipt.ServiceID); err != nil {
+			return nil, true, err
+		}
+		pending.Next.ServiceID, pending.Next.Epoch = receipt.ServiceID, receipt.Epoch
+	}
+	if nextOwner && (receipt.State == "SETTLED" || receipt.State == "PARKED") {
+		if err := retainControllerActivation(root, raw); err != nil {
+			return nil, true, err
+		}
+		if err := writeControllerJSON(root, "selected.json", pending.Next); err != nil {
+			return nil, true, err
+		}
+		if err := writeControllerJSON(root, "activation.pending.json", map[string]any{"schemaVersion": 1, "state": "RETIRED", "previous": pending.Previous, "next": pending.Next}); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
+	}
+	if !nextOwner || receipt.State != "ACTIVE" {
+		if pending.Prior != "" && pending.Prior != stamp {
+			return nil, true, errors.New("Controller Activation Retirement Fence Changed")
+		}
+		if pending.Previous == nil {
+			if stamp != "ABSENT" {
+				adopted, err := controllerAdoptRuntime(root, layout.RuntimePath)
+				if err != nil {
+					return nil, true, err
+				}
+				if adopted == "" || adopted != pending.Next.ServiceID {
+					return nil, true, errors.New("Controller Activation Has Unexpected Runtime Authority")
+				}
+			} else if discoveryErr == nil && discovery.LaunchID != pending.Next.LaunchID {
+				return nil, true, errors.New("Controller Activation Has Unexpected Original Discovery")
+			}
+		} else {
+			previous := pending.Previous
+			restarting := receipt != nil && receipt.State == "ACTIVE" && receipt.OperationID == "" && receipt.ServiceID == previous.ServiceID && receipt.Epoch == previous.Epoch && receipt.BuildID == previous.BuildID && receipt.ReleaseID == previous.ReleaseID && receipt.ManifestSHA256 == previous.ManifestSHA256 && pending.Next.ManifestSHA256 == previous.ManifestSHA256 && pending.Next.JavaPath == previous.JavaPath && pending.Next.JavaSHA256 == previous.JavaSHA256 && pending.Next.JavaBytes == previous.JavaBytes
+			if !restarting {
+				if err := matchControllerRetirement(receipt, previous, previous.Epoch); err != nil {
+					return nil, true, err
+				}
+			}
+		}
+		pending.Prior = stamp
+	}
+	next := pending.Next
+	release := filepath.Join(root, "releases", next.ManifestSHA256)
+	manifest, manifestRaw, err := readControllerManifest(filepath.Join(release, "manifest.json"), next.ManifestSHA256)
+	if err != nil {
+		return nil, true, err
+	}
+	if manifest.ReleaseID != next.ReleaseID || manifest.BuildID != next.BuildID {
+		return nil, true, errors.New("Controller Activation Release Changed")
+	}
+	if err := verifyControllerRelease(release, manifest, manifestRaw); err != nil {
+		return nil, true, err
+	}
+	java, digest, size, err := controllerReleaseJava(release, manifest, next, next.JavaPath, next.JavaSHA256, next.JavaBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	if java != next.JavaPath || digest != next.JavaSHA256 || size != next.JavaBytes {
+		return nil, true, errors.New("Controller Activation Java Changed")
+	}
+	storage, err := controllerSelectionStorage(root, java, release, layout)
+	if err != nil {
+		return nil, true, err
+	}
+	if !reflect.DeepEqual(storage, next.Storage) {
+		return nil, true, errors.New("Controller Activation Native Storage Changed")
+	}
+	if err := writeControllerJSON(root, "selected.json", next); err != nil {
+		return nil, true, err
+	}
+	pending.State = "SELECTED"
+	if err := retainControllerActivation(root, raw); err != nil {
+		return nil, true, err
+	}
+	if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
+		return nil, true, err
+	}
+	logPath := controllerBrokerLog(layout.RuntimePath)
+	if _, err := os.Lstat(logPath); errors.Is(err, os.ErrNotExist) {
+		if err := writeControllerFile(logPath, []byte{}, 0600); err != nil {
+			return nil, true, err
+		}
+	} else if err != nil {
+		return nil, true, err
+	}
+	if err := controllerSecretPath(logPath); err != nil {
+		return nil, true, err
+	}
+	lock.close()
+	ownerHeld = false
+	releaseAccount()
+	if err := startControllerHostBroker(root, next, java, controllerArguments(release, layout, manifest, next.LaunchID), release); err != nil {
+		if result, handled, observeErr := observe(); observeErr != nil || handled {
+			return result, true, observeErr
+		}
+		pending.Error = controllerBrokerFailure(err).Error()
+		if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
+			return nil, true, err
+		}
+		return controllerActivationPending(next, "SELECTED", pending.Error), true, nil
+	}
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		if result, handled, err := observe(); err != nil || handled {
+			return result, true, err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	pending.Error = "Controller Readiness Is Unconfirmed"
+	if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
+		return nil, true, err
+	}
+	return controllerActivationPending(next, "SELECTED", pending.Error), true, nil
+}
