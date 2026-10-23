@@ -580,7 +580,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         }
         return new AgentProfile(string(value, "id", ""), string(value, "title", ""), string(value, "agentId", ""),
                 packs, launch(value.getAsJsonObject("launch")), integrations, string(value, "revision", ""),
-                AgentProfile.Access.valueOf(string(value, "access", "FULL_ACCESS")));
+                AgentProfile.Access.valueOf(string(value, "access", "FULL_ACCESS")), string(value, "instructions", ""));
     }
 
     private static AgentLaunch launch(JsonObject value) {
@@ -616,6 +616,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
             entry.addProperty("agentId", profile.agentId());
             entry.addProperty("revision", profile.revision());
             entry.addProperty("access", profile.access().name());
+            entry.addProperty("instructions", profile.instructions());
             entry.add("packs", profile.toggles().json());
             JsonObject launch = entry.has("launch") && entry.get("launch").isJsonObject() ? entry.getAsJsonObject("launch").deepCopy() : new JsonObject();
             launch.addProperty("executable", profile.launch().executable());

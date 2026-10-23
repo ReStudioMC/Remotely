@@ -62,6 +62,9 @@ final class AgentDirectoryPanel {
             .onChange(value -> { }).size(320, 18).entranceAnimation(false).build();
     private final TextInputWidget name = input("Profile Name", 128);
     private final TextInputWidget directory = input("Working Directory Absolute Path", 4096);
+    private final TextAreaWidget instructions = new TextAreaWidget.Builder().size(500, 140).maxLength(AgentProfile.MAX_INSTRUCTIONS)
+            .placeholder("Instructions").wordWrap(true).showLineNumbers(false).entranceAnimation(false).animateLayout(false).build();
+    private String instructionsDraft = "";
     private final MountableButtonWidget profileStatus = card("Choose An Agent Or Saved Profile", "");
     private Screen screen;
     private AgentDirectory directoryOwner;
@@ -108,6 +111,8 @@ final class AgentDirectoryPanel {
         search.setOnChange(() -> { renderRegistry(); refresh.run(); });
         name.setOnChange(this::edited);
         directory.setOnChange(this::edited);
+        instructions.setLanguage("markdown");
+        instructions.onChange = value -> { instructionsDraft = value; edited(); };
         editor.setRows(List.of(row("empty", profileStatus), row("manual", action("New Manual Profile", this::manual))));
         integrations.setRows(List.of(row("empty", card("Choose A Profile", "External MCP Connections Are Saved With A Profile"))));
     }
@@ -630,6 +635,8 @@ final class AgentDirectoryPanel {
                 editRevision = snapshot.saved().revision();
                 name.setText(editing.title());
                 directory.setText(editing.launch().directory());
+                instructions.setText(editing.instructions());
+                instructionsDraft = editing.instructions();
                 save(true);
             } else loadEditor();
         });
@@ -654,12 +661,16 @@ final class AgentDirectoryPanel {
         editRevision = snapshot.saved().revision();
         name.setText(editing.title());
         directory.setText(editing.launch().directory());
+        instructions.setText(editing.instructions());
+        instructionsDraft = editing.instructions();
         profileStatus.setName(editing.agentId());
         profileStatus.setMessage(editing.agentId());
         profileStatus.setDescription("Save Your Changes Before Connecting");
         profileStatus.setHint("Profile Revision: " + editing.revision() + " · Policy Changes Apply To Connected Conversations. Launch And Integration Changes Need A New Conversation");
         editor.setRows(List.of(fixed("editor-status", () -> row("editor-status", profileStatus)),
                 fixed("editor-name", () -> field("editor-name", "Name", name)), fixed("editor-directory", () -> field("editor-directory", "Working Directory", directory)),
+                message("editor-instructions-label", "Instructions", "Markdown Instructions Guide This Agent's Behavior Across Conversations. Up To 16,384 Characters"),
+                fixed("editor-instructions", () -> row("editor-instructions", instructions)),
                 message("editor-auth", "Provider And Model", "Connect To See The Agent's Authentication And Model Choices"),
                 fixed("editor-advanced", () -> row("editor-advanced", action("Command", this::advanced), action("Integrations", () -> selectTab.accept("Integrations")))),
                 fixed("editor-save", () -> row("editor-save", action("Save", () -> save(false)), action("Save And Select", () -> save(true))))));
@@ -675,7 +686,7 @@ final class AgentDirectoryPanel {
             AgentLaunch previous = editing.launch();
             AgentLaunch launch = new AgentLaunch(previous.executable(), previous.arguments(), directory.getText(), previous.allowDraft(), previous.environment());
             if (!launch.configured()) throw new IllegalArgumentException("Choose An ACP Agent And Working Directory");
-            AgentProfile profile = new AgentProfile(editing.id(), name.getText(), editing.agentId(), editing.toggles(), launch, editing.integrations(), editing.revision(), editing.access());
+            AgentProfile profile = new AgentProfile(editing.id(), name.getText(), editing.agentId(), editing.toggles(), launch, editing.integrations(), editing.revision(), editing.access(), instructionsDraft);
             AgentService owner = requireService();
             if (owner.directory() != directoryOwner) throw new IllegalStateException("Agent Directory Changed");
             SaveOperation operation = new SaveOperation(++saveSequence, generation, editStamp, owner, directoryOwner, profile, editRevision, select);
@@ -731,7 +742,8 @@ final class AgentDirectoryPanel {
     private boolean sameForm(SaveOperation operation) {
         return sameOwner(operation) && sameOperation(operation) && editStamp == operation.edit() && editing != null
                 && editing.id().equals(operation.profile().id()) && editing.revision().equals(operation.profile().revision())
-                && name.getText().equals(operation.profile().title()) && directory.getText().trim().equals(operation.profile().launch().directory());
+                && name.getText().equals(operation.profile().title()) && directory.getText().trim().equals(operation.profile().launch().directory())
+                && instructionsDraft.equals(operation.profile().instructions());
     }
 
     private static boolean currentCommit(SaveOperation operation, AgentDirectory.Snapshot value) {
