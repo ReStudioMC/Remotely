@@ -289,7 +289,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         toolbar.headerPadding(6).mountedGap(4);
         toolbar.entranceAnimationEnabled = false;
         toolbar.setCollaborationEnabled(false);
-        panel = screen.createSidePanel("assistant").right().collapsible("Regen").width(330).minWidth(220).maxWidthRatio(65)
+        panel = screen.createSidePanel("assistant").right().collapsible("Regen").width(330).minWidth(220).maxWidthRatio(65).relativeWidth()
                 .toolbar(toolbar).padding(6).gap(0).scrolling(false).layout(new ManagedLayout() {
                     @Override public void layout(Container container) {
                         allocate(container);
@@ -320,12 +320,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             }
         });
         panel.show().collapsed(!assistant.expanded());
-        toggle = new IconButton.Builder().label("Regen").imagePath("Regen.png").iconSize(14).onClick(() -> {
+        toggle = icon("Regen.png", "Regen", () -> {
             if (closed) return;
             if (panel.isVisible()) panel.collapse(); else panel.expand();
-        }).size(TextRenderer.cachedWidth("Regen") + 24, 18).animateLayout(false).entranceAnimation(false).build();
-        toggle.setCollaborationEnabled(false);
-        screen.header().addLeft(toggle);
+        });
+        screen.header().addRight(toggle);
         if (assistant.expanded()) closePeers();
         controls.activate(screen, this::refreshDetails);
         connection.activate(screen);
@@ -492,7 +491,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     public void tick() {
         if (closed) return;
         if (!screen.isSidePanelShown(panel) && composer.isFocused()) composer.setFocused(false);
-        if (!screen.header().leftButtons.contains(toggle)) { screen.header().addLeft(toggle); screen.header().build(); }
+        if (!screen.header().rightButtons.contains(toggle)) { screen.header().addRight(toggle); screen.header().build(); }
         if (panel.isVisible() && screen.getSidePanels().stream().anyMatch(other -> rightPeer(other) && screen.isSidePanelShown(other))) panel.collapse();
         assistant.refresh();
         String user = assistant.user();

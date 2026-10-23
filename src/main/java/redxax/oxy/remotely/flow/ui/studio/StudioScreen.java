@@ -4657,7 +4657,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             return;
         }
         header().reset();
-        if (assistantPanel != null) header().addLeft(assistantPanel.toggleButton());
+        if (assistantPanel != null) header().addRight(assistantPanel.toggleButton());
         for (AnimatedWidget button : headerButtons) {
             if (button != null) {
                 button.visible = false;
