@@ -74,7 +74,7 @@ public final class ControllerProxySettings implements AutoCloseable {
     public void owner(Supplier<Screen> owner) { if (editor != null) editor.owner(owner); }
     public void open(Screen parent) {
         if (closed) return;
-        SettingsScreen screen = new SettingsScreen(parent, name, Map.of("ReProxy", this::settings), () -> { }, this::pause, "ReProxy");
+        SettingsScreen screen = SettingsScreen.createCached(parent, name, Map.of("ReProxy", this::settings), () -> { }, this::pause, "ReProxy");
         owner(() -> screen);
         ScreenManager.getInstance().navigate(parent, screen);
     }

@@ -1940,7 +1940,10 @@ public final class ReProxyManager {
             try {
                 String key = instanceKey(instance);
                 Async<Void> prior = retiring.get(key);
-                if (prior != null) { prior.whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); }); return; }
+                if (prior != null && (!prior.isDone() || prior.failure() == null)) {
+                    prior.whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); });
+                    return;
+                }
                 retiring.put(key, result);
                 TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> work.execute(() -> result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery"))), Duration.between(Instant.now(), deadline).isNegative() ? Duration.ZERO : Duration.between(Instant.now(), deadline));
                 result.whenComplete((ignored, failure) -> timeout.cancel());
@@ -1966,7 +1969,8 @@ public final class ReProxyManager {
         ArrayDeque<ServerJob<?>> jobs = serverJobs.get(targetKey);
         if (jobs != null && !jobs.isEmpty()) {
             List<Async<?>> admitted = new ArrayList<>();
-            for (ServerJob<?> job : jobs) admitted.add(job.result);
+            for (ServerJob<?> job : jobs) admitted.add(job.result.handle((ignored, failure) ->
+                    failure != null && !readFailure(failure) ? Async.<Void>failed(failure) : Async.<Void>completed(null)).thenCompose(Function.identity()));
             Async.allOf(admitted.toArray(Async[]::new)).whenComplete((ignored, failure) -> work.execute(() -> {
                 if (failure != null) result.fail(new IllegalStateException("Original Proxy Work Requires Recovery", failure));
                 else awaitRetirement(key, entry, deadline, result);
@@ -2012,16 +2016,24 @@ public final class ReProxyManager {
 
     private static void trackOriginal(String sourceKey, Async<?> operation) {
         String key = originalKey(sourceKey);
+        Async<Void> settled = Async.pending();
         List<Async<?>> pending = originalWork.computeIfAbsent(key, ignored -> new ArrayList<>());
-        pending.add(operation);
+        pending.add(settled);
         operation.whenComplete((ignored, failure) -> work.execute(() -> {
             List<Async<?>> current = originalWork.get(key);
             if (current != null) {
-                current.remove(operation);
+                current.remove(settled);
                 if (current.isEmpty()) originalWork.remove(key);
             }
-            if (failure != null) originalFailure.putIfAbsent(key, failure);
+            if (failure != null && !readFailure(failure)) {
+                originalFailure.putIfAbsent(key, failure);
+            }
+            settled.complete(null);
         }));
+    }
+
+    private static boolean readFailure(Throwable failure) {
+        return failure instanceof ReProxyClient.Failure response && response.resourceRead();
     }
 
     private static void requireRuntime() {

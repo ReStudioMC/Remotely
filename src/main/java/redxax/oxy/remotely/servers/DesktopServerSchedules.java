@@ -37,6 +37,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
     private volatile boolean closed;
     private volatile boolean draining;
     private CompletableFuture<Void> drain;
+    private CompletableFuture<Void> closing;
 
     public DesktopServerSchedules(InstanceManager instances) {
         this.instances = instances;
@@ -122,7 +123,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
         synchronized (lock) {
             draining = true;
             instances.removeChangeListener(changed);
-            if (drain == null) {
+            if (drain == null || drain.isCompletedExceptionally()) {
                 drain = new CompletableFuture<>();
                 CompletableFuture<Void> result = drain;
                 try { worker.execute(() -> result.complete(null)); }
@@ -133,17 +134,39 @@ public final class DesktopServerSchedules implements AutoCloseable {
         }
     }
 
-    @Override
-    public void close() {
+    public CompletableFuture<Void> closeAsync() {
+        CompletableFuture<Void> attempt;
         synchronized (lock) {
-            if (closed) return;
-            closed = true;
+            draining = true;
             instances.removeChangeListener(changed);
-            worker.execute(() -> {
-                active.values().forEach(owner -> stop(owner.instance()));
-                active.clear();
-            });
-            worker.shutdown();
+            if (closed) return CompletableFuture.completedFuture(null);
+            if (closing != null && !closing.isCompletedExceptionally()) return closing.copy();
+            attempt = new CompletableFuture<>();
+            closing = attempt;
+            try {
+                worker.execute(() -> {
+                    Throwable failure = null;
+                    for (var entry : List.copyOf(active.entrySet())) {
+                        try {
+                            entry.getValue().backend().close();
+                            active.remove(entry.getKey(), entry.getValue());
+                        } catch (Throwable error) {
+                            if (failure == null) failure = error;
+                            else if (failure != error) failure.addSuppressed(error);
+                        }
+                    }
+                    if (failure != null) { attempt.completeExceptionally(failure); return; }
+                    synchronized (lock) {
+                        pending = List.of();
+                        worker.shutdown();
+                        closed = true;
+                    }
+                    attempt.complete(null);
+                });
+            } catch (Throwable failure) { attempt.completeExceptionally(failure); }
         }
+        return attempt.copy();
     }
+
+    @Override public void close() { closeAsync().join(); }
 }

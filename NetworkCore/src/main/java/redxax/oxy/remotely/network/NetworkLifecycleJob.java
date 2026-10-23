@@ -8,7 +8,7 @@ import java.util.UUID;
 public record NetworkLifecycleJob(int schemaVersion, String jobId, String networkId, long networkRevision,
                                   NetworkLifecycleOperation operation, NetworkLifecycleStatus status, String initiator,
                                   long createdAt, long updatedAt, int attempt, String message,
-                                  List<NetworkLifecycleStep> steps) {
+                                  List<NetworkLifecycleStep> steps, String metadataFinalization) {
     public static final int CURRENT_SCHEMA_VERSION = 1;
 
     public NetworkLifecycleJob {
@@ -25,6 +25,18 @@ public record NetworkLifecycleJob(int schemaVersion, String jobId, String networ
         attempt = Math.max(0, attempt);
         message = normalize(message);
         steps = steps == null ? List.of() : List.copyOf(steps);
+        metadataFinalization = normalize(metadataFinalization);
+    }
+
+    public NetworkLifecycleJob(int schemaVersion, String jobId, String networkId, long networkRevision,
+                               NetworkLifecycleOperation operation, NetworkLifecycleStatus status, String initiator,
+                               long createdAt, long updatedAt, int attempt, String message, List<NetworkLifecycleStep> steps) {
+        this(schemaVersion, jobId, networkId, networkRevision, operation, status, initiator, createdAt, updatedAt, attempt, message, steps, "");
+    }
+
+    public NetworkLifecycleJob withMetadataFinalization(String stamp) {
+        return new NetworkLifecycleJob(schemaVersion, jobId, networkId, networkRevision, operation, status, initiator,
+                createdAt, updatedAt, attempt, message, steps, stamp);
     }
 
     public static NetworkLifecycleJob create(NetworkDefinition network, NetworkLifecycleOperation operation,

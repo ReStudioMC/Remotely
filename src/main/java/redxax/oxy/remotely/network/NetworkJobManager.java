@@ -1,10 +1,22 @@
 package redxax.oxy.remotely.network;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonSerializer;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import redxax.oxy.remotely.util.BrowserSafeState;
+import restudio.rescreen.platform.Sha256;
 import restudio.rebase.instance.Instance;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.debug.Profiler;
 
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.TreeMap;
+import java.util.Set;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -17,6 +29,14 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class NetworkJobManager {
+    private static final Gson GSON = new GsonBuilder().registerTypeHierarchyAdapter(Set.class, (JsonSerializer<Set<?>>) (values, type, context) -> {
+        JsonArray result = new JsonArray();
+        values.stream().map(context::serialize).map(NetworkJobManager::ordered).sorted(Comparator.comparing(JsonElement::toString)).forEach(result::add);
+        return result;
+    }).create();
+    private static final String FINALIZATION = "metadataFinalizationV1";
+    private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
+    private long epoch;
     private final NetworkJobRepository repository;
     private final NetworkConfigurationTransaction transaction;
     private final Map<String, NetworkJob> jobs = new LinkedHashMap<>();
@@ -30,6 +50,8 @@ public class NetworkJobManager {
     }
 
     public synchronized void reload() {
+        epoch++;
+        finalizations.clear();
         try {
             List<NetworkJob> loaded = repository.loadAll();
             jobs.clear();
@@ -57,6 +79,113 @@ public class NetworkJobManager {
 
     public synchronized Optional<NetworkJob> getJob(String jobId) {
         return Optional.ofNullable(jobs.get(jobId));
+    }
+
+    public record FinalizationMember(String instanceId, String path, String storage, String backend, Map<String, String> credentials,
+                                     String networkId, String nodeId, long revision, boolean temporary, boolean available) {
+        public FinalizationMember {
+            credentials = credentials == null ? Map.of() : Map.copyOf(credentials);
+        }
+    }
+
+    public record FinalizationState(NetworkDefinition network, List<FinalizationMember> members) {
+        public FinalizationState {
+            members = List.copyOf(members);
+        }
+    }
+
+    public record FinalizationTicket(NetworkJob job, long epoch, FinalizationState state, String stamp, boolean completed) {
+    }
+
+    private record FinalizationStamp(NetworkJob job, FinalizationState state, String stamp) {
+    }
+
+    public synchronized FinalizationTicket prepareFinalization(NetworkJob expected, FinalizationState state) {
+        try (var ignored = Profiler.scope("remotely.network.finalization.receipt-prepare")) {
+            requireFinalizationJob(expected);
+            NetworkJob current = requireJob(expected.jobId());
+            NetworkJob identity = finalizationIdentity(current);
+            FinalizationStamp admitted = finalizations.get(current.jobId());
+            if (admitted == null || !admitted.job().equals(identity) || !admitted.state().equals(state)) {
+                JsonElement value = GSON.toJsonTree(List.of(identity, state));
+                String stamp = "1:" + HexFormat.of().formatHex(Sha256.digest(GSON.toJson(ordered(value)).getBytes(StandardCharsets.UTF_8)));
+                admitted = new FinalizationStamp(identity, state, stamp);
+                finalizations.put(current.jobId(), admitted);
+            }
+            String receipt = current.context().getOrDefault(FINALIZATION, "");
+            boolean completed = admitted.stamp().equals(receipt);
+            Profiler.record(completed ? "remotely.network.finalization.receipt-hit"
+                    : receipt.isBlank() ? "remotely.network.finalization.receipt-missing" : "remotely.network.finalization.receipt-changed", 0);
+            return new FinalizationTicket(identity, epoch, state, admitted.stamp(), completed);
+        }
+    }
+
+    public synchronized void requireFinalizationJob(NetworkJob expected) {
+        NetworkJob current = requireJob(expected.jobId());
+        if (!loadError.isBlank() || current.status() != NetworkJobStatus.SUCCEEDED || !finalizationIdentity(current).equals(finalizationIdentity(expected))) {
+            throw new IllegalStateException("Network Job Changed Before Metadata Completion");
+        }
+    }
+
+    public synchronized void checkFinalization(FinalizationTicket ticket) {
+        requireFinalization(ticket);
+    }
+
+    public synchronized void invalidateFinalization(FinalizationTicket ticket) {
+        try (var ignored = Profiler.scope("remotely.network.finalization.receipt-invalidate")) {
+            NetworkJob current = requireFinalization(ticket);
+            if (!current.context().containsKey(FINALIZATION)) return;
+            Map<String, String> context = new LinkedHashMap<>(current.context());
+            context.remove(FINALIZATION);
+            persist(withContext(current, context));
+        }
+    }
+
+    public synchronized void completeFinalization(FinalizationTicket ticket) {
+        try (var ignored = Profiler.scope("remotely.network.finalization.receipt-persist")) {
+            NetworkJob current = requireFinalization(ticket);
+            if (ticket.stamp().equals(current.context().get(FINALIZATION))) return;
+            Map<String, String> context = new LinkedHashMap<>(current.context());
+            context.put(FINALIZATION, ticket.stamp());
+            persist(withContext(current, context));
+            Profiler.record("remotely.network.finalization.receipt-saved", 0);
+        }
+    }
+
+    private NetworkJob requireFinalization(FinalizationTicket ticket) {
+        NetworkJob current = requireJob(ticket.job().jobId());
+        FinalizationStamp admitted = finalizations.get(current.jobId());
+        if (!loadError.isBlank() || epoch != ticket.epoch() || current.status() != NetworkJobStatus.SUCCEEDED || !finalizationIdentity(current).equals(ticket.job())
+                || admitted == null || !admitted.job().equals(ticket.job()) || !admitted.state().equals(ticket.state()) || !admitted.stamp().equals(ticket.stamp())) {
+            throw new IllegalStateException("Network Job Changed During Metadata Completion");
+        }
+        return current;
+    }
+
+    private NetworkJob finalizationIdentity(NetworkJob job) {
+        if (!job.context().containsKey(FINALIZATION)) return job;
+        Map<String, String> context = new LinkedHashMap<>(job.context());
+        context.remove(FINALIZATION);
+        return withContext(job, context);
+    }
+
+    private NetworkJob withContext(NetworkJob job, Map<String, String> context) {
+        return new NetworkJob(job.schemaVersion(), job.jobId(), job.networkId(), job.networkRevision(), job.type(), job.status(),
+                job.initiator(), job.createdAt(), job.updatedAt(), job.attempt(), job.message(), context, job.documents(), job.issues());
+    }
+
+    private static JsonElement ordered(JsonElement value) {
+        if (value.isJsonObject()) {
+            JsonObject result = new JsonObject();
+            new TreeMap<>(value.getAsJsonObject().asMap()).forEach((key, child) -> result.add(key, ordered(child)));
+            return result;
+        }
+        if (value.isJsonArray()) {
+            for (int index = 0; index < value.getAsJsonArray().size(); index++) {
+                value.getAsJsonArray().set(index, ordered(value.getAsJsonArray().get(index)));
+            }
+        }
+        return value;
     }
 
     public synchronized void completeCreationMetadata(String jobId) {
@@ -195,7 +324,17 @@ public class NetworkJobManager {
     }
 
     public synchronized NetworkJob completeBestEffort(String jobId, String message) {
-        NetworkJob completed = requireJob(jobId).withStatus(NetworkJobStatus.SUCCEEDED, message);
+        return completeBestEffort(requireJob(jobId), message);
+    }
+
+    public synchronized NetworkJob completeBestEffort(NetworkJob expected, String message) {
+        NetworkJob current = requireJob(expected.jobId());
+        if (!current.equals(expected) || current.type() != NetworkJobType.DELETE || !"dissolve".equals(current.context().get("operation"))
+                || current.status() != NetworkJobStatus.SUCCEEDED && current.status() != NetworkJobStatus.FAILED
+                && current.status() != NetworkJobStatus.BLOCKED && current.status() != NetworkJobStatus.ROLLED_BACK) {
+            throw new IllegalStateException("Network Dissolve Changed Before Completion");
+        }
+        NetworkJob completed = current.withStatus(NetworkJobStatus.SUCCEEDED, message);
         persist(completed);
         return completed;
     }

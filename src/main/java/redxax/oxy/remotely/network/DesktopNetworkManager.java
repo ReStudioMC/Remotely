@@ -57,6 +57,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.debug.Profiler;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
 
@@ -96,6 +97,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private final Object runtimeEndpointLock = new Object();
     private volatile Map<String, RuntimeEndpoint> runtimeEndpoints = Map.of();
     private long endpointGeneration;
+    private long metadataEpoch;
+    private boolean closed;
 
     private record RuntimeEndpoint(Instance instance, BackendConfig config, String path, String type, Map<String, String> credentials, long revision, String stamp) {
     }
@@ -248,6 +251,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public synchronized void reload() {
+        metadataEpoch++;
         try {
             List<NetworkDefinition> loaded = repository.loadAll();
             validateLoadedMembership(loaded);
@@ -309,8 +313,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 && "true".equals(job.context().get("enrollmentMetadataPending")))) {
             throw new IllegalStateException("Complete Server Enrollment Recovery Before Changing This Network");
         }
-        if (!allowLocked && mutationLocks.contains(network.networkId())) {
-            throw new IllegalStateException("Network has an active operation");
+        synchronized (mutationGuard) {
+            if (!allowLocked && mutationLocks.contains(network.networkId())) {
+                throw new IllegalStateException("Network has an active operation");
+            }
         }
         NetworkValidator.requireValid(network);
         validateGlobalMembership(List.of(network), network.networkId());
@@ -651,7 +657,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         List<RoutingGroup> normalizedGroups = routingGroups == null ? List.of() : List.copyOf(routingGroups);
         NetworkDefinition candidate = current.nextRevision(current.members(), normalizedGroups, current.syncRealms(), current.desiredState());
         NetworkValidator.requireValid(candidate);
-        Map<String, String> context = Map.of("routingGroups", GSON.toJson(candidate.routingGroups()), "baseRevision", String.valueOf(current.revision()));
+        Map<String, String> context = Map.of("routingGroups", GSON.toJson(candidate.routingGroups()), "baseRevision", String.valueOf(current.revision()), "candidate", GSON.toJson(candidate));
         return withMutationLock(current.networkId(), () -> {
             NetworkReconciliationPlan plan = routingPlan(current, candidate, instances, List.of());
             return jobManager.execute(candidate, plan, instances, NetworkJobType.ROUTING, initiator, context).thenCompose(job -> {
@@ -690,7 +696,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (candidate.revision() != routingPrepared.prepared().plan().networkRevision()) {
             return Async.failed(new IllegalStateException("Prepared routing revision is stale"));
         }
-        Map<String, String> context = Map.of("routingGroups", GSON.toJson(candidate.routingGroups()), "baseRevision", String.valueOf(current.revision()));
+        Map<String, String> context = Map.of("routingGroups", GSON.toJson(candidate.routingGroups()), "baseRevision", String.valueOf(current.revision()), "candidate", GSON.toJson(candidate));
         return withMutationLock(current.networkId(), () -> jobManager.executePrepared(candidate, routingPrepared.prepared(), instances, NetworkJobType.ROUTING, initiator, context).thenCompose(job -> {
             if (job.status() != NetworkJobStatus.SUCCEEDED) {
                 return Async.completed(job);
@@ -738,7 +744,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 "syncRealms", GSON.toJson(candidate.syncRealms()),
                 "features", GSON.toJson(candidate.features()),
                 "sharedDataPolicy", GSON.toJson(candidate.sharedDataPolicy()),
-                "baseRevision", String.valueOf(current.revision())
+                "baseRevision", String.valueOf(current.revision()),
+                "candidate", GSON.toJson(candidate)
             );
             return withMutationLock(current.networkId(), () -> reconcileItemStateTransition(current, candidate).thenCompose(unused -> jobManager.executePrepared(candidate, realmPrepared.prepared(), instances, NetworkJobType.REALMS, initiator, context)).thenCompose(job -> {
                 if (job.status() != NetworkJobStatus.SUCCEEDED) {
@@ -1023,6 +1030,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         Map<String, String> context = Map.of(
             "operation", "dissolve",
+            "removedNetwork", GSON.toJson(current),
+            "managedMemberIds", current.members().stream().filter(NetworkMember::isManaged).map(NetworkMember::instanceId).collect(Collectors.joining(",")),
             "memberIds", current.members().stream().map(NetworkMember::instanceId).collect(Collectors.joining(",")),
             "nodeIds", current.members().stream().filter(member -> !member.isProxy()).map(NetworkMember::nodeId).collect(Collectors.joining(",")),
             "secretReference", current.forwarding().secretReference()
@@ -1031,13 +1040,15 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             NetworkDiscoveryResult discovery = discoverObserved(current, instances, List.of());
             NetworkReconciliationPlan plan = detachPlanner.planDissolve(DesktopNetworkPlanInput.from(discovery));
             return jobManager.execute(current, plan, instances, NetworkJobType.DELETE, initiator, context).thenCompose(job -> {
-                String cleanupMessage = job.status() == NetworkJobStatus.SUCCEEDED ? "Network dissolved and reachable servers restored" : "Network dissolved; some server files require manual review: " + job.message();
+                String cleanupMessage = job.status() == NetworkJobStatus.SUCCEEDED ? "Network dissolved and reachable servers restored" : "Network Dissolved. Some Server Files Require Manual Review: " + job.message();
                 Async<Void> cleanup = job.status() == NetworkJobStatus.SUCCEEDED ? Async.completed(null) : applyDissolveFallback(current, plan, instances);
-                return cleanup.thenCompose(unused -> finalizeDissolve(job, instances)).handle((unused, throwable) -> {
-                    if (throwable != null) {
-                        return jobManager.failCompletion(job.jobId(), "Network removal failed", throwable);
+                return cleanup.thenCompose(unused -> {
+                    NetworkJob completed;
+                    synchronized (this) {
+                        if (closed) return Async.failed(new IllegalStateException("Network Manager Is Closed"));
+                        completed = jobManager.completeBestEffort(job, cleanupMessage);
                     }
-                    return jobManager.completeBestEffort(job.jobId(), cleanupMessage);
+                    return finalizeDissolve(completed, instances).thenApply(ignored -> jobManager.getJob(completed.jobId()).orElseThrow());
                 });
             });
         });
@@ -1108,6 +1119,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             Map<String, String> context = new LinkedHashMap<>();
             context.put("instanceId", member.instanceId());
             context.put("nodeId", member.nodeId());
+            context.put("management", member.management().name());
+            context.put("candidate", GSON.toJson(current.withoutMember(member.instanceId())));
             if (original != null) context.put("restorePoint", GSON.toJson(original));
             return jobManager.execute(current, plan, instances, NetworkJobType.DETACH, initiator, context).thenCompose(job -> {
                 if (job.status() != NetworkJobStatus.SUCCEEDED) return Async.completed(job);
@@ -1659,6 +1672,12 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     private Async<Void> recoverCompletedJob(NetworkJob job, Collection<Instance> instances) {
+        try (var ignored = Profiler.scope("remotely.network.finalization.recovery-dispatch")) {
+            return profileFinalization("remotely.network.finalization.recovery", () -> dispatchCompletedJob(job, instances));
+        }
+    }
+
+    private Async<Void> dispatchCompletedJob(NetworkJob job, Collection<Instance> instances) {
         NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
         if (enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"))) {
             if (network == null || network.revision() != job.networkRevision()) return Async.failed(new IllegalStateException("Network Changed Before Server Enrollment Recovery"));
@@ -1679,30 +1698,38 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         if (job.type() == NetworkJobType.DELETE && "dissolve".equals(job.context().get("operation"))) {
             if (network != null) {
-                return network.revision() == job.networkRevision() ? finalizeDissolve(job, instances) : Async.completed(null);
+                return network.revision() == job.networkRevision() ? withMutationLock(job.networkId(), () -> finalizeDissolve(job, instances)) : Async.completed(null);
             }
-            Set<String> memberIds = commaSeparated(job.context().getOrDefault("memberIds", ""));
-            boolean incomplete = instances.stream().filter(instance -> memberIds.contains(instance.getInstanceId())).anyMatch(instance -> job.networkId().equals(instance.getNetworkId()));
-            return incomplete ? finalizeDissolve(job, instances) : Async.completed(null);
+            return withMutationLock(job.networkId(), () -> finalizeDissolve(job, instances));
         }
         if (network == null) {
             return Async.completed(null);
         }
         String instanceId = job.context().getOrDefault("instanceId", "");
-        return switch (job.type()) {
-            case DETACH -> network.revision() == job.networkRevision() && network.members().stream().anyMatch(member -> member.instanceId().equals(instanceId)) ? finalizeDetach(job, instances) : Async.completed(null);
-            case ATTACH -> network.revision() + 1 == job.networkRevision() && network.members().stream().noneMatch(member -> member.instanceId().equals(instanceId)) ? finalizeAttach(job, instances) : Async.completed(null);
-            case ROUTING -> network.revision() + 1 == job.networkRevision() ? finalizeRouting(job, instances) : Async.completed(null);
-            case REALMS -> network.revision() + 1 == job.networkRevision() ? finalizeRealms(job, instances) : Async.completed(null);
-            case ADOPT -> network.revision() + 1 == job.networkRevision() ? finalizeReSync(job, instances) : Async.completed(null);
+        return withMutationLock(job.networkId(), () -> switch (job.type()) {
+            case DETACH -> (network.revision() == job.networkRevision() && network.members().stream().anyMatch(member -> member.instanceId().equals(instanceId))
+                    || network.revision() == job.networkRevision() + 1 && network.members().stream().noneMatch(member -> member.instanceId().equals(instanceId))) ? finalizeDetach(job, instances) : Async.completed(null);
+            case ATTACH -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeAttach(job, instances) : Async.completed(null);
+            case ROUTING -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeRouting(job, instances) : Async.completed(null);
+            case REALMS -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeRealms(job, instances) : Async.completed(null);
+            case ADOPT -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeReSync(job, instances) : Async.completed(null);
             case ROTATE_SECRET -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeSecretRotation(job, instances) : Async.completed(null);
             default -> Async.completed(null);
-        };
+        });
     }
 
     private Async<Void> recoverCompletedLifecycleJob(NetworkLifecycleJob job, Collection<Instance> instances) {
+        try (var ignored = Profiler.scope("remotely.network.lifecycle-finalization.recovery-dispatch")) {
+            return profileFinalization("remotely.network.lifecycle-finalization.recovery", () -> dispatchCompletedLifecycleJob(job, instances));
+        }
+    }
+
+    private Async<Void> dispatchCompletedLifecycleJob(NetworkLifecycleJob job, Collection<Instance> instances) {
         NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
-        return shouldRecoverLifecycle(job, network) ? finalizeLifecycle(job, instances) : Async.completed(null);
+        return shouldRecoverLifecycle(job, network) ? withMutationLock(job.networkId(), () -> {
+            NetworkDefinition current = getNetwork(job.networkId()).orElse(null);
+            return shouldRecoverLifecycle(job, current) ? finalizeLifecycle(job, instances) : Async.completed(null);
+        }) : Async.completed(null);
     }
 
     public Async<NetworkPreparedPlan> prepare(NetworkReconciliationPlan plan, Collection<Instance> instances) {
@@ -1839,6 +1866,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public void close() {
+        synchronized (this) {
+            closed = true;
+            metadataEpoch++;
+        }
         runtimeMonitor.close();
         synchronized (runtimeEndpointLock) {
             runtimeEndpoints = Map.of();
@@ -2000,6 +2031,15 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private Async<Void> finalizeDissolve(NetworkJob job, Collection<Instance> instances) {
         Set<String> memberIds = new LinkedHashSet<>();
+        Map<String, String> removed = new LinkedHashMap<>();
+        String removedValue = job.context().getOrDefault("removedNetwork", "");
+        if (!removedValue.isBlank()) {
+            NetworkDefinition previous = GSON.fromJson(removedValue, NetworkDefinition.class).migrated();
+            if (!previous.networkId().equals(job.networkId()) || previous.revision() != job.networkRevision()) {
+                return Async.failed(new IllegalStateException("Removed Network Does Not Match Its Job"));
+            }
+            previous.members().forEach(member -> removed.put(member.instanceId(), member.nodeId()));
+        }
         Set<String> nodeIds = commaSeparated(job.context().getOrDefault("nodeIds", ""));
         nodeIds.add(NetworkRuntimeIdentity.operatorNodeId(job.networkId()));
         String persistedMemberIds = job.context().getOrDefault("memberIds", "");
@@ -2011,43 +2051,51 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             }
         }
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current != null) {
                 if (current.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Network changed before dissolve was committed"));
                 }
+                String encoded = job.context().getOrDefault("removedNetwork", "");
+                if (!encoded.isBlank() && !current.equals(GSON.fromJson(encoded, NetworkDefinition.class).migrated())) {
+                    return Async.failed(new IllegalStateException("Network Conflicts With Its Dissolve Job"));
+                }
                 current.members().stream().map(NetworkMember::instanceId).forEach(memberIds::add);
+                current.members().forEach(member -> removed.put(member.instanceId(), member.nodeId()));
                 current.members().stream().filter(member -> !member.isProxy()).map(NetworkMember::nodeId).forEach(nodeIds::add);
                 repository.delete(current);
-                incidentManager.delete(current.networkId());
                 networks.remove(current.networkId());
                 notifyListeners();
             }
-            String secretReference = job.context().getOrDefault("secretReference", "");
-            boolean secretStillUsed = networks.values().stream().anyMatch(candidate -> candidate.forwarding().secretReference().equals(secretReference));
-            if (!secretStillUsed) {
-                secretStore.deleteForwardingSecret(secretReference);
-            }
+        }
+        memberIds.forEach(id -> removed.putIfAbsent(id, ""));
+        return finalizeBindings(job, null, instances, removed, () -> {
+            incidentManager.delete(job.networkId());
+            deleteUnusedSecret(job.context().getOrDefault("secretReference", ""));
             nodeIds.forEach(nodeId -> secretStore.deleteEnrollmentToken(job.networkId(), nodeId));
             secretStore.deleteRuntimeCredential(job.networkId(), NetworkRuntimeIdentity.operatorNodeId(job.networkId()));
-        }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (String memberId : memberIds) {
-            Instance instance = instancesById.get(memberId);
-            if (instance == null) {
-                continue;
-            }
-            instance.clearNetworkBinding();
-            metadataUpdates.add(save(instance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new));
+            return Async.completed(null);
+        });
     }
 
     private Async<Void> reloadReSyncBackends(NetworkDefinition network, Collection<Instance> instances) {
         Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> reloads = network.members().stream().filter(member -> member.isManaged() && !member.isProxy() && member.resyncEnabled()).map(NetworkMember::instanceId).map(instancesById::get).filter(Objects::nonNull).filter(instance -> !isStopped(instance)).map(instance -> JvmAsyncBridge.fromFuture(InstanceApi.of(instance).console().execute("resync network reload"))).toList();
-        return Async.allOf(reloads.toArray(Async[]::new));
+        List<Async<Throwable>> reloads = new ArrayList<>();
+        for (NetworkMember member : network.members()) {
+            if (!member.isManaged() || member.isProxy() || !member.resyncEnabled()) continue;
+            Instance instance = instancesById.get(member.instanceId());
+            if (instance == null || isStopped(instance)) continue;
+            Async<Void> reload;
+            try { reload = JvmAsyncBridge.fromFuture(InstanceApi.of(instance).console().execute("resync network reload")); }
+            catch (RuntimeException failure) { reload = Async.failed(failure); }
+            reloads.add(reload.handle((unused, failure) -> failure));
+        }
+        return Async.allOf(reloads.toArray(Async[]::new)).thenRun(() -> {
+            for (Async<Throwable> reload : reloads) {
+                if (reload.value() != null) throw new IllegalStateException("Network Reload Failed", reload.value());
+            }
+        });
     }
 
     private Async<Void> finalizeLifecycle(NetworkLifecycleJob job, Collection<Instance> instances) {
@@ -2056,7 +2104,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         NetworkDesiredState desiredState = lifecycleDesiredState(job.operation());
         NetworkDefinition updated;
+        long jobEpoch;
         synchronized (this) {
+            jobEpoch = requireLifecycleMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
@@ -2071,20 +2121,71 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                     return Async.failed(new IllegalStateException("Network changed before lifecycle state was committed"));
                 }
                 updated = current.nextRevision(current.members(), current.routingGroups(), current.syncRealms(), desiredState);
-                saveInternal(updated, true);
+                commitFinalization(updated);
             }
         }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember member : updated.members()) {
-            Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) {
-                continue;
+        List<BindingTarget> targets = new ArrayList<>();
+        NetworkLifecycleJobManager.FinalizationTicket ticket;
+        long epoch;
+        synchronized (this) {
+            requireLifecycleMetadataJob(job);
+            Map<String, Instance> indexed = indexInstances(instances);
+            for (NetworkMember member : updated.members()) {
+                Instance instance = indexed.get(member.instanceId());
+                if (instance == null && member.isManaged()) return Async.failed(new IllegalStateException("Network Server Is Unavailable: " + member.routeName()));
+                if (instance != null && instance.isTemporary()) return Async.failed(new IllegalStateException("Network Server Metadata Is Temporary"));
+                targets.add(new BindingTarget(instance, bindingIdentity(member.instanceId(), instance, updated.networkId(), member.nodeId(), updated.revision()), ""));
             }
-            instance.bindNetwork(updated.networkId(), member.nodeId(), updated.revision());
-            metadataUpdates.add(save(instance));
+            targets.sort(Comparator.comparing(target -> target.identity().instanceId()));
+            epoch = metadataEpoch;
+            requireLifecycleTargets(job, updated, instances, targets, epoch, false);
+            NetworkJobManager.FinalizationState state = new NetworkJobManager.FinalizationState(updated, targets.stream().map(BindingTarget::identity).toList());
+            ticket = lifecycleJobManager.prepareFinalization(job, state, jobEpoch);
+            boolean matches = targets.stream().allMatch(target -> target.instance() == null || bindingMatches(target.instance(), target.identity()));
+            if (ticket.completed() && !matches) Profiler.record("remotely.network.lifecycle-finalization.binding-mismatch", 0);
+            if (ticket.completed() && matches) {
+                requireLifecycleTargets(job, updated, instances, targets, epoch, true);
+                lifecycleJobManager.checkFinalization(ticket);
+                Profiler.record("remotely.network.lifecycle-finalization.skipped", 0);
+                return Async.completed(null);
+            }
+            lifecycleJobManager.invalidateFinalization(ticket);
         }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new));
+        List<Async<Throwable>> saves = new ArrayList<>();
+        for (BindingTarget target : targets) {
+            if (target.instance() == null) continue;
+            Async<Void> saved;
+            try {
+                synchronized (this) {
+                    requireLifecycleTargets(job, updated, instances, targets, epoch, false);
+                    lifecycleJobManager.checkFinalization(ticket);
+                    saved = profileFinalization("remotely.network.lifecycle-finalization.member-save",
+                            () -> saveBinding(job.networkId(), job.networkRevision(), target));
+                }
+            } catch (RuntimeException failure) { saved = Async.failed(failure); }
+            saves.add(saved.handle((unused, failure) -> failure));
+        }
+        return Async.allOf(saves.toArray(Async[]::new)).thenRun(() -> {
+            for (Async<Throwable> saved : saves) {
+                if (saved.value() != null) throw new IllegalStateException("Network Lifecycle Metadata Save Failed", saved.value());
+            }
+            synchronized (this) {
+                requireLifecycleTargets(job, updated, instances, targets, epoch, true);
+                lifecycleJobManager.completeFinalization(ticket);
+            }
+        });
+    }
+
+    private long requireLifecycleMetadataJob(NetworkLifecycleJob job) {
+        if (closed) throw new IllegalStateException("Network Manager Is Closed");
+        if (!loadError.isBlank()) throw new IllegalStateException("Network Metadata Is Unavailable: " + loadError);
+        return lifecycleJobManager.requireFinalizationJob(job);
+    }
+
+    private void requireLifecycleTargets(NetworkLifecycleJob job, NetworkDefinition network, Collection<Instance> instances,
+                                         List<BindingTarget> targets, long epoch, boolean bound) {
+        requireLifecycleMetadataJob(job);
+        requireFinalizationTargets(job.networkId(), job.networkRevision(), network, instances, targets, epoch, bound);
     }
 
     static boolean shouldRecoverLifecycle(NetworkLifecycleJob job, NetworkDefinition network) {
@@ -2100,53 +2201,35 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     private Async<Void> finalizeDetach(NetworkJob job, Collection<Instance> instances) {
-        Map<String, Instance> instancesById = indexInstances(instances);
-        String instanceId = job.context().getOrDefault("instanceId", "");
-        String contextNodeId = job.context().getOrDefault("nodeId", "");
+        String instanceId = requiredContext(job.context(), "instanceId");
+        String nodeId = requiredContext(job.context(), "nodeId");
         NetworkMemberRestorePoint restorePoint = restorePointFromContext(job.context());
-        Instance detached = instancesById.get(instanceId);
         NetworkDefinition updated;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
-            if (current == null) {
-                return Async.failed(new IllegalStateException("Network no longer exists"));
-            }
+            if (current == null) return Async.failed(new IllegalStateException("Network No Longer Exists"));
             NetworkMember member = current.members().stream().filter(candidate -> candidate.instanceId().equals(instanceId)).findFirst().orElse(null);
             if (member == null) {
-                if (!contextNodeId.isBlank()) {
-                    secretStore.deleteEnrollmentToken(job.networkId(), contextNodeId);
+                if (current.revision() != job.networkRevision() + 1) return Async.failed(new IllegalStateException("Network Changed Before Detach Completion"));
+                requireCommittedCandidate(job, current);
+                updated = current;
+            } else {
+                if (!member.nodeId().equals(nodeId) || current.revision() != job.networkRevision()) {
+                    return Async.failed(new IllegalStateException("Network Changed Before Detach Membership Was Committed"));
                 }
-                deleteRestoreSecrets(restorePoint);
-                if (detached == null) {
-                    return Async.completed(null);
+                if (member.isManaged() && !indexInstances(instances).containsKey(instanceId)) {
+                    return Async.failed(new IllegalStateException("Detached Server Is Unavailable For Metadata Update"));
                 }
-                detached.clearNetworkBinding();
-                return save(detached);
+                updated = completionCandidate(job, current.withoutMember(instanceId));
+                commitFinalization(updated);
             }
-            if (member.isManaged() && detached == null) {
-                return Async.failed(new IllegalStateException("Detached server is unavailable for metadata update"));
-            }
-            if (current.revision() != job.networkRevision()) {
-                return Async.failed(new IllegalStateException("Network changed before detach membership was committed"));
-            }
-            updated = current.withoutMember(member.instanceId());
-            saveInternal(updated, true);
-            secretStore.deleteEnrollmentToken(current.networkId(), member.nodeId());
         }
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        if (detached != null) {
-            detached.clearNetworkBinding();
-            metadataUpdates.add(save(detached));
-        }
-        for (NetworkMember member : updated.members()) {
-            Instance remaining = instancesById.get(member.instanceId());
-            if (remaining == null) {
-                continue;
-            }
-            remaining.bindNetwork(updated.networkId(), member.nodeId(), updated.revision());
-            metadataUpdates.add(save(remaining));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new)).thenRun(() -> deleteRestoreSecrets(restorePoint));
+        return finalizeBindings(job, updated, instances, Map.of(instanceId, nodeId), () -> {
+            secretStore.deleteEnrollmentToken(job.networkId(), nodeId);
+            deleteRestoreSecrets(restorePoint);
+            return Async.completed(null);
+        });
     }
 
     private Set<String> commaSeparated(String value) {
@@ -2171,15 +2254,17 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         NetworkDefinition updated;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
             }
             NetworkMember existing = current.members().stream().filter(candidate -> candidate.instanceId().equals(member.instanceId())).findFirst().orElse(null);
             if (existing != null) {
-                if (!existing.nodeId().equals(member.nodeId()) || current.revision() != job.networkRevision()) {
+                if (!existing.equals(member) || current.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Network changed before attach membership was committed"));
                 }
+                requireCommittedCandidate(job, current);
                 updated = current;
             } else {
                 if (current.revision() + 1 != job.networkRevision()) {
@@ -2189,19 +2274,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 if (updated.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Attach revision does not match the prepared job"));
                 }
-                saveInternal(updated, true);
+                commitFinalization(updated);
             }
         }
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember networkMember : updated.members()) {
-            Instance networkInstance = instancesById.get(networkMember.instanceId());
-            if (networkInstance == null) {
-                continue;
-            }
-            networkInstance.bindNetwork(updated.networkId(), networkMember.nodeId(), updated.revision());
-            metadataUpdates.add(save(networkInstance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new));
+        return finalizeBindings(job, updated, instances, Map.of(), () -> Async.completed(null));
     }
 
     private Async<NetworkJob> finishAttach(NetworkJob job, Collection<Instance> instances, NetworkMemberRestorePoint restorePoint) {
@@ -2215,11 +2291,14 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private Async<Void> finalizeRouting(NetworkJob job, Collection<Instance> instances) {
         NetworkDefinition updated;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
             }
             if (current.revision() == job.networkRevision()) {
+                if (!current.routingGroups().equals(routingGroupsFromContext(job.context()))) return Async.failed(new IllegalStateException("Committed Network Conflicts With Its Job"));
+                requireCommittedCandidate(job, current);
                 updated = current;
             } else {
                 long baseRevision;
@@ -2231,34 +2310,29 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 if (current.revision() != baseRevision || current.revision() + 1 != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Network changed before routing was committed"));
                 }
-                updated = buildRoutingCandidate(current, routingGroupsFromContext(job.context()));
+                updated = completionCandidate(job, buildRoutingCandidate(current, routingGroupsFromContext(job.context())));
                 if (updated.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Routing revision does not match the prepared job"));
                 }
-                saveInternal(updated, true);
+                commitFinalization(updated);
             }
         }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember member : updated.members()) {
-            Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) {
-                continue;
-            }
-            instance.bindNetwork(updated.networkId(), member.nodeId(), updated.revision());
-            metadataUpdates.add(save(instance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new));
+        return finalizeBindings(job, updated, instances, Map.of(), () -> Async.completed(null));
     }
 
     private Async<Void> finalizeRealms(NetworkJob job, Collection<Instance> instances) {
         NetworkDefinition updated;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
             }
             if (current.revision() == job.networkRevision()) {
+                if (!current.syncRealms().equals(realmsFromContext(job.context()))
+                        || !current.features().equals(featuresFromContext(job.context(), current.features()))
+                        || !current.sharedDataPolicy().equals(sharedDataPolicyFromContext(job.context(), current.sharedDataPolicy()))) return Async.failed(new IllegalStateException("Committed Network Conflicts With Its Job"));
+                requireCommittedCandidate(job, current);
                 updated = current;
             } else {
                 long baseRevision;
@@ -2270,34 +2344,26 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 if (current.revision() != baseRevision || current.revision() + 1 != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Network changed before realms were committed"));
                 }
-                updated = buildSharedDataCandidate(current, realmsFromContext(job.context()), featuresFromContext(job.context(), current.features()), sharedDataPolicyFromContext(job.context(), current.sharedDataPolicy()));
+                updated = completionCandidate(job, buildSharedDataCandidate(current, realmsFromContext(job.context()), featuresFromContext(job.context(), current.features()), sharedDataPolicyFromContext(job.context(), current.sharedDataPolicy())));
                 if (updated.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Realm revision does not match the prepared job"));
                 }
-                saveInternal(updated, true);
+                commitFinalization(updated);
             }
         }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember member : updated.members()) {
-            Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) {
-                continue;
-            }
-            instance.bindNetwork(updated.networkId(), member.nodeId(), updated.revision());
-            metadataUpdates.add(save(instance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new)).thenCompose(unused -> reloadReSyncBackends(updated, instances));
+        return finalizeBindings(job, updated, instances, Map.of(), () -> reloadReSyncBackends(updated, instances));
     }
 
     private Async<Void> finalizeReSync(NetworkJob job, Collection<Instance> instances) {
         NetworkDefinition updated;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
             }
             if (current.revision() == job.networkRevision()) {
+                if (!current.equals(reSyncCandidateFromContext(job.context()))) return Async.failed(new IllegalStateException("Committed Network Conflicts With Its Job"));
                 updated = current;
             } else {
                 long baseRevision;
@@ -2313,33 +2379,28 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 if (updated.revision() != job.networkRevision() || !updated.networkId().equals(current.networkId())) {
                     return Async.failed(new IllegalStateException("ReSync setup revision does not match the prepared job"));
                 }
-                saveInternal(updated, true);
+                commitFinalization(updated);
             }
         }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember member : updated.members()) {
-            Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) {
-                continue;
-            }
-            instance.bindNetwork(updated.networkId(), member.nodeId(), updated.revision());
-            metadataUpdates.add(save(instance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new)).thenCompose(unused -> reloadReSyncBackends(updated, instances));
+        return finalizeBindings(job, updated, instances, Map.of(), () -> reloadReSyncBackends(updated, instances));
     }
 
     private Async<Void> finalizeSecretRotation(NetworkJob job, Collection<Instance> instances) {
         NetworkDefinition candidate = secretRotationCandidateFromContext(job.context());
-        String oldSecretReference = job.context().getOrDefault("oldSecretReference", "");
+        String oldSecretReference = requiredContext(job.context(), "oldSecretReference");
+        if (!candidate.networkId().equals(job.networkId()) || candidate.revision() != job.networkRevision()
+                || oldSecretReference.equals(candidate.forwarding().secretReference())) {
+            return Async.failed(new IllegalStateException("Forwarding Secret Rotation Does Not Match Its Job"));
+        }
         NetworkDefinition committed;
         synchronized (this) {
+            requireMetadataJob(job);
             NetworkDefinition current = networks.get(job.networkId());
             if (current == null) {
                 return Async.failed(new IllegalStateException("Network no longer exists"));
             }
             if (current.revision() == candidate.revision()) {
-                if (!current.forwarding().secretReference().equals(candidate.forwarding().secretReference())) {
+                if (!current.equals(candidate)) {
                     return Async.failed(new IllegalStateException("Forwarding secret rotation conflicts with the committed revision"));
                 }
                 committed = current;
@@ -2347,25 +2408,11 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 if (current.revision() + 1 != candidate.revision() || !current.forwarding().secretReference().equals(oldSecretReference) || candidate.revision() != job.networkRevision()) {
                     return Async.failed(new IllegalStateException("Network changed before forwarding secret rotation was committed"));
                 }
-                committed = saveInternal(candidate, true);
+                committed = commitFinalization(candidate);
             }
         }
-        Map<String, Instance> instancesById = indexInstances(instances);
-        List<Async<Void>> metadataUpdates = new ArrayList<>();
-        for (NetworkMember member : committed.members()) {
-            Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) {
-                if (member.isManaged()) {
-                    return Async.failed(new IllegalStateException("Rotated network server is unavailable: " + member.routeName()));
-                }
-                continue;
-            }
-            instance.bindNetwork(committed.networkId(), member.nodeId(), committed.revision());
-            metadataUpdates.add(save(instance));
-        }
-        return Async.allOf(metadataUpdates.toArray(Async[]::new)).thenRun(() -> deleteUnusedSecret(oldSecretReference));
+        return finalizeBindings(job, committed, instances, Map.of(), () -> { deleteUnusedSecret(oldSecretReference); return Async.completed(null); });
     }
-
     private Async<Void> finalizeCreation(NetworkJob job, Collection<Instance> instances) {
         return finalizeCreation(job, instances, null);
     }
@@ -2425,7 +2472,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                     throw new IllegalStateException("Created Network Server Is Unavailable: " + member.routeName());
                 }
                 instance.bindNetwork(candidate.networkId(), member.nodeId(), candidate.revision());
-                metadataUpdates.add(save(instance));
+                metadataUpdates.add(profileFinalization("remotely.network.creation.member-save", () -> save(instance)));
             }
             return Async.allOf(metadataUpdates.toArray(Async[]::new)).thenRun(() -> {
                     if (!addressAdmission.getAsBoolean()) throw new Async.Cancellation();
@@ -3153,7 +3200,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private Map<String, Instance> indexInstances(Collection<Instance> instances) {
         Map<String, Instance> indexed = new LinkedHashMap<>();
         if (instances != null) {
-            instances.stream().filter(Objects::nonNull).forEach(instance -> indexed.put(instance.getInstanceId(), instance));
+            instances.stream().filter(Objects::nonNull).forEach(instance -> {
+                if (indexed.putIfAbsent(instance.getInstanceId(), instance) != null) throw new IllegalArgumentException("Duplicate Network Server Identity");
+            });
         }
         return indexed;
     }
@@ -3229,20 +3278,227 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private <T> Async<T> withMutationLock(String networkId, String recoveryJobId, Supplier<Async<T>> operation) {
         synchronized (mutationGuard) {
-            if (jobManager.getJobs(networkId).stream().anyMatch(job -> enrollmentRenewal(job) && !job.jobId().equals(recoveryJobId)
-                    && "true".equals(job.context().get("enrollmentMetadataPending")))) {
-                return Async.failed(new IllegalStateException("Resume Or Roll Back Server Enrollment Renewal Before Changing This Network"));
-            }
             if (!mutationLocks.add(networkId)) {
                 return Async.failed(new IllegalStateException("Network has an active operation"));
             }
         }
+        Async<T> result = Async.pending();
         try {
-            return AsyncTools.supply(runtimeScheduler, operation).thenCompose(future -> future).whenComplete((unused, throwable) -> releaseMutationLock(networkId));
+            if (jobManager.getJobs(networkId).stream().anyMatch(job -> enrollmentRenewal(job) && !job.jobId().equals(recoveryJobId)
+                    && "true".equals(job.context().get("enrollmentMetadataPending")))) {
+                throw new IllegalStateException("Resume Or Roll Back Server Enrollment Renewal Before Changing This Network");
+            }
+            AsyncTools.supply(runtimeScheduler, () -> {
+                synchronized (this) {
+                    if (closed) throw new IllegalStateException("Network Manager Is Closed");
+                }
+                return operation.get();
+            }).thenCompose(future -> future).whenComplete((value, failure) -> {
+                releaseMutationLock(networkId);
+                if (failure == null) result.complete(value);
+                else result.fail(failure);
+            });
         } catch (RuntimeException exception) {
             releaseMutationLock(networkId);
-            return Async.failed(exception);
+            result.fail(exception);
         }
+        return result;
+    }
+
+    private NetworkDefinition completionCandidate(NetworkJob job, NetworkDefinition fallback) {
+        String encoded = job.context().getOrDefault("candidate", "");
+        if (encoded.isBlank()) return fallback;
+        NetworkDefinition candidate = GSON.fromJson(encoded, NetworkDefinition.class).migrated();
+        if (!candidate.networkId().equals(fallback.networkId()) || candidate.revision() != fallback.revision()) {
+            throw new IllegalStateException("Network Candidate Does Not Match Its Job");
+        }
+        NetworkDefinition comparable = new NetworkDefinition(candidate.schemaVersion(), candidate.networkId(), candidate.name(), candidate.revision(), candidate.proxyInstanceId(),
+                candidate.desiredState(), candidate.forwarding(), candidate.entryPoints(), candidate.members(), candidate.routingGroups(), candidate.syncRealms(), candidate.runtime(),
+                candidate.features(), candidate.sharedDataPolicy(), candidate.createdAt(), fallback.updatedAt());
+        if (!comparable.equals(fallback)) throw new IllegalStateException("Network Candidate Conflicts With Its Job");
+        return candidate;
+    }
+
+    private void requireCommittedCandidate(NetworkJob job, NetworkDefinition current) {
+        if (!completionCandidate(job, current).equals(current)) throw new IllegalStateException("Committed Network Conflicts With Its Job");
+    }
+
+    private void requireMetadataJob(NetworkJob job) {
+        if (closed) throw new IllegalStateException("Network Manager Is Closed");
+        if (!loadError.isBlank()) throw new IllegalStateException("Network Metadata Is Unavailable: " + loadError);
+        jobManager.requireFinalizationJob(job);
+    }
+
+    private record BindingTarget(Instance instance, NetworkJobManager.FinalizationMember identity, String previousNode) {
+    }
+
+    private NetworkJobManager.FinalizationMember bindingIdentity(String instanceId, Instance instance, String networkId, String nodeId, long revision) {
+        if (instance == null) return new NetworkJobManager.FinalizationMember(instanceId, "", "", "", Map.of(), networkId, nodeId, revision, false, false);
+        BackendConfig config = instance.getBackendConfig();
+        return new NetworkJobManager.FinalizationMember(instanceId, instance.getPath(), instance.getStorageMode().name(),
+                config == null || config.type == null ? "" : config.type, config == null ? Map.of() : config.credentials,
+                networkId, nodeId, revision, instance.isTemporary(), true);
+    }
+
+    private boolean bindingMatches(Instance instance, NetworkJobManager.FinalizationMember identity) {
+        return identity.networkId().equals(instance.getNetworkId()) && identity.nodeId().equals(instance.getNetworkNodeId())
+                && identity.revision() == instance.getNetworkRevision();
+    }
+
+    private Async<Void> finalizeBindings(NetworkJob job, NetworkDefinition network, Collection<Instance> instances,
+                                         Map<String, String> removed, Supplier<Async<Void>> effects) {
+        Map<String, Instance> indexed = indexInstances(instances);
+        Map<String, BindingTarget> targets = new LinkedHashMap<>();
+        if (network != null) {
+            for (NetworkMember member : network.members()) {
+                Instance instance = indexed.get(member.instanceId());
+                if (instance == null && member.isManaged()) return Async.failed(new IllegalStateException("Network Server Is Unavailable: " + member.routeName()));
+                if (instance != null && instance.isTemporary()) return Async.failed(new IllegalStateException("Network Server Metadata Is Temporary"));
+                targets.put(member.instanceId(), new BindingTarget(instance,
+                        bindingIdentity(member.instanceId(), instance, network.networkId(), member.nodeId(), network.revision()), ""));
+            }
+        }
+        Set<String> requiredRemoved = job.type() == NetworkJobType.DETACH
+                ? NetworkMemberManagement.EXTERNAL.name().equals(job.context().get("management")) ? Set.of() : removed.keySet()
+                : job.context().containsKey("managedMemberIds") ? commaSeparated(job.context().get("managedMemberIds")) : removed.keySet();
+        for (String id : removed.keySet()) {
+            Instance instance = indexed.get(id);
+            if (network != null && instance == null && requiredRemoved.contains(id)) return Async.failed(new IllegalStateException("Removed Server Is Unavailable For Metadata Update"));
+            if (instance != null && instance.isTemporary()) return Async.failed(new IllegalStateException("Network Server Metadata Is Temporary"));
+            if (instance != null && !instance.getNetworkId().isBlank() && (!job.networkId().equals(instance.getNetworkId())
+                    || !removed.get(id).isBlank() && !removed.get(id).equals(instance.getNetworkNodeId()) || instance.getNetworkRevision() > job.networkRevision())) {
+                return Async.failed(new IllegalStateException("Removed Server Binding Changed"));
+            }
+            targets.put(id, new BindingTarget(instance, bindingIdentity(id, instance, "", "", 0), removed.get(id)));
+        }
+        List<BindingTarget> prepared = targets.values().stream().sorted(Comparator.comparing(target -> target.identity().instanceId())).toList();
+        NetworkJobManager.FinalizationState state = new NetworkJobManager.FinalizationState(network, prepared.stream().map(BindingTarget::identity).toList());
+        NetworkJobManager.FinalizationTicket ticket;
+        long epoch;
+        synchronized (this) {
+            requireMetadataJob(job);
+            if (!Objects.equals(networks.get(job.networkId()), network)) return Async.failed(new IllegalStateException("Network Changed Before Metadata Completion"));
+            epoch = metadataEpoch;
+            requireFinalizationTargets(job, network, instances, prepared, epoch, false);
+            ticket = jobManager.prepareFinalization(job, state);
+            boolean matches = prepared.stream().allMatch(target -> target.instance() == null || bindingMatches(target.instance(), target.identity()));
+            if (ticket.completed() && !matches) Profiler.record("remotely.network.finalization.binding-mismatch", 0);
+            if (ticket.completed() && matches) {
+                requireFinalizationTargets(job, network, instances, prepared, epoch, true);
+                jobManager.checkFinalization(ticket);
+                Profiler.record("remotely.network.finalization.skipped", 0);
+                return Async.completed(null);
+            }
+            jobManager.invalidateFinalization(ticket);
+        }
+        List<Async<Throwable>> saves = new ArrayList<>();
+        for (BindingTarget target : prepared) {
+            if (target.instance() == null) continue;
+            Async<Void> saved;
+            try {
+                synchronized (this) {
+                    requireMetadataJob(job);
+                    if (metadataEpoch != epoch || !Objects.equals(networks.get(job.networkId()), network)) throw new IllegalStateException("Network Changed Before Metadata Save");
+                    requireFinalizationTargets(job, network, instances, prepared, epoch, false);
+                    jobManager.checkFinalization(ticket);
+                    saved = profileFinalization("remotely.network.finalization.member-save", () -> saveBinding(job, target));
+                }
+            } catch (RuntimeException failure) { saved = Async.failed(failure); }
+            saves.add(saved.handle((unused, failure) -> failure));
+        }
+        return Async.allOf(saves.toArray(Async[]::new)).thenCompose(unused -> {
+            for (Async<Throwable> saved : saves) {
+                if (saved.value() != null) return Async.failed(saved.value());
+            }
+            synchronized (this) {
+                requireFinalizationTargets(job, network, instances, prepared, epoch, true);
+                jobManager.checkFinalization(ticket);
+                return profileFinalization("remotely.network.finalization.effects", effects);
+            }
+        }).thenRun(() -> {
+            synchronized (this) {
+                requireFinalizationTargets(job, network, instances, prepared, epoch, true);
+                jobManager.completeFinalization(ticket);
+            }
+        });
+    }
+
+    private void requireFinalizationTargets(NetworkJob job, NetworkDefinition network, Collection<Instance> instances,
+                                            List<BindingTarget> targets, long epoch, boolean bound) {
+        requireMetadataJob(job);
+        requireFinalizationTargets(job.networkId(), job.networkRevision(), network, instances, targets, epoch, bound);
+    }
+
+    private void requireFinalizationTargets(String networkId, long networkRevision, NetworkDefinition network, Collection<Instance> instances,
+                                            List<BindingTarget> targets, long epoch, boolean bound) {
+        if (metadataEpoch != epoch || networks.get(networkId) != network) {
+            throw new IllegalStateException("Network Changed During Metadata Completion");
+        }
+        Map<String, Instance> indexed = indexInstances(instances);
+        for (BindingTarget target : targets) {
+            NetworkJobManager.FinalizationMember identity = target.identity();
+            Instance instance = indexed.get(identity.instanceId());
+            NetworkDefinition owner = networkCatalog.byInstanceId().get(identity.instanceId());
+            if (owner != null && !owner.networkId().equals(identity.networkId())) {
+                throw new IllegalStateException("Network Server Membership Changed During Metadata Completion");
+            }
+            if (!bound && instance != null && !instance.getNetworkId().isBlank() && (!networkId.equals(instance.getNetworkId())
+                    || !identity.networkId().isBlank() && (!identity.nodeId().equals(instance.getNetworkNodeId()) || instance.getNetworkRevision() > identity.revision())
+                    || identity.networkId().isBlank() && (instance.getNetworkRevision() > networkRevision
+                    || !target.previousNode().isBlank() && !target.previousNode().equals(instance.getNetworkNodeId())))) {
+                throw new IllegalStateException("Network Server Binding Changed During Metadata Completion");
+            }
+            if (instance != target.instance() || !identity.equals(bindingIdentity(identity.instanceId(), instance, identity.networkId(), identity.nodeId(), identity.revision()))
+                    || bound && instance != null && !bindingMatches(instance, identity)) {
+                throw new IllegalStateException("Network Server Changed During Metadata Completion");
+            }
+        }
+    }
+
+    private Async<Void> saveBinding(NetworkJob job, BindingTarget target) {
+        return saveBinding(job.networkId(), job.networkRevision(), target);
+    }
+
+    private Async<Void> saveBinding(String networkId, long networkRevision, BindingTarget target) {
+        Instance instance = target.instance();
+        NetworkJobManager.FinalizationMember identity = target.identity();
+        synchronized (instance) {
+            if (!instance.getNetworkId().isBlank() && (!networkId.equals(instance.getNetworkId())
+                    || !identity.networkId().isBlank() && (!identity.nodeId().equals(instance.getNetworkNodeId()) || instance.getNetworkRevision() > identity.revision())
+                    || identity.networkId().isBlank() && (instance.getNetworkRevision() > networkRevision
+                    || !target.previousNode().isBlank() && !target.previousNode().equals(instance.getNetworkNodeId())))) {
+                throw new IllegalStateException("Network Server Binding Changed Before Metadata Save");
+            }
+            if (!identity.equals(bindingIdentity(identity.instanceId(), instance, identity.networkId(), identity.nodeId(), identity.revision()))) {
+                throw new IllegalStateException("Network Server Changed Before Metadata Save");
+            }
+            if (identity.networkId().isBlank()) instance.clearNetworkBinding();
+            else instance.bindNetwork(identity.networkId(), identity.nodeId(), identity.revision());
+            return save(instance);
+        }
+    }
+
+    private NetworkDefinition commitFinalization(NetworkDefinition network) {
+        try (var ignored = Profiler.scope("remotely.network.finalization.network-persist")) {
+            return saveInternal(network, true);
+        }
+    }
+
+    private Async<Void> profileFinalization(String stage, Supplier<Async<Void>> operation) {
+        long started = Profiler.start();
+        Async<Void> result;
+        try {
+            result = Objects.requireNonNull(operation.get());
+        } catch (RuntimeException | Error failure) {
+            Profiler.record(stage + ".failed", 0);
+            Profiler.end(stage, started);
+            throw failure;
+        }
+        result.whenComplete((unused, failure) -> {
+            if (failure != null) Profiler.record(stage + ".failed", 0);
+            Profiler.end(stage, started);
+        });
+        return result;
     }
 
     private Async<Void> save(Instance instance) {
