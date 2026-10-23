@@ -58,6 +58,9 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     private final ScrollSelectorWidget viewSelector;
     private NetworkTopologyHeat selectedHeat;
     private boolean layoutDirty = true;
+    private int nodesX;
+    private int nodesY;
+    private int nodesWidth;
     private boolean childrenActive = true;
 
     public NetworkTopologyWidget(int x, int y, int width, int height, NetworkDefinition network, List<NetworkMemberObservation> observations, Supplier<NetworkRuntimeSnapshot> runtimeSnapshot, Consumer<NetworkMember> onMemberSelected) {
@@ -203,10 +206,16 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     }
 
     private void layoutNodes() {
-        if (!layoutDirty) {
+        int x = getX();
+        int y = getY();
+        int width = getWidth();
+        if (!layoutDirty && nodesX == x && nodesY == y && nodesWidth == width) {
             return;
         }
         layoutDirty = false;
+        nodesX = x;
+        nodesY = y;
+        nodesWidth = width;
         viewSelector.setPosition(getX() + PADDING, getY() + PADDING);
         viewSelector.setWidth(Math.clamp(getWidth() / 6, 65, 95));
         if (nodes.isEmpty()) {
@@ -455,6 +464,7 @@ public class NetworkTopologyWidget extends AnimatedWidget {
         if (!isVisible() || !childrenActive || event.button() != ReMouseButton.LEFT) {
             return super.mouseClicked(event);
         }
+        layoutNodes();
         if (viewSelector.mouseClicked(event)) {
             return true;
         }
@@ -468,6 +478,7 @@ public class NetworkTopologyWidget extends AnimatedWidget {
 
     @Override
     public boolean mouseScrolled(ReScrollEvent event) {
+        layoutNodes();
         return childrenActive && viewSelector.mouseScrolled(event) || super.mouseScrolled(event);
     }
 

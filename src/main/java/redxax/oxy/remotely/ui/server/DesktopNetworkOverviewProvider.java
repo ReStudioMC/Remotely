@@ -23,12 +23,15 @@ import restudio.rebase.Rebase;
 import restudio.rebase.api.unified.InstanceApi;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.BackendConfig;
+import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Identifier;
 
 import java.util.ArrayList;
@@ -62,7 +65,77 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<OverviewState> load(String networkId) {
-        return Async.supplyAsync(() -> snapshot(networkId));
+        return Async.supplyAsync(() -> snapshot(networkId)).thenCompose(state -> {
+            Async<OverviewState> result = Async.pending();
+            ScreenManager.getInstance().execute(() -> {
+                try {
+                    ServerScreenHost host = client.getHost().serverScreenHost(client);
+                    List<Async<Installation>> checks = state.network().members().stream().filter(NetworkMember::isManaged)
+                            .map(NetworkMember::instanceId).distinct().map(id -> installation(host, id)).toList();
+                    Async.allOf(checks.toArray(Async[]::new)).whenComplete((ignored, failure) -> {
+                        if (failure != null) {
+                            result.fail(failure);
+                            return;
+                        }
+                        Map<String, Boolean> installed = new LinkedHashMap<>();
+                        Map<String, NetworkCapability> available = new LinkedHashMap<>(state.capabilities());
+                        for (Async<Installation> check : checks) {
+                            Installation value = check.value();
+                            if (value.issue().isBlank()) installed.put(value.id(), value.installed());
+                            else {
+                                available.put("resyncInventory:" + value.id(), NetworkCapability.unavailable("resyncInventory", value.issue(), "desktop"));
+                                available.put("resync", NetworkCapability.unavailable("resync", "Check ReSync Installation Before Installing", "desktop"));
+                            }
+                        }
+                        result.complete(new OverviewState(state.network(), state.servers(), state.discovery(), state.runtime(), state.incidents(),
+                                state.lifecycleJobs(), state.jobs(), state.transferFailureHeat(), installed, available));
+                    });
+                } catch (RuntimeException failure) {
+                    result.fail(failure);
+                }
+            });
+            return result;
+        });
+    }
+
+    private record Installation(String id, boolean installed, String issue) { }
+
+    private Async<Installation> installation(ServerScreenHost host, String id) {
+        Async<Boolean> check = Async.supply(() -> {
+            Instance instance = findInstance(id);
+            if (instance == null) throw new IllegalStateException("Server Is Unavailable");
+            ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+            Async<Void> ready = access == null ? Async.completed(null) : access.refresh();
+            return ready.thenCompose(ignored -> resources(host, instance)).thenApply(DesktopNetworkOverviewProvider::reSyncInstalled);
+        }).thenCompose(value -> value);
+        return JvmAsyncBridge.fromFuture(JvmAsyncBridge.toFuture(check).orTimeout(10, TimeUnit.SECONDS)).handle((installed, failure) -> {
+            if (failure == null) return new Installation(id, installed, "");
+            Throwable cause = failure;
+            while (cause.getCause() != null) cause = cause.getCause();
+            String message = cause.getMessage();
+            return new Installation(id, false, message == null || message.isBlank() ? "ReSync Installation Could Not Be Checked" : message);
+        });
+    }
+
+    private Async<List<ResourceContainerItem>> resources(ServerScreenHost host, Instance instance) {
+        Async<List<ResourceContainerItem>> result = Async.pending();
+        ScreenManager.getInstance().execute(() -> Async.supply(() -> host.serverResources(instance)).thenCompose(value -> value)
+                .whenComplete((resources, failure) -> {
+                    if (failure == null) result.complete(resources);
+                    else result.fail(failure);
+                }));
+        return result;
+    }
+
+    private static boolean reSyncInstalled(List<ResourceContainerItem> resources) {
+        long matches = reSyncCount(resources);
+        if (matches > 1) throw new IllegalStateException("Multiple ReSync Plugins Are Installed");
+        return matches == 1;
+    }
+
+    private static long reSyncCount(List<ResourceContainerItem> resources) {
+        return resources.stream().mapToLong(resource -> ("ReSync".equalsIgnoreCase(resource.getName()) || "ReSyncVelocity".equalsIgnoreCase(resource.getName()) ? 1L : 0L)
+                + reSyncCount(resource.getChildren())).sum();
     }
 
     @Override
@@ -488,16 +561,9 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         observeInstances();
         List<Instance> instances = instances();
         List<ServerView> servers = instances.stream().map(instance -> serverView(network, instance)).toList();
-        Map<String, Boolean> installed = new LinkedHashMap<>();
-        network.members().stream().filter(NetworkMember::isManaged).map(NetworkMember::instanceId).distinct().forEach(instanceId -> {
-            Instance instance = findInstance(instances, instanceId);
-            if (instance != null) {
-                installed.put(instanceId, NetworkReSyncSetup.isInstalled(instance));
-            }
-        });
         return new OverviewState(network, servers, manager.discover(network, instances, List.of()), manager.getRuntimeSnapshot(networkId),
                 manager.getIncidents(networkId), manager.getLifecycleJobManager().getJobs(networkId), manager.getJobManager().getJobs(networkId),
-                manager.getTransferFailureHeat(networkId), installed, capabilities(network, instances));
+                manager.getTransferFailureHeat(networkId), Map.of(), capabilities(network, instances));
     }
 
     private Map<String, NetworkCapability> capabilities(NetworkDefinition network, Collection<Instance> instances) {
