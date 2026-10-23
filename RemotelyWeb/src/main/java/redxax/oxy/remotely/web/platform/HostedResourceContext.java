@@ -1597,80 +1597,100 @@ final class HostedResourceContext implements ResourceBrowserContext {
             return Async.failed(new UnsupportedOperationException("World Installation Is Unavailable"));
         }
         OperationFence fence = captureFence();
-        return withCapabilities(() -> {
-            Async<ServerModels.ServerStatus> status = replace ? api.getServerStatus(serverId)
-                    : Async.completed(null);
-            return status.thenCompose(value -> {
-                if (replace && (value == null || value.currentState == null
-                        || !Set.of("offline", "stopped").contains(value.currentState.toLowerCase(Locale.ROOT)))) {
-                    return Async.failed(new IllegalStateException("Stop The Server Before Replacing Its Active World"));
-                }
-                return api.getFileContentAllowMissing(serverId, "server.properties")
-                        .thenCompose(properties -> api.getFileContentAllowMissing(serverId, "bukkit.yml")
-                                .thenCompose(bukkit -> {
-                                    WorldArchiveInstaller.ServerLocation location = WorldArchiveInstaller.serverLocation(RemotePath.root(), properties, bukkit);
-                                    return installVersion(resource, selected, fence).thenCompose(version ->
-                                            resolveDownload(resource, version, null).thenCompose(download -> {
-                                                WorldArchiveInstaller.Files files = worldFiles(download.url(), location, fence);
-                                                String worldName = replace ? location.activeWorld() : name;
-                                                return WorldArchiveInstaller.install(files, location.container(), download.filename(), worldName, replace)
-                                                        .thenApply(path -> {
-                                                            invalidateFileCache();
-                                                            return path;
-                                                        });
-                                            }));
-                                }));
-            });
-        }, "files.read", "files.list", "files.pull", "files.create-folder", "files.rename", "files.delete", "files.decompress");
+        return withCapabilities(() -> api.getFileContentAllowMissing(serverId, "server.properties")
+                .thenCompose(properties -> api.getFileContentAllowMissing(serverId, "bukkit.yml").thenCompose(bukkit -> {
+                    WorldArchiveInstaller.ServerLocation location = WorldArchiveInstaller.serverLocation(RemotePath.root(), properties, bukkit);
+                    String worldName = WorldArchiveInstaller.validName(replace ? location.activeWorld() : name);
+                    RemotePath target = location.container().resolve(worldName);
+                    return installVersion(resource, selected, fence).thenCompose(version -> resolveDownload(resource, version, null))
+                            .thenCompose(download -> {
+                                if (download.filename() == null || !download.filename().toLowerCase(Locale.ROOT).endsWith(".zip")
+                                        || !download.filename().equals(RemotePath.of(download.filename()).fileName())) {
+                                    return Async.failed(new IllegalArgumentException("Select A ZIP World Archive"));
+                                }
+                                RemotelyServerApi.WorldInstall request = new RemotelyServerApi.WorldInstall(UUID.randomUUID(), download.url(),
+                                        download.filename(), target.asString(), replace, properties, bukkit);
+                                return api.pendingWorld(serverId).thenCompose(original -> {
+                                    if (original == null) return new HostedWorld(request, fence).start(false);
+                                    if (original.sameIntent(request)) return new HostedWorld(original, fence).start(true);
+                                    return api.worldOperation(serverId, original.requestId()).thenCompose(receipt -> {
+                                        if (terminalWorld(receipt)) return new HostedWorld(request, fence).start(false);
+                                        return Async.failed(new IllegalStateException("World Operation " + original.requestId() + " Is Still Awaiting Native Settlement"));
+                                    });
+                                });
+                            });
+                })), "world.install", "files.read");
     }
 
-    private WorldArchiveInstaller.Files worldFiles(String url, WorldArchiveInstaller.ServerLocation location, OperationFence fence) {
-        return new WorldArchiveInstaller.Files() {
-            @Override public Async<Void> createDirectory(RemotePath path) {
-                if (path.isRoot()) return Async.completed(null);
-                return createDirectory(path.parent()).thenCompose(ignored -> exists(path).thenCompose(found -> found
-                        ? Async.completed(null) : api.createFolder(serverId, path.parent().asString(), path.fileName())));
-            }
-            @Override public Async<Void> download(RemotePath path) {
-                return api.pullFile(serverId, url, path.parent().asString(), path.fileName());
-            }
-            @Override public Async<Void> extract(RemotePath archive) {
-                return api.decompressFile(serverId, archive.parent().asString(), archive.fileName());
-            }
-            @Override public Async<List<WorldArchiveInstaller.Entry>> list(RemotePath path) {
-                return api.listResourceFiles(serverId, path.asString()).thenApply(entries -> (entries == null ? List.<ServerModels.PteroFileObjectAttributes>of() : entries).stream()
-                        .map(entry -> new WorldArchiveInstaller.Entry(entry.name, !entry.isFile)).toList());
-            }
-            @Override public Async<Boolean> exists(RemotePath path) {
-                if (path.isRoot()) return Async.completed(true);
-                return api.listResourceFiles(serverId, path.parent().asString()).thenApply(entries -> entries != null && entries.stream()
-                        .anyMatch(entry -> path.fileName().equals(entry.name)));
-            }
-            @Override public Async<Void> rename(RemotePath source, RemotePath target) {
-                ServerModels.PteroFileRenameItem item = new ServerModels.PteroFileRenameItem();
-                item.from = source.asString();
-                item.to = target.asString();
-                return api.renameFiles(serverId, "/", List.of(item));
-            }
-            @Override public Async<Void> delete(RemotePath path) {
-                return api.deleteFiles(serverId, path.parent().asString(), List.of(path.fileName()));
-            }
-            @Override public Async<Void> beforeReplace() {
-                if (!isDataCurrent(fence) || !isHostCurrent(fence)) {
-                    return Async.failed(new IllegalStateException("Server Session Changed During Installation"));
-                }
-                return api.getServerStatus(serverId).thenCompose(status -> {
-                    if (status == null || status.currentState == null
-                            || !Set.of("offline", "stopped").contains(status.currentState.toLowerCase(Locale.ROOT))) {
-                        return Async.failed(new IllegalStateException("Stop The Server Before Replacing Its Active World"));
+    private static boolean terminalWorld(RemotelyServerApi.WorldReceipt receipt) {
+        return receipt != null && Set.of(RemotelyServerApi.WorldState.COMMITTED, RemotelyServerApi.WorldState.ROLLED_BACK,
+                RemotelyServerApi.WorldState.NO_EFFECT).contains(receipt.state());
+    }
+
+    private final class HostedWorld {
+        private RemotelyServerApi.WorldInstall request;
+        private final OperationFence fence;
+        private final Async<RemotePath> result = Async.pending();
+        private TaskScheduler.ScheduledTask timeout;
+        private TaskScheduler.ScheduledTask retry;
+        private String fingerprint;
+
+        private HostedWorld(RemotelyServerApi.WorldInstall request, OperationFence fence) { this.request = request; this.fence = fence; }
+
+        private Async<RemotePath> start(boolean observe) {
+            result.whenComplete((ignored, failure) -> {
+                if (timeout != null) timeout.cancel();
+                if (retry != null) retry.cancel();
+            });
+            timeout = scheduler.schedule(() -> result.fail(new IllegalStateException("World Operation " + request.requestId()
+                    + " Is Still Awaiting Native Settlement. Retry This World To Continue Its Original Request")), Duration.ofMinutes(16));
+            invoke(observe);
+            return result;
+        }
+
+        private boolean current() {
+            if (result.isDone()) return false;
+            if (isDataCurrent(fence) && isHostCurrent(fence)) return true;
+            result.cancel();
+            return false;
+        }
+
+        private void invoke(boolean observe) {
+            if (!current()) return;
+            Async<RemotelyServerApi.WorldReceipt> operation = observe ? api.worldOperation(serverId, request.requestId()) : api.installWorld(serverId, request);
+            operation.whenComplete((receipt, failure) -> {
+                if (!current()) return;
+                if (failure != null) { schedule(); return; }
+                if (receipt == null || !request.requestId().equals(receipt.operationId()) || !serverId.equals(receipt.serverId())) { schedule(); return; }
+                if (receipt.fingerprint() != null) {
+                    if (fingerprint != null && !fingerprint.equals(receipt.fingerprint())) {
+                        result.fail(new IllegalStateException("Original World Fingerprint Changed"));
+                        return;
                     }
-                    return api.getFileContentAllowMissing(serverId, "server.properties")
-                            .thenCompose(properties -> api.getFileContentAllowMissing(serverId, "bukkit.yml")
-                                    .thenCompose(bukkit -> location.equals(WorldArchiveInstaller.serverLocation(RemotePath.root(), properties, bukkit))
-                                            ? Async.completed(null) : Async.failed(new IllegalStateException("World Settings Changed During Installation"))));
-                });
-            }
-        };
+                    fingerprint = receipt.fingerprint();
+                }
+                if (receipt.target() != null && !request.target().equals(receipt.target())) {
+                    result.fail(new IllegalStateException("Original World Target Changed"));
+                    return;
+                }
+                if (receipt.state() == RemotelyServerApi.WorldState.COMMITTED) {
+                    invalidateFileCache();
+                    result.complete(RemotePath.of(request.target()));
+                } else if (receipt.state() == RemotelyServerApi.WorldState.NO_EFFECT || receipt.state() == RemotelyServerApi.WorldState.ROLLED_BACK) {
+                    result.fail(new IllegalStateException(receipt.message() == null ? "World Installation Did Not Change The Original World" : receipt.message()));
+                } else { schedule(); }
+            });
+        }
+
+        private void schedule() {
+            if (!current()) return;
+            retry = scheduler.schedule(() -> api.pendingWorld(serverId).whenComplete((saved, failure) -> {
+                if (!current()) return;
+                if (failure != null) { schedule(); return; }
+                if (saved != null && saved.sameIntent(request)) request = saved;
+                invoke(false);
+            }), Duration.ofSeconds(2));
+        }
     }
 
     private Async<Void> update(ResourceMarketplaceProvider.Card resource, ResourceMarketplaceProvider.Version selected,

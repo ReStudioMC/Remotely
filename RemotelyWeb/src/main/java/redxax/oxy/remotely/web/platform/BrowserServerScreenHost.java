@@ -298,7 +298,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         });
     }
 
-    private void installCollaboration(ServerCollaborationRuntime runtime) {
+    public void installCollaboration(ServerCollaborationRuntime runtime) {
+        if (closed || remotelyClient != null && remotelyClient.collaborationRuntime() != runtime) return;
         if (collaborationRuntime == runtime) return;
         if (collaborationRuntime != null) collaborationRuntime.removeListener(collaborationChanged);
         collaborationRuntime = runtime;
@@ -2539,7 +2540,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                         application.notify("Delete Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
                         return;
                     }
-                    capabilityProviders.remove(serverId(server));
+                    ServerUiCapabilityProvider retiredCapabilities = capabilityProviders.remove(serverId(server));
+                    if (retiredCapabilities != null) retiredCapabilities.invalidate();
                     application.notify("Server Deleted", "Server Deleted", ReSyncNotificationLevel.SUCCESS);
                     if (remotelyClient != null) remotelyClient.openServerManager(null);
                 })));
@@ -2668,7 +2670,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                                 new HostedModpackSelection(selection.name(), selection.provider(), selection.projectId(),
                                         selection.versionId(), selection.versionNumber(), selection.downloadUrl(),
                                         selection.minecraftVersion(), selection.loader()))));
-        application.setScreen(new ResourceBrowserScreen(current, marketplace, context, ResourceType.MODPACK, true,
+        application.setScreen(ResourceBrowserScreen.createCached(current, marketplace, context, ResourceType.MODPACK, true,
                 remoteHost, true, null));
     }
 
@@ -2682,7 +2684,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         ResourceMarketplaceProviderAdapter marketplace = resourceMarketplace();
         ResourceBrowserContext context = new HostedResourceContext(marketplace, api, id, server.version, server.loader, this,
                 configStore(), capabilities(server), server);
-        application.setScreen(new ResourceBrowserScreen(current, marketplace, context,
+        application.setScreen(ResourceBrowserScreen.createCached(current, marketplace, context,
                 type == null ? ResourceType.MODPACK : type, true, null, true, null));
     }
 
@@ -2912,7 +2914,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             operation.run();
             return;
         }
-        if ("Server Capabilities Are Loading".equals(availability.reason())) {
+        if (availability.retryable()) {
             provider.refresh(server).whenComplete((ignored, failure) -> execute(() -> {
                 if (!isCurrent(context)) return;
                 if (failure != null) {
@@ -2934,7 +2936,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         ServerUiCapabilityProvider provider = capabilities(server);
         ServerUiCapabilityProvider.Availability availability = provider.availability(server, action);
         if (availability.available()) return observeSessionFailure(operation.get(), context);
-        if ("Server Capabilities Are Loading".equals(availability.reason())) {
+        if (availability.retryable()) {
             return observeSessionFailure(provider.refresh(server).thenCompose(ignored -> {
                 if (!isCurrent(context)) return Async.failed(new IllegalStateException("Browser Session Expired"));
                 return capabilityOperation(server, action, operation);
@@ -3085,6 +3087,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
         if (remotelyClient != null) remotelyClient.getSessionManager().shutdownAll();
         ServerTerminal.shutdownAll();
+        capabilityProviders.values().forEach(ServerUiCapabilityProvider::invalidate);
         capabilityProviders.clear();
         glyphPreviews.values().forEach(NexoGlyphPreviewAccess::close);
         glyphPreviews.clear();

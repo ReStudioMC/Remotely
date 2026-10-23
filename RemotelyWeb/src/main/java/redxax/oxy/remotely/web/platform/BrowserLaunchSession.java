@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.web.platform;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
+import restudio.rescreen.util.JsonTreeParser;
 import org.teavm.jso.JSBody;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.util.Notification;
@@ -34,6 +36,11 @@ public final class BrowserLaunchSession {
     }
     private static long authorityGeneration;
     private static String authorityKey = "";
+    private record RecoveryAccount(String subject, String identity) {}
+    private static final HashMap<String, RecoveryAccount> RECOVERY_ACCOUNTS = new HashMap<>();
+    private static String recoveryIdentity = "";
+    private static String recoveryBackend = "";
+    private static String recoveryKind = "";
     private static DemoLease demoLease;
     private static int demoOperationId;
     private static boolean demoEndPending;
@@ -136,6 +143,7 @@ public final class BrowserLaunchSession {
             boolean authenticated = authenticated();
             String previousTicket = ticket();
             Metadata previous = metadata();
+            String previousAuthority = authorityKey;
             String resolvedSubjectId = firstNonBlank(subjectId, previous.subjectId());
             boolean accountChanged = subjectId != null && !subjectId.isBlank() && !previous.subjectId().isBlank()
                     && !subjectId.equals(previous.subjectId());
@@ -152,7 +160,7 @@ public final class BrowserLaunchSession {
             if (!ticket.equals(previousTicket)) {
                 notifyTicketChanged();
             }
-            if (!authenticated || accountChanged || !previous.sameAuthority(activeSession)) {
+            if (!authenticated || accountChanged || !previous.sameAuthority(activeSession) || !previousAuthority.equals(authorityKey)) {
                 notifyAuthStateChanged();
             }
             callback.ready(activeSession);
@@ -277,11 +285,45 @@ public final class BrowserLaunchSession {
         return authorityKey;
     }
 
+    public static String recoveryAccount(String original, String subject) {
+        RecoveryAccount account = RECOVERY_ACCOUNTS.get(original);
+        if (account == null || !account.subject().equals(subject)) throw new SecurityException("Original Collaboration Account Is Required");
+        return account.identity();
+    }
+
+    private static String recoveryIdentity(Metadata session, String backend, String kind) {
+        JsonArray identity = new JsonArray();
+        identity.add("collaboration-account-v1");
+        identity.add(backend);
+        identity.add(session.subjectId());
+        identity.add(kind);
+        identity.add(session.audience());
+        identity.add(session.assignedNode());
+        List<String> scopes = new ArrayList<>(session.scopes());
+        scopes.sort(String::compareTo);
+        JsonArray permissions = new JsonArray();
+        scopes.forEach(permissions::add);
+        identity.add(permissions);
+        return JsonTreeParser.write(identity);
+    }
+
     private static void installSession(Metadata session) {
         if (session == null) {
             authorityKey = "";
-        } else if (activeSession == null || !activeSession.sameAuthority(session)) {
-            authorityKey = "browser-session-" + ++authorityGeneration;
+            recoveryIdentity = "";
+            recoveryBackend = "";
+            recoveryKind = "";
+        } else {
+            String backend = backendOrigin();
+            if (backend == null || backend.isBlank()) throw new IllegalStateException("Trusted Collaboration Backend Is Required");
+            String kind = impersonationToken.isBlank() ? "browser-account" : "browser-impersonation";
+            if (activeSession == null || !activeSession.sameAuthority(session) || !recoveryBackend.equals(backend) || !recoveryKind.equals(kind)) {
+                recoveryIdentity = recoveryIdentity(session, backend, kind);
+                recoveryBackend = backend;
+                recoveryKind = kind;
+                authorityKey = "browser-session-" + ++authorityGeneration;
+                RECOVERY_ACCOUNTS.put(authorityKey, new RecoveryAccount(session.subjectId(), recoveryIdentity));
+            }
         }
         activeSession = session;
     }

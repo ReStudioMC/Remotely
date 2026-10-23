@@ -4,6 +4,8 @@ import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.web.collaboration.BrowserCollaborationRecovery;
+import restudio.rebase.collaboration.CollaborationRecovery;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.data.flow.FlowManager;
@@ -12,6 +14,7 @@ import redxax.oxy.remotely.flow.registry.NodeDiscoveryPreferences;
 import redxax.oxy.remotely.data.flow.ReSyncCredentialProvider;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
+import redxax.oxy.remotely.data.flow.ReSyncCatalogPublicationCache;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClientContext;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClientFactory;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
@@ -41,7 +44,9 @@ import redxax.oxy.remotely.web.platform.BrowserRemotelyServerApi;
 import redxax.oxy.remotely.web.platform.BrowserRewindTransport;
 import redxax.oxy.remotely.web.platform.BrowserRemotelyConfigStore;
 import redxax.oxy.remotely.web.platform.BrowserTaskScheduler;
+import redxax.oxy.remotely.web.platform.BrowserServerScreenHost;
 import restudio.rescreen.platform.browser.BrowserWebSocketTransport;
+import restudio.rescreen.platform.browser.BrowserRenderAssetResolver;
 import restudio.rescreen.platform.browser.BrowserKeyValueStore;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.settings.server.BrowserSafeYamlServerSettingsMetadataParser;
@@ -76,6 +81,8 @@ import restudio.rebase.ui.widgets.TerminalModelProvider;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
+import java.time.Duration;
 
 public final class RemotelyBrowserComposition {
     private static volatile CloseState pendingClose;
@@ -93,7 +100,39 @@ public final class RemotelyBrowserComposition {
         return pending != null && pending.recoveryPending();
     }
 
+    private static Async<CollaborationRecovery> openCollaborationRecovery() {
+        return BrowserCollaborationRecovery.open("remotely:collaboration:profile:v1", BrowserLaunchSession::recoveryAccount)
+                .thenApply(recovery -> recovery);
+    }
+
+    public static Async<Runtime> startAsync(String canvasId, BrowserLaunchSession.Metadata metadata) {
+        Async<Runtime> result = Async.pending();
+        BrowserTaskScheduler preparation = new BrowserTaskScheduler();
+        Async<CollaborationRecovery> opening;
+        try { opening = metadata.demo() ? Async.completed(null) : openCollaborationRecovery(); }
+        catch (Throwable failure) { opening = Async.failed(failure); }
+        Async.withTimeout(opening, preparation, Duration.ofSeconds(10)).whenComplete((recovery, failure) -> {
+            preparation.cancelAll();
+            if (result.isCancelled()) return;
+            Async<CollaborationRecovery> initial = failure == null ? Async.completed(recovery) : Async.failed(failure);
+            boolean[] first = {true};
+            try {
+                BrowserLaunchSession.Metadata current = metadata.demo() ? metadata : BrowserLaunchSession.metadata();
+                result.complete(start(canvasId, current, () -> {
+                    if (first[0]) { first[0] = false; return initial; }
+                    return openCollaborationRecovery();
+                }));
+            } catch (Throwable error) { result.fail(error); }
+        });
+        return result;
+    }
+
     public static Runtime start(String canvasId, BrowserLaunchSession.Metadata metadata) {
+        return start(canvasId, metadata, RemotelyBrowserComposition::openCollaborationRecovery);
+    }
+
+    private static Runtime start(String canvasId, BrowserLaunchSession.Metadata metadata,
+                                 Supplier<Async<CollaborationRecovery>> recoveryFactory) {
         Objects.requireNonNull(metadata, "metadata");
         if (pendingClose != null) throw new IllegalStateException("Browser Cleanup Is Pending");
         CodeCompletionRegistry.installDefaults();
@@ -150,6 +189,7 @@ public final class RemotelyBrowserComposition {
             WorldMapProvider.install(browserWorldMapProvider);
             host.ensureTextRenderer();
             adapters = new BrowserAdapters(new BrowserClock(), new BrowserTaskScheduler(), new BrowserHttpTransport(), new BrowserWebSocketTransport());
+            closeState.adapters(adapters);
             BrowserAdapters activeAdapters = adapters;
             BrowserDiagnosticsClient diagnostics = new BrowserDiagnosticsClient(activeAdapters.http());
             BrowserTaskScheduler.setDiagnostics(diagnostics);
@@ -188,7 +228,7 @@ public final class RemotelyBrowserComposition {
                     return new ReSyncFlowClient(serverId, frameTransport, directApiKey, context,
                         activeAdapters.scheduler(), activeAdapters.clock(), identity,
                         suppliedTransport != null && directApiKey != null && !directApiKey.isBlank() ? ReSyncCredentialProvider.apiKey() : credentials,
-                        false, catalogDecoder);
+                        false, catalogDecoder, ReSyncCatalogPublicationCache.deferred(identity.publicationStorage(serverId)));
                 } catch (RuntimeException | Error exception) {
                     catalogDecoder.close();
                     throw exception;
@@ -218,8 +258,19 @@ public final class RemotelyBrowserComposition {
                             }), activeAdapters.webSocket(),
                             activeAdapters.clock(), activeAdapters.scheduler(),
                             () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.authorityKey() : "",
-                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.metadata().subjectId() : "");
+                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.metadata().subjectId() : "", recoveryFactory);
                     closeState.collaboration(collaboration);
+                    collaboration.onReady(() -> {
+                        var runtime = collaboration.runtime();
+                        activeAdapters.scheduler().execute(() -> {
+                            if (!closeState.accepting() || runtime == null || collaboration.runtime() != runtime
+                                    || value.collaboration() != collaboration || RemotelyClient.INSTANCE != value
+                                    || ApplicationHostRegistry.current() != value.getHost()) return;
+                            if (value.getHost().serverScreenHost(value) instanceof BrowserServerScreenHost serverHost) {
+                                serverHost.installCollaboration(runtime);
+                            }
+                        });
+                    });
                     collaboration.attach(value);
                     Runnable changed = collaboration::accountChanged;
                     BrowserLaunchSession.addAuthStateListener(changed);
@@ -246,7 +297,7 @@ public final class RemotelyBrowserComposition {
             if (developerAdapter != null) {
                 RemotelyClient activeClient = client;
                 developerAdapter.collaboration(value -> {
-                    if (activeClient.collaboration() == null) return null;
+                    if (activeClient.collaboration() == null || activeClient.collaborationRuntime() == null) return null;
                     if (value instanceof String id) {
                         var access = activeClient.collaborationRuntime().guest(id);
                         return access == null || access.authorization() == null ? null
@@ -260,7 +311,7 @@ public final class RemotelyBrowserComposition {
             serverSettingsStorage = composition.serverSettingsRegistryStorageSnapshot();
             if (demo) host.notify("Reactor Demo", "Shared With Other Visitors. Resets When Everyone Is Idle", ReSyncNotificationLevel.INFO);
             browserRoot = host.getCurrentScreen();
-            screenClient = new BrowserReScreenClient(canvasId, host::getCurrentScreen, desktopMode).diagnostics(diagnostics);
+            screenClient = new BrowserReScreenClient(canvasId, host::getCurrentScreen, desktopMode, BrowserRenderAssetResolver.NONE, host.hostActionHandler()).diagnostics(diagnostics);
             config.applyBrowserAppearance();
             if (!(browserRoot instanceof ServerManagerScreen root)) {
                 throw new IllegalStateException("Remotely Server Manager Did Not Start");
@@ -379,7 +430,6 @@ public final class RemotelyBrowserComposition {
             if (adapters != null) {
                 try {
                     adapters.http().cancelAll();
-                    adapters.webSocket().closeAll();
                     adapters.scheduler().cancelAll();
                 } catch (Throwable ignored) {
                 }
@@ -451,6 +501,14 @@ public final class RemotelyBrowserComposition {
         private CollaborationComposition collaboration;
         private RemotelyClient client;
         private Runnable dispose;
+        private BrowserAdapters nativeAdapters;
+
+        private synchronized void adapters(BrowserAdapters owner) {
+            if (closed || closing || nativeAdapters != null && nativeAdapters != owner) throw new IllegalStateException("Browser Socket Owner Changed");
+            nativeAdapters = Objects.requireNonNull(owner);
+        }
+
+        private synchronized boolean accepting() { return !closed && !closing; }
 
         private synchronized void client(RemotelyClient owner) {
             if (closed || closing || client != null && client != owner) throw new IllegalStateException("Browser Client Owner Changed");
@@ -500,6 +558,9 @@ public final class RemotelyBrowserComposition {
             try {
                 Async<Void> drained = owner == null ? Async.completed(null) : owner.drainedClose();
                 if (application != null) drained = drained.thenCompose(ignored -> application.drainedClose());
+                BrowserAdapters sockets;
+                synchronized (this) { sockets = nativeAdapters; }
+                if (sockets != null) drained = drained.thenCompose(ignored -> Async.withTimeout(sockets.webSocket().closeAll(), sockets.scheduler(), Duration.ofSeconds(5)));
                 drained.whenComplete((ignored, error) -> {
                     if (error != null) {
                         failed(result, error);
@@ -513,6 +574,7 @@ public final class RemotelyBrowserComposition {
                             failure = null;
                             collaboration = null;
                             client = null;
+                            nativeAdapters = null;
                             dispose = null;
                         }
                         if (pendingClose == this) pendingClose = null;

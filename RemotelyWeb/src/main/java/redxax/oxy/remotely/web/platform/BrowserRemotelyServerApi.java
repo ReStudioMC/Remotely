@@ -1128,6 +1128,153 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         return job("/servers/" + path(serverId) + "/files/create-folder", Map.of("root", root == null ? "/" : root, "name", name == null ? "" : name));
     }
 
+    private final Map<String, WorldInstall> worldIntents = new LinkedHashMap<>();
+    private final Map<String, String> worldIntentBytes = new LinkedHashMap<>();
+
+    private String worldKey(String serverId) {
+        BrowserLaunchSession.Metadata metadata = session();
+        if (metadata.subjectId().isBlank()) throw new SecurityException("World Operation Account Is Required");
+        List<String> scopes = new ArrayList<>(metadata.scopes());
+        scopes.sort(String::compareTo);
+        return "remotely.world.v1:" + json(List.of(baseUrl, metadata.subjectId(), metadata.audience(), metadata.assignedNode(), scopes, requireServerId(serverId)));
+    }
+
+    @Override
+    public Async<WorldInstall> pendingWorld(String serverId) {
+        try {
+            String key = worldKey(serverId);
+            String bytes = readWorldIntent(key);
+            if (bytes == null) return Async.completed(null);
+            return Async.completed(worldIntent(key, bytes));
+        } catch (Throwable failure) { return Async.failed(failure); }
+    }
+
+    private WorldInstall worldIntent(String key, String bytes) {
+        WorldInstall resident = worldIntents.get(key);
+        if (resident != null && bytes.equals(worldIntentBytes.get(key))) return resident;
+        JsonObject value = BrowserJson.object(bytes);
+        WorldInstall request = new WorldInstall(UUID.fromString(BrowserJson.string(value, "requestId", "")),
+                BrowserJson.string(value, "url", ""), BrowserJson.string(value, "filename", ""), BrowserJson.string(value, "target", ""),
+                BrowserJson.bool(value, "replace", false), nullableString(value, "properties"), nullableString(value, "bukkit"));
+        if (worldIntents.size() >= 128) {
+            String oldest = worldIntents.keySet().iterator().next(); worldIntents.remove(oldest); worldIntentBytes.remove(oldest);
+        }
+        worldIntents.put(key, request); worldIntentBytes.put(key, bytes);
+        return request;
+    }
+
+    @Override
+    public Async<WorldReceipt> installWorld(String serverId, WorldInstall request) {
+        String key = worldKey(serverId);
+        BrowserLaunchSession.Metadata authority = session();
+        String body = json(worldBody(request));
+        if (body.getBytes(StandardCharsets.UTF_8).length > 44000) return Async.failed(new IllegalArgumentException("World Configuration Exceeds The Hosted Request Limit"));
+        Async<String> admitted = Async.pending();
+        try {
+            claimWorldIntent(key, body, (stored, error) -> {
+                if (error != null && !error.isBlank()) admitted.fail(new IllegalStateException(error));
+                else admitted.complete(stored);
+            });
+        } catch (Throwable failure) { admitted.fail(failure); }
+        return admitted.thenCompose(stored -> {
+            if (!authority.sameAuthority(session()) || !key.equals(worldKey(serverId))) return Async.failed(new Async.Cancellation());
+            WorldInstall original = worldIntent(key, stored);
+            if (!original.sameIntent(request)) return Async.failed(new IllegalStateException("World Operation " + original.requestId() + " Is Still Awaiting Native Settlement"));
+            return request("POST", "/servers/" + path(serverId) + "/world", json(worldBody(original)))
+                    .thenApply(response -> worldReceipt(BrowserJson.object(response), serverId, original.requestId()));
+        });
+    }
+
+    private static Map<String, Object> worldBody(WorldInstall request) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("requestId", request.requestId().toString()); body.put("url", request.url()); body.put("filename", request.filename());
+        body.put("target", request.target()); body.put("replace", request.replace()); body.put("properties", request.properties()); body.put("bukkit", request.bukkit());
+        return body;
+    }
+
+    @Override
+    public Async<WorldReceipt> worldOperation(String serverId, UUID operation) {
+        return get("/servers/" + path(serverId) + "/world/" + path(operation.toString()), value -> worldReceipt(value, serverId, operation));
+    }
+
+    @Override
+    public Async<WorldReceipt> cancelWorld(String serverId, UUID operation) {
+        return request("DELETE", "/servers/" + path(serverId) + "/world/" + path(operation.toString()), null)
+                .thenApply(response -> worldReceipt(BrowserJson.object(response), serverId, operation));
+    }
+
+    private WorldReceipt worldReceipt(JsonObject value, String serverId, UUID operation) {
+        if (!operation.toString().equals(BrowserJson.string(value, "id", "")) || !serverId.equals(BrowserJson.string(value, "serverId", ""))
+                || !"world.install".equals(BrowserJson.string(value, "operation", ""))) throw new IllegalStateException("Original World Receipt Identity Changed");
+        JsonObject proof = child(value, "result");
+        String outcome = BrowserJson.string(proof, "outcome", "pending");
+        boolean nativeProof = BrowserJson.bool(proof, "nativeProof", false);
+        WorldState state = WorldState.PENDING;
+        String status = BrowserJson.string(value, "status", "");
+        if (nativeProof) {
+            if (!operation.toString().equals(BrowserJson.string(proof, "operationId", ""))
+                    || !BrowserJson.string(proof, "fingerprint", "").matches("[0-9a-f]{64}")) throw new IllegalStateException("Native World Proof Is Invalid");
+            state = switch (outcome) {
+                case "committed" -> WorldState.COMMITTED;
+                case "rolled_back" -> WorldState.ROLLED_BACK;
+                case "no_effect" -> WorldState.NO_EFFECT;
+                case "unresolved" -> WorldState.UNRESOLVED;
+                default -> WorldState.PENDING;
+            };
+        } else if (status.equals("FAILED") && "not_started".equals(BrowserJson.string(proof, "reason", ""))) state = WorldState.NO_EFFECT;
+        else if (status.equals("COMPLETED") || status.equals("FAILED")) state = WorldState.UNRESOLVED;
+        if (state == WorldState.COMMITTED && (nullableString(proof, "rootIdentity") == null || nullableString(proof, "targetIdentity") == null)) {
+            throw new IllegalStateException("Native World Publication Proof Is Missing");
+        }
+        WorldReceipt receipt = new WorldReceipt(operation, serverId, nullableString(proof, "fingerprint"), nullableString(proof, "target"), state,
+                nullableString(proof, "rootIdentity"), nullableString(proof, "targetIdentity"), nullableString(proof, "phase"), nullableString(proof, "revision"),
+                BrowserJson.bool(proof, "cancelRequested", false), nullableString(proof, "message") == null ? nullableString(value, "error") : nullableString(proof, "message"));
+        if (state == WorldState.COMMITTED || state == WorldState.ROLLED_BACK || state == WorldState.NO_EFFECT) {
+            try {
+                String key = worldKey(serverId);
+                String bytes = worldIntentBytes.get(key);
+                if (bytes == null) bytes = readWorldIntent(key);
+                if (bytes != null && worldIntent(key, bytes).requestId().equals(operation)) {
+                    String expected = bytes;
+                    retireWorldIntent(key, expected, (ignored, error) -> {
+                        if (error != null && !error.isBlank()) { System.err.println("Settled World Request Retained For Readback"); return; }
+                        if (expected.equals(worldIntentBytes.get(key))) { worldIntentBytes.remove(key); worldIntents.remove(key); }
+                    });
+                }
+            } catch (Throwable cleanup) { System.err.println("Settled World Request Retained For Readback"); }
+            invalidateBrowserReadCache();
+        }
+        return receipt;
+    }
+
+    @JSFunctor
+    private interface WorldAdmission extends JSObject { void accept(String value, String error); }
+
+    @JSBody(params = {"key"}, script = "return window.localStorage.getItem(key);")
+    private static native String readWorldIntent(String key);
+
+    @JSBody(params = {"key", "body", "callback"}, script = """
+            if (!navigator.locks || !window.localStorage) { callback(null, 'Durable World Request Storage Is Unavailable'); return; }
+            navigator.locks.request(key, {mode:'exclusive'}, function() {
+                var stored = window.localStorage.getItem(key);
+                if (stored === null) { window.localStorage.setItem(key, body); stored = body; }
+                if (window.localStorage.getItem(key) !== stored) throw new Error('World Request Persistence Failed');
+                return stored;
+            }).then(function(value) { callback(value, null); }, function(error) { callback(null, String(error)); });
+            """)
+    private static native void claimWorldIntent(String key, String body, WorldAdmission callback);
+
+    @JSBody(params = {"key", "expected", "callback"}, script = """
+            if (!navigator.locks || !window.localStorage) { callback(null, 'World Request Retirement Is Unavailable'); return; }
+            navigator.locks.request(key, {mode:'exclusive'}, function() {
+                var storage = window.localStorage;
+                if (storage.getItem(key) !== expected) return;
+                storage.removeItem(key);
+                if (storage.getItem(key) === expected) throw new Error('Settled World Request Could Not Be Retired');
+            }).then(function() { callback('', null); }, function(error) { callback(null, String(error)); });
+            """)
+    private static native void retireWorldIntent(String key, String expected, WorldAdmission callback);
+
     @Override
     public Async<Void> pullFile(String serverId, String url, String directory, String filename) {
         return job("/servers/" + path(serverId) + "/files/pull", Map.of("sourceUrl", url == null ? "" : url,

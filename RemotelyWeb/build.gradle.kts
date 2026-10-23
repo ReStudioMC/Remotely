@@ -288,7 +288,7 @@ val verifyBrowserGraph by tasks.registering {
             "The Canonical ServerManagerScreen Must Route Resource Browsing Through The Host Capability"
         }
         val browserHostSource = file("src/main/java/redxax/oxy/remotely/web/platform/BrowserServerScreenHost.java").readText()
-        require(browserHostSource.contains("new ResourceBrowserScreen") && browserHostSource.contains("ResourceMarketplaceProviderAdapter")
+        require(browserHostSource.contains("ResourceBrowserScreen.createCached(") && browserHostSource.contains("ResourceMarketplaceProviderAdapter")
                 && browserHostSource.contains("ResourceProviderCatalog") && browserHostSource.contains("createAsync")) {
             "The Browser Host Must Open The Canonical Resource Browser Through The Shared Provider"
         }

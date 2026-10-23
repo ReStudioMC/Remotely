@@ -43,17 +43,29 @@ public final class RemotelyBrowserMain {
             return;
         }
         try {
-            runtime = RemotelyBrowserComposition.start("remotely-canvas", metadata);
-            if (resourcesView() && !metadata.demo()) {
-                runtime.host().setScreen(new ResourcePoolScreen(runtime.root(), runtime.client()));
-            }
-            String invitation = invitationCode();
-            if (!metadata.demo() && !invitation.isBlank()) runtime.host().setScreen(new CollaborationScreen(runtime.root()).invitation(invitation));
-            startupInFlight = false;
-            if (!loopStarted) {
-                loopStarted = true;
-                startLoop();
-            }
+            RemotelyBrowserComposition.startAsync("remotely-canvas", metadata).whenComplete((started, failure) -> {
+                try {
+                    if (failure != null) {
+                        startupInFlight = false;
+                        fail(failure.getMessage());
+                        return;
+                    }
+                    runtime = started;
+                    if (resourcesView() && !metadata.demo()) {
+                        runtime.host().setScreen(new ResourcePoolScreen(runtime.root(), runtime.client()));
+                    }
+                    String invitation = invitationCode();
+                    if (!metadata.demo() && !invitation.isBlank()) runtime.host().setScreen(new CollaborationScreen(runtime.root()).invitation(invitation));
+                    startupInFlight = false;
+                    if (!loopStarted) {
+                        loopStarted = true;
+                        startLoop();
+                    }
+                } catch (Throwable error) {
+                    startupInFlight = false;
+                    fail(error.getMessage());
+                }
+            });
         } catch (Throwable error) {
             startupInFlight = false;
             fail(error.getMessage());
@@ -64,6 +76,10 @@ public final class RemotelyBrowserMain {
         if (runtime != null) {
             runtime.screenClient().renderFrame(timestamp);
         }
+    }
+
+    public static int nextFrameDelay() {
+        return runtime == null ? 100 : runtime.screenClient().nextFrameDelay();
     }
 
     public static void fail(String message) {
@@ -80,11 +96,37 @@ public final class RemotelyBrowserMain {
     private static native void setStatus(String message);
 
     @JSBody(script = """
-            function loop(timestamp) {
-                javaMethods.get('redxax.oxy.remotely.web.RemotelyBrowserMain.renderFrame(D)V').invoke(timestamp);
-                window.requestAnimationFrame(loop);
+            let frame = 0;
+            let timer = 0;
+            let due = Infinity;
+            function request(delay) {
+                const target = performance.now() + Math.max(0, delay);
+                if (frame || target >= due) return;
+                if (timer) window.clearTimeout(timer);
+                due = target;
+                if (delay <= 0) {
+                    due = Infinity;
+                    frame = window.requestAnimationFrame(loop);
+                } else {
+                    timer = window.setTimeout(() => {
+                        timer = 0;
+                        due = Infinity;
+                        frame = window.requestAnimationFrame(loop);
+                    }, delay);
+                }
             }
-            window.requestAnimationFrame(loop);
+            function loop(timestamp) {
+                frame = 0;
+                const state = window.__reScreenBrowser.canvases['remotely-canvas'];
+                if (!state) return;
+                state.requestFrame = request;
+                try {
+                    javaMethods.get('redxax.oxy.remotely.web.RemotelyBrowserMain.renderFrame(D)V').invoke(timestamp);
+                } finally {
+                    request(javaMethods.get('redxax.oxy.remotely.web.RemotelyBrowserMain.nextFrameDelay()I').invoke());
+                }
+            }
+            request(0);
             """)
     private static native void startLoop();
 }
