@@ -31,6 +31,7 @@
     ],
     "jvmArgs": [
       "-Dfile.encoding=UTF-8",
+      "-Djdk.nio.maxCachedBufferSize=262144",
       "-Xmx4G",
       "--enable-native-access=ALL-UNNAMED"
     ],
