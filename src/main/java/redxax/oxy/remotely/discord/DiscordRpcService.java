@@ -12,6 +12,8 @@ import redxax.oxy.remotely.ui.server.ServerIconManager;
 import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.discord.RebaseDiscordRpcService;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 
@@ -22,6 +24,7 @@ import java.util.Set;
 
 public class DiscordRpcService extends RebaseDiscordRpcService implements DiscordRpcBridge.Service {
     private Core core;
+    private Throwable activityFailure;
     private final InstanceManager instanceManager;
     private final ServerIconManager iconManager = new ServerIconManager(new DesktopServerIconProvider(DesktopRemotelyPaths.appDir()));
     private final Set<String> remoteIconLoadRequests = BrowserSafeState.set();
@@ -168,9 +171,10 @@ public class DiscordRpcService extends RebaseDiscordRpcService implements Discor
             core = new Core(params);
             core.setLogHook(LogLevel.ERROR, (level, message) -> {
             });
-        } catch (Exception e) {
-            core = null;
-            throw new IllegalStateException("Failed to initialize Discord Game SDK", e);
+        } catch (Throwable failure) {
+            try { shutdownPresenceTransport(); }
+            catch (Throwable cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+            throw new IllegalStateException("Failed to initialize Discord Game SDK", failure);
         }
     }
 
@@ -205,14 +209,21 @@ public class DiscordRpcService extends RebaseDiscordRpcService implements Discor
 
     @Override
     protected void shutdownPresenceTransport() {
-        if (core != null) {
-            try {
-                core.activityManager().clearActivity();
-                core.close();
-            } catch (Throwable ignored) {
-            }
+        Core original = core;
+        if (original == null) return;
+        Throwable clear = null;
+        try { original.activityManager().clearActivity(); }
+        catch (Throwable failure) {
+            clear = failure;
+            activityFailure = failure;
         }
-        core = null;
+        try { original.close(); }
+        catch (Throwable failure) {
+            if (clear != null && clear != failure) failure.addSuppressed(clear);
+            throw new IllegalStateException("Could Not Close Discord Native Transport", failure);
+        }
+        if (core == original) core = null;
+        if (clear != null) ReLog.logger(LogTypes.APPLICATION).component(DiscordRpcService.class).warn("Discord Activity Could Not Be Cleared Before Native Close", clear);
     }
 
     private void setAssetFields(Activity activity, PresenceSpec spec) {
