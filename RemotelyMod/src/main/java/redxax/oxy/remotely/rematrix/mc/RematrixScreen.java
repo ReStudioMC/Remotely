@@ -35,6 +35,8 @@ import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.List;
 
+import static redxax.oxy.remotely.rematrix.mc.RematrixContext.restoreAfter;
+
 public class RematrixScreen extends Screen {
     private static restudio.rescreen.ui.core.Screen suspendedScreen;
     private static Screen suspendedMinecraftScreen;
@@ -124,12 +126,14 @@ public class RematrixScreen extends Screen {
 
         var pose = guiGraphics.pose();
         pose.pushMatrix();
-        pose.scale(renderScale, renderScale);
-        sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), deltaSeconds);
-        sm.processTasks();
-        Config.deltaTime = deltaSeconds;
-        Render.animatedScaling();
-        pose.popMatrix();
+        float frameDelta = deltaSeconds;
+        restoreAfter(() -> {
+            pose.scale(renderScale, renderScale);
+            sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), frameDelta);
+            sm.processTasks();
+            Config.deltaTime = frameDelta;
+            Render.animatedScaling();
+        }, () -> restoreAfter(libCtx::close, pose::popMatrix));
 
     }
     //#endif
@@ -178,33 +182,27 @@ public class RematrixScreen extends Screen {
     //$$     MinecraftDrawContextAdapter libCtx = new MinecraftDrawContextAdapter(ctx);
     //$$
     //$$
-        //#if MC >= 1.21.9 || MC >= 26.1
-        //$$ var pose = guiGraphics.pose();
+    //$$     var pose = guiGraphics.pose();
+        //#if MC >= 1.21.6
         //$$ pose.pushMatrix();
-        //$$ pose.scale(renderScale, renderScale);
-        //#endif
-        //#if MC >= 1.20.1 && MC < 1.21.6 && MC < 26.1
-        //$$ var pose = guiGraphics.pose();
+        //#else
         //$$ pose.pushPose();
-        //$$ pose.scale(renderScale, renderScale, 1f);
         //#endif
-        //#if MC >= 1.21.6 && MC < 1.21.9 && MC < 26.1
-        //$$ var pose = guiGraphics.pose();
-        //$$ pose.pushMatrix();
-        //$$ pose.scale(renderScale, renderScale);
+    //$$     float frameDelta = deltaSeconds;
+    //$$     restoreAfter(() -> {
+        //#if MC >= 1.21.6
+        //$$     pose.scale(renderScale, renderScale);
+        //#else
+        //$$     pose.scale(renderScale, renderScale, 1f);
         //#endif
-    //$$     sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), deltaSeconds);
-    //$$     sm.processTasks();
-    //$$     Config.deltaTime = deltaSeconds;
-    //$$     Render.animatedScaling();
-        //#if MC >= 1.21.9 || MC >= 26.1
-        //$$ pose.popMatrix();
-        //#endif
-        //#if MC >= 1.20.1 && MC < 1.21.6 && MC < 26.1
-        //$$ pose.popPose();
-        //#endif
-        //#if MC >= 1.21.6 && MC < 1.21.9 && MC < 26.1
-        //$$ pose.popMatrix();
+    //$$         sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), frameDelta);
+    //$$         sm.processTasks();
+    //$$         Config.deltaTime = frameDelta;
+    //$$         Render.animatedScaling();
+        //#if MC >= 1.21.6
+        //$$ }, () -> restoreAfter(libCtx::close, pose::popMatrix));
+        //#else
+        //$$ }, () -> restoreAfter(libCtx::close, pose::popPose));
         //#endif
     //$$ }
     //#endif
@@ -235,10 +233,12 @@ public class RematrixScreen extends Screen {
     //$$     MinecraftDrawContextAdapter libCtx = new MinecraftDrawContextAdapter(ctx);
     //$$
     //$$     poseStack.pushPose();
-    //$$     poseStack.scale(renderScale, renderScale, 1f);
-    //$$     sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), deltaSeconds);
-    //$$     sm.processTasks();
-    //$$     poseStack.popPose();
+    //$$     float frameDelta = deltaSeconds;
+    //$$     restoreAfter(() -> {
+    //$$         poseStack.scale(renderScale, renderScale, 1f);
+    //$$         sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), frameDelta);
+    //$$         sm.processTasks();
+    //$$     }, () -> restoreAfter(libCtx::close, poseStack::popPose));
     //$$ }
     //#endif
 

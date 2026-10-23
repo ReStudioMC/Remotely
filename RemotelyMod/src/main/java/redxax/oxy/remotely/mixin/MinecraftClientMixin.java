@@ -1,8 +1,5 @@
 package redxax.oxy.remotely.mixin;
 
-//#if MC >= 26.2 && MC < 26.3
-import java.util.concurrent.CompletableFuture;
-//#endif
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import org.spongepowered.asm.mixin.Mixin;
@@ -10,10 +7,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-//#if MC >= 26.2 && MC < 26.3
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import redxax.oxy.remotely.host.MinecraftNativeGameAssets;
-//#endif
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.quickserver.QuickServerManager;
 import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
@@ -124,11 +118,26 @@ public class MinecraftClientMixin {
         QuickServerManager.clientTick();
     }
 
-    //#if MC >= 26.2 && MC < 26.3
-    @Inject(method = "reloadResourcePacks()Ljava/util/concurrent/CompletableFuture;", at = @At("RETURN"))
-    private void onResourcePacksReloaded(CallbackInfoReturnable<CompletableFuture<Void>> cir) {
-        cir.getReturnValue().thenRun(MinecraftNativeGameAssets::resourcesReloaded);
+    //#if MC >= 1.21.1
+    @Inject(method = "onResourceLoadFinished", at = @At("RETURN"))
+    private void onResourcePacksReloaded(CallbackInfo ci) {
+        MinecraftNativeGameAssets.resourcesReloaded();
     }
+
+    @Inject(method = "updateFontOptions", at = @At("RETURN"))
+    private void onFontOptionsChanged(CallbackInfo ci) {
+        MinecraftNativeGameAssets.fontsChanged();
+    }
+    //#elseif MC == 1.20.1
+    //$$ @Inject(method = "method_29339(Ljava/util/concurrent/CompletableFuture;)V", at = @At("RETURN"))
+    //$$ private void onResourcePacksReloaded(CallbackInfo ci) {
+    //$$     MinecraftNativeGameAssets.resourcesReloaded();
+    //$$ }
+    //$$
+    //$$ @Inject(method = "selectMainFont(Z)V", at = @At("RETURN"))
+    //$$ private void onFontOptionsChanged(CallbackInfo ci) {
+    //$$     MinecraftNativeGameAssets.fontsChanged();
+    //$$ }
     //#endif
 
     //#if MC < 26.2

@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.awt.image.BufferedImage;
 import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -25,6 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
+import net.minecraft.locale.Language;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.RemotePlayer;
@@ -120,6 +123,9 @@ import net.minecraft.world.level.Level;
 //#endif
 import org.jetbrains.annotations.NotNull;
 import org.joml.Matrix4f;
+//#if MC >= 1.21.6 || MC >= 26.1
+import org.joml.Matrix3x2fStack;
+//#endif
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import redxax.oxy.remotely.rematrix.*;
@@ -138,12 +144,13 @@ import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
 import restudio.rescreen.game.MinecraftRenderItem;
 import restudio.rescreen.platform.ClipRect;
 import restudio.rescreen.text.StyledText;
+import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.util.ResourceManager;
 
 public final class RematrixContext implements ReContext {
     private static final Map<BufferedImage, CachedTexture> TEXTURE_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
     private static final int STYLED_TEXT_CACHE_LIMIT = 4_096;
-    private static final Map<StyledTextKey, Component> STYLED_TEXT_CACHE = new LinkedHashMap<>(256, 0.75f, true);
+    private static final Map<StyledTextKey, FormattedCharSequence> STYLED_TEXT_CACHE = new LinkedHashMap<>(256, 0.75f, true);
     private static final Consumer<BufferedImage> IMAGE_RELEASE_LISTENER = RematrixContext::releaseTexture;
     private static final Map<MinecraftRenderItem, ItemStack> ITEM_STACK_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
     private static final long PLAYER_SKIN_RETRY_DELAY_MS = 60000L;
@@ -157,6 +164,19 @@ public final class RematrixContext implements ReContext {
     private static final Map<MinecraftRenderEntity, EntityKey> ENTITY_KEYS = new IdentityHashMap<>();
     private static final MinecraftPreviewParticles PREVIEW_PARTICLES = new MinecraftPreviewParticles(RematrixContext::releaseTexture);
     private static Object entityCacheLevel;
+    private static Object textFont;
+    private static Object textLanguage;
+    private static Object textResources;
+    private static long textRevision = Long.MIN_VALUE;
+    private static final Map<RoundedKey, int[]> ROUNDED_CACHE = new LinkedHashMap<>(64, 0.75f, true);
+    private static final Map<GradientKey, int[]> GRADIENT_CACHE = new LinkedHashMap<>(64, 0.75f, true);
+    private static int roundedValues;
+    private static final ClassValue<NativeMethods> NATIVE_METHODS = new ClassValue<>() {
+        @Override
+        protected NativeMethods computeValue(Class<?> type) {
+            return new NativeMethods();
+        }
+    };
 
     static {
         ResourceManager.getInstance().addImageReleaseListener(IMAGE_RELEASE_LISTENER);
@@ -178,15 +198,21 @@ public final class RematrixContext implements ReContext {
     private final ReTextureCache textures;
     private final ReTextBridge textBridge;
     private EntityRenderDispatcher entityRenderDispatcher;
-    private Method entityRenderStateExtractor;
-    private Method guiEntityRenderer;
     private boolean entityRenderDispatcherChecked;
-    private boolean entityRenderStateExtractorChecked;
-    private boolean guiEntityRendererChecked;
-    private Method inventoryEntityRenderer;
-    private boolean inventoryEntityRendererChecked;
-    private Method inventoryMouseEntityRenderer;
-    private boolean inventoryMouseEntityRendererChecked;
+
+    private static final class NativeMethods {
+        private boolean dispatcherChecked;
+        private Method dispatcherMethod;
+        private Field dispatcherField;
+        private Method entityRenderStateExtractor;
+        private Method guiEntityRenderer;
+        private boolean entityRenderStateExtractorChecked;
+        private boolean guiEntityRendererChecked;
+        private Method inventoryEntityRenderer;
+        private boolean inventoryEntityRendererChecked;
+        private Method inventoryMouseEntityRenderer;
+        private boolean inventoryMouseEntityRendererChecked;
+    }
 
     //#if MC >= 26.1
     public RematrixContext(@NotNull GuiGraphicsExtractor graphics) {
@@ -234,6 +260,25 @@ public final class RematrixContext implements ReContext {
     //$$     this.textures = new McTextureCache();
     //$$ }
     //#endif
+
+    public static void restoreAfter(Runnable action, Runnable cleanup) {
+        Throwable failure = null;
+        try {
+            action.run();
+        } catch (RuntimeException | Error thrown) {
+            failure = thrown;
+            throw thrown;
+        } finally {
+            if (failure == null) cleanup.run();
+            else {
+                try {
+                    cleanup.run();
+                } catch (RuntimeException | Error thrown) {
+                    if (thrown != failure) failure.addSuppressed(thrown);
+                }
+            }
+        }
+    }
 
     @Override
     public ReMatrixStack matrices() {
@@ -290,12 +335,13 @@ public final class RematrixContext implements ReContext {
     public void drawItemPreview(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean paused) {
         if (item == null) return;
         matrices.push();
-        matrices.translate(x + 8.0f, y + 8.0f, z);
-        matrices.scale(scale, scale, scale);
-        matrices.rotate(rotationX, 1.0f, 0.0f, 0.0f);
-        matrices.rotate(rotationY, 0.0f, 1.0f, 0.0f);
-        drawItem(item, -8, -8, z);
-        matrices.pop();
+        restoreAfter(() -> {
+            matrices.translate(x + 8.0f, y + 8.0f, z);
+            matrices.scale(scale, scale, scale);
+            matrices.rotate(rotationX, 1.0f, 0.0f, 0.0f);
+            matrices.rotate(rotationY, 0.0f, 1.0f, 0.0f);
+            drawItem(item, -8, -8, z);
+        }, matrices::pop);
     }
 
     @Override
@@ -1126,7 +1172,7 @@ public final class RematrixContext implements ReContext {
 
     private void pushIdentityPose() {
         //#if MC >= 1.21.6 || MC >= 26.1
-        graphics.pose().pushMatrix();
+        matrices.push();
         graphics.pose().identity();
         //#endif
         //#if MC < 1.21.6 && MC < 26.1
@@ -1137,7 +1183,7 @@ public final class RematrixContext implements ReContext {
 
     private void popIdentityPose() {
         //#if MC >= 1.21.6 || MC >= 26.1
-        graphics.pose().popMatrix();
+        matrices.pop();
         //#endif
         //#if MC < 1.21.6 && MC < 26.1
         //$$ graphics.pose().popPose();
@@ -1193,14 +1239,13 @@ public final class RematrixContext implements ReContext {
     }
 
     private Method entityRenderStateExtractor() {
-        if (entityRenderStateExtractorChecked) {
-            return entityRenderStateExtractor;
-        }
-        entityRenderStateExtractorChecked = true;
         EntityRenderDispatcher dispatcher = entityRenderDispatcher();
-        if (dispatcher == null) {
-            return null;
+        if (dispatcher == null) return null;
+        NativeMethods methods = NATIVE_METHODS.get(dispatcher.getClass());
+        if (methods.entityRenderStateExtractorChecked) {
+            return methods.entityRenderStateExtractor;
         }
+        methods.entityRenderStateExtractorChecked = true;
         Method fallback = null;
         for (Method method : dispatcher.getClass().getMethods()) {
             if (!isEntityRenderStateExtractor(method)) {
@@ -1208,7 +1253,7 @@ public final class RematrixContext implements ReContext {
             }
             if (isEntityRenderStateType(method.getReturnType())) {
                 method.setAccessible(true);
-                entityRenderStateExtractor = method;
+                methods.entityRenderStateExtractor = method;
                 return method;
             }
             if (fallback == null) {
@@ -1217,7 +1262,7 @@ public final class RematrixContext implements ReContext {
         }
         if (fallback != null) {
             fallback.setAccessible(true);
-            entityRenderStateExtractor = fallback;
+            methods.entityRenderStateExtractor = fallback;
             return fallback;
         }
         return null;
@@ -1229,11 +1274,29 @@ public final class RematrixContext implements ReContext {
         }
         entityRenderDispatcherChecked = true;
         Minecraft minecraft = Minecraft.getInstance();
+        NativeMethods methods = NATIVE_METHODS.get(minecraft.getClass());
+        try {
+            if (methods.dispatcherMethod != null) {
+                entityRenderDispatcher = (EntityRenderDispatcher) methods.dispatcherMethod.invoke(minecraft);
+                return entityRenderDispatcher;
+            }
+            if (methods.dispatcherField != null) {
+                entityRenderDispatcher = (EntityRenderDispatcher) methods.dispatcherField.get(minecraft);
+                return entityRenderDispatcher;
+            }
+        } catch (ReflectiveOperationException ignored) {
+            methods.dispatcherChecked = false;
+            methods.dispatcherMethod = null;
+            methods.dispatcherField = null;
+        }
+        if (methods.dispatcherChecked) return null;
+        methods.dispatcherChecked = true;
         for (Method method : minecraft.getClass().getMethods()) {
             if (method.getParameterCount() == 0 && EntityRenderDispatcher.class.isAssignableFrom(method.getReturnType())) {
                 try {
                     method.setAccessible(true);
                     entityRenderDispatcher = (EntityRenderDispatcher) method.invoke(minecraft);
+                    methods.dispatcherMethod = method;
                     return entityRenderDispatcher;
                 } catch (Exception ignored) {
                 }
@@ -1246,6 +1309,7 @@ public final class RematrixContext implements ReContext {
                     try {
                         field.setAccessible(true);
                         entityRenderDispatcher = (EntityRenderDispatcher) field.get(minecraft);
+                        methods.dispatcherField = field;
                         return entityRenderDispatcher;
                     } catch (Exception ignored) {
                     }
@@ -1269,10 +1333,11 @@ public final class RematrixContext implements ReContext {
     }
 
     private Method guiEntityRenderer() {
-        if (guiEntityRendererChecked) {
-            return guiEntityRenderer;
+        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
+        if (methods.guiEntityRendererChecked) {
+            return methods.guiEntityRenderer;
         }
-        guiEntityRendererChecked = true;
+        methods.guiEntityRendererChecked = true;
         Method fallback = null;
         for (Method method : graphics.getClass().getMethods()) {
             if (!isGuiEntityRenderer(method)) {
@@ -1280,7 +1345,7 @@ public final class RematrixContext implements ReContext {
             }
             if (isEntityRenderStateType(method.getParameterTypes()[0])) {
                 method.setAccessible(true);
-                guiEntityRenderer = method;
+                methods.guiEntityRenderer = method;
                 return method;
             }
             if (fallback == null) {
@@ -1289,7 +1354,7 @@ public final class RematrixContext implements ReContext {
         }
         if (fallback != null) {
             fallback.setAccessible(true);
-            guiEntityRenderer = fallback;
+            methods.guiEntityRenderer = fallback;
             return fallback;
         }
         return null;
@@ -1360,15 +1425,16 @@ public final class RematrixContext implements ReContext {
     }
 
     private Method inventoryEntityRenderer() {
-        if (inventoryEntityRendererChecked) {
-            return inventoryEntityRenderer;
+        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
+        if (methods.inventoryEntityRendererChecked) {
+            return methods.inventoryEntityRenderer;
         }
-        inventoryEntityRendererChecked = true;
+        methods.inventoryEntityRendererChecked = true;
         for (Method method : InventoryScreen.class.getDeclaredMethods()) {
             Class<?>[] types = method.getParameterTypes();
             if (Modifier.isStatic(method.getModifiers()) && isModernInventoryEntityRenderer(types)) {
                 method.setAccessible(true);
-                inventoryEntityRenderer = method;
+                methods.inventoryEntityRenderer = method;
                 return method;
             }
         }
@@ -1376,7 +1442,7 @@ public final class RematrixContext implements ReContext {
             Class<?>[] types = method.getParameterTypes();
             if (Modifier.isStatic(method.getModifiers()) && isLegacyInventoryEntityRenderer(types)) {
                 method.setAccessible(true);
-                inventoryEntityRenderer = method;
+                methods.inventoryEntityRenderer = method;
                 return method;
             }
         }
@@ -1384,15 +1450,16 @@ public final class RematrixContext implements ReContext {
     }
 
     private Method inventoryMouseEntityRenderer() {
-        if (inventoryMouseEntityRendererChecked) {
-            return inventoryMouseEntityRenderer;
+        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
+        if (methods.inventoryMouseEntityRendererChecked) {
+            return methods.inventoryMouseEntityRenderer;
         }
-        inventoryMouseEntityRendererChecked = true;
+        methods.inventoryMouseEntityRendererChecked = true;
         for (Method method : InventoryScreen.class.getDeclaredMethods()) {
             Class<?>[] types = method.getParameterTypes();
             if (Modifier.isStatic(method.getModifiers()) && isMouseInventoryEntityRenderer(types)) {
                 method.setAccessible(true);
-                inventoryMouseEntityRenderer = method;
+                methods.inventoryMouseEntityRenderer = method;
                 return method;
             }
         }
@@ -2053,30 +2120,42 @@ public final class RematrixContext implements ReContext {
     //$$ }
     //#endif
 
+    public static synchronized void prepareFrame() {
+        Minecraft minecraft = Minecraft.getInstance();
+        Object font = minecraft.font;
+        Object language = Language.getInstance();
+        Object resources = minecraft.getResourceManager();
+        if (textFont != font || textLanguage != language || textResources != resources) {
+            textFont = font;
+            textLanguage = language;
+            textResources = resources;
+            TextRenderer.invalidateMetrics();
+        }
+        long revision = TextRenderer.metricsRevision();
+        if (textRevision != revision) {
+            STYLED_TEXT_CACHE.clear();
+            textRevision = revision;
+        }
+    }
+
     public void drawText(String text, int x, int y, int color, boolean shadow) {
+        if (text == null || text.isEmpty()) return;
+        drawTextSequence(prepareText(text, null), x, y, color, shadow);
+    }
+
+    public void drawTextSequence(FormattedCharSequence text, int x, int y, int color, boolean shadow) {
         //#if MC < 1.21.6 && MC < 26.1
-        //$$ if (((color >>> 24) & 0xFF) <= 4) {
-        //$$     return;
-        //$$ }
+        //$$ if (((color >>> 24) & 0xFF) <= 4) return;
         //#endif
         //#if MC >= 26.1
         graphics.text(Minecraft.getInstance().font, text, x, y, color, shadow);
         //#endif
         //#if MC >= 1.20.1 && MC < 26.1
-        //$$ {
-        //$$     if (shadow) {
-        //$$         graphics.drawString(Minecraft.getInstance().font, text, x, y, color, true);
-        //$$         return;
-        //$$     }
-        //$$     graphics.drawString(Minecraft.getInstance().font, text, x, y, color, false);
-        //$$ }
+        //$$ graphics.drawString(Minecraft.getInstance().font, text, x, y, color, shadow);
         //#endif
         //#if MC < 1.20.1
-        //$$ if (shadow) {
-        //$$     Minecraft.getInstance().font.drawShadow(graphics, text, x, y, color);
-        //$$     return;
-        //$$ }
-        //$$ Minecraft.getInstance().font.draw(graphics, text, x, y, color);
+        //$$ if (shadow) Minecraft.getInstance().font.drawShadow(graphics, text, x, y, color);
+        //$$ else Minecraft.getInstance().font.draw(graphics, text, x, y, color);
         //#endif
     }
 
@@ -2088,7 +2167,7 @@ public final class RematrixContext implements ReContext {
             //#if MC >= 1.21.6 || MC >= 26.1
             if (((styledText.color >>> 24) & 0xFF) == 0) return;
             //#endif
-            drawStyledText(styledTextComponent(styledText), x, y, styledText.color, shadow);
+            drawTextSequence(prepareText(styledText.text, styledText.font), x, y, styledText.color, shadow);
             return;
         }
         if (text instanceof Component component) {
@@ -2121,30 +2200,32 @@ public final class RematrixContext implements ReContext {
         drawText(String.valueOf(text), x, y, color, shadow);
     }
 
-    private static synchronized Component styledTextComponent(StyledText text) {
-        StyledTextKey key = new StyledTextKey(text.text, text.font);
-        Component cached = STYLED_TEXT_CACHE.get(key);
+    public static synchronized FormattedCharSequence prepareText(String text, Object font) {
+        prepareFrame();
+        StyledTextKey key = new StyledTextKey(text, font);
+        FormattedCharSequence cached = STYLED_TEXT_CACHE.get(key);
         if (cached != null) return cached;
-        MutableComponent component = Component.literal(text.text);
+        MutableComponent component = Component.literal(text);
         //#if MC >= 1.21.11 || MC >= 26.1
-        if (text.font instanceof Identifier font) {
+        if (font instanceof Identifier id) {
         //#endif
         //#if MC < 1.21.11 && MC < 26.1
-        //$$ if (text.font instanceof ResourceLocation font) {
+        //$$ if (font instanceof ResourceLocation id) {
         //#endif
             //#if MC >= 1.21.9 || MC >= 26.1
-            component.setStyle(Style.EMPTY.withFont(new FontDescription.Resource(font)));
+            component.setStyle(Style.EMPTY.withFont(new FontDescription.Resource(id)));
             //#endif
             //#if MC < 1.21.9 && MC < 26.1
-            //$$ component.setStyle(Style.EMPTY.withFont(font));
+            //$$ component.setStyle(Style.EMPTY.withFont(id));
             //#endif
         }
-        STYLED_TEXT_CACHE.put(key, component);
+        FormattedCharSequence sequence = component.getVisualOrderText();
+        STYLED_TEXT_CACHE.put(key, sequence);
         if (STYLED_TEXT_CACHE.size() > STYLED_TEXT_CACHE_LIMIT) {
             StyledTextKey oldest = STYLED_TEXT_CACHE.keySet().iterator().next();
             STYLED_TEXT_CACHE.remove(oldest);
         }
-        return component;
+        return sequence;
     }
 
     private record StyledTextKey(String text, Object font) {
@@ -2174,42 +2255,67 @@ public final class RematrixContext implements ReContext {
             fill((int) x, (int) y, (int) (x + width), (int) (y + height), color);
             return;
         }
-        float alpha = ((color >> 24) & 0xFF) / 255.0f;
-        if (alpha <= 0f) return;
+        if ((color >>> 24) == 0 || !Float.isFinite(r)) return;
         int left = (int) Math.floor(x);
         int top = (int) Math.floor(y);
-        int right = (int) Math.ceil(x + width);
-        int bottom = (int) Math.ceil(y + height);
-        int innerLeft = (int) Math.ceil(x + r);
-        int innerRight = (int) Math.floor(x + width - r);
-        int innerTop = (int) Math.ceil(y + r);
-        int innerBottom = (int) Math.floor(y + height - r);
-        if (innerLeft < innerRight) {
-            fill(innerLeft, top, innerRight, bottom, color);
+        RoundedKey key = new RoundedKey((int) Math.ceil(x + width) - left, (int) Math.ceil(y + height) - top,
+            (int) Math.ceil(x + r) - left, (int) Math.floor(x + width - r) - left,
+            (int) Math.ceil(y + r) - top, (int) Math.floor(y + height - r) - top, r);
+        int[] geometry = ROUNDED_CACHE.get(key);
+        if (geometry == null) {
+            geometry = roundedGeometry(key);
+            if (geometry.length <= 16_384) {
+                while (!ROUNDED_CACHE.isEmpty() && (ROUNDED_CACHE.size() >= 256 || roundedValues + geometry.length > 65_536)) {
+                    RoundedKey oldest = ROUNDED_CACHE.keySet().iterator().next();
+                    roundedValues -= ROUNDED_CACHE.remove(oldest).length;
+                }
+                ROUNDED_CACHE.put(key, geometry);
+                roundedValues += geometry.length;
+            }
         }
-        if (innerTop < innerBottom) {
-            fill(left, innerTop, innerLeft, innerBottom, color);
-            fill(innerRight, innerTop, right, innerBottom, color);
+        for (int i = 0; i < geometry.length; i += 4) {
+            fill(left + geometry[i], top + geometry[i + 1], left + geometry[i + 2], top + geometry[i + 3], color);
         }
-        int ri = (int) Math.ceil(r);
-        float rSq = r * r;
+    }
+
+    private static int[] roundedGeometry(RoundedKey key) {
+        List<Integer> spans = new ArrayList<>();
+        if (key.innerLeft() < key.innerRight()) {
+            rectangle(spans, key.innerLeft(), 0, key.innerRight(), key.height());
+        }
+        if (key.innerTop() < key.innerBottom()) {
+            rectangle(spans, 0, key.innerTop(), key.innerLeft(), key.innerBottom());
+            rectangle(spans, key.innerRight(), key.innerTop(), key.width(), key.innerBottom());
+        }
+        int ri = (int) Math.ceil(key.radius());
+        float rSq = key.radius() * key.radius();
         for (int dy = 0; dy < ri; dy++) {
-            float fy = r - dy - 0.5f;
-            float dx = (float) Math.sqrt(Math.max(0f, rSq - fy * fy));
-            int ix = (int) Math.ceil(dx);
-            int yTop = top + dy;
-            int yBottom = bottom - dy - 1;
-            int leftStart = innerLeft - ix;
-            int rightEnd = innerRight + ix;
-            if (yTop >= top && yTop < bottom) {
-                fill(leftStart, yTop, innerLeft, yTop + 1, color);
-                fill(innerRight, yTop, rightEnd, yTop + 1, color);
+            float fy = key.radius() - dy - 0.5f;
+            int ix = (int) Math.ceil((float) Math.sqrt(Math.max(0f, rSq - fy * fy)));
+            int bottom = key.height() - dy - 1;
+            if (dy < key.height()) {
+                rectangle(spans, key.innerLeft() - ix, dy, key.innerLeft(), dy + 1);
+                rectangle(spans, key.innerRight(), dy, key.innerRight() + ix, dy + 1);
             }
-            if (yBottom >= top && yBottom < bottom) {
-                fill(leftStart, yBottom, innerLeft, yBottom + 1, color);
-                fill(innerRight, yBottom, rightEnd, yBottom + 1, color);
+            if (bottom >= 0 && bottom < key.height()) {
+                rectangle(spans, key.innerLeft() - ix, bottom, key.innerLeft(), bottom + 1);
+                rectangle(spans, key.innerRight(), bottom, key.innerRight() + ix, bottom + 1);
             }
         }
+        return spans.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static void rectangle(List<Integer> spans, int left, int top, int right, int bottom) {
+        spans.add(left);
+        spans.add(top);
+        spans.add(right);
+        spans.add(bottom);
+    }
+
+    private record RoundedKey(int width, int height, int innerLeft, int innerRight, int innerTop, int innerBottom, float radius) {
+    }
+
+    private record GradientKey(int length, int color1, int color2) {
     }
 
     public void fillGradient(int x1, int y1, int x2, int y2, int color1, int color2, boolean horizontal) {
@@ -2224,6 +2330,20 @@ public final class RematrixContext implements ReContext {
             //#endif
             return;
         }
+        GradientKey key = new GradientKey(length, color1, color2);
+        int[] strips = GRADIENT_CACHE.get(key);
+        if (strips == null) {
+            strips = gradientGeometry(length, color1, color2);
+            GRADIENT_CACHE.put(key, strips);
+            if (GRADIENT_CACHE.size() > 256) GRADIENT_CACHE.remove(GRADIENT_CACHE.keySet().iterator().next());
+        }
+        for (int i = 0; i < strips.length; i += 3) {
+            if (horizontal) fill(x1 + strips[i], y1, x1 + strips[i + 1], y2, strips[i + 2]);
+            else fill(x1, y1 + strips[i], x2, y1 + strips[i + 1], strips[i + 2]);
+        }
+    }
+
+    private static int[] gradientGeometry(int length, int color1, int color2) {
         float a1 = (float) (color1 >> 24 & 255);
         float r1 = (float) (color1 >> 16 & 255);
         float g1 = (float) (color1 >> 8 & 255);
@@ -2233,6 +2353,7 @@ public final class RematrixContext implements ReContext {
         float g2 = (float) (color2 >> 8 & 255);
         float b2 = (float) (color2 & 255);
         int stripCount = Math.min(length, 32);
+        int[] strips = new int[stripCount * 3];
         for (int strip = 0; strip < stripCount; strip++) {
             int stripStart = strip * length / stripCount;
             int stripEnd = (strip + 1) * length / stripCount;
@@ -2242,10 +2363,11 @@ public final class RematrixContext implements ReContext {
             int r = (int) (r1 * (1 - t) + r2 * t);
             int g = (int) (g1 * (1 - t) + g2 * t);
             int b = (int) (b1 * (1 - t) + b2 * t);
-            int interpolatedColor = (a << 24) | (r << 16) | (g << 8) | b;
-            if (horizontal) graphics.fill(x1 + stripStart, y1, x1 + stripEnd, y2, interpolatedColor);
-            else graphics.fill(x1, y1 + stripStart, x2, y1 + stripEnd, interpolatedColor);
+            strips[strip * 3] = stripStart;
+            strips[strip * 3 + 1] = stripEnd;
+            strips[strip * 3 + 2] = (a << 24) | (r << 16) | (g << 8) | b;
         }
+        return strips;
     }
 
     public void drawBufferedImage(BufferedImage image, float x, float y, float width, float height) {
@@ -2390,10 +2512,12 @@ public final class RematrixContext implements ReContext {
 
     private static final class McMatrixStack implements ReMatrixStack {
         //#if MC >= 1.21.6 || MC >= 26.1
-        private final org.joml.Matrix3x2fStack pose;
+        private final Matrix3x2fStack pose;
+        private final PoseFrames frames;
 
-        private McMatrixStack(org.joml.Matrix3x2fStack pose) {
+        private McMatrixStack(Matrix3x2fStack pose) {
             this.pose = pose;
+            this.frames = new PoseFrames(pose);
         }
         //#endif
 
@@ -2408,7 +2532,7 @@ public final class RematrixContext implements ReContext {
         @Override
         public void push() {
             //#if MC >= 1.21.6 || MC >= 26.1
-            pose.pushMatrix();
+            frames.push();
             //#endif
             //#if MC < 1.21.6 && MC < 26.1
             //$$ pose.pushPose();
@@ -2418,7 +2542,7 @@ public final class RematrixContext implements ReContext {
         @Override
         public void pop() {
             //#if MC >= 1.21.6 || MC >= 26.1
-            pose.popMatrix();
+            frames.pop();
             //#endif
             //#if MC < 1.21.6 && MC < 26.1
             //$$ pose.popPose();
@@ -2790,16 +2914,19 @@ public final class RematrixContext implements ReContext {
         int ih = Math.max(0, (int) Math.ceil(y2) - iy);
         //#if MC >= 1.21.6 || MC >= 26.1
         var pose = graphics.pose();
-        pose.pushMatrix();
-        pose.identity();
-        graphics.enableScissor(ix, iy, ix + iw, iy + ih);
-        pose.popMatrix();
+        matrices.push();
+        restoreAfter(() -> {
+            pose.identity();
+            graphics.enableScissor(ix, iy, ix + iw, iy + ih);
+        }, matrices::pop);
         //#endif
         //#if MC < 1.21.6 && MC < 26.1
-        //$$ graphics.pose().pushPose();
-        //$$ graphics.pose().last().pose().identity();
-        //$$ graphics.enableScissor(ix, iy, ix + iw, iy + ih);
-        //$$ graphics.pose().popPose();
+        //$$ var pose = graphics.pose();
+        //$$ pose.pushPose();
+        //$$ restoreAfter(() -> {
+        //$$     pose.last().pose().identity();
+        //$$     graphics.enableScissor(ix, iy, ix + iw, iy + ih);
+        //$$ }, pose::popPose);
         //#endif
         return true;
         //#endif

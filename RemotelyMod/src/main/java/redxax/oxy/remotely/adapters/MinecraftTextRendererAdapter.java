@@ -1,7 +1,6 @@
 package redxax.oxy.remotely.adapters;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.network.chat.FontDescription;
@@ -13,7 +12,7 @@ import net.minecraft.resources.Identifier;
 //#if MC < 1.21.11 && MC < 26.1
 //$$ import net.minecraft.resources.ResourceLocation;
 //#endif
-import restudio.rescreen.debug.RenderProfiler;
+import redxax.oxy.remotely.rematrix.mc.RematrixContext;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.TextRenderer;
@@ -29,20 +28,18 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
     private final Map<WidthKey, Integer> widthCache = new LinkedHashMap<>(256, 0.75f, true);
     private long widthRevision = -1;
     private Object widthFont;
-    private final Map<GlyphKey, FormattedCharSequence> glyphCache = new LinkedHashMap<>(256, 0.75f, true);
+    private final Map<GlyphKey, PreparedGlyph> glyphCache = new LinkedHashMap<>(256, 0.75f, true);
 
     public MinecraftTextRendererAdapter() {}
 
     @Override
     public void draw(IDrawContext ctx, String text, int x, int y, int color, boolean shadow) {
-        if (ctx == null || !(RenderProfiler.unwrap(ctx) instanceof MinecraftDrawContextAdapter mcCtx)) return;
-        mcCtx.drawText(text, x, y, color, shadow);
+        if (ctx != null) ctx.drawText(text, x, y, color, shadow);
     }
 
     @Override
     public void drawStyled(IDrawContext ctx, Object text, int x, int y, int color, boolean shadow) {
-        if (ctx == null || !(RenderProfiler.unwrap(ctx) instanceof MinecraftDrawContextAdapter mcCtx)) return;
-        mcCtx.drawStyledText(text, x, y, color, shadow);
+        if (ctx != null) ctx.drawStyledText(text, x, y, color, shadow);
     }
 
     @Override
@@ -61,18 +58,19 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
 
     @Override
     public void drawGlyph(IDrawContext context, RichText.Glyph glyph, int x, int y, int color, boolean shadow, Object font) {
-        context.drawStyledText(sequence(glyph, font), x, y, color, shadow);
+        context.drawStyledText(glyph(glyph, font).sequence(), x, y, color, shadow);
     }
 
     @Override
     public int getGlyphWidth(RichText.Glyph glyph, Object font) {
-        return Minecraft.getInstance().font.width(sequence(glyph, font));
+        return glyph(glyph, font).width();
     }
 
-    private FormattedCharSequence sequence(RichText.Glyph glyph, Object font) {
+    private PreparedGlyph glyph(RichText.Glyph glyph, Object font) {
+        refreshMetrics();
         GlyphKey key = new GlyphKey(glyph.text(), Boolean.TRUE.equals(glyph.style().bold()), Boolean.TRUE.equals(glyph.style().italic()),
                 Boolean.TRUE.equals(glyph.style().underlined()), Boolean.TRUE.equals(glyph.style().strikethrough()), Boolean.TRUE.equals(glyph.style().obfuscated()), font);
-        FormattedCharSequence cached = glyphCache.get(key);
+        PreparedGlyph cached = glyphCache.get(key);
         if (cached != null) return cached;
         Style style = Style.EMPTY.withBold(key.bold()).withItalic(key.italic()).withUnderlined(key.underlined())
                 .withStrikethrough(key.strikethrough()).withObfuscated(key.obfuscated());
@@ -100,9 +98,13 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
             }
             return true;
         };
-        glyphCache.put(key, prepared);
+        PreparedGlyph result = new PreparedGlyph(prepared, Minecraft.getInstance().font.width(prepared));
+        glyphCache.put(key, result);
         if (glyphCache.size() > WIDTH_CACHE_LIMIT) glyphCache.remove(glyphCache.keySet().iterator().next());
-        return prepared;
+        return result;
+    }
+
+    private record PreparedGlyph(FormattedCharSequence sequence, int width) {
     }
 
     private record GlyphKey(String text, boolean bold, boolean italic, boolean underlined, boolean strikethrough, boolean obfuscated, Object font) {
@@ -130,13 +132,7 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
 
     private int cachedWidth(String text, Object font) {
         if (text == null || text.isEmpty()) return 0;
-        long revision = TextRenderer.metricsRevision();
-        Object currentFont = Minecraft.getInstance().font;
-        if (revision != widthRevision || currentFont != widthFont) {
-            widthCache.clear();
-            widthRevision = revision;
-            widthFont = currentFont;
-        }
+        refreshMetrics();
         WidthKey key = new WidthKey(text, font);
         Integer cached = widthCache.get(key);
         if (cached != null) return cached;
@@ -146,23 +142,20 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
         return width;
     }
 
-    private int nativeWidth(String text, Object font) {
-        //#if MC >= 1.21.11 || MC >= 26.1
-        if (font instanceof Identifier rl) {
-        //#endif
-        //#if MC < 1.21.11 && MC < 26.1
-        //$$ if (font instanceof ResourceLocation rl) {
-        //#endif
-            Component component = Component.literal(text).setStyle(Style.EMPTY.withFont(
-                //#if MC >= 1.21.9 || MC >= 26.1
-                new FontDescription.Resource(rl)
-                //#else
-                //$$ rl
-                //#endif
-            ));
-            return Minecraft.getInstance().font.width(component);
+    private void refreshMetrics() {
+        RematrixContext.prepareFrame();
+        long revision = TextRenderer.metricsRevision();
+        Object font = Minecraft.getInstance().font;
+        if (revision != widthRevision || font != widthFont) {
+            widthCache.clear();
+            glyphCache.clear();
+            widthRevision = revision;
+            widthFont = font;
         }
-        return Minecraft.getInstance().font.width(text);
+    }
+
+    private int nativeWidth(String text, Object font) {
+        return Minecraft.getInstance().font.width(RematrixContext.prepareText(text, font));
     }
 
     @Override

@@ -11,6 +11,7 @@ import restudio.rescreen.game.AbstractMinecraftGameAssets;
 import restudio.rescreen.game.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftSpriteLoader;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.render.TextRenderer;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,6 +30,13 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
 
     public static void resourcesReloaded() {
         RESOURCE_REVISION.incrementAndGet();
+        fontsChanged();
+    }
+
+    public static void fontsChanged() {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (minecraft.isSameThread()) TextRenderer.invalidateMetrics();
+        else minecraft.execute(TextRenderer::invalidateMetrics);
     }
 
     @Override public boolean supportsSprites() { return true; }
