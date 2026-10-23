@@ -22,10 +22,38 @@ import restudio.rebase.schedule.ServerScheduleModels;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Map;
 import java.util.UUID;
 
 public interface RemotelyServerApi {
+    record WorldInstall(UUID requestId, String url, String filename, String target, boolean replace, String properties, String bukkit) {
+        public boolean sameIntent(WorldInstall other) {
+            return other != null && Objects.equals(url, other.url) && Objects.equals(filename, other.filename)
+                    && Objects.equals(target, other.target) && replace == other.replace
+                    && Objects.equals(properties, other.properties) && Objects.equals(bukkit, other.bukkit);
+        }
+    }
+
+    enum WorldState { PENDING, COMMITTED, ROLLED_BACK, NO_EFFECT, UNRESOLVED }
+
+    record WorldReceipt(UUID operationId, String serverId, String fingerprint, String target, WorldState state,
+                        String rootIdentity, String targetIdentity, String phase, String revision, boolean cancelRequested, String message) { }
+
+    default Async<WorldInstall> pendingWorld(String serverId) { return Async.completed(null); }
+
+    default Async<WorldReceipt> installWorld(String serverId, WorldInstall request) {
+        return Async.failed(new UnsupportedOperationException("Native Hosted World Installation Is Unavailable"));
+    }
+
+    default Async<WorldReceipt> worldOperation(String serverId, UUID operation) {
+        return Async.failed(new UnsupportedOperationException("Native Hosted World Readback Is Unavailable"));
+    }
+
+    default Async<WorldReceipt> cancelWorld(String serverId, UUID operation) {
+        return Async.failed(new UnsupportedOperationException("Native Hosted World Cancellation Is Unavailable"));
+    }
+
     default HostedNetworkClient hostedNetworks() {
         throw new UnsupportedOperationException("Hosted Networks Are Unavailable");
     }

@@ -34,6 +34,7 @@ import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.platform.jvm.JvmRemoteFileSystemProvider;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
+import restudio.rebase.collaboration.ServerCollaborationModels.Session;
 import restudio.rebase.collaboration.ServerCollaborationRuntime;
 import restudio.rebase.collaboration.ServerCollaborationOwner;
 import restudio.rebase.collaboration.ServerCollaborationClient;
@@ -173,6 +174,8 @@ import restudio.rebase.util.FileUtils;
 import restudio.rebase.util.ssh.SSHManager;
 import restudio.rebase.util.ssh.SshControllerInstaller;
 import restudio.rebase.controller.jvm.DesktopSshController;
+import restudio.rebase.controller.ControllerScope;
+import restudio.rebase.backup.ControllerBackupManager;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.render.TextRenderer;
@@ -277,6 +280,12 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<Instance, ControllerUiAccess> controllerProxyAccess = new IdentityHashMap<>();
     private final InstanceRefresh instanceRefresh = new InstanceRefresh(this);
     private final Map<String, SharedOwner> collaborationOwners = new LinkedHashMap<>();
+    private final Map<String, LocalSharing> localSharing = new LinkedHashMap<>();
+    private volatile CollaborationComposition watchedCollaboration;
+    private volatile ServerCollaborationRuntime watchedRuntime;
+    private Consumer<ServerCollaborationRuntime.Snapshot> collaborationChanges;
+    private SharingInventory sharingInventory;
+    private record SharingInventory(String account, List<Server> servers, List<Session> sessions) {}
     private record SharedOwner(Instance instance, ServerBackend backend, BackendConfig config, String path, String account,
                                String stamp, Async<Server> binding, Runnable changed) { }
 
@@ -310,6 +319,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     private PluginOwner pluginOwner;
 
     private List<Instance> preparedServers;
+    private final RemotelyManager.RestoreConsent restoreConsent = (host, controller, request, bound, install) ->
+            JvmAsyncBridge.toFuture(controllerConsent(host, install, request, bound));
     private volatile boolean installed;
     private volatile boolean closed;
 
@@ -325,12 +336,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (closed) throw new IllegalStateException("Server Host Is Closed");
         if (installed) return;
         installed = true;
-        if (client.collaboration() != null) {
-            Consumer<ServerCollaborationRuntime.Snapshot> changed = ignored -> invalidateCollaborationOwners();
-            ServerCollaborationRuntime runtime = client.collaborationRuntime();
-            runtime.addListener(changed);
-            client.collaboration().onClose(() -> {
-                runtime.removeListener(changed);
+        if (Rebase.get() instanceof RemotelyManager manager) manager.restoreConsent(restoreConsent);
+        CollaborationComposition composition = client.collaboration();
+        if (composition != null) {
+            watchedCollaboration = composition;
+            composition.onReady(() -> application().execute(() -> installCollaboration(composition)));
+            composition.onClose(() -> {
+                unwatchCollaboration(composition);
+                closeLocalSharing();
                 List<SharedOwner> owners;
                 synchronized (collaborationOwners) {
                     owners = List.copyOf(collaborationOwners.values());
@@ -365,8 +378,50 @@ public final class DesktopServerHost implements ServerScreenHost {
         });
     }
 
+    private synchronized void installCollaboration(CollaborationComposition composition) {
+        ServerCollaborationRuntime runtime = composition.runtime();
+        if (closed || !installed || collaboration() != composition || watchedCollaboration != composition
+                || runtime == null || watchedRuntime == runtime) return;
+        if (watchedRuntime != null) watchedRuntime.removeListener(collaborationChanges);
+        watchedRuntime = runtime;
+        sharingInventory = null;
+        collaborationChanges = snapshot -> {
+            String account = runtime.snapshotAuthority();
+            application().execute(() -> {
+                if (closed || collaboration() != composition || composition.runtime() != runtime
+                        || watchedRuntime != runtime || !Objects.equals(account, composition.accountAuthority().get())) return;
+                invalidateCollaborationOwners();
+                SharingInventory next = new SharingInventory(account, snapshot.servers(), snapshot.sessions());
+                if (next.equals(sharingInventory)) return;
+                sharingInventory = next;
+                for (Runnable listener : List.copyOf(instanceListeners)) listener.run();
+            });
+        };
+        runtime.addListener(collaborationChanges);
+    }
+
+    private synchronized void unwatchCollaboration(CollaborationComposition expected) {
+        if (expected != null && watchedCollaboration != null && watchedCollaboration != expected) return;
+        if (watchedRuntime != null) watchedRuntime.removeListener(collaborationChanges);
+        watchedCollaboration = null;
+        watchedRuntime = null;
+        collaborationChanges = null;
+        sharingInventory = null;
+    }
+
+    private void closeLocalSharing() {
+        List<LocalSharing> previous;
+        synchronized (localSharing) {
+            previous = List.copyOf(localSharing.values());
+            localSharing.clear();
+        }
+        previous.forEach(LocalSharing::close);
+    }
+
     public void detachUi() {
         closed = true;
+        unwatchCollaboration(null);
+        closeLocalSharing();
         preparedServers = List.of();
         FileExplorerProviders.clearAdditionalRootGroups(this);
         for (Runnable listener : List.copyOf(instanceListeners)) removeInstanceChangeListener(listener);
@@ -379,6 +434,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     public void close() {
+        if (Rebase.get() instanceof RemotelyManager manager) manager.clearRestoreConsent(restoreConsent);
+        unwatchCollaboration(null);
+        closeLocalSharing();
         synchronized (controllerOwners) {
             CollaborationComposition composition = collaboration();
             controllerOwners.forEach((source, view) -> { if (composition != null) composition.retireOwner(source, view.control()); else view.control().close(); });
@@ -401,6 +459,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerCollaborationSettingsProvider collaborationSettings(Object target) {
+        if (closed) return ServerCollaborationSettingsProvider.unavailable("The Server View Is Closed");
         Instance instance = instance(target);
         if (instance == null && target instanceof Server server) {
             CollaborationComposition composition = collaboration();
@@ -425,12 +484,99 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
             return controllerOwner(instance, access, composition);
         }
+        LocalSharing waiting;
+        synchronized (localSharing) { waiting = localSharing.get(source); }
+        if (composition.runtime() == null || waiting != null && waiting.matches(composition, instance)) {
+            return waitingCollaboration(composition, instance, source);
+        }
+        if (waiting != null) {
+            synchronized (localSharing) { localSharing.remove(source, waiting); }
+            waiting.close();
+        }
         composition.owner(source, instance);
         bindCollaboration(instance, source).whenComplete((server, failure) -> {
             if (failure != null) application().execute(() -> application().notify("Collaboration Unavailable",
                     failure.getMessage() == null ? "Open This Server And Try Sharing Again" : failure.getMessage(), ReSyncNotificationLevel.WARN));
         });
         return new ServerCollaborationSettingsProvider(composition.runtime(), source);
+    }
+
+    private ServerCollaborationSettingsProvider waitingCollaboration(CollaborationComposition composition, Instance instance, String source) {
+        LocalSharing previous;
+        LocalSharing view;
+        synchronized (localSharing) {
+            previous = localSharing.get(source);
+            if (previous != null && previous.matches(composition, instance)) return new ServerCollaborationSettingsProvider(previous.control, source);
+            view = new LocalSharing(composition, instance, source);
+            localSharing.put(source, view);
+        }
+        if (previous != null) previous.close();
+        try { composition.onReady(() -> application().execute(view::open)); }
+        catch (IllegalStateException failure) {
+            synchronized (localSharing) { localSharing.remove(source, view); }
+            view.close();
+            return ServerCollaborationSettingsProvider.unavailable("The Shared Server Changed. Open Its Settings Again");
+        }
+        return new ServerCollaborationSettingsProvider(view.control, source);
+    }
+
+    private final class LocalSharing {
+        private final CollaborationComposition composition;
+        private final Instance instance;
+        private final String source;
+        private final ServerBackend backend;
+        private final BackendConfig config;
+        private final String path;
+        private final String account;
+        private final String stamp;
+        private final Async<ServerCollaborationOwner> admission = Async.pending();
+        private final LoadingCollaborationOwner control;
+
+        private LocalSharing(CollaborationComposition composition, Instance instance, String source) {
+            this.composition = composition;
+            this.instance = instance;
+            this.source = source;
+            backend = instance.currentBackend();
+            config = instance.getBackendConfig();
+            path = instance.getPath();
+            account = composition.accountAuthority().get();
+            stamp = instance.backendStamp();
+            control = new LoadingCollaborationOwner(admission, this::load);
+        }
+
+        private boolean matches(CollaborationComposition selected, Instance target) {
+            return composition == selected && instance == target && instance.currentBackend() == backend
+                    && instance.getBackendConfig() == config && Objects.equals(path, instance.getPath())
+                    && Objects.equals(stamp, instance.backendStamp()) && Objects.equals(account, composition.accountAuthority().get());
+        }
+
+        private boolean current() {
+            synchronized (localSharing) { if (localSharing.get(source) != this) return false; }
+            return !closed && collaboration() == composition && matches(composition, instance);
+        }
+
+        private Async<ServerCollaborationOwner> load() {
+            if (!current()) return Async.failed(new IllegalStateException("The Shared Server Or Signed In Account Changed"));
+            ServerCollaborationRuntime runtime = composition.runtime();
+            if (runtime == null) return Async.failed(new IllegalStateException("Retry Collaboration To Open Recovery Storage"));
+            composition.owner(source, instance);
+            return bindCollaboration(instance, source).thenApply(server -> {
+                if (!current() || composition.runtime() != runtime) throw new IllegalStateException("The Original Collaboration Runtime Changed");
+                return ServerCollaborationOwner.local(runtime);
+            });
+        }
+
+        private void open() {
+            load().whenComplete((owner, failure) -> {
+                if (failure != null) admission.fail(failure);
+                else admission.complete(owner);
+            });
+        }
+
+        private void close() {
+            admission.fail(new IllegalStateException("The Shared Server View Is Closed"));
+            control.close();
+        }
     }
 
     private ServerCollaborationSettingsProvider controllerOwner(Instance instance, ControllerUiAccess access, CollaborationComposition composition) {
@@ -555,7 +701,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private Async<Server> bindCollaboration(Instance instance, String source) {
         CollaborationComposition composition = collaboration();
-        ServerCollaborationRuntime runtime = composition.runtime();
+        ServerCollaborationRuntime runtime = composition == null ? null : composition.runtime();
+        if (closed || runtime == null) return Async.failed(new IllegalStateException("Collaboration Is Unavailable. Retry To Open Recovery Storage"));
         String account = composition.accountAuthority().get();
         if (account == null || account.isBlank()) return Async.failed(new IllegalStateException("Sign In To Share This Server"));
         ServerBackend backend = instance.currentBackend();
@@ -647,7 +794,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private void invalidateCollaborationOwners() {
         CollaborationComposition composition = collaboration();
-        if (composition == null) return;
+        ServerCollaborationRuntime runtime = composition == null ? null : composition.runtime();
+        if (closed || runtime == null) return;
         Map<String, SharedOwner> invalid = new LinkedHashMap<>();
         synchronized (collaborationOwners) {
             collaborationOwners.forEach((source, owner) -> {
@@ -659,7 +807,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         invalid.forEach((source, owner) -> {
             owner.instance().removeBackendListener(owner.changed());
-            composition.runtime().unbind(source);
+            runtime.unbind(source);
         });
     }
 
@@ -818,9 +966,13 @@ public final class DesktopServerHost implements ServerScreenHost {
         return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(target);
             if (status == null) return null;
+            LocalServerControllerModels.Observation observation = status.observation();
             return new ServerScreenHost.LocalStatus(status.ok, status.knownSession, status.ready, status.state,
                     status.desiredState, status.exitCode, status.lastError, status.pid, status.wrapperPid,
-                    status.serverPid, status.pids, status.startTimeMs);
+                    status.serverPid, status.pids, status.startTimeMs,
+                    observation == null ? null : observation.owner(), observation == null ? "" : observation.epoch(),
+                    observation == null ? 0 : observation.generation(), observation == null ? 0 : observation.revision(),
+                    () -> status.current(target), action -> status.apply(target, action));
         }));
     }
 
@@ -828,11 +980,13 @@ public final class DesktopServerHost implements ServerScreenHost {
     public boolean isStaleLocalStatus(Object value, ServerScreenHost.LocalStatus status) {
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
-        return instance != null && isStaleLocalStatus(instance.getOperation(), status);
+        return instance != null && status != null && (status.observationOwner() != null && status.observationOwner() != instance
+                || isStaleLocalStatus(instance.getOperation(), status));
     }
 
     static boolean isStaleLocalStatus(InstanceOperation operation, ServerScreenHost.LocalStatus status) {
         if (status == null) return false;
+        if (!status.current()) return true;
         if (operation == null || !operation.isActive()) return false;
         if (operation.type() == InstanceOperation.Type.START) {
             String state = status.state().trim().toUpperCase(Locale.ROOT);
@@ -848,6 +1002,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void applyLocalStatus(Object value, ServerScreenHost.LocalStatus status, TerminalSession session) {
+        if (status != null) status.apply(() -> applyAdmittedLocalStatus(value, status, session));
+    }
+
+    private void applyAdmittedLocalStatus(Object value, ServerScreenHost.LocalStatus status, TerminalSession session) {
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) {
             instance = resolve(server);
@@ -1706,11 +1864,11 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     public String requestStart(Instance instance) {
-        return instance == null ? "" : LifecycleManager.requestStart(instance);
+        return instance == null ? "" : isLocalInstance(instance) ? LocalServerControllerClient.requestStart(instance) : LifecycleManager.requestStart(instance);
     }
 
     public String requestStop(Instance instance) {
-        return instance == null ? "" : LifecycleManager.requestStop(instance);
+        return instance == null ? "" : isLocalInstance(instance) ? LocalServerControllerClient.requestStop(instance) : LifecycleManager.requestStop(instance);
     }
 
     public String activeOperationId(Instance instance) {
@@ -3246,7 +3404,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         return Async.failed(new UnsupportedOperationException("Host Action Is Unavailable"));
     }
 
-    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install) {
+    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install) { return controllerConsent(remoteHost, install, null, null); }
+
+    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
         Async<Void> result = Async.pending();
         testRemoteHost(remoteHost).whenComplete((ignored, failure) -> {
             if (failure != null) { result.fail(failure); return; }
@@ -3255,26 +3415,35 @@ public final class DesktopServerHost implements ServerScreenHost {
                     if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Controller Services Are Unavailable");
                     DesktopSshController controller = manager.sshController(remoteHost, progress -> application().execute(() ->
                             application().notify("Controller Setup", progress.featureId() + " " + progress.phase(), ReSyncNotificationLevel.INFO)));
+                    if (restore != null) manager.requireRestore(restore);
                     String home = remoteHost.getExistingSshManager().getHome();
                     RemotePath root = home == null || home.isBlank() ? null : RemotePath.of(home).resolve("remotely/instances");
+                    if (restore != null && restore.profileRoot() != null) root = RemotePath.of(restore.profileRoot());
                     TextInputWidget folder = new TextInputWidget.Builder().text(root == null ? "" : root.asString()).placeholder("Folder Containing Saved Servers").build();
                     PopupWidget[] popup = new PopupWidget[1];
-                    PopupWidget.Builder builder = new PopupWidget.Builder(install ? "Install Controller" : "Connect Controller")
-                            .width(480).setResizable(false).onClose(() -> result.fail(new IllegalStateException("Controller Setup Closed")))
+                    boolean[] submitted = {false};
+                    PopupWidget.Builder builder = new PopupWidget.Builder(install ? restore != null && restore.installManifest() != null ? "Resume Setup" : "Install Controller" : "Connect Controller")
+                            .width(480).setResizable(false).onClose(() -> { if (!submitted[0]) result.fail(restore == null ? new IllegalStateException("Controller Setup Closed") : new ControllerBackupManager.SetupCancelled()); })
                             .addRow("Server Folder", folder);
                     builder.addTitleAction(install ? "Install" : "Connect", () -> {
                         RemotePath selected;
                         try { selected = RemotePath.of(folder.getText()); }
                         catch (RuntimeException invalid) { result.fail(invalid); popup[0].hide(); return; }
+                        if (restore != null) {
+                            try { if (install) manager.requireRestoreInstall(restore); else manager.requireRestore(restore); manager.restoreFolder(restore, selected); }
+                            catch (RuntimeException problem) { result.fail(problem); return; }
+                        }
+                        submitted[0] = true;
                         popup[0].hide();
-                        if (install) controller.prepareInstall().whenComplete((prepared, problem) -> application().execute(() -> {
+                        if (install) (restore == null ? controller.prepareInstall() : controller.prepareRestoreInstall(restore)).whenComplete((prepared, problem) -> application().execute(() -> {
                             if (problem != null) { result.fail(problem); return; }
-                            activateController(controller, prepared, selected, result);
+                            activateController(controller, prepared, selected, result, restore, bound);
                         }));
-                        else JvmAsyncBridge.fromFuture(controller.connectExisting(selected, Map.of(), Instant.now().plusSeconds(300)))
+                        else JvmAsyncBridge.fromFuture(restore == null ? controller.connectExisting(selected, Map.of(), Instant.now().plusSeconds(300))
+                                : controller.connectRestore(selected, restore, bound, false, Instant.now().plusSeconds(300)))
                                 .whenComplete((value, problem) -> { if (problem == null) result.complete(null); else result.fail(problem); });
                     }, PopupWidget.TitleActionRole.PRIMARY);
-                    builder.addTitleAction("Cancel", () -> { popup[0].hide(); result.fail(new IllegalStateException("Controller Setup Cancelled")); }, PopupWidget.TitleActionRole.SECONDARY);
+                    builder.addTitleAction("Cancel", () -> { result.fail(restore == null ? new IllegalStateException("Controller Setup Cancelled") : new ControllerBackupManager.SetupCancelled()); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
                     popup[0] = builder.build();
                     Screen screen = ScreenManager.getInstance().getCurrentScreen();
                     if (screen == null) throw new IllegalStateException("Open The Server Manager First");
@@ -3286,22 +3455,29 @@ public final class DesktopServerHost implements ServerScreenHost {
         return result;
     }
 
-    private void activateController(DesktopSshController controller, DesktopSshController.Prepared prepared, RemotePath root, Async<Void> result) {
+    private void activateController(DesktopSshController controller, DesktopSshController.Prepared prepared, RemotePath root, Async<Void> result, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
         SshControllerInstaller.LegacyInspection legacy = prepared.legacy();
         if ("RECOVERY".equals(legacy.state())) { result.fail(new IllegalStateException("The Existing Controller Requires Recovery")); return; }
         boolean retire = "LEGACY".equals(legacy.state());
         PopupWidget[] popup = new PopupWidget[1];
+        boolean[] submitted = {false};
         PopupWidget.Builder builder = new PopupWidget.Builder(retire ? "Update Controller" : "Install Controller").width(480).setResizable(false)
-                .onClose(() -> result.fail(new IllegalStateException("Controller Activation Closed")));
+                .onClose(() -> { if (!submitted[0]) result.fail(restore == null ? new IllegalStateException("Controller Activation Closed") : new ControllerBackupManager.SetupCancelled()); });
         builder.addRow(new PopupWidget.PopupRow.Builder(retire ? "Stop And Update" : "Run Background Services")
                 .description(retire ? "Stops The Existing Background Controller Before Starting The Update" : "Runs Background Services On This Host").build());
         builder.addTitleAction("Details", () -> controllerDetails(legacy), PopupWidget.TitleActionRole.SECONDARY);
         builder.addTitleAction(retire ? "Stop And Update" : "Install", () -> {
+            if (restore != null) {
+                try { ((RemotelyManager) Rebase.get()).requireRestoreInstall(restore); }
+                catch (RuntimeException failure) { result.fail(failure); return; }
+            }
+            submitted[0] = true;
             popup[0].hide();
-            JvmAsyncBridge.fromFuture(controller.activate(prepared, retire, root, Map.of(), Instant.now().plusSeconds(300)))
+            JvmAsyncBridge.fromFuture(restore == null ? controller.activate(prepared, retire, root, Map.of(), Instant.now().plusSeconds(300))
+                    : controller.activateRestore(prepared, retire, root, restore, bound, Instant.now().plusSeconds(300)))
                     .whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); });
         }, PopupWidget.TitleActionRole.PRIMARY);
-        builder.addTitleAction("Cancel", () -> { popup[0].hide(); result.fail(new IllegalStateException("Controller Activation Cancelled")); }, PopupWidget.TitleActionRole.SECONDARY);
+        builder.addTitleAction("Cancel", () -> { result.fail(restore == null ? new IllegalStateException("Controller Activation Cancelled") : new ControllerBackupManager.SetupCancelled()); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
         popup[0] = builder.build();
         Screen screen = ScreenManager.getInstance().getCurrentScreen();
         if (screen == null) { result.fail(new IllegalStateException("Open The Server Manager First")); return; }
@@ -3613,7 +3789,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) return;
         ReProxyServerSettingsController controller = new ReProxyServerSettingsController(this, value, target);
-        SettingsScreen settings = new SettingsScreen(current, target.name(), Map.of("ReProxy", controller::getSettings), () -> {}, controller::cleanup, "ReProxy");
+        SettingsScreen settings = SettingsScreen.createCached(current, target.name(), Map.of("ReProxy", controller::getSettings), () -> {}, controller::cleanup, "ReProxy");
         ScreenManager.getInstance().navigate(current, settings);
     }
 
@@ -4039,6 +4215,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (backendType == null || backendType.isBlank() || "LOCAL".equalsIgnoreCase(backendType)) {
             return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
                 LocalServerControllerModels.StatusResponse observed = LocalServerControllerClient.status(instance);
+                if (observed == null || !observed.ok || !observed.current(instance)) throw new IllegalStateException("Server State Is Unavailable");
                 ServerModels.ServerStatus status = new ServerModels.ServerStatus();
                 String fallback = instance.getState() == null ? "offline" : instance.getState().name().toLowerCase(Locale.ROOT);
                 status.currentState = observed == null ? fallback : !observed.knownSession
