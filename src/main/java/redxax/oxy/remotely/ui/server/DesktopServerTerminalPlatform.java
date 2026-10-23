@@ -36,6 +36,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     private static final long LOCAL_START_GATE_POLL_MS = 250;
 
     private final Instance instance;
+    private volatile boolean attached;
+    private volatile long attachment;
     private boolean localSessionAvailable;
     private final AtomicBoolean localServerStartIssued = new AtomicBoolean();
     private final AtomicReference<String> localStartGateOperationId = new AtomicReference<>("");
@@ -86,6 +88,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public void attach(ServerTerminal terminal) {
         if (instance == null) return;
+        attachment++;
+        attached = true;
         stateListener = state -> applyState(terminal, state);
         operationListener = operation -> {
             boolean active = operation != null && operation.isActive()
@@ -102,6 +106,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     @Override
     public void detach(ServerTerminal terminal) {
+        attached = false;
+        attachment++;
         localStartGateOperationId.set("");
         localLaunchAllowed.set(false);
         if (instance != null) {
@@ -128,10 +134,13 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         if (now - lastStatusPoll < STATUS_POLL_MS) return;
         lastStatusPoll = now;
         Instance target = instance;
+        long requestedAttachment = attachment;
         Thread.ofVirtual().name("Remotely Local Status Poll").start(() -> {
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(target);
             if (status == null || !status.ok || !status.knownSession) return;
-            ScreenManager.getInstance().execute(() -> applyLocalStatus(terminal, status));
+            ScreenManager.getInstance().execute(() -> {
+                if (attached && attachment == requestedAttachment) applyLocalStatus(terminal, status);
+            });
         });
     }
 
@@ -143,7 +152,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         lastStartRequested = System.currentTimeMillis();
         recoveredStartOperationId = "";
         if (instance == null) return;
-        String operationId = LifecycleManager.requestStart(instance);
+        String operationId = isLocal() ? LocalServerControllerClient.requestStart(instance) : LifecycleManager.requestStart(instance);
+        if (operationId == null) return;
         instance.setState(InstanceState.STARTING);
         if (isLocal()) beginLocalStartGate(terminal, operationId);
     }
@@ -155,55 +165,54 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         localLaunchAllowed.set(false);
         recoveredStartOperationId = "";
         if (instance == null) return;
-        InstanceState previousState = instance.getState();
-        String stopOperationId = LifecycleManager.requestStop(instance);
+        long requestedAttachment = attachment;
+        String stopOperationId = isLocal() ? LocalServerControllerClient.requestStop(instance) : LifecycleManager.requestStop(instance);
+        if (stopOperationId == null) return;
         instance.setState(InstanceState.STOPPING);
         if (!isLocal()) return;
         ReProxyManager.stop(JvmReProxyConnectorCapability.server(instance), null);
         Thread.ofVirtual().name("Remotely Local Server Stop").start(() -> {
             try {
                 LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.stop(instance);
-                if (isCurrentStopRequest(stopOperationId)) {
-                    QuickServerSyncManager.syncBackAfterStop(instance);
-                }
+                if (status != null) status.apply(instance, () -> {
+                    InstanceOperation operation = instance.getOperation();
+                    if (status.ok && status.knownSession && "STOPPED".equalsIgnoreCase(status.state)
+                            && operation != null && operation.id().equals(stopOperationId)) {
+                        QuickServerSyncManager.syncBackAfterStop(instance);
+                    }
+                });
                 ScreenManager.getInstance().execute(() -> {
-                    if (!isCurrentStopRequest(stopOperationId)) return;
+                    if (!attached || attachment != requestedAttachment) return;
+                    InstanceOperation operation = instance.getOperation();
+                    if (operation == null || !operation.id().equals(stopOperationId)) return;
                     applyLocalStatus(terminal, status);
                 });
             } catch (Exception exception) {
                 LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
                 ScreenManager.getInstance().execute(() -> {
-                    if (!isCurrentStopRequest(stopOperationId)) return;
-                    boolean stoppedStatus = status != null && ("STOPPED".equalsIgnoreCase(status.state)
-                            || "CRASHED".equalsIgnoreCase(status.state));
-                    boolean noKnownSession = exception.getMessage() != null
-                            && exception.getMessage().toLowerCase(Locale.ROOT).contains("no running session");
-                    boolean controllerUnavailable = status == null || !status.ok;
-                    if (status != null && stoppedStatus) {
-                        applyLocalStatus(terminal, status);
+                    if (!attached || attachment != requestedAttachment || !isCurrentStopRequest(stopOperationId)) return;
+                    if (status == null || !status.ok) {
+                        LifecycleManager.unconfirmed(instance, stopOperationId, "Process Controller Unavailable");
+                        notifyFailure(terminal, "Server Stop Unconfirmed", exception.getMessage());
                         return;
                     }
-                    if (isManagedServerAlive(status) || controllerUnavailable && !noKnownSession) {
-                        LifecycleManager.restoreRunning(instance, stopOperationId, "Could Not Stop Instance");
-                        InstanceState restoredState = previousState == InstanceState.STARTING ? InstanceState.STARTING : InstanceState.RUNNING;
-                        instance.setState(restoredState);
-                        terminal.acceptPlatformState(restoredState.name());
-                        terminal.platformSetDesiredRunning(true);
-                        notifyFailure(terminal, "Server Stop Failed", exception.getMessage());
-                        return;
-                    }
-                    if (noKnownSession) {
-                        LifecycleManager.complete(instance, stopOperationId, InstanceState.STOPPED);
-                        instance.setState(InstanceState.STOPPED);
-                        terminal.acceptPlatformState("stopped");
-                        terminal.platformStopAndShowStopped();
-                        return;
-                    }
-                    LifecycleManager.fail(instance, stopOperationId, InstanceState.CRASHED, "Server Stop Failed");
-                    instance.setState(InstanceState.CRASHED);
-                    terminal.acceptPlatformState("crashed");
-                    terminal.platformSetDesiredRunning(false);
-                    notifyFailure(terminal, "Server Stop Failed", exception.getMessage());
+                    status.apply(instance, () -> {
+                        if (!isCurrentStopRequest(stopOperationId)) return;
+                        if (status.knownSession && ("STOPPED".equalsIgnoreCase(status.state) || "CRASHED".equalsIgnoreCase(status.state))) {
+                            applyAdmittedLocalStatus(terminal, status);
+                            return;
+                        }
+                        if (isManagedServerAlive(status) && "RUNNING".equalsIgnoreCase(status.desiredState)
+                                && "RUNNING".equalsIgnoreCase(status.state) && status.ready) {
+                            LifecycleManager.restoreRunning(instance, stopOperationId, "Could Not Stop Instance");
+                            terminal.acceptPlatformState(instance.getState().name());
+                            terminal.platformSetDesiredRunning(true);
+                            notifyFailure(terminal, "Server Stop Failed", exception.getMessage());
+                            return;
+                        }
+                        LifecycleManager.unconfirmed(instance, stopOperationId, "Stop Result Is Unconfirmed");
+                        notifyFailure(terminal, "Server Stop Unconfirmed", exception.getMessage());
+                    });
                 });
             }
         });
@@ -211,7 +220,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     private boolean isCurrentStopRequest(String operationId) {
         InstanceOperation operation = instance == null ? null : instance.getOperation();
-        return operation != null && operation.type() == InstanceOperation.Type.STOP && operation.id().equals(operationId);
+        return operation != null && operation.isActive() && operation.type() == InstanceOperation.Type.STOP && operation.id().equals(operationId);
     }
 
     @Override
@@ -238,22 +247,27 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     @Override
     public boolean isStaleLocalControllerStatus(Object value) {
-        if (!(value instanceof LocalServerControllerModels.StatusResponse status)
-                || lastStartRequested <= 0 || status.startTimeMs >= lastStartRequested) return false;
+        if (!(value instanceof LocalServerControllerModels.StatusResponse status)) return false;
+        if (!status.current(instance)) return true;
+        if (lastStartRequested <= 0 || status.startTimeMs >= lastStartRequested) return false;
         String state = status.state == null ? "" : status.state.trim().toUpperCase(Locale.ROOT);
         boolean stale = "STOPPING".equals(state) || "STOPPED".equals(state) || "CRASHED".equals(state);
-        if (!stale || instance == null || LifecycleManager.isStopPending(instance)) return stale;
+        InstanceOperation operation = instance == null ? null : instance.getOperation();
+        if (!stale || instance == null || stopPending(operation, status)) return stale;
         boolean cleanCrash = "CRASHED".equals(state) && (status.lastError == null || status.lastError.isBlank());
-        return !(LifecycleManager.isStartPending(instance) && ("STOPPED".equals(state) || cleanCrash));
+        return !(startPending(operation, status) && ("STOPPED".equals(state) || cleanCrash));
     }
 
     @Override
     public boolean connectionLost(ServerTerminal terminal, String reason) {
         if (instance == null || !isLocal()) return false;
+        long requestedAttachment = attachment;
         Thread.ofVirtual().name("Remotely Local Connection Lost").start(() -> {
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
             if (status == null || !status.ok || !status.knownSession) return;
-            ScreenManager.getInstance().execute(() -> applyLocalStatus(terminal, status));
+            ScreenManager.getInstance().execute(() -> {
+                if (attached && attachment == requestedAttachment) applyLocalStatus(terminal, status);
+            });
         });
         return true;
     }
@@ -295,13 +309,18 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     }
 
     private void applyLocalStatus(ServerTerminal terminal, LocalServerControllerModels.StatusResponse status) {
+        if (attached && status != null) status.apply(instance, () -> applyAdmittedLocalStatus(terminal, status));
+    }
+
+    private void applyAdmittedLocalStatus(ServerTerminal terminal, LocalServerControllerModels.StatusResponse status) {
         if (status == null || !status.ok || isStaleLocalControllerStatus(status)) return;
         InstanceOperation operation = instance.getOperation();
         if (operation != null && operation.isActive() && operation.type() == InstanceOperation.Type.INSTALL) return;
         localSessionAvailable = hasManagedProcess(status);
+        if (!status.knownSession) return;
         String state = status.state == null ? "" : status.state.trim().toUpperCase(Locale.ROOT);
-        boolean startPending = LifecycleManager.isStartPending(instance);
-        boolean stopPending = LifecycleManager.isStopPending(instance);
+        boolean startPending = startPending(operation, status);
+        boolean stopPending = stopPending(operation, status);
         boolean cleanCrash = "CRASHED".equals(state) && (status.lastError == null || status.lastError.isBlank());
         if (("STOPPED".equals(state) || cleanCrash) && startPending && !stopPending) {
             if (recoverLocalStart(terminal)) return;
@@ -481,6 +500,17 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         lastFailureNotice = key;
         new Notification(title, detail, Notification.Type.ERROR);
         terminal.appendOutput(title + ": " + detail + System.lineSeparator());
+    }
+
+    private static boolean startPending(InstanceOperation operation, LocalServerControllerModels.StatusResponse status) {
+        return operation != null && operation.isActive() && operation.type() == InstanceOperation.Type.START
+                || "RUNNING".equalsIgnoreCase(status.desiredState) && "STARTING".equalsIgnoreCase(status.state);
+    }
+
+    private static boolean stopPending(InstanceOperation operation, LocalServerControllerModels.StatusResponse status) {
+        return operation != null && operation.isActive() && operation.type() == InstanceOperation.Type.STOP
+                || "STOPPED".equalsIgnoreCase(status.desiredState) && ("STARTING".equalsIgnoreCase(status.state)
+                || "RUNNING".equalsIgnoreCase(status.state) || "STOPPING".equalsIgnoreCase(status.state));
     }
 
     private static boolean isManagedServerAlive(LocalServerControllerModels.StatusResponse status) {

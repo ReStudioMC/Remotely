@@ -103,6 +103,9 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private ServerTerminalPlatform.Access shownAccess;
     private boolean accessButtonVisible;
     private final Map<String, RemotelyServerApi.Player> players = new HashMap<>();
+    private boolean playersLoaded;
+    private boolean playersLoading;
+    private long nextPlayersLoad;
     protected String cacheId;
     private boolean disposed;
     private boolean reconnecting;
@@ -125,6 +128,8 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private String platformOperationMessage = "Working...";
     private volatile long retainedOutputGeneration;
     private volatile boolean liveOutputObserved;
+    private boolean retainedStoppedPaint;
+    private boolean stoppedPaint;
 
     private enum DesiredPower {
         UNKNOWN,
@@ -142,15 +147,20 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         this.server = server;
         setTerminalResponsesEnabled(false);
         setSendExitOnShutdown(false);
-        this.stoppedMessage = new IconMessage(0, 0, 64, 64, "Ready When You Are", "zz.png");
+        this.stoppedMessage = new IconMessage(0, 0, 64, 64, "Ready When You Are", "zz.png") {
+            @Override
+            public boolean updatesWhenHidden() {
+                return false;
+            }
+        };
         this.connectingMessage = new IconMessage(0, 0, 64, 64, "Connecting...", "reverse.png");
         this.connectingMessage.setIcon(Identifier.animatedIcon("loadingGreen"));
         this.operationMessage = new IconMessage(0, 0, 64, 64, "Working...", "remotely.png");
         this.reconnectingMessage = new IconMessage(0, 0, 64, 64, "Connection Lost\nReconnecting...", "reverse.png");
-        this.consoleFallbackButton = new AnimatedButton(0, 0, 150, 18, "Use WebSocket Console");
+        this.consoleFallbackButton = AnimatedButton.createRetained(0, 0, 150, 18, "Use WebSocket Console");
         this.consoleFallbackButton.setAction(this::useConsoleFallback);
         this.accessMessage = new IconMessage(0, 0, 64, 64, "", "server.png");
-        this.accessButton = new AnimatedButton(0, 0, 150, 18, "Connect");
+        this.accessButton = AnimatedButton.createRetained(0, 0, 150, 18, "Connect");
         this.accessButton.setAction(() -> {
             ServerTerminalPlatform.Access current = platform.access();
             if (current != null && current.request() != null) current.request().run();
@@ -161,6 +171,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         platform.attach(this);
         if (platform.followsServerState()) {
             loadRetainedOutput();
+            setPtyCompletionProvider(this::buildCompletions);
             loadPlayers();
         }
     }
@@ -184,7 +195,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private static ServerTerminal getOrCreateCached(String id, ServerScreenHost host, RemotelyServerApi api,
                                                      ServerModels.ClientServerView server, int x, int y,
                                                      int width, int height, TerminalSessionProvider provider) {
-        if (id == null || id.isBlank()) return new ServerTerminal(host, api, server, x, y, width, height, provider);
+        if (id == null || id.isBlank()) return new ServerTerminal(host, api, server, x, y, width, height, provider).retainStoppedPaint();
         ServerTerminal stale;
         synchronized (ServerTerminal.class) {
             stale = CACHE.get(id);
@@ -195,7 +206,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             TerminalWidget.removeCached(id, stale);
             stale.shutdown();
         }
-        ServerTerminal created = new ServerTerminal(host, api, server, x, y, width, height, provider);
+        ServerTerminal created = new ServerTerminal(host, api, server, x, y, width, height, provider).retainStoppedPaint();
         created.cacheId = id;
         ServerTerminal result;
         synchronized (ServerTerminal.class) {
@@ -282,6 +293,38 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         retainedOutputGeneration++;
     }
 
+    protected final ServerTerminal retainStoppedPaint() {
+        retainedStoppedPaint = true;
+        return this;
+    }
+
+    @Override
+    protected void preparePaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        advance();
+        boolean stopped = retainedStoppedPaint && hasStoppedPaint();
+        if (stoppedPaint != stopped) {
+            stoppedPaint = stopped;
+            invalidatePaint();
+        }
+        super.preparePaint(context, mouseX, mouseY, delta);
+    }
+
+    @Override
+    protected boolean livePaint() {
+        return !stoppedPaint || needsSettlement() || stoppedMessage.needsSettlement();
+    }
+
+    private boolean hasStoppedPaint() {
+        if (disposed || !platform.followsServerState() || platform.access() != null || reconnecting
+                || shouldShowOperationOverlay() || !isTerminalReady() && platform.canUseConsoleFallback(this)) return false;
+        boolean hasContent = getHistoryLinesCount() > 0 || getCursorY() > 4;
+        if (isRunningState() && !isTerminalReady() && !explicitDisconnect && !forceStoppedView && !hasContent) return false;
+        boolean stopped = !"crashed".equals(state) && !"stopping".equals(state)
+                && ("stopped".equals(state) || "offline".equals(state) || desiredPower == DesiredPower.STOPPED
+                || forceStoppedView || explicitDisconnect);
+        return stopped && (!hasContent || forceStoppedView);
+    }
+
     @Override
     public void tick() {
         super.tick();
@@ -290,6 +333,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         if (disposed) return;
         long now = System.currentTimeMillis();
         platform.tick(this, now);
+        if (platform.followsServerState()) loadPlayers();
         access = platform.access();
         if (access == null && !platform.replacesStatusPolling() && now - lastStatusPoll >= STATUS_POLL_MS) {
             lastStatusPoll = now;
@@ -658,15 +702,24 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void loadPlayers() {
-        if (host == null || server == null) return;
-        host.capabilities(server).players(server).whenComplete((values, failure) -> host.application().execute(() -> {
-            if (failure != null || values == null) return;
-            players.clear();
-            for (RemotelyServerApi.Player player : values) {
-                if (player != null && player.name() != null && !player.name().isBlank()) players.put(player.name().toLowerCase(Locale.ROOT), player);
-            }
-        }));
-        setPtyCompletionProvider(this::buildCompletions);
+        if (host == null || server == null || disposed || playersLoaded || playersLoading) return;
+        long now = System.currentTimeMillis();
+        if (now < nextPlayersLoad) return;
+        nextPlayersLoad = now + 5000;
+        try {
+            ServerUiCapabilityProvider provider = host.capabilities(server);
+            if (!provider.availability(server, ServerUiCapabilityProvider.Capability.PLAYERS).available()) return;
+            playersLoading = true;
+            provider.players(server).whenComplete((values, failure) -> host.application().execute(() -> {
+                playersLoading = false;
+                if (disposed || failure != null || values == null) return;
+                playersLoaded = true;
+                players.clear();
+                for (RemotelyServerApi.Player player : values) {
+                    if (player != null && player.name() != null && !player.name().isBlank()) players.put(player.name().toLowerCase(Locale.ROOT), player);
+                }
+            }));
+        } catch (RuntimeException failure) { playersLoading = false; }
     }
 
     private List<CompletionItem> buildCompletions(PtyCompletionRequest request) {

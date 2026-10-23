@@ -64,18 +64,22 @@ public interface ServerUiCapabilityProvider {
         }
     }
 
-    record Availability(boolean available, String reason) {
+    enum ReadState { READY, LOADING, FAILED, UNAVAILABLE }
+
+    record Availability(boolean available, String reason, ReadState state) {
+        public Availability(boolean available, String reason) {
+            this(available, reason, available ? ReadState.READY : ReadState.UNAVAILABLE);
+        }
+
         public Availability {
             reason = reason == null ? "" : reason.trim();
         }
 
-        public static Availability supported() {
-            return new Availability(true, "");
-        }
-
-        public static Availability missing(String reason) {
-            return new Availability(false, reason);
-        }
+        public boolean retryable() { return state == ReadState.LOADING || state == ReadState.FAILED; }
+        public static Availability supported() { return new Availability(true, "", ReadState.READY); }
+        public static Availability missing(String reason) { return new Availability(false, reason, ReadState.UNAVAILABLE); }
+        public static Availability loading(String reason) { return new Availability(false, reason, ReadState.LOADING); }
+        public static Availability failed(String reason) { return new Availability(false, reason, ReadState.FAILED); }
     }
 
     default String serverId(ServerModels.ClientServerView server) {
@@ -86,6 +90,14 @@ public interface ServerUiCapabilityProvider {
 
     default String serverId(Object server) {
         return server instanceof ServerModels.ClientServerView view ? serverId(view) : "";
+    }
+
+    default String reSyncServerId(Object server) {
+        return serverId(server);
+    }
+
+    default void connectReSync(Object server, FlowManager flows) {
+        flows.ensureFlowClient(reSyncServerId(server), false);
     }
 
     default String serverName(Object server) {
@@ -299,6 +311,8 @@ public interface ServerUiCapabilityProvider {
         return Async.failed(new UnsupportedOperationException("Server Capability Inventory Is Unavailable"));
     }
 
+    default void invalidate() { }
+
     default void addCapabilityListener(Runnable listener) {
     }
 
@@ -433,8 +447,17 @@ public interface ServerUiCapabilityProvider {
     final class ApiServerUiCapabilityProvider implements ServerUiCapabilityProvider {
         private final RemotelyServerApi api;
         private final FlowManager flowManager;
-        private final Map<String, RemotelyServerApi.ServerCapabilities> inventories = new LinkedHashMap<>();
-        private final Map<String, String> inventoryFailures = new LinkedHashMap<>();
+        private final Map<String, InventoryRead> inventories = new LinkedHashMap<>();
+        private long inventoryGeneration;
+
+        private static final class InventoryRead {
+            private final long generation;
+            private final Async<RemotelyServerApi.ServerCapabilities> completion = Async.pending();
+            private RemotelyServerApi.ServerCapabilities inventory;
+            private Availability availability = Availability.loading("Server Capabilities Are Loading");
+
+            private InventoryRead(long generation) { this.generation = generation; }
+        }
         private final List<Runnable> capabilityListeners = new ArrayList<>();
         private final Map<String, Lifecycle> lifecycles = new LinkedHashMap<>();
         private final Map<String, Long> lifecycleGenerations = new LinkedHashMap<>();
@@ -630,11 +653,12 @@ public interface ServerUiCapabilityProvider {
         @Override
         public Availability availability(ServerModels.ClientServerView server, String action) {
             if (api == null || serverId(server).isBlank()) return Availability.missing("Server Identifier Is Unavailable");
-            String serverId = serverId(server);
-            RemotelyServerApi.ServerCapabilities inventory = inventories.get(serverId);
-            if (inventory == null) {
-                String failure = inventoryFailures.get(serverId);
-                return Availability.missing(failure == null || failure.isBlank() ? "Server Capabilities Are Loading" : failure);
+            RemotelyServerApi.ServerCapabilities inventory;
+            synchronized (inventories) {
+                InventoryRead read = inventories.get(serverId(server));
+                if (read == null) return Availability.loading("Server Capabilities Are Loading");
+                if (read.inventory == null) return read.availability;
+                inventory = read.inventory;
             }
             RemotelyServerApi.CapabilityAvailability state = inventory.action(action);
             if (state.supported() && reSyncAction(action) && !"resync.websocket".equals(state.transport())) {
@@ -646,16 +670,64 @@ public interface ServerUiCapabilityProvider {
         @Override
         public Async<RemotelyServerApi.ServerCapabilities> refresh(ServerModels.ClientServerView server) {
             String serverId = requiredId(server);
-            return requiredApi().getServerCapabilities(serverId).whenComplete((inventory, failure) -> {
-                if (failure == null && inventory != null) {
-                    inventories.put(serverId, inventory);
-                    inventoryFailures.remove(serverId);
-                } else {
-                    inventories.remove(serverId);
-                    inventoryFailures.put(serverId, failure == null || failure.getMessage() == null ? "Server Capability Inventory Is Unavailable" : failure.getMessage());
+            InventoryRead read;
+            synchronized (inventories) {
+                InventoryRead previous = inventories.get(serverId);
+                if (previous != null && !previous.completion.isDone()) return inventoryView(previous.completion);
+                read = new InventoryRead(++inventoryGeneration);
+                inventories.put(serverId, read);
+            }
+            notifyCapabilityListeners();
+            try {
+                requiredApi().getServerCapabilities(serverId).whenComplete((inventory, failure) -> {
+                    Throwable problem = failure == null && inventory == null ? new IllegalStateException("Server Capability Inventory Is Unavailable") : failure;
+                    synchronized (inventories) {
+                        InventoryRead current = inventories.get(serverId);
+                        if (current != read || current.generation != read.generation) {
+                            read.completion.fail(new IllegalStateException("Server Capability Request Changed"));
+                            return;
+                        }
+                        if (problem == null) {
+                            read.inventory = inventory;
+                            read.availability = Availability.supported();
+                        } else {
+                            read.availability = Availability.failed(problem.getMessage() == null || problem.getMessage().isBlank()
+                                ? "Server Capability Inventory Is Unavailable. Retry The Action" : problem.getMessage());
+                        }
+                    }
+                    if (problem == null) read.completion.complete(inventory);
+                    else read.completion.fail(problem);
+                    notifyCapabilityListeners();
+                });
+            } catch (RuntimeException failure) {
+                synchronized (inventories) {
+                    if (inventories.get(serverId) == read) read.availability = Availability.failed("Server Capability Inventory Is Unavailable. Retry The Action");
                 }
+                read.completion.fail(failure);
                 notifyCapabilityListeners();
+            }
+            return inventoryView(read.completion);
+        }
+
+        private static Async<RemotelyServerApi.ServerCapabilities> inventoryView(Async<RemotelyServerApi.ServerCapabilities> source) {
+            Async<RemotelyServerApi.ServerCapabilities> result = Async.pending();
+            source.whenComplete((value, failure) -> {
+                if (failure == null) result.complete(value);
+                else result.fail(failure);
             });
+            return result;
+        }
+
+        @Override
+        public void invalidate() {
+            List<InventoryRead> retired;
+            synchronized (inventories) {
+                inventoryGeneration++;
+                retired = List.copyOf(inventories.values());
+                inventories.clear();
+            }
+            retired.forEach(read -> read.completion.fail(new IllegalStateException("Server Capability Request Changed")));
+            notifyCapabilityListeners();
         }
 
         @Override

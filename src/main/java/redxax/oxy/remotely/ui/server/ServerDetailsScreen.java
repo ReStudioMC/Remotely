@@ -680,7 +680,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 .lifecycleAction(LifecycleButtonWidget.Operation.KILL, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.KILL), state -> canKillActiveServer())
                 .menuAction("Review Recovery", "Review Unfinished Requests", "history.png", state -> {
                     TabContext context = getActiveContext();
-                    return context != null && context.instance != null && detailsTarget(context.instance).controllerAccess() != null;
+                    return context != null && context.instance != null && recoveryActionAvailable(detailsTarget(context.instance));
                 }, this::showRecovery)
                 .shiftAction("Restart Server", "Restart Server", "reload.png", this::restartAvailable);
         header().addLeft(startIconButton);
@@ -2175,16 +2175,26 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         serverHealthPopupContext = null;
     }
 
+    private boolean recoveryActionAvailable(ServerDetailsTarget target) {
+        ServerUiCapabilityProvider.Availability availability = target.recoveryAvailability();
+        return availability.available() || availability.retryable();
+    }
+
     public void showRecovery() {
         closeServerRecovery();
         TabContext context = getActiveContext();
         if (closed || context == null || context.instance == null) return;
         ServerDetailsTarget target = detailsTarget(context.instance);
-        if (target.controllerAccess() == null) {
-            new Notification("Recovery", "Controller Recovery Is Unavailable", Notification.Type.ERROR);
+        ServerUiCapabilityProvider.Availability availability = target.recoveryAvailability();
+        if (!availability.available() && !availability.retryable()) {
+            new Notification("Recovery", availability.reason(), Notification.Type.ERROR);
             return;
         }
-        serverRecovery = new ServerRecovery(this, target, () -> !closed && getActiveContext() == context && tabContexts.containsValue(context));
+        try {
+            serverRecovery = new ServerRecovery(this, target, () -> !closed && getActiveContext() == context && tabContexts.containsValue(context));
+        } catch (RuntimeException failure) {
+            new Notification("Recovery", availability.reason().isBlank() ? "Recovery Requests Could Not Be Loaded. Try Again" : availability.reason(), Notification.Type.ERROR);
+        }
     }
 
     private void closeServerRecovery() {

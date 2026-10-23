@@ -70,7 +70,7 @@ public final class ServerRecovery implements AutoCloseable {
         this.screen = Objects.requireNonNull(screen);
         this.target = Objects.requireNonNull(target);
         this.current = Objects.requireNonNull(current);
-        access = Objects.requireNonNull(target.controllerAccess(), "Controller Recovery Is Unavailable");
+        access = Objects.requireNonNull(target.recoveryAccess(), "Controller Recovery Is Unavailable");
         binding = Objects.requireNonNull(access.binding(), "Controller Binding Is Unavailable");
         status = new MountableButtonWidget.Builder("Unfinished Requests").description("Loading Requests").build();
         refresh = new SquareButtonWidget.Builder().imagePath("reload.png").hint("Refresh Requests").size(18, 18).onClick(this::reload).build();
@@ -91,7 +91,7 @@ public final class ServerRecovery implements AutoCloseable {
     }
 
     private boolean active() {
-        try { return !closed && current.getAsBoolean() && target.controllerAccess() == access && binding.equals(access.binding()); }
+        try { return !closed && current.getAsBoolean() && target.recoveryAccess() == access && binding.equals(access.binding()); }
         catch (RuntimeException unavailable) { return false; }
     }
 
@@ -101,9 +101,13 @@ public final class ServerRecovery implements AutoCloseable {
         failure = "";
         update();
         try {
-            ControllerCatalogue catalogue = access.catalogue();
-            if (catalogue != null) access.reloadCatalogue(catalogue.stamp());
-            track(access.refresh(), ignored -> { loading = false; refreshAgain = false; refresh(); }, this::loadFailed);
+            track(access.refresh(), ignored -> {
+                ControllerCatalogue catalogue = access.catalogue();
+                if (catalogue != null) access.reloadCatalogue(catalogue.stamp());
+                loading = false;
+                refreshAgain = false;
+                refresh();
+            }, this::loadFailed);
         } catch (RuntimeException problem) { loadFailed(problem); }
     }
 
@@ -176,7 +180,7 @@ public final class ServerRecovery implements AutoCloseable {
     }
 
     private void review(Row row) {
-        if (!active() || busy || loading || row.receipt.state() != ControllerOperation.State.RECOVERY) return;
+        if (!active() || busy || loading || !target.recoveryEffects().available() || row.receipt.state() != ControllerOperation.State.RECOVERY) return;
         ControllerOperation expected = row.receipt;
         busy = true;
         update();
@@ -231,7 +235,7 @@ public final class ServerRecovery implements AutoCloseable {
     }
 
     private void cancel(Row row) {
-        if (!active() || busy || loading || !cancellable(row.receipt)) return;
+        if (!active() || busy || loading || !target.recoveryEffects().available() || !cancellable(row.receipt)) return;
         busy = true;
         update();
         read(row.identity, row.receipt, receipt -> {
@@ -275,9 +279,12 @@ public final class ServerRecovery implements AutoCloseable {
             row.card.setDescription(human(row.receipt.state().name().toLowerCase(Locale.ROOT)) + " · " + row.receipt.detail());
             row.card.setHint(row.receipt.detail() + "\nOriginal Request: " + row.identity.namespace() + " / " + row.identity.request());
             row.close.setVisible(row.receipt.state() == ControllerOperation.State.RECOVERY);
-            row.close.setActive(!busy && !loading);
+            ServerUiCapabilityProvider.Availability effects = target.recoveryEffects();
+            row.close.setActive(!busy && !loading && effects.available());
+            row.close.setHint(effects.available() ? "Review And Close Interrupted Request" : effects.reason());
             row.cancel.setVisible(cancellable(row.receipt));
-            row.cancel.setActive(!busy && !loading);
+            row.cancel.setActive(!busy && !loading && effects.available());
+            row.cancel.setHint(effects.available() ? "Cancel Request" : effects.reason());
             visible.add(row.content);
         }
         visible.add(controlsRow);

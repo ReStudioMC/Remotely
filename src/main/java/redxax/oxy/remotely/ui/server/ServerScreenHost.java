@@ -180,7 +180,23 @@ public interface ServerScreenHost {
     }
 
     record LocalStatus(boolean controllerAvailable, boolean knownSession, boolean ready, String state, String desiredState,
-                       Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs) {
+                       Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs,
+                       Object observationOwner, String epoch, long generation, long revision,
+                       BooleanSupplier observationCurrent, Consumer<Runnable> observationApply) {
+        public LocalStatus(boolean controllerAvailable, boolean knownSession, boolean ready, String state, String desiredState,
+                           Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs) {
+            this(controllerAvailable, knownSession, ready, state, desiredState, exitCode, lastError, pid, wrapperPid, serverPid, pids, startTimeMs,
+                    null, "", 0, 0, () -> true, Runnable::run);
+        }
+
+        public boolean current() {
+            return observationCurrent.getAsBoolean();
+        }
+
+        public void apply(Runnable action) {
+            observationApply.accept(action);
+        }
+
         public LocalStatus(boolean knownSession, boolean ready, String state, String desiredState, Integer exitCode,
                            String lastError, boolean hasActiveProcesses) {
             this(true, knownSession, ready, state, desiredState, exitCode, lastError, 0, 0, 0,
@@ -197,6 +213,9 @@ public interface ServerScreenHost {
             desiredState = desiredState == null ? "" : desiredState;
             lastError = lastError == null ? "" : lastError;
             pids = pids == null ? List.of() : List.copyOf(pids);
+            epoch = epoch == null ? "" : epoch;
+            Objects.requireNonNull(observationCurrent);
+            Objects.requireNonNull(observationApply);
         }
 
         public boolean hasActiveProcesses() {
@@ -214,12 +233,12 @@ public interface ServerScreenHost {
     }
 
     default boolean isStaleLocalStatus(Object target, LocalStatus status) {
-        return false;
+        return status != null && !status.current();
     }
 
     default void applyLocalStatus(Object target, LocalStatus status, TerminalSession session) {
         if (target != null && status != null && !status.state().isBlank()) {
-            setState(target, ServerState.parse(status.state()));
+            status.apply(() -> setState(target, ServerState.parse(status.state())));
         }
     }
 

@@ -8,6 +8,7 @@ import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.developer.search.BackupStartSearch;
 import restudio.rebase.developer.search.LogStartSearch;
 import restudio.rebase.developer.search.WorkspaceFileCatalog;
@@ -101,6 +102,7 @@ public final class StartSources implements AutoCloseable {
     private final Map<String, StartFileRows> startFileRows = new LinkedHashMap<>();
     private Map<String, ServerModels.ClientServerView> startServers = Map.of();
     private List<StartEntry> startCatalog = List.of();
+    private CatalogStamp startStamp;
     private boolean startCatalogDirty = true;
     private String startAuthority = "";
     private String startScope = "";
@@ -121,6 +123,22 @@ public final class StartSources implements AutoCloseable {
     private record StartMarketStamp(StartFileBinding source, String version, String loader) {}
     private record StartMarketBinding(StartMarketStamp stamp, ResourceStartSearch.Target target) {}
     private record StartFileRows(StartFileBinding source, WorkspaceFileCatalog.Result result, String name, String serverId, Identifier icon, List<StartEntry> entries) {}
+    private record Reference(Object value) {
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Reference reference && value == reference.value;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(value);
+        }
+    }
+
+    private record ServerStamp(String key, ServerScreenHost.ServerIdentity identity, String serverId, Identifier icon,
+                               Reference target, Reference owner, Map<String, String> credentials, String version, String loader,
+                               ServerSettingsFeature.Access access, boolean configuration, boolean proxy, List<String> tokens) {}
+    private record CatalogStamp(String context, ServerSettingsSnapshot settings, List<ServerScreenHost.Action> actions, List<String> tabs, List<ServerStamp> servers) {}
 
 
     public StartSources(RemotelyClient client, StartCatalog catalog) {
@@ -501,56 +519,77 @@ public final class StartSources implements AutoCloseable {
     }
     private void rebuild() {
         if (startCatalogDirty) {
-            List<StartEntry> entries = new ArrayList<>(dynamicEntries(parent -> ServerStartEntries.global(parent, host)));
-
             Map<String, ServerModels.ClientServerView> servers = new LinkedHashMap<>();
             for (ServerModels.ClientServerView server : inventory.servers()) {
                 servers.putIfAbsent(inventory.context() + ":" + host.serverOrderKey(server), server);
             }
             startServers = Map.copyOf(servers);
-            String context = inventory.context();
-            for (ServerModels.ClientServerView server : servers.values()) {
-                String key = context + ":" + host.serverOrderKey(server);
-                String name = serverName(server);
-                entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
-                        startServerIcon(server), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name)
-                        .withSelection(startServerSelection(server, key)));
-                entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
-                        Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(startServerIcon(server)));
-                entries.addAll(dynamicEntries(parent -> {
-                    ServerModels.ClientServerView current = startServers.get(key);
-                    return current == null ? List.of() : ServerStartEntries.server(parent, host, current, "server:" + key);
-                }).stream().map(entry -> entry.withScope(key, name).withBadge(startServerIcon(server))).toList());
-                entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
-                        Identifier.icon("explorer.png"), () -> {
-                            ServerModels.ClientServerView current = startServers.get(key);
-                            ReScreen parent = actionParent();
-                            if (current != null && parent != null) host.openFileExplorer(parent, current);
-                        }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(startServerIcon(server)));
-            }
-            entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
-                    Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
-            startServers = Map.copyOf(servers);
-            boolean changedSource = startBindings.entrySet().stream().anyMatch(entry -> {
-                ServerModels.ClientServerView current = servers.get(entry.getKey());
-                if (current == null) return true;
-                return !currentStartSource(current, entry.getValue());
-            });
-            if (changedSource) {
-                startNavigationGeneration++;
-                startBindings.entrySet().removeIf(entry -> !currentStartSource(servers.get(entry.getKey()), entry.getValue()));
-            }
-            startCatalog = List.copyOf(entries);
-            startCatalogRevision++;
+            CatalogStamp stamp = catalogStamp(servers);
+            if (!stamp.equals(startStamp)) rebuildCatalog(servers, stamp);
             startCatalogDirty = false;
-            if (!servers.containsKey(startScope)) startScope = "";
-            setStartScopes(servers.entrySet().stream().map(entry -> new StartMenuWidget.Scope(entry.getKey(), serverName(entry.getValue()), startServerIcon(entry.getValue()))).toList(),
-                    startScope, this::selectStartScope);
         }
         bindStartFiles();
         bindStartResources();
         bindStartSearches();
         publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+    }
+
+    private CatalogStamp catalogStamp(Map<String, ServerModels.ClientServerView> servers) {
+        List<ServerStamp> stamps = new ArrayList<>(servers.size());
+        for (Map.Entry<String, ServerModels.ClientServerView> entry : servers.entrySet()) {
+            ServerModels.ClientServerView server = entry.getValue();
+            Object target = host.iconTarget(server);
+            stamps.add(new ServerStamp(entry.getKey(), host.identity(server), host.detailsTarget(server).id(), startServerIcon(server),
+                    new Reference(target), new Reference(host.fileSourceOwner(target)), Map.copyOf(host.configurationTarget(target).backendCredentials()),
+                    server.version, server.loader, host.configurationAccess(target),
+                    host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available(), host.supportsReProxy(target),
+                    List.copyOf(host.settingsSoftwareTokens(target))));
+        }
+        List<ServerScreenHost.Action> actions = List.of(ServerScreenHost.Action.HOST_SETTINGS, ServerScreenHost.Action.FILE_EXPLORER,
+                ServerScreenHost.Action.GLOBAL_TERMINAL, ServerScreenHost.Action.CREATE_SERVER, ServerScreenHost.Action.REMOTE_HOST).stream().filter(host::supports).toList();
+        return new CatalogStamp(inventory.context(), ServerSettingsRegistry.getInstance().snapshot(), actions, List.copyOf(host.extraGlobalSettingTabs()), List.copyOf(stamps));
+    }
+
+    private void rebuildCatalog(Map<String, ServerModels.ClientServerView> servers, CatalogStamp stamp) {
+        List<StartEntry> entries = new ArrayList<>(dynamicEntries(parent -> ServerStartEntries.global(parent, host)));
+        String context = inventory.context();
+        for (ServerModels.ClientServerView server : servers.values()) {
+            String key = context + ":" + host.serverOrderKey(server);
+            String name = serverName(server);
+            entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
+                    startServerIcon(server), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name)
+                    .withSelection(startServerSelection(server, key)));
+            entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
+                    Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(startServerIcon(server)));
+            entries.addAll(dynamicEntries(parent -> {
+                ServerModels.ClientServerView current = startServers.get(key);
+                return current == null ? List.of() : ServerStartEntries.server(parent, host, current, "server:" + key);
+            }).stream().map(entry -> entry.withScope(key, name).withBadge(startServerIcon(server))).toList());
+            entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
+                    Identifier.icon("explorer.png"), () -> {
+                        ServerModels.ClientServerView current = startServers.get(key);
+                        ReScreen parent = actionParent();
+                        if (current != null && parent != null) host.openFileExplorer(parent, current);
+                    }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(startServerIcon(server)));
+        }
+        entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
+                Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
+        startServers = Map.copyOf(servers);
+        boolean changedSource = startBindings.entrySet().stream().anyMatch(entry -> {
+            ServerModels.ClientServerView current = servers.get(entry.getKey());
+            if (current == null) return true;
+            return !currentStartSource(current, entry.getValue());
+        });
+        if (changedSource) {
+            startNavigationGeneration++;
+            startBindings.entrySet().removeIf(entry -> !currentStartSource(servers.get(entry.getKey()), entry.getValue()));
+        }
+        startCatalog = List.copyOf(entries);
+        startStamp = stamp;
+        startCatalogRevision++;
+        if (!servers.containsKey(startScope)) startScope = "";
+        setStartScopes(servers.entrySet().stream().map(entry -> new StartMenuWidget.Scope(entry.getKey(), serverName(entry.getValue()), startServerIcon(entry.getValue()))).toList(),
+                startScope, this::selectStartScope);
     }
 
     private void selectStartScope(String scope) {
@@ -919,6 +958,7 @@ public final class StartSources implements AutoCloseable {
         retireInventory();
         dropStartFiles();
         startCatalog = List.of();
+        startStamp = null;
         startServers = Map.of();
         startCatalogDirty = true;
         startAuthority = "";

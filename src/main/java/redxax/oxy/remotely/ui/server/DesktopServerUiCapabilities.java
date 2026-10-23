@@ -5,6 +5,7 @@ import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
 import restudio.rebase.backend.player.PlayerDetails;
@@ -20,11 +21,11 @@ import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import redxax.oxy.remotely.data.playerdata.sources.WorldPlayerDataSource;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
+import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.management.PlayerOperation;
 import redxax.oxy.remotely.data.player.management.PlayerOperationResult;
 import redxax.oxy.remotely.data.player.management.ReSyncPlayerDataAdapter;
-import redxax.oxy.remotely.flow.data.FlowJson;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.player.action.IActionExecutor;
 import restudio.rebase.minecraft.player.PlayerData;
@@ -41,6 +42,7 @@ import restudio.rebase.health.ServerHealth;
 import restudio.rebase.backend.feature.TerminalFeature;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
 import restudio.rescreen.platform.Async;
@@ -96,6 +98,47 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                     .orElseGet(() -> Async.completed(PlayerSnapshot.unavailable(serverId(instance), "Player State Is Unavailable")));
         }
         return ServerUiCapabilityProvider.super.playerSnapshot(server);
+    }
+
+    @Override
+    default boolean residentPlayers(Object server) {
+        ServerBackend backend = server instanceof Instance instance ? instance.getBackend() : null;
+        return backend != null && backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident).isPresent();
+    }
+
+    @Override
+    default boolean playerIpPoliciesAvailable(Object server) {
+        return residentPlayers(server);
+    }
+
+    @Override
+    default Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) {
+        if (server instanceof Instance instance) {
+            ServerBackend backend = instance.getBackend();
+            if (backend == null) return Async.failed(new UnsupportedOperationException("Player Policies Are Unavailable"));
+            return backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.policies(query)).thenApply(page -> {
+                        if (instance.getBackend() != backend) throw new IllegalStateException("Server Connection Changed. Refresh Players");
+                        return page;
+                    }))
+                    .orElseGet(() -> Async.failed(new UnsupportedOperationException("Player Policies Are Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerPolicies(server, query);
+    }
+
+    @Override
+    default Async<PlayerPolicies.IpSnapshot> playerIpPolicies(Object server, PlayerPolicies.Query query) {
+        if (server instanceof Instance instance) {
+            ServerBackend backend = instance.getBackend();
+            if (backend == null) return Async.failed(new UnsupportedOperationException("Player IP Policies Are Unavailable"));
+            return backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.ipPolicies(query)).thenApply(page -> {
+                        if (instance.getBackend() != backend) throw new IllegalStateException("Server Connection Changed. Refresh Players");
+                        return page;
+                    }))
+                    .orElseGet(() -> Async.failed(new UnsupportedOperationException("Player IP Policies Are Unavailable")));
+        }
+        return ServerUiCapabilityProvider.super.playerIpPolicies(server, query);
     }
 
     @Override
@@ -330,7 +373,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
     default Async<PlayerDossier> playerDetails(Instance instance, UUID playerId) {
         FlowManager flowManager = flowManager();
         String serverId = serverId(instance);
-        if (flowManager == null || serverId.isBlank() || playerId == null || !flowManager.isFlowClientConnected(serverId)) {
+        if (flowManager == null || serverId.isBlank() || playerId == null || !flowManager.isPlayerTrackingConnected(serverId)) {
             return Async.failed(new UnsupportedOperationException("Player Details Are Unavailable"));
         }
         flowManager.requestPlayerDossier(serverId, playerId);
@@ -356,7 +399,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
     default Async<PlayerOperationResult> playerOperation(Instance instance, PlayerOperation operation) {
         FlowManager flowManager = flowManager();
         String serverId = serverId(instance);
-        if (flowManager == null || serverId.isBlank() || operation == null || !flowManager.isFlowClientConnected(serverId)) {
+        if (flowManager == null || serverId.isBlank() || operation == null || !flowManager.isPlayerTrackingConnected(serverId)) {
             return Async.failed(new UnsupportedOperationException("Player Action Is Unavailable"));
         }
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -385,10 +428,8 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         }
         return flowManager.requestPlayerControl(serverId, action, operation.playerId(), payload).thenApply(response -> {
             JsonObject data = response.has("playerData") && response.get("playerData").isJsonObject() ? response.getAsJsonObject("playerData") : null;
-            Map<String, Object> values = new LinkedHashMap<>();
-            if (data != null) data.entrySet().forEach(entry -> values.put(entry.getKey(), FlowJson.value(entry.getValue())));
+            Map<String, Object> values = PlayerTrackingJson.readData(data);
             var contribution = data == null ? null : ReSyncPlayerDataAdapter.adapt(values, System.currentTimeMillis(), 0L);
-            if (contribution != null && operation.type() == PlayerOperation.Type.INVENTORY_EDIT) flowManager.applyPlayerData(serverId, operation.playerId(), values);
             long revision = contribution == null ? -1L : contribution.inventoryRevision();
             return new PlayerOperationResult(operation.operationId(), response.has("success") && response.get("success").getAsBoolean(),
                 response.has("reason") ? response.get("reason").getAsString() : "", revision, contribution == null ? null : contribution.data());
@@ -807,11 +848,18 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         private DefaultDesktopServerUiCapabilities() {
         }
 
-        private FileSystemProvider fileSystem(Instance instance) {
-            if (instance == null || instance.getBackend() == null || instance.getBackend().getFileSystem() == null) {
+        private FileSystemProvider fileSystem(ServerBackend backend) {
+            if (backend.getFileSystem() == null) {
                 throw new UnsupportedOperationException("Server Files Are Unavailable");
             }
-            return instance.getBackend().getFileSystem();
+            return backend.getFileSystem();
+        }
+
+        private static <T> Async<T> backendRequest(Instance instance, Function<ServerBackend, Async<T>> request) {
+            try {
+                ServerBackend backend = instance == null ? null : instance.getBackend();
+                return backend == null ? Async.failed(new IllegalStateException("Server Is Connecting")) : request.apply(backend);
+            } catch (RuntimeException failure) { return Async.failed(failure); }
         }
 
         @Override
@@ -821,8 +869,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override
         public Async<List<ServerModels.PteroFileObjectAttributes>> listFiles(Instance instance, String directory) {
-            Path path = localPath(instance, directory);
-            return JvmAsyncBridge.fromFuture(fileSystem(instance).ls(path).thenApply(entries -> entries.stream().map(entry -> {
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(fileSystem(backend).ls(localPath(instance, directory)).thenApply(entries -> entries.stream().map(entry -> {
                 ServerModels.PteroFileObjectAttributes result = new ServerModels.PteroFileObjectAttributes();
                 result.name = entry.displayName;
                 result.isFile = !entry.isDirectory;
@@ -836,12 +883,12 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                     }
                 }
                 return result;
-            }).toList()));
+            }).toList())));
         }
 
         @Override
         public Async<String> readFile(Instance instance, String path) {
-            return JvmAsyncBridge.fromFuture(fileSystem(instance).read(localPath(instance, path)));
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(fileSystem(backend).read(localPath(instance, path))));
         }
 
         @Override
@@ -898,37 +945,39 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override
         public Async<Void> writeFile(Instance instance, String path, String content) {
-            return JvmAsyncBridge.fromFuture(fileSystem(instance).write(localPath(instance, path), content));
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(fileSystem(backend).write(localPath(instance, path), content)));
         }
 
         @Override
         public Async<Void> sendCommand(Instance instance, String command) {
-            return JvmAsyncBridge.fromFuture(instance.getBackend().getExecution().sendCommand(command));
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().sendCommand(command)));
         }
 
         @Override
         public Async<String> startServer(Instance instance) {
-            return JvmAsyncBridge.fromFuture(instance.getBackend().getExecution().startServer());
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().startServer()));
         }
 
         @Override
         public Async<Void> stopServer(Instance instance) {
-            return JvmAsyncBridge.fromFuture(instance.getBackend().getExecution().stopServer());
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().stopServer()));
         }
 
         @Override
         public Async<Void> killServer(Instance instance) {
-            return JvmAsyncBridge.fromFuture(instance.getBackend().getExecution().killServer());
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().killServer()));
         }
 
         @Override
         public Async<List<RemotelyServerApi.Player>> players(Instance instance) {
-            PlayerManagementFeature players = instance.getBackend().getFeature(PlayerManagementFeature.class)
-                    .orElseThrow(() -> new UnsupportedOperationException("Player Management Is Unavailable"));
-            if (!players.supportsOnlinePlayers()) return Async.failed(new UnsupportedOperationException("Online Player List Is Unavailable"));
-            return JvmAsyncBridge.fromFuture(players.getOnlinePlayers().thenApply(values -> values.stream()
-                    .map(player -> new RemotelyServerApi.Player(player.uuid(), player.name(), true, false, -1, ""))
-                    .toList()));
+            return backendRequest(instance, backend -> {
+                PlayerManagementFeature players = backend.getFeature(PlayerManagementFeature.class)
+                        .orElseThrow(() -> new UnsupportedOperationException("Player Management Is Unavailable"));
+                if (!players.supportsOnlinePlayers()) return Async.failed(new UnsupportedOperationException("Online Player List Is Unavailable"));
+                return JvmAsyncBridge.fromFuture(players.getOnlinePlayers().thenApply(values -> values.stream()
+                        .map(player -> new RemotelyServerApi.Player(player.uuid(), player.name(), true, false, -1, ""))
+                        .toList()));
+            });
         }
 
         @Override
@@ -944,28 +993,32 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                 }
                 return sendCommand(instance, "whitelist " + ("whitelist".equals(action.action()) ? "add " : "remove ") + action.playerName());
             }
-            PlayerManagementFeature players = instance.getBackend().getFeature(PlayerManagementFeature.class)
-                    .orElseThrow(() -> new UnsupportedOperationException("Player Management Is Unavailable"));
-            return switch (action.action().toLowerCase(Locale.ROOT)) {
-                case "kick" -> JvmAsyncBridge.fromFuture(players.kick(action.playerId(), action.argument()));
-                case "ban" -> JvmAsyncBridge.fromFuture(players.ban(action.playerId(), action.argument(), action.flag()));
-                case "unban" -> JvmAsyncBridge.fromFuture(players.unban(action.playerId()));
-                case "op" -> JvmAsyncBridge.fromFuture(players.setOp(action.playerId(), true));
-                case "deop" -> JvmAsyncBridge.fromFuture(players.setOp(action.playerId(), false));
-                default -> Async.failed(new UnsupportedOperationException("Unknown Player Action: " + action.action()));
-            };
+            return backendRequest(instance, backend -> {
+                PlayerManagementFeature players = backend.getFeature(PlayerManagementFeature.class)
+                        .orElseThrow(() -> new UnsupportedOperationException("Player Management Is Unavailable"));
+                return switch (action.action().toLowerCase(Locale.ROOT)) {
+                    case "kick" -> JvmAsyncBridge.fromFuture(players.kick(action.playerId(), action.argument()));
+                    case "ban" -> JvmAsyncBridge.fromFuture(players.ban(action.playerId(), action.argument(), action.flag()));
+                    case "unban" -> JvmAsyncBridge.fromFuture(players.unban(action.playerId()));
+                    case "op" -> JvmAsyncBridge.fromFuture(players.setOp(action.playerId(), true));
+                    case "deop" -> JvmAsyncBridge.fromFuture(players.setOp(action.playerId(), false));
+                    default -> Async.failed(new UnsupportedOperationException("Unknown Player Action: " + action.action()));
+                };
+            });
         }
 
         @Override
         public Async<ServerHealth> health(Instance instance) {
-            return JvmAsyncBridge.fromFuture(instance.getBackend().getFeature(ServerHealthFeature.class)
-                    .orElseThrow(() -> new UnsupportedOperationException("Server Health Is Unavailable")).checkHealth());
+            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getFeature(ServerHealthFeature.class)
+                    .orElseThrow(() -> new UnsupportedOperationException("Server Health Is Unavailable")).checkHealth()));
         }
 
         @Override
         public Optional<GlyphPreviewAccess> glyphPreview(Instance instance) {
             if (instance == null || instance.getPath() == null) return Optional.empty();
-            return Optional.of(new DesktopGlyphPreviewAccess(instance, fileSystem(instance), Path.of(instance.getPath())));
+            ServerBackend backend = instance.getBackend();
+            if (backend == null || backend.getFileSystem() == null) return Optional.empty();
+            return Optional.of(new DesktopGlyphPreviewAccess(instance, fileSystem(backend), Path.of(instance.getPath())));
         }
 
         @Override
@@ -982,7 +1035,9 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         @Override
         public String backendType(Instance instance) {
             if (instance == null) return "LOCAL";
-            String metadata = fileSystem(instance).getMetadata("type");
+            ServerBackend backend = instance.getBackend();
+            if (backend == null || backend.getFileSystem() == null) return DesktopServerUiCapabilities.super.backendType(instance);
+            String metadata = fileSystem(backend).getMetadata("type");
             return metadata == null || metadata.isBlank() ? DesktopServerUiCapabilities.super.backendType(instance) : metadata;
         }
 
@@ -1013,6 +1068,8 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         @Override
         public List<PlayerDataSource> playerDataSources(Instance instance, RebaseAPI api) {
             if (instance == null) return List.of();
+            ServerBackend backend = instance.getBackend();
+            if (backend != null && backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident).isPresent()) return List.of();
             List<PlayerDataSource> sources = new ArrayList<>();
             sources.add(new WorldPlayerDataSource(instance, api));
             return List.copyOf(sources);
@@ -1050,29 +1107,28 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
             if (capability == null) {
                 return Availability.missing("Capability Is Unknown");
             }
+            ServerBackend backend = instance.getBackend();
+            if (backend == null) return Availability.loading("Connecting To Server");
             if (capability == Capability.LOCAL_LIFECYCLE) {
                 return isLocal(instance)
                         ? Availability.supported()
                         : Availability.missing("Local Lifecycle Is Unavailable For This Server");
             }
-            if (instance.getBackend() == null) {
-                return Availability.missing("Server Backend Is Unavailable");
-            }
             return switch (capability) {
-                case FILES -> instance.getBackend().capability(CapabilityIds.FILES).available()
+                case FILES -> backend.capability(CapabilityIds.FILES).available()
                         ? Availability.supported()
-                        : Availability.missing(instance.getBackend().capability(CapabilityIds.FILES).detail());
+                        : Availability.missing(backend.capability(CapabilityIds.FILES).detail());
                 case CONSOLE -> Availability.supported();
-                case PLAYERS -> instance.getBackend().getFeature(PlayerManagementFeature.class).isPresent()
+                case PLAYERS -> backend.getFeature(PlayerManagementFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Player Management Is Unavailable");
-                case HEALTH -> instance.getBackend().getFeature(ServerHealthFeature.class).isPresent()
+                case HEALTH -> backend.getFeature(ServerHealthFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Server Health Is Unavailable");
-                case RESOURCES -> instance.getBackend().getFeature(ResourceUsageFeature.class).isPresent()
+                case RESOURCES -> backend.getFeature(ResourceUsageFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Resource Usage Is Unavailable");
-                case TERMINAL -> instance.getBackend().getFeature(TerminalFeature.class).isPresent()
+                case TERMINAL -> backend.getFeature(TerminalFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Terminal Attach Is Unavailable");
                 case LOCAL_LIFECYCLE -> Availability.supported();
@@ -1162,6 +1218,10 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
         @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }
         @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return DesktopServerUiCapabilities.desktop().playerSnapshot(instance); }
+        @Override public boolean residentPlayers(Object server) { return DesktopServerUiCapabilities.desktop().residentPlayers(instance); }
+        @Override public boolean playerIpPoliciesAvailable(Object server) { return DesktopServerUiCapabilities.desktop().playerIpPoliciesAvailable(instance); }
+        @Override public Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) { return DesktopServerUiCapabilities.desktop().playerPolicies(instance, query); }
+        @Override public Async<PlayerPolicies.IpSnapshot> playerIpPolicies(Object server, PlayerPolicies.Query query) { return DesktopServerUiCapabilities.desktop().playerIpPolicies(instance, query); }
         @Override public Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) { return DesktopServerUiCapabilities.desktop().playerHistory(instance, query); }
         @Override public Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) { return DesktopServerUiCapabilities.desktop().playerCommand(instance, command); }
 
