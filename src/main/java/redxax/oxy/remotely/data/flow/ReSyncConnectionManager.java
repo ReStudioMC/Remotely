@@ -1,5 +1,9 @@
 package redxax.oxy.remotely.data.flow;
 
+import java.net.URI;
+
+import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
+
 import restudio.rescreen.platform.TaskScheduler;
 import java.time.Duration;
 import restudio.rescreen.platform.Async;
@@ -2095,7 +2099,7 @@ public class ReSyncConnectionManager {
             }
             return;
         }
-        apiClient.provisionReSync(serverId).thenAccept(response -> {
+        apiClient.provisionReSync(serverId, ReSyncProvisioningService.releaseChannel()).thenAccept(response -> {
             boolean ok = response != null && response.success;
             ScreenManager.getInstance().execute(() -> {
                 if (!ok) {
@@ -2136,7 +2140,7 @@ public class ReSyncConnectionManager {
             }
             return;
         }
-        apiClient.updateReSync(serverId).thenAccept(response -> {
+        apiClient.updateReSync(serverId, ReSyncProvisioningService.releaseChannel()).thenAccept(response -> {
             boolean ok = response != null && response.success;
             ScreenManager.getInstance().execute(() -> {
                 if (!ok) {
@@ -2165,17 +2169,9 @@ public class ReSyncConnectionManager {
 
     public Async<String> getReSyncVersionForReStudioServer(String serverId) {
         if (serverId == null || serverId.isBlank() || apiClient == null) {
-            return Async.completed("");
+            return Async.failed(new IllegalStateException("ReSync API Is Unavailable"));
         }
-        Async<String> future = Async.pending();
-        apiClient.getReSyncVersion(serverId).whenComplete((version, error) -> {
-            if (error != null) {
-                future.complete("");
-            } else {
-                future.complete(version == null ? "" : version);
-            }
-        });
-        return future;
+        return apiClient.getReSyncVersion(serverId);
     }
 
     public Object getInstanceByServerId(String serverId) {
@@ -2664,6 +2660,8 @@ public class ReSyncConnectionManager {
         }
         String port = "";
         String apiKey = "";
+        String endpoint = "";
+        boolean tls = false;
         for (String line : content.split("\n")) {
             String trimmed = line.trim();
             if (trimmed.isEmpty() || trimmed.startsWith("#")) {
@@ -2678,16 +2676,32 @@ public class ReSyncConnectionManager {
             switch (key) {
                 case "port" -> port = value;
                 case "api-key" -> apiKey = value;
+                case "endpoint-uri" -> endpoint = value.replace("\\:", ":").replace("\\=", "=");
+                case "tls.enabled" -> tls = Boolean.parseBoolean(value);
             }
         }
-        if (port.isBlank()) {
+        if (endpoint.isBlank() && port.isBlank()) {
             return new ProfileRead(null, "ReSyncPortMissing", true);
         }
         if (apiKey.isBlank()) {
             return new ProfileRead(null, "ReSyncApiKeyMissing", true);
         }
-        if (host == null || host.isBlank()) {
+        if (endpoint.isBlank() && (host == null || host.isBlank())) {
             return new ProfileRead(null, "ReSyncHostMissing", true);
+        }
+        String url = endpoint.isBlank() ? (tls ? "wss://" : "ws://") + host + ":" + port : normalizeWsUrl(endpoint);
+        try {
+            URI uri = URI.create(url);
+            if ((!"ws".equalsIgnoreCase(uri.getScheme()) && !"wss".equalsIgnoreCase(uri.getScheme()))
+                || uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null
+                || uri.getPort() == 0 || uri.getPort() > 65535) {
+                return new ProfileRead(null, "ReSyncEndpointInvalid", false);
+            }
+            if (tls && !"wss".equalsIgnoreCase(uri.getScheme())) {
+                return new ProfileRead(null, "ReSyncTlsEndpointRequired", false);
+            }
+        } catch (IllegalArgumentException failure) {
+            return new ProfileRead(null, "ReSyncEndpointInvalid", false);
         }
         String canonicalServerId;
         try {
@@ -2696,7 +2710,7 @@ public class ReSyncConnectionManager {
             return new ProfileRead(null, "ReSyncServerIdInvalid", true);
         }
         return new ProfileRead(new ReSyncConnectionProfile(canonicalServerId,
-            normalizeWsUrl(host + ":" + port), apiKey), null, true);
+            url, apiKey), null, true);
     }
 
     private Object findInstanceByServerId(String serverId) {
@@ -2738,6 +2752,8 @@ public class ReSyncConnectionManager {
             case "ServerIdMissing" -> "Server ID Missing";
             case "ServerNotFound" -> "Server Not Found";
             case "ReSyncNotConfigured" -> "ReSync Not Configured";
+            case "ReSyncEndpointInvalid" -> "ReSync Endpoint Is Invalid. Review The Server Configuration";
+            case "ReSyncTlsEndpointRequired" -> "ReSync Requires A Secure Endpoint. Review The Server Configuration";
             case "ReSyncPortMissing" -> "ReSync Port Missing";
             case "ReSyncApiKeyMissing" -> "ReSync API Key Missing";
             case "ReSyncHostMissing" -> "ReSync Host Missing";

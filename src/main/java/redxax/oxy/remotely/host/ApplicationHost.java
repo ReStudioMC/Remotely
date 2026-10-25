@@ -150,6 +150,11 @@ public interface ApplicationHost {
         return defaults;
     }
 
+    default String reSyncReleaseChannel() {
+        RemotelyClient client = RemotelyClient.INSTANCE;
+        return client == null ? "stable" : client.getComposition().configManager().getUpdateChannel();
+    }
+
     default Object provisioningAdapter() {
         return null;
     }

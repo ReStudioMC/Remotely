@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncConnectionManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
@@ -14,6 +15,7 @@ import restudio.rescreen.platform.http.HttpRequest;
 import restudio.rescreen.platform.http.HttpResponse;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.update.ReVersionUtils;
 
 import java.net.URI;
 import java.time.Duration;
@@ -24,9 +26,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisioningService.Adapter {
-    private static final String LATEST_RELEASE_PATH = "/releases/resync/latest?channel=stable&platform=universal";
+    private static final String LATEST_RELEASE_PATH = "/releases/resync/latest?platform=universal";
 
     private final BrowserApplicationHost owner;
     private final HttpTransport transport;
@@ -34,8 +37,12 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
     private long operationGeneration = 1L;
     private String activeServerId = "";
     private final Set<String> knownServerIds = new HashSet<>();
-    private final Map<String, Async<ReSyncProvisioningService.StartupProbeResult>> startupProbes = new HashMap<>();
+    private final Map<String, StartupRead> startupProbes = new HashMap<>();
     private boolean invalidated;
+    private String releaseChannel = "";
+    private String releaseVersion;
+    private Async<String> releaseRequest;
+    private long releaseGeneration;
 
     public BrowserReSyncProvisioningAdapter() {
         this(null, new BrowserHttpTransport());
@@ -56,6 +63,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         activeServerId = "";
         advanceLifecycleGeneration();
         invalidateReadinessAndDisconnect(affectedServers);
+        clearReleaseCache();
         invalidated = true;
     }
 
@@ -78,27 +86,38 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
     }
 
     @Override
+    public BooleanSupplier readFence(String serverId, ServerModels.ClientServerView startupServer) {
+        LifecycleFence fence = captureOperation(ReSyncServerIdentity.from(serverId, startupServer).serverId());
+        RemotelyServerApi provider = api(FlowManager.getInstance());
+        return () -> isContextCurrent(fence) && api(FlowManager.getInstance()) == provider;
+    }
+
+    @Override
     public Async<ReSyncProvisioningService.StartupProbeResult> computeStartupState(String serverId,
                                                                                      ServerModels.ClientServerView startupServer,
                                                                                      String loaderHint) {
         String canonicalServerId = ReSyncServerIdentity.from(serverId, startupServer).serverId();
-        Async<ReSyncProvisioningService.StartupProbeResult> existing = startupProbes.get(canonicalServerId);
-        if (existing != null && !existing.isDone()) {
-            return existing;
+        StartupRead existing = startupProbes.get(canonicalServerId);
+        if (existing != null && !existing.result().isDone() && isCurrent(existing.fence())) {
+            return ReSyncProvisioningService.observeStartup(existing.result(), () -> isCurrent(existing.fence()));
         }
-        Async<ReSyncProvisioningService.StartupProbeResult> result = computeStartupStateInternal(
-            canonicalServerId, startupServer, loaderHint);
+        LifecycleFence fence = beginOperation(canonicalServerId);
+        Async<ReSyncProvisioningService.StartupProbeResult> result = ReSyncProvisioningService.boundedRead(
+            computeStartupStateInternal(canonicalServerId, startupServer, loaderHint, fence), Duration.ofSeconds(5));
+        result.whenComplete((ignored, failure) -> {
+            if (failure != null && isCurrent(fence)) operationGeneration = nextGeneration(operationGeneration);
+        });
         if (!canonicalServerId.isBlank() && !result.isDone()) {
-            startupProbes.put(canonicalServerId, result);
-            result.whenComplete((ignored, error) -> startupProbes.remove(canonicalServerId, result));
+            StartupRead read = new StartupRead(fence, result);
+            startupProbes.put(canonicalServerId, read);
+            result.whenComplete((ignored, error) -> startupProbes.remove(canonicalServerId, read));
         }
-        return result;
+        return ReSyncProvisioningService.observeStartup(result, () -> isCurrent(fence));
     }
 
     private Async<ReSyncProvisioningService.StartupProbeResult> computeStartupStateInternal(String serverId,
                                                                                      ServerModels.ClientServerView startupServer,
-                                                                                     String loaderHint) {
-        LifecycleFence fence = beginOperation(serverId);
+                                                                                     String loaderHint, LifecycleFence fence) {
         FlowManager manager = FlowManager.getInstance();
         if (manager == null || serverId.isBlank()) {
             return Async.completed(new ReSyncProvisioningService.StartupProbeResult(
@@ -121,74 +140,82 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
             return unavailable("ReSync API Is Unavailable", RemotelyServerApi.ReSyncReadinessReason.UNKNOWN,
                 ReSyncProvisioningService.StartupStatus.LOADING, fence);
         }
-        return api.getServerCapabilities(serverId).handle((capabilities, failure) ->
-                failure == null ? authoritativeCapabilityBlock(capabilities) : null)
-            .thenCompose(block -> {
-                if (!isCurrent(fence)) {
-                    return staleResult();
-                }
-                if (block != null) {
-                    disconnect(manager, fence, serverId);
-                    setRelayReadiness(fence, serverId, block.reasonCode());
-                    return unavailable(block.reason(), block.reasonCode(), block.status(), fence);
-                }
-                return api.getServerStatus(serverId).handle((status, failure) -> failure == null && status != null
-                        && (status.installing || stopped(status.currentState))
-                    ? ReSyncProvisioningService.StartupStatus.SERVER_STOPPED : null)
-                .thenCompose(stopped -> {
-                    if (!isCurrent(fence)) {
-                        return staleResult();
-                    }
-                    if (stopped != null) {
-                        setRelayReadiness(fence, serverId, RemotelyServerApi.ReSyncReadinessReason.UNKNOWN);
+        return startupServerStatus(api, serverId, startupServer, fence).thenCompose(status -> {
+            if (!isCurrent(fence)) return staleResult();
+            if (status.installing || stopped(status.currentState)) {
+                setRelayReadiness(fence, serverId, RemotelyServerApi.ReSyncReadinessReason.UNKNOWN);
+                disconnect(manager, fence, serverId);
+                return Async.completed(new ReSyncProvisioningService.StartupProbeResult(
+                    ReSyncProvisioningService.StartupStatus.SERVER_STOPPED, false, false));
+            }
+            return api.getServerCapabilities(serverId).handle((capabilities, failure) ->
+                    failure == null ? authoritativeCapabilityBlock(capabilities) : null)
+                .thenCompose(block -> {
+                    if (!isCurrent(fence)) return staleResult();
+                    if (block != null) {
                         disconnect(manager, fence, serverId);
-                        return Async.completed(new ReSyncProvisioningService.StartupProbeResult(stopped, false, false));
-                    }
-                    if (!isCurrent(fence)) {
-                        return staleResult();
+                        setRelayReadiness(fence, serverId, block.reasonCode());
+                        if (block.reasonCode() == RemotelyServerApi.ReSyncReadinessReason.NOT_PROVISIONED) {
+                            return api.getReSyncVersion(serverId).thenApply(version -> unavailableResult(
+                                version == null || version.isBlank() ? block.reason() : "ReSync Configuration Needs Repair",
+                                version == null || version.isBlank() ? block.reasonCode() : RemotelyServerApi.ReSyncReadinessReason.PROVISIONING_INCOMPLETE,
+                                version == null || version.isBlank() ? block.status() : ReSyncProvisioningService.StartupStatus.SECURE_CONNECTION_REPAIR, fence));
+                        }
+                        return unavailable(block.reason(), block.reasonCode(), block.status(), fence);
                     }
                     return api.getReSyncConfig(serverId).thenCompose(config -> {
-                        if (!isCurrent(fence)) {
-                            return staleResult();
-                        }
+                        if (!isCurrent(fence)) return staleResult();
                         if (!hasReSyncConfig(config)) {
                             setRelayReadiness(fence, serverId, RemotelyServerApi.ReSyncReadinessReason.PROVISIONING_INCOMPLETE);
                             disconnect(manager, fence, serverId);
-                            return Async.completed(new ReSyncProvisioningService.StartupProbeResult(
-                                ReSyncProvisioningService.StartupStatus.SETUP, false, false,
-                                RemotelyServerApi.ReSyncReadinessReason.PROVISIONING_INCOMPLETE, "ReSync Setup Required"));
-                        }
-                        if (!isCurrent(fence)) {
-                            return staleResult();
+                            return api.getReSyncVersion(serverId).thenApply(version -> {
+                                if (!isCurrent(fence)) return staleValue();
+                                return new ReSyncProvisioningService.StartupProbeResult(
+                                    version == null || version.isBlank() ? ReSyncProvisioningService.StartupStatus.SETUP
+                                        : ReSyncProvisioningService.StartupStatus.SECURE_CONNECTION_REPAIR, false, false,
+                                    version == null || version.isBlank() ? RemotelyServerApi.ReSyncReadinessReason.NOT_PROVISIONED
+                                        : RemotelyServerApi.ReSyncReadinessReason.PROVISIONING_INCOMPLETE,
+                                    version == null || version.isBlank() ? "ReSync Is Not Installed" : "ReSync Configuration Needs Repair");
+                            });
                         }
                         manager.ensureFlowClientForStartup(serverId, startupServer, false);
-                        if (!isCurrent(fence)) {
-                            return staleResult();
-                        }
+                        if (!isCurrent(fence)) return staleResult();
                         return awaitConnection(manager, serverId, fence);
                     });
                 });
-            }).exceptionally(ignored -> {
-            if (!isCurrent(fence)) {
-                return staleValue();
-            }
+        }).exceptionally(failure -> {
+            if (!isCurrent(fence)) return staleValue();
             disconnect(manager, fence, serverId);
             setRelayReadiness(fence, serverId, RemotelyServerApi.ReSyncReadinessReason.UNKNOWN);
-            return unavailableResult("ReSync Connection Probe Failed: " + errorMessage(ignored), RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE,
+            return unavailableResult("ReSync Connection Probe Failed: " + errorMessage(failure), RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE,
                 ReSyncProvisioningService.StartupStatus.LOADING, fence);
         });
+    }
+
+    private Async<ServerModels.ServerStatus> startupServerStatus(RemotelyServerApi api, String serverId,
+                                                                 ServerModels.ClientServerView server, LifecycleFence fence) {
+        if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
+        ApplicationHost application = owner == null ? ApplicationHostRegistry.current() : owner;
+        if (application == null || !(application.serverScreenHost(RemotelyClient.INSTANCE) instanceof BrowserServerScreenHost host)) {
+            return Async.failed(new IllegalStateException("Server Status Is Unavailable"));
+        }
+        return host.reSyncStatus(api, serverId, server, () -> isCurrent(fence));
     }
 
     @Override
     public Async<Boolean> isUpdateAvailable(String serverId, ServerModels.ClientServerView startupServer) {
         String canonicalServerId = ReSyncServerIdentity.from(serverId, startupServer).serverId();
         LifecycleFence fence = captureOperation(canonicalServerId);
+        String channel = ReSyncProvisioningService.releaseChannel();
+        selectReleaseChannel(channel);
+        long generation = releaseGeneration;
         RemotelyServerApi api = api(FlowManager.getInstance());
         if (api == null || canonicalServerId.isBlank()) return Async.completed(false);
         return api.getReSyncVersion(canonicalServerId).thenCompose(installed -> {
-            if (!isCurrent(fence)) return Async.completed(false);
+            if (!isContextCurrent(fence) || generation != releaseGeneration || !channel.equals(ReSyncProvisioningService.releaseChannel())) return Async.completed(false);
             if (installed == null || installed.isBlank()) return Async.completed(false);
-            return latestVersion().thenApply(latest -> isCurrent(fence) && newer(latest, installed));
+            return latestVersion().thenApply(latest -> isContextCurrent(fence) && generation == releaseGeneration
+                && channel.equals(ReSyncProvisioningService.releaseChannel()) && newer(latest, installed));
         }).exceptionally(ignored -> false);
     }
 
@@ -230,7 +257,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         String canonicalServerId = ReSyncServerIdentity.from(serverId, startupServer).serverId();
         LifecycleFence fence = beginOperation(canonicalServerId);
         RemotelyServerApi api = api(FlowManager.getInstance());
-        return api == null || !isCurrent(fence) ? unavailable() : operation(fence, api.provisionReSync(canonicalServerId));
+        return api == null || !isCurrent(fence) ? unavailable() : operation(fence, api.provisionReSync(canonicalServerId, ReSyncProvisioningService.releaseChannel()));
     }
 
     @Override
@@ -239,7 +266,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         String canonicalServerId = ReSyncServerIdentity.from(serverId, startupServer).serverId();
         LifecycleFence fence = beginOperation(canonicalServerId);
         RemotelyServerApi api = api(FlowManager.getInstance());
-        return api == null || !isCurrent(fence) ? unavailable() : operation(fence, api.updateReSync(canonicalServerId));
+        return api == null || !isCurrent(fence) ? unavailable() : operation(fence, api.updateReSync(canonicalServerId, ReSyncProvisioningService.releaseChannel()));
     }
 
     @Override
@@ -254,6 +281,9 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
 
     @Override
     public void clearReleaseCache() {
+        releaseGeneration = nextGeneration(releaseGeneration);
+        releaseVersion = null;
+        releaseRequest = null;
         operationGeneration = nextGeneration(operationGeneration);
     }
 
@@ -317,20 +347,22 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         if (!normalized.isBlank()) {
             knownServerIds.add(normalized);
         }
-        operationGeneration = nextGeneration(operationGeneration);
         return captureFence(normalized);
     }
 
     private LifecycleFence captureFence(String serverId) {
         BrowserLaunchSession.Metadata session = BrowserLaunchSession.metadata();
         return new LifecycleFence(lifecycleGeneration, operationGeneration, serverId,
-            currentSubjectId(session), BrowserLaunchSession.authorityKey(), BrowserLaunchSession.authenticated());
+            currentSubjectId(session), BrowserLaunchSession.authorityKey(), BrowserLaunchSession.authenticated(), api(FlowManager.getInstance()));
     }
 
     private boolean isCurrent(LifecycleFence fence) {
+        return fence != null && fence.operationGeneration() == operationGeneration && isContextCurrent(fence);
+    }
+
+    private boolean isContextCurrent(LifecycleFence fence) {
         if (fence == null || invalidated || fence.lifecycleGeneration() != lifecycleGeneration
-                || fence.operationGeneration() != operationGeneration
-                || !Objects.equals(fence.serverId(), activeServerId)) {
+                || !Objects.equals(fence.serverId(), activeServerId) || fence.provider() != api(FlowManager.getInstance())) {
             return false;
         }
         if (owner != null && ApplicationHostRegistry.current() != owner) {
@@ -401,7 +433,10 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
     }
 
     private record LifecycleFence(long lifecycleGeneration, long operationGeneration, String serverId,
-                                  String subjectId, String authorityKey, boolean authenticated) {
+                                  String subjectId, String authorityKey, boolean authenticated, RemotelyServerApi provider) {
+    }
+
+    private record StartupRead(LifecycleFence fence, Async<ReSyncProvisioningService.StartupProbeResult> result) {
     }
 
     private RemotelyServerApi api(FlowManager manager) {
@@ -494,7 +529,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
     private boolean stopped(String state) {
         String value = state == null ? "" : state.trim();
         return value.equalsIgnoreCase("STOPPED") || value.equalsIgnoreCase("OFFLINE")
-            || value.equalsIgnoreCase("SHUTDOWN") || value.equalsIgnoreCase("SAVED");
+            || value.equalsIgnoreCase("SHUTDOWN");
     }
 
     private boolean hasReSyncConfig(ServerModels.ReSyncConfig config) {
@@ -536,8 +571,8 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
 
     private ReSyncProvisioningService.StartupStatus statusFor(RemotelyServerApi.ReSyncReadinessReason reasonCode) {
         return switch (reasonCode == null ? RemotelyServerApi.ReSyncReadinessReason.UNKNOWN : reasonCode) {
-            case NOT_PROVISIONED, PROVISIONING_INCOMPLETE, CREDENTIAL_UNAVAILABLE ->
-                ReSyncProvisioningService.StartupStatus.SETUP;
+            case NOT_PROVISIONED -> ReSyncProvisioningService.StartupStatus.SETUP;
+            case PROVISIONING_INCOMPLETE, CREDENTIAL_UNAVAILABLE -> ReSyncProvisioningService.StartupStatus.SECURE_CONNECTION_REPAIR;
             case INVALID_ENDPOINT, MISSING_TLS_PIN, PLAINTEXT_PUBLIC_ENDPOINT, RUNTIME_METADATA_STALE,
                  PROTOCOL_INCOMPATIBLE -> ReSyncProvisioningService.StartupStatus.SECURE_CONNECTION_REPAIR;
             default -> ReSyncProvisioningService.StartupStatus.LOADING;
@@ -551,57 +586,57 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
             case UPSTREAM_UNREACHABLE -> "ReSync Endpoint Unreachable. Check That The Server And ReSync Are Running";
             case INVALID_ENDPOINT -> "ReSync Endpoint Is Invalid";
             case RUNTIME_VERSION_UNAVAILABLE -> "ReSync Version Is Unavailable";
-            case NOT_PROVISIONED, PROVISIONING_INCOMPLETE, CREDENTIAL_UNAVAILABLE ->
-                "ReSync Setup Required";
+            case NOT_PROVISIONED -> "ReSync Is Not Installed";
+            case PROVISIONING_INCOMPLETE -> "ReSync Configuration Needs Repair";
+            case CREDENTIAL_UNAVAILABLE -> "ReSync Credentials Are Unavailable";
             default -> "";
         };
     }
 
+    private void selectReleaseChannel(String channel) {
+        if (!channel.equals(releaseChannel)) {
+            releaseGeneration = nextGeneration(releaseGeneration);
+            releaseVersion = null;
+            releaseRequest = null;
+            releaseChannel = channel;
+        }
+    }
+
     private Async<String> latestVersion() {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(BrowserLaunchSession.apiBaseUrl() + LATEST_RELEASE_PATH))
-                .timeout(Duration.ofSeconds(8))
-                .GET()
-                .build();
-        return transport.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenApply(response -> {
-            if (response == null || response.statusCode() < 200 || response.statusCode() >= 300
-                    || response.body() == null || response.body().isBlank()) return "";
-            return BrowserJson.string(BrowserJson.object(response.body()), "version").trim();
-        }).exceptionally(ignored -> "");
+        String channel = ReSyncProvisioningService.releaseChannel();
+        selectReleaseChannel(channel);
+        if (releaseVersion != null) return Async.completed(releaseVersion);
+        if (releaseRequest != null) return releaseRequest;
+        long generation = releaseGeneration;
+        Async<String> pending = Async.pending();
+        releaseRequest = pending;
+        HttpRequest request = HttpRequest.newBuilder(URI.create(BrowserLaunchSession.apiBaseUrl() + LATEST_RELEASE_PATH + "&channel=" + channel))
+                .timeout(Duration.ofSeconds(8)).GET().build();
+        try {
+            transport.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenApply(response -> {
+                if (response == null || response.statusCode() < 200 || response.statusCode() >= 300
+                        || response.body() == null || response.body().isBlank()) return "";
+                return BrowserJson.string(BrowserJson.object(response.body()), "version").trim();
+            }).whenComplete((version, failure) -> {
+                boolean current = !invalidated && generation == releaseGeneration && channel.equals(releaseChannel)
+                    && channel.equals(ReSyncProvisioningService.releaseChannel()) && releaseRequest == pending;
+                String resolved = failure == null && version != null ? version : "";
+                if (current) {
+                    if (!resolved.isBlank()) releaseVersion = resolved;
+                    releaseRequest = null;
+                }
+                pending.complete(current ? resolved : "");
+            });
+        } catch (RuntimeException failure) {
+            if (releaseRequest == pending) releaseRequest = null;
+            pending.complete("");
+        }
+        return pending;
     }
 
     private boolean newer(String latest, String installed) {
-        if (latest == null || latest.isBlank() || installed == null || installed.isBlank()) return false;
-        if ("latest".equalsIgnoreCase(latest.trim())) return !"latest".equalsIgnoreCase(installed.trim());
-        if ("latest".equalsIgnoreCase(installed.trim())) return false;
-        String[] left = releaseVersion(latest).replaceFirst("^[vV]", "").split("\\.");
-        String[] right = releaseVersion(installed).replaceFirst("^[vV]", "").split("\\.");
-        int length = Math.max(left.length, right.length);
-        for (int index = 0; index < length; index++) {
-            int leftPart = index < left.length ? number(left[index]) : 0;
-            int rightPart = index < right.length ? number(right[index]) : 0;
-            if (leftPart != rightPart) return leftPart > rightPart;
-        }
-        return false;
-    }
-
-    private String releaseVersion(String version) {
-        String value = version == null ? "" : version.trim();
-        int dash = value.indexOf('-');
-        int plus = value.indexOf('+');
-        int separator = dash < 0 ? plus : plus < 0 ? dash : Math.min(dash, plus);
-        return separator < 0 ? value : value.substring(0, separator);
-    }
-
-    private int number(String value) {
-        int result = 0;
-        boolean found = false;
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            if (character < '0' || character > '9') break;
-            found = true;
-            result = Math.min(1_000_000, result * 10 + character - '0');
-        }
-        return found ? result : 0;
+        return latest != null && !latest.isBlank() && installed != null && !installed.isBlank()
+            && ReVersionUtils.isNewer(latest, installed);
     }
 
     private String errorMessage(Throwable error) {

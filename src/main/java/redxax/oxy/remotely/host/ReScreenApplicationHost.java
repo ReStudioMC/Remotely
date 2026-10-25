@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.host;
 
+import restudio.rebase.Rebase;
+
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
@@ -44,6 +46,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
     private volatile MinecraftGameAssets gameAssets;
     private volatile RemotelyClient serverScreenClient;
     private volatile DesktopServerHost serverScreenHost;
+    private final DesktopReSyncProvisioningAdapter provisioningAdapter = new DesktopReSyncProvisioningAdapter();
 
     @Override
     public void setScreen(Screen screen) {
@@ -348,6 +351,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
 
     @Override
     public void shutdownDesktopIntegrations() {
+        provisioningAdapter.clearReleaseCache();
         DesktopServerHost current = serverScreenHost;
         if (current != null) current.close();
     }
@@ -366,8 +370,14 @@ public class ReScreenApplicationHost implements ApplicationHost {
     }
 
     @Override
+    public String reSyncReleaseChannel() {
+        return Rebase.get() == null || Rebase.get().getApplicationUpdateManager() == null ? ApplicationHost.super.reSyncReleaseChannel()
+            : Rebase.get().getApplicationUpdateManager().updateChannel().id();
+    }
+
+    @Override
     public Object provisioningAdapter() {
-        return supportsDesktopIntegrations() ? new DesktopReSyncProvisioningAdapter() : null;
+        return supportsDesktopIntegrations() ? provisioningAdapter : null;
     }
 
     @Override

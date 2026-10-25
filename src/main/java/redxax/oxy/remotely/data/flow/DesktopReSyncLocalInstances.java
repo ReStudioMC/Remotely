@@ -241,6 +241,11 @@ public final class DesktopReSyncLocalInstances {
         return configPath.toAbsolutePath().normalize().equals(pluginsPath.toAbsolutePath().normalize().resolve("ReSync").resolve("config.properties").normalize());
     }
 
+    public static Path resolveReSyncConfigPath(Path pluginsPath, FileSystemProvider files) throws Exception {
+        return resolveReSyncConfigPath(pluginsPath, path -> Boolean.TRUE.equals(files.exists(path).get(10, TimeUnit.SECONDS)),
+            path -> files.read(path).get(10, TimeUnit.SECONDS));
+    }
+
     private static Path resolveReSyncConfigPath(Path pluginsPath, CheckedPathPredicate exists,
                                                 CheckedPathReader reader) throws Exception {
         Path plugins = pluginsPath.toAbsolutePath().normalize();

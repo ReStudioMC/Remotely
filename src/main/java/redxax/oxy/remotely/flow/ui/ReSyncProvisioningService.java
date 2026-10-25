@@ -4,13 +4,17 @@ import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.time.Duration;
+import java.util.function.BooleanSupplier;
 
 public final class ReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
@@ -26,11 +30,17 @@ public final class ReSyncProvisioningService {
     }
 
     public record StartupProbeResult(StartupStatus status, boolean updateAvailable, boolean updateChecked,
-                                    RemotelyServerApi.ReSyncReadinessReason readinessReason, String readinessMessage) {
+                                    RemotelyServerApi.ReSyncReadinessReason readinessReason, String readinessMessage, BooleanSupplier authority) {
         public StartupProbeResult {
             status = status == null ? StartupStatus.LOADING : status;
             readinessReason = readinessReason == null ? RemotelyServerApi.ReSyncReadinessReason.UNKNOWN : readinessReason;
             readinessMessage = readinessMessage == null ? "" : readinessMessage.trim();
+            authority = authority == null ? () -> true : authority;
+        }
+
+        public StartupProbeResult(StartupStatus status, boolean updateAvailable, boolean updateChecked,
+                                  RemotelyServerApi.ReSyncReadinessReason readinessReason, String readinessMessage) {
+            this(status, updateAvailable, updateChecked, readinessReason, readinessMessage, () -> true);
         }
 
         public StartupProbeResult(StartupStatus status, boolean updateAvailable, boolean updateChecked) {
@@ -39,6 +49,15 @@ public final class ReSyncProvisioningService {
 
         public StartupProbeResult(StartupStatus status, boolean updateAvailable) {
             this(status, updateAvailable, true);
+        }
+
+        public boolean current() {
+            return authority.getAsBoolean();
+        }
+
+        public StartupProbeResult fenced(BooleanSupplier fence) {
+            return new StartupProbeResult(status, updateAvailable, updateChecked, readinessReason, readinessMessage,
+                () -> current() && fence.getAsBoolean());
         }
     }
 
@@ -57,6 +76,10 @@ public final class ReSyncProvisioningService {
     }
 
     public interface Adapter {
+        default BooleanSupplier readFence(String serverId, ServerModels.ClientServerView startupServer) {
+            return () -> true;
+        }
+
         Async<StartupProbeResult> computeStartupState(String serverId, ServerModels.ClientServerView startupServer, String loaderHint);
 
         Async<Boolean> isUpdateAvailable(String serverId, ServerModels.ClientServerView startupServer);
@@ -106,7 +129,8 @@ public final class ReSyncProvisioningService {
     public Async<StartupProbeResult> computeStartupState(String serverId, ServerModels.ClientServerView startupServer, String loaderHint) {
         Adapter adapter = adapter();
         if (adapter != null) {
-            return adapter.computeStartupState(serverId, startupServer, loaderHint);
+            BooleanSupplier fence = readFence(serverId, startupServer);
+            return observeStartup(adapter.computeStartupState(serverId, startupServer, loaderHint), fence);
         }
         FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
@@ -120,7 +144,8 @@ public final class ReSyncProvisioningService {
         }
         RemotelyServerApi api = manager.getApiClient();
         if (api == null || serverId == null || serverId.isBlank()) {
-            return Async.completed(new StartupProbeResult(StartupStatus.SETUP, false, false));
+            return Async.completed(new StartupProbeResult(StartupStatus.LOADING, false, false,
+                RemotelyServerApi.ReSyncReadinessReason.UNKNOWN, "ReSync API Is Unavailable"));
         }
         return api.getReSyncVersion(serverId)
             .thenCompose(version -> {
@@ -129,15 +154,51 @@ public final class ReSyncProvisioningService {
                 }
                 return api.getServerStatus(serverId).handle((status, failure) -> {
                     if (failure != null || status == null) {
-                        return new StartupProbeResult(StartupStatus.READY, false, false);
+                        return new StartupProbeResult(StartupStatus.LOADING, false, false,
+                            RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE, "Server Status Is Unavailable");
                     }
                     if (status.installing || isStopped(status.currentState)) {
                         return new StartupProbeResult(StartupStatus.SERVER_STOPPED, false, false);
                     }
-                    return new StartupProbeResult(StartupStatus.READY, false, false);
+                    return new StartupProbeResult(StartupStatus.LOADING, false, false,
+                        RemotelyServerApi.ReSyncReadinessReason.UNKNOWN, "Connecting To ReSync");
                 });
             })
-            .exceptionally(ignored -> new StartupProbeResult(StartupStatus.SETUP, false, false));
+            .exceptionally(failure -> new StartupProbeResult(StartupStatus.LOADING, false, false,
+                RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE, errorMessage(failure)));
+    }
+
+    public BooleanSupplier readFence(String serverId, ServerModels.ClientServerView startupServer) {
+        Adapter provider = adapter();
+        ApplicationHost host = ApplicationHostRegistry.current();
+        BooleanSupplier fence = provider == null ? () -> true : provider.readFence(serverId, startupServer);
+        return () -> ApplicationHostRegistry.current() == host && adapter() == provider && fence.getAsBoolean();
+    }
+
+    public static <T> Async<T> boundedRead(Async<T> source, Duration timeout) {
+        Async<T> result = Async.pending();
+        try {
+            TaskScheduler.ScheduledTask deadline = TaskSchedulers.current().schedule(
+                () -> result.fail(new IllegalStateException("ReSync Check Timed Out")), timeout);
+            result.whenComplete((ignored, failure) -> deadline.cancel());
+            source.whenComplete((value, failure) -> {
+                if (failure == null) result.complete(value);
+                else result.fail(failure);
+            });
+        } catch (RuntimeException failure) {
+            result.fail(failure);
+        }
+        return result;
+    }
+
+    public static Async<StartupProbeResult> observeStartup(Async<StartupProbeResult> source, BooleanSupplier fence) {
+        Async<StartupProbeResult> projection = Async.pending();
+        source.whenComplete((value, failure) -> {
+            StartupProbeResult resolved = failure == null && value != null ? value : new StartupProbeResult(
+                StartupStatus.LOADING, false, false, RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE, errorMessage(failure));
+            projection.complete(resolved.fenced(fence));
+        });
+        return projection;
     }
 
     public Async<Boolean> isReSyncUpdateAvailable(String serverId, ServerModels.ClientServerView startupServer) {
@@ -202,14 +263,14 @@ public final class ReSyncProvisioningService {
                                                                          ServerModels.ClientServerView startupServer) {
         Adapter adapter = adapter();
         if (adapter != null) {
-            return adapter.installationStatus(serverId, startupServer);
+            return boundedRead(adapter.installationStatus(serverId, startupServer), Duration.ofSeconds(2));
         }
         FlowManager manager = FlowManager.getInstance();
         RemotelyServerApi api = manager == null ? null : manager.getApiClient();
         if (api == null || serverId == null || serverId.isBlank()) {
             return Async.completed(Optional.empty());
         }
-        return api.getFileContent(serverId, ReSyncInstallationStatus.FILE_PATH)
+        return boundedRead(api.getFileContent(serverId, ReSyncInstallationStatus.FILE_PATH), Duration.ofSeconds(2))
             .thenApply(content -> Optional.of(ReSyncInstallationStatus.decode(content)))
             .exceptionally(ignored -> Optional.empty());
     }
@@ -243,13 +304,25 @@ public final class ReSyncProvisioningService {
         if (api == null) {
             return Async.completed(OperationResult.failed("ReSync Provisioning Is Unavailable"));
         }
-        Async<ServerModels.ReSyncProvisionResult> request = update ? api.updateReSync(serverId) : api.provisionReSync(serverId);
+        Async<ServerModels.ReSyncProvisionResult> request = update ? api.updateReSync(serverId, releaseChannel()) : api.provisionReSync(serverId, releaseChannel());
         return request.thenApply(result -> {
             if (result == null) {
                 return OperationResult.failed("ReSync Provisioning Failed");
             }
             return result.success ? OperationResult.successful() : OperationResult.failed(result.message);
         }).exceptionally(error -> OperationResult.failed(errorMessage(error)));
+    }
+
+    public static String releaseChannel() {
+        ApplicationHost host = ApplicationHostRegistry.current();
+        return requireChannel(host == null ? "stable" : host.reSyncReleaseChannel());
+    }
+
+    public static String requireChannel(String channel) {
+        if (!"stable".equals(channel) && !"dev".equals(channel)) {
+            throw new IllegalArgumentException("Release Channel Must Be Stable Or Dev");
+        }
+        return channel;
     }
 
     private Adapter adapter() {
@@ -265,17 +338,17 @@ public final class ReSyncProvisioningService {
             return true;
         }
         return switch (loader.trim().toUpperCase(Locale.ROOT)) {
-            case "PAPER", "FOLIA", "SPIGOT", "BUKKIT", "PURPUR", "LEAF", "VELOCITY", "WATERFALL", "BUNGEECORD" -> true;
+            case "PAPER", "FOLIA", "SPIGOT", "BUKKIT", "PURPUR", "LEAF", "VELOCITY" -> true;
             default -> false;
         };
     }
 
     private boolean isStopped(String currentState) {
         String state = currentState == null ? "" : currentState.trim().toUpperCase(Locale.ROOT);
-        return state.equals("STOPPED") || state.equals("OFFLINE") || state.equals("SHUTDOWN") || state.equals("SAVED");
+        return state.equals("STOPPED") || state.equals("OFFLINE") || state.equals("SHUTDOWN");
     }
 
-    private String errorMessage(Throwable error) {
+    private static String errorMessage(Throwable error) {
         Throwable current = error;
         while (current != null && current.getCause() != null) {
             current = current.getCause();
