@@ -838,7 +838,7 @@ class ResourcePoolControllerTest {
                 + "\"reserved\":{\"ramMiB\":\"0\",\"cpuQuotaPercent\":\"0\"},"
                 + "\"effective\":{\"ramMiB\":\"0\",\"cpuQuotaPercent\":\"0\"},"
                 + "\"retained\":{\"diskMiB\":\"0\",\"backupMiB\":\"0\"},\"state\":\"DISABLED\","
-                + "\"currentRequestId\":null,\"providerRevision\":\"2\"}";
+                + "\"currentRequestId\":null,\"providerRevision\":\"2\",\"name\":\"\",\"serverState\":\"ACTIVE\"}";
     }
 
     private static String operationJson(UUID requestId, String ram, String cpu, String disk,

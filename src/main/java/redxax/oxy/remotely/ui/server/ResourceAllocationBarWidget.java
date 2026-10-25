@@ -225,6 +225,9 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
                 case PENDING -> "Change Pending";
                 case DISABLE_PENDING -> "Disabling";
             };
+            if (allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
+                status = ResourcePoolController.lifecycleMessage(allocation);
+            }
             next.add(serverPart(allocation.serverId(), names.apply(allocation.serverId()), amount,
                     accentIndexes.getOrDefault(allocation.serverId(), i), status,
                     allocation.state() == ResourcePoolModels.AllocationState.DISABLED, restartRequired));
@@ -334,8 +337,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
 
     private void updateEditableServers() {
         editableServers = allocations.stream()
-                .filter(allocation -> allocation.state() == ResourcePoolModels.AllocationState.ACTIVE
-                        || allocation.state() == ResourcePoolModels.AllocationState.DISABLED)
+                .filter(ResourcePoolModels.Allocation::editable)
                 .map(ResourcePoolModels.Allocation::serverId).collect(Collectors.toUnmodifiableSet());
     }
 
@@ -446,8 +448,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         ResourcePoolController.PoolView view = creation == null ? editor.view() : creation.view();
         ResourcePoolModels.Allocation allocation = view.allocations().stream()
                 .filter(value -> value.serverId().equals(serverId)).findFirst().orElse(null);
-        if (allocation == null || allocation.state() != ResourcePoolModels.AllocationState.ACTIVE
-                && allocation.state() != ResourcePoolModels.AllocationState.DISABLED) return false;
+        if (allocation == null || !allocation.editable()) return false;
         if (editor.busy(serverId) || editor.submitted(serverId)) return false;
         if (editor.selected() == null || !editor.selected().serverId().equals(serverId)) editor.select(serverId);
         draggedServerId = serverId;

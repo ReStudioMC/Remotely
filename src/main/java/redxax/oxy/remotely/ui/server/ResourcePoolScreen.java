@@ -55,7 +55,9 @@ public final class ResourcePoolScreen extends ReScreen {
     private final ResourceAccentHover accentHover = new ResourceAccentHover();
     private final Map<String, List<Runnable>> editorSync = new HashMap<>();
     private final Map<String, boolean[]> editorValidity = new HashMap<>();
-    private final Map<UUID, IconButton> draftRows = new HashMap<>();
+    private final Map<UUID, MountableButtonWidget> draftRows = new HashMap<>();
+    private Map<String, ResourcePoolModels.Draft> serverDrafts = Map.of();
+    private Map<String, String> allocationNames = Map.of();
     private final List<PoolWatch> poolWatches = new ArrayList<>();
     private final List<Runnable> changeWatches = new ArrayList<>();
     private final List<PendingChange> pendingChanges = new ArrayList<>();
@@ -77,7 +79,10 @@ public final class ResourcePoolScreen extends ReScreen {
     private final Map<String, Identifier> serverIcons = new HashMap<>();
     private Container content;
     private String shownAccount = "";
-    private String namesAccount = "";
+    private Set<String> namesStamp = Set.of();
+    private long namesGeneration = -1;
+    private long namesRun;
+    private boolean namesLoading;
     private String observedAccount = "";
     private boolean observedAuthenticated;
     private boolean handoff;
@@ -191,6 +196,7 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     void refreshPool() {
+        namesGeneration = -1;
         controller.refresh();
     }
 
@@ -274,7 +280,7 @@ public final class ResourcePoolScreen extends ReScreen {
                 .onClick(() -> discardChanges(null)).build();
         header().addLeft("close.png", this::close, "Back")
                 .addRight(discardChanges).addRight(applyChanges)
-                .addRight("reload.png", controller::refresh, "Refresh")
+                .addRight("reload.png", this::refreshPool, "Refresh")
                 .build();
         updateChangeActions();
         content = createContainer("resource_pools", 6, 38, width - 12, Math.max(1, height - 44))
@@ -329,7 +335,8 @@ public final class ResourcePoolScreen extends ReScreen {
         List<ResourcePoolModels.Rate> rates = controller.rates();
         if (displayed == snapshot && displayedRates.equals(rates)) return;
         if (purchaseView != null) purchaseView.update(snapshot);
-        if (!sameContent(displayed, snapshot) || !displayedRates.equals(rates)) render(snapshot);
+        boolean retryNames = namesGeneration != snapshot.generation() && !serverNames.keySet().containsAll(namesStamp);
+        if (!sameContent(displayed, snapshot) || !displayedRates.equals(rates) || retryNames) render(snapshot);
         displayed = snapshot;
         displayedRates = rates;
     }
@@ -363,12 +370,34 @@ public final class ResourcePoolScreen extends ReScreen {
             draftRows.clear();
             serverNames = Map.of();
             serverViews = Map.of();
+            serverDrafts = Map.of();
+            allocationNames = Map.of();
             serverNamesLoaded = false;
+            namesStamp = Set.of();
+            namesGeneration = -1;
+            namesLoading = false;
+            namesRun++;
             deletingServers.clear();
             serverIcons.clear();
             shownAccount = snapshot.accountId();
         }
-        if (!snapshot.accountId().isBlank() && !namesAccount.equals(snapshot.accountId())) {
+        Map<String, ResourcePoolModels.Draft> drafts = new HashMap<>();
+        Map<String, String> names = new HashMap<>();
+        for (ResourcePoolController.PoolView view : snapshot.pools()) {
+            for (ResourcePoolModels.Allocation allocation : view.allocations()) {
+                if (!allocation.name().isBlank()) names.put(allocation.serverId(), allocation.name());
+            }
+            for (ResourcePoolModels.Draft draft : view.drafts()) {
+                if (draft.serverId() != null && !draft.serverId().isBlank()) drafts.put(draft.serverId(), draft);
+            }
+        }
+        serverDrafts = Map.copyOf(drafts);
+        allocationNames = Map.copyOf(names);
+        Set<String> identities = serverIdentities(snapshot);
+        boolean missingNames = identities.stream().anyMatch(id -> !serverNames.containsKey(id));
+        if (!snapshot.accountId().isBlank() && !snapshot.loading() && !namesLoading
+                && (!namesStamp.equals(identities) || namesGeneration == -1
+                || missingNames && namesGeneration != snapshot.generation())) {
             loadServerNames(snapshot.accountId());
         }
         if (!snapshot.loading()) {
@@ -463,20 +492,9 @@ public final class ResourcePoolScreen extends ReScreen {
                 bars.forEach(bar -> bar.setAllocations(ordered));
             }
             updateAllocationRows(editor);
-            for (ResourcePoolModels.Draft draft : view.drafts()) {
-                IconButton row = draftRows.get(draft.id());
-                if (row == null) continue;
-                String state = draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? "Activation Needs Review"
-                        : title(draft.state().name());
-                row.setMessage(draft.metadata().name() + " • " + state);
-                row.setHint(draftHint(draft));
-                row.setOnClick(draft.state() == ResourcePoolModels.DraftState.DRAFT
-                        ? () -> showDraftActivation(draft) : draft.state() == ResourcePoolModels.DraftState.UNKNOWN
-                        ? () -> showDraftReview(draft) : null);
-            }
         }
         for (ResourcePoolModels.PurchaseStatus purchase : snapshot.purchases()) updatePurchase(purchase);
-        updateServerLabels();
+        updateServerLabels(snapshot);
     }
 
     private void renderPurchases(ResourcePoolController.Snapshot snapshot) {
@@ -610,8 +628,9 @@ public final class ResourcePoolScreen extends ReScreen {
                         .onClick(() -> selectServer(editor, allocation.serverId())).build());
                 row.setName(serverName(allocation.serverId()));
                 row.setDescription(serverSummary(editor, allocation));
-                row.setIcon(serverIcons.getOrDefault(allocation.serverId(), Identifier.icon("server.png")));
-                row.setHint(cleanupPending(allocation) ? "Backups Awaiting Cleanup" : "Adjust " + serverName(allocation.serverId()) + " Resources");
+                row.setIcon(serverIcon(allocation.serverId()));
+                row.setHint(allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE ? ResourcePoolController.lifecycleMessage(allocation)
+                        : cleanupPending(allocation) ? "Backups Awaiting Cleanup" : "Adjust " + serverName(allocation.serverId()) + " Resources");
                 if (allocation.serverId().equals(expandedServerId) && editor.selected() != null
                         && editor.selected().serverId().equals(allocation.serverId()) && !row.hasEmbeddedBody()) {
                     setServerExpanded(editor, allocation.serverId(), true);
@@ -630,11 +649,7 @@ public final class ResourcePoolScreen extends ReScreen {
             List<PopupWidget.PopupRow> pendingRows = new ArrayList<>();
             for (ResourcePoolModels.Draft draft : view.drafts()) {
                 if (draft.state() == ResourcePoolModels.DraftState.ACTIVE) continue;
-                IconButton row = draftRows.computeIfAbsent(draft.id(), ignored -> draftRow(draft));
-                row.setMessage(draft.metadata().name() + " • " + (draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? "Activation Needs Review" : title(draft.state().name())));
-                row.setHint(draftHint(draft));
-                row.setOnClick(draft.state() == ResourcePoolModels.DraftState.DRAFT ? () -> showDraftActivation(draft)
-                        : draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? () -> showDraftReview(draft) : null);
+                MountableButtonWidget row = updateDraft(draft);
                 pendingRows.add(settingRow(row, 30));
             }
             drafts.setRows(pendingRows);
@@ -654,6 +669,7 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private boolean retired(ResourcePoolModels.Allocation allocation) {
         return serverNamesLoaded && allocation.state() == ResourcePoolModels.AllocationState.DISABLED
+                && allocation.serverState() != ResourcePoolModels.ServerState.DELETION_PENDING
                 && !serverNames.containsKey(allocation.serverId())
                 && PoolAllocationEditor.number(allocation.retained().diskMiB()).signum() == 0
                 && PoolAllocationEditor.number(allocation.retained().backupMiB()).signum() == 0;
@@ -668,6 +684,18 @@ public final class ResourcePoolScreen extends ReScreen {
     private List<AnimatedWidget> editorRows(PoolAllocationEditor editor, Runnable refreshBars) {
         ResourcePoolModels.Allocation selected = editor.selected();
         if (selected == null) return List.of();
+        if (selected.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
+            String label = selected.serverState() == ResourcePoolModels.ServerState.UNKNOWN ? "Server Status Unavailable" : title(selected.serverState().name());
+            MountableButtonWidget.Builder status = new MountableButtonWidget.Builder(label)
+                    .description(ResourcePoolController.lifecycleMessage(selected));
+            if (selected.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING) {
+                String serverId = selected.serverId();
+                IconButton retry = new IconButton.Builder().size(110, 20).label("Retry Deletion")
+                        .imagePath("delete.png").autoWidthOnTextChange(true).onClick(() -> confirmDelete(serverId)).build();
+                status.addWidget(retry);
+            }
+            return List.of(status.build());
+        }
         if (cleanupPending(selected)) {
             return List.of(new MountableButtonWidget.Builder("Backups Awaiting Cleanup")
                     .description("Retained Backups Remain Visible Until Cleanup Is Confirmed").build());
@@ -814,6 +842,7 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private static void updateActions(PoolAllocationEditor editor, IconButton disable) {
         if (disable != null) disable.setActive(editor.selected() != null && editor.selected().state() == ResourcePoolModels.AllocationState.ACTIVE
+                && editor.selected().editable()
                 && !editor.locked() && !editor.busy() && !editor.submitted() && !editor.changed());
     }
 
@@ -851,6 +880,7 @@ public final class ResourcePoolScreen extends ReScreen {
             ResourcePoolModels.Allocation previous = editorAllocations.get(serverId);
             if (allocation == null) return;
             if (!row.hasEmbeddedBody() || previous == null || previous.state() != allocation.state()
+                    || previous.serverState() != allocation.serverState()
                     || cleanupPending(previous) != cleanupPending(allocation)) {
                 editorSync.remove(serverId);
                 editorValidity.remove(serverId);
@@ -876,7 +906,8 @@ public final class ResourcePoolScreen extends ReScreen {
                 row.setDescription(serverSummary(editor, allocation));
                 ResourcePoolModels.Allocation previous = editorAllocations.get(allocation.serverId());
                 if (allocation.serverId().equals(expandedServerId) && previous != null && row.hasEmbeddedBody()
-                        && (previous.state() != allocation.state() || cleanupPending(previous) != cleanupPending(allocation))) {
+                        && (previous.state() != allocation.state() || previous.serverState() != allocation.serverState()
+                        || cleanupPending(previous) != cleanupPending(allocation))) {
                     setServerExpanded(editor, allocation.serverId(), true);
                 }
             }
@@ -886,6 +917,7 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private static String serverSummary(PoolAllocationEditor editor, ResourcePoolModels.Allocation allocation) {
         String id = allocation.serverId();
+        if (allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE) return ResourcePoolController.lifecycleMessage(allocation);
         if (cleanupPending(allocation)) return "Backups Awaiting Cleanup  •  RAM And CPU Released";
         if (allocation.state() == ResourcePoolModels.AllocationState.DISABLED && !editor.changed(id)) {
             BigInteger disk = PoolAllocationEditor.number(allocation.retained().diskMiB());
@@ -942,21 +974,36 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     private String serverName(String id) {
-        return serverNames.getOrDefault(id, "Server Name Unavailable");
+        String name = allocationNames.getOrDefault(id, serverNames.get(id));
+        if (name != null) return name;
+        ResourcePoolModels.Draft draft = serverDrafts.get(id);
+        return draft == null ? namesLoading ? "Loading Server" : "Server Name Unavailable" : draft.metadata().name();
+    }
+
+    private Identifier serverIcon(String id) {
+        Identifier icon = serverIcons.get(id);
+        if (icon != null) return icon;
+        ResourcePoolModels.Draft draft = serverDrafts.get(id);
+        return draft == null ? Identifier.icon("server.png") : draftIcon(draft);
     }
 
     private void updateServerLabels() {
-        ResourcePoolController.Snapshot snapshot = displayed;
-        if (snapshot == null) return;
+        updateServerLabels(controller.snapshot());
+    }
+
+    private void updateServerLabels(ResourcePoolController.Snapshot snapshot) {
         for (ResourcePoolController.PoolView view : snapshot.pools()) {
             for (ResourcePoolModels.Allocation allocation : view.allocations()) {
                 MountableButtonWidget row = serverRows.get(allocation.serverId());
                 if (row == null) continue;
                 String name = serverName(allocation.serverId());
                 row.setName(name);
-                row.setHint(cleanupPending(allocation) ? "Backups Awaiting Cleanup" : "Adjust " + name + " Resources");
-                Identifier icon = serverIcons.get(allocation.serverId());
-                if (icon != null && !icon.equals(row.getIconId())) row.setIcon(icon);
+                row.setHint(allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE ? ResourcePoolController.lifecycleMessage(allocation)
+                        : cleanupPending(allocation) ? "Backups Awaiting Cleanup" : "Adjust " + name + " Resources");
+                row.setIcon(serverIcon(allocation.serverId()));
+            }
+            for (ResourcePoolModels.Draft draft : view.drafts()) {
+                if (draftRows.containsKey(draft.id())) updateDraft(draft);
             }
             refreshBars(view.pool().id());
         }
@@ -993,10 +1040,28 @@ public final class ResourcePoolScreen extends ReScreen {
         return ResourcePurchaseFlow.specs(resources);
     }
 
+    private static Set<String> serverIdentities(ResourcePoolController.Snapshot snapshot) {
+        Set<String> identities = new HashSet<>();
+        for (ResourcePoolController.PoolView view : snapshot.pools()) {
+            view.allocations().stream().filter(allocation -> allocation.serverState() == ResourcePoolModels.ServerState.ACTIVE)
+                    .forEach(allocation -> identities.add(allocation.serverId()));
+        }
+        return Set.copyOf(identities);
+    }
+
     private void loadServerNames(String accountId) {
-        namesAccount = accountId;
+        ResourcePoolController.Snapshot snapshot = controller.snapshot();
+        namesStamp = serverIdentities(snapshot);
+        namesGeneration = snapshot.generation();
+        namesLoading = true;
+        long run = ++namesRun;
         host().restudioServers().whenComplete((servers, failure) -> host().application().execute(() -> {
-            if (closed || !accountId.equals(shownAccount) || !accountId.equals(namesAccount) || failure != null) return;
+            if (closed || !accountId.equals(shownAccount) || !accountId.equals(accountId()) || run != namesRun) return;
+            namesLoading = false;
+            if (failure != null) {
+                updateServerLabels();
+                return;
+            }
             Map<String, String> names = new HashMap<>();
             Map<String, ServerModels.ClientServerView> views = new HashMap<>();
             if (servers != null) {
@@ -1009,9 +1074,9 @@ public final class ResourcePoolScreen extends ReScreen {
                             Identifier icon = iconManager.getQuickIconId(target);
                             if (icon != null) serverIcons.put(server.identifier, icon);
                             String serverId = server.identifier;
-                            iconManager.loadIconIdAsync(target, loaded -> updateServerIcon(accountId, serverId, loaded));
+                            iconManager.loadIconIdAsync(target, loaded -> updateServerIcon(accountId, run, serverId, loaded));
                             iconManager.loadRemoteIconAsync(target,
-                                    () -> iconManager.loadIconIdAsync(target, loaded -> updateServerIcon(accountId, serverId, loaded)));
+                                    () -> iconManager.loadIconIdAsync(target, loaded -> updateServerIcon(accountId, run, serverId, loaded)));
                         }
                     }
                 }
@@ -1019,33 +1084,65 @@ public final class ResourcePoolScreen extends ReScreen {
             serverNames = Map.copyOf(names);
             serverViews = Map.copyOf(views);
             serverNamesLoaded = true;
-            if (displayed != null && !layoutStamp(displayed).equals(layoutStamp)) render(displayed);
-            else updateServerLabels();
+            render(controller.snapshot());
+            updateServerLabels();
         }));
     }
 
-    private void updateServerIcon(String accountId, String serverId, Identifier icon) {
+    private void updateServerIcon(String accountId, long run, String serverId, Identifier icon) {
         if (icon == null) return;
         host().application().execute(() -> {
-            if (closed || !accountId.equals(shownAccount) || icon.equals(serverIcons.get(serverId))) return;
+            if (closed || !accountId.equals(shownAccount) || !accountId.equals(accountId()) || run != namesRun
+                    || icon.equals(serverIcons.get(serverId))) return;
             serverIcons.put(serverId, icon);
             MountableButtonWidget row = serverRows.get(serverId);
             if (row != null) row.setIcon(icon);
+            ResourcePoolModels.Draft draft = serverDrafts.get(serverId);
+            if (draft != null && draftRows.containsKey(draft.id())) updateDraft(draft);
         });
     }
 
-    private IconButton draftRow(ResourcePoolModels.Draft draft) {
+    private MountableButtonWidget updateDraft(ResourcePoolModels.Draft draft) {
+        MountableButtonWidget row = draftRows.computeIfAbsent(draft.id(), ignored ->
+                new MountableButtonWidget.Builder(draft.metadata().name()).build());
         String state = draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? "Activation Needs Review"
                 : title(draft.state().name());
-        String hint = draftHint(draft);
-        IconButton.Builder card = new IconButton.Builder().size(rowWidth(), 30)
-                .label(draft.metadata().name() + " • " + state).hint(hint).imagePath("server.png");
-        if (draft.state() == ResourcePoolModels.DraftState.DRAFT) {
-            card.onClick(() -> showDraftActivation(draft));
-        } else if (draft.state() == ResourcePoolModels.DraftState.UNKNOWN) {
-            card.onClick(() -> showDraftReview(draft));
+        row.setName(draft.metadata().name());
+        row.setHiddenText(state);
+        row.setDescription(draftDescription(draft));
+        row.setHint(draftHint(draft));
+        row.setIcon(serverIcons.getOrDefault(draft.serverId(), draftIcon(draft)));
+        row.setOnClick(draft.state() == ResourcePoolModels.DraftState.DRAFT ? () -> showDraftActivation(draft)
+                : draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? () -> showDraftReview(draft) : null);
+        return row;
+    }
+
+    private Identifier draftIcon(ResourcePoolModels.Draft draft) {
+        String software = draft.metadata().settings().get("SOFTWARE");
+        if (software == null || software.isBlank()) {
+            software = draft.metadata().modpack() == null ? "" : draft.metadata().modpack().software();
         }
-        return card.build();
+        if (software.isBlank() && "minecraft:java".equals(draft.metadata().gameId())) software = "vanilla";
+        return iconManager.getLogicalIconId(software, "");
+    }
+
+    private static String draftDescription(ResourcePoolModels.Draft draft) {
+        ResourcePoolModels.DraftMetadata metadata = draft.metadata();
+        String software = metadata.settings().getOrDefault("SOFTWARE", "");
+        if (software.isBlank() && metadata.modpack() != null) software = metadata.modpack().software();
+        if (software.isBlank()) software = "minecraft:java".equals(metadata.gameId()) ? "Minecraft Java" : metadata.gameId();
+        String version = metadata.settings().getOrDefault("MINECRAFT_VERSION", metadata.settings().getOrDefault("VERSION", ""));
+        if (version.isBlank() && metadata.modpack() != null) version = metadata.modpack().minecraftVersion();
+        String details = ("Minecraft Java".equals(software) ? software : title(software)) + (version.isBlank() ? "" : " " + version);
+        if (metadata.modpack() != null) details = metadata.modpack().name() + " • " + details;
+        String action = switch (draft.state()) {
+            case DRAFT -> "Review Resources And Activate";
+            case ACTIVATING -> "Creating Server • Resources Reserved";
+            case UNKNOWN -> "Check Activation Status • Resources Reserved";
+            case ACTIVE -> "Server Created";
+            case ABANDONED -> "Activation Stopped • Resources Released";
+        };
+        return details + " • " + action;
     }
 
     private void showDraftReview(ResourcePoolModels.Draft draft) {
@@ -1640,8 +1737,8 @@ public final class ResourcePoolScreen extends ReScreen {
         }
         ResourcePoolModels.Allocation allocation = editors.values().stream().map(editor -> editor.allocation(serverId))
                 .filter(Objects::nonNull).findFirst().orElse(null);
-        String name = serverNames.get(serverId);
-        if (allocation == null || allocation.state() != ResourcePoolModels.AllocationState.DISABLED
+        String name = allocation == null ? null : allocation.name().isBlank() ? serverNames.get(serverId) : allocation.name();
+        if (allocation == null || !canDelete(allocation)
                 || name == null || name.isBlank()) {
             new Notification("Server Needs Review", "Refresh Resources Before Deleting This Server", Notification.Type.WARN);
             return;
@@ -1666,6 +1763,12 @@ public final class ResourcePoolScreen extends ReScreen {
                         new Notification("Apply Resource Changes First", "Finish Or Discard Pending Changes Before Deleting A Server", Notification.Type.WARN);
                         return;
                     }
+                    ResourcePoolModels.Allocation current = editors.values().stream().map(editor -> editor.allocation(serverId))
+                            .filter(Objects::nonNull).findFirst().orElse(null);
+                    if (current == null || !canDelete(current)) {
+                        new Notification("Server Changed", "Refresh Resources Before Deleting This Server", Notification.Type.WARN);
+                        return;
+                    }
                     popup.hide();
                     deletingServers.add(serverId);
                     Notification notice = operationNotice("Deleting Server", name);
@@ -1685,6 +1788,11 @@ public final class ResourcePoolScreen extends ReScreen {
                                 loadServerNames(accountId);
                             }));
                 }));
+    }
+
+    private static boolean canDelete(ResourcePoolModels.Allocation allocation) {
+        return allocation.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING
+                || allocation.editable() && allocation.state() == ResourcePoolModels.AllocationState.DISABLED;
     }
 
     private void finishActivation(Notification notice, ResourcePoolModels.Draft draft, Throwable failure) {
@@ -1810,12 +1918,15 @@ public final class ResourcePoolScreen extends ReScreen {
     public void onResumed() {
         closed = false;
         handoff = false;
-        controller.refresh();
+        refreshPool();
     }
 
     @Override
     public void removed() {
         closed = true;
+        namesLoading = false;
+        namesGeneration = -1;
+        namesRun++;
         if (purchaseFlow != null) purchaseFlow.close();
         setLoading(false);
         if (!handoff) {

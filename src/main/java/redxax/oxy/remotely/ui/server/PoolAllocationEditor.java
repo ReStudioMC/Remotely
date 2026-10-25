@@ -49,7 +49,7 @@ final class PoolAllocationEditor {
         }
 
         private boolean sameAuthority(ResourcePoolModels.Allocation next) {
-            return allocation.revision().equals(next.revision()) && allocation.nodeId().equals(next.nodeId())
+            return allocation.revision().equals(next.revision()) && allocation.serverState() == next.serverState() && allocation.nodeId().equals(next.nodeId())
                     && allocation.desired().equals(next.desired()) && allocation.retained().equals(next.retained());
         }
 
@@ -257,8 +257,7 @@ final class PoolAllocationEditor {
     boolean propose(Resource resource, BigInteger next) {
         Proposal proposal = current();
         if (proposal == null || locked || proposal.busy || proposal.submitted || resource == Resource.BACKUP) return false;
-        if (proposal.allocation.state() != ResourcePoolModels.AllocationState.ACTIVE
-                && proposal.allocation.state() != ResourcePoolModels.AllocationState.DISABLED) return false;
+        if (!proposal.allocation.editable()) return false;
         BigInteger maximum = limit(resource);
         if (maximum.signum() <= 0) return false;
         BigInteger bounded = next.max(BigInteger.ONE).min(maximum);
@@ -399,8 +398,7 @@ final class PoolAllocationEditor {
     boolean canApply(String serverId) {
         Proposal proposal = proposals.get(serverId);
         return proposal != null && proposal.changed() && !hasPending()
-                && (proposal.allocation.state() == ResourcePoolModels.AllocationState.ACTIVE
-                || proposal.allocation.state() == ResourcePoolModels.AllocationState.DISABLED)
+                && proposal.allocation.editable()
                 && proposal.ram.signum() > 0 && proposal.cpu.signum() > 0 && proposal.disk.signum() > 0
                 && !waitingForCapacity(proposal);
     }
@@ -461,8 +459,7 @@ final class PoolAllocationEditor {
                 || proposal.ram.compareTo(proposal.reservedRam) > 0
                 || proposal.cpu.compareTo(proposal.reservedCpu) > 0
                 || proposal.disk.compareTo(proposal.reservedDisk) > 0
-                || proposal.allocation.state() != ResourcePoolModels.AllocationState.ACTIVE
-                && proposal.allocation.state() != ResourcePoolModels.AllocationState.DISABLED) return false;
+                || !proposal.allocation.editable()) return false;
         return markBusy(serverId);
     }
 
@@ -471,8 +468,7 @@ final class PoolAllocationEditor {
         if (proposal == null || !independentCapacity() || proposal.busy || proposal.submitted || !proposal.changed()
                 || proposal.ram.signum() <= 0 || proposal.cpu.signum() <= 0 || proposal.disk.signum() <= 0
                 || waitingForCapacity(proposal)
-                || proposal.allocation.state() != ResourcePoolModels.AllocationState.ACTIVE
-                && proposal.allocation.state() != ResourcePoolModels.AllocationState.DISABLED) return false;
+                || !proposal.allocation.editable()) return false;
         return markBusy(serverId);
     }
 

@@ -1,12 +1,16 @@
 package redxax.oxy.remotely.ui.server;
 
+import com.google.gson.JsonElement;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.RemotelyCapabilityException;
 import restudio.rebase.restudio.api.ReStudioApiException;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.resource.ResourcePoolModels;
+import restudio.rebase.restudio.live.LiveSession;
+import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.ui.core.ScreenManager;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -25,6 +29,7 @@ public final class ResourcePoolController {
     private static final int PAGE_SIZE = 25;
     private static final int MAX_POLLS = 120;
     private static final Duration AVAILABILITY_REFRESH = Duration.ofSeconds(7);
+    private static final Duration LIVE_RECONCILE = Duration.ofSeconds(30);
 
     public record PageState(int nextPage, boolean hasMore, boolean loading, String message) {
         public PageState {
@@ -114,7 +119,10 @@ public final class ResourcePoolController {
                     return true;
                 }
                 if (view.allocations().stream().anyMatch(allocation -> allocation.state() == ResourcePoolModels.AllocationState.PENDING
-                        || allocation.state() == ResourcePoolModels.AllocationState.DISABLE_PENDING)) {
+                        || allocation.state() == ResourcePoolModels.AllocationState.DISABLE_PENDING
+                        || allocation.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING
+                        || allocation.serverState() == ResourcePoolModels.ServerState.LIFECYCLE_PENDING
+                        || allocation.serverState() == ResourcePoolModels.ServerState.CANCELLATION_PENDING)) {
                     return true;
                 }
                 if (view.progress().values().stream().anyMatch(progress -> progress.operation().state() == ResourcePoolModels.OperationState.PENDING)) {
@@ -255,6 +263,14 @@ public final class ResourcePoolController {
     private int polls;
     private boolean refreshQueued;
     private boolean disposed;
+    private RemotelyServerApi liveApi;
+    private LiveSession liveSession;
+    private AutoCloseable liveSubscription;
+    private AutoCloseable liveState;
+    private String liveAccount = "";
+    private long liveGeneration;
+    private boolean liveReady;
+    private boolean liveRefreshQueued;
     private ServerScreenHost optionsHost;
     private String optionsAccount = "";
     private ResourcePoolModels.DraftOptions draftOptions;
@@ -263,6 +279,7 @@ public final class ResourcePoolController {
 
     public ResourcePoolController(RemotelyServerApi serverApi, TaskScheduler scheduler, Supplier<String> account) {
         this(Objects.requireNonNull(serverApi, "serverApi").resourcePools(), scheduler, account);
+        liveApi = serverApi;
     }
 
     ResourcePoolController(ResourcePoolClient api, TaskScheduler scheduler, Supplier<String> account) {
@@ -357,6 +374,7 @@ public final class ResourcePoolController {
         if (disposed) {
             return;
         }
+        bindLive();
         if (!pageReads.isEmpty()) {
             if (!visibleLoading) {
                 refreshQueued = true;
@@ -784,7 +802,7 @@ public final class ResourcePoolController {
                 pollTask = null;
                 if (pending) polls++;
                 refresh(false);
-            }, pending ? Duration.ofSeconds(3) : AVAILABILITY_REFRESH);
+            }, liveReady ? LIVE_RECONCILE : pending ? Duration.ofSeconds(3) : AVAILABILITY_REFRESH);
             scheduling[0] = false;
             pollTask = scheduled;
         } catch (RuntimeException failure) {
@@ -1458,10 +1476,25 @@ public final class ResourcePoolController {
         return mutate(allocation, MutationKind.DISABLE, "0", "0", "0", ignored -> {});
     }
 
+    static String lifecycleMessage(ResourcePoolModels.Allocation allocation) {
+        return switch (allocation.serverState()) {
+            case DELETION_PENDING -> "Deletion Pending • Resources Stay Reserved Until Server Cleanup Finishes";
+            case DELETED -> "Server Deleted • Resource Cleanup Is Finishing";
+            case RELEASED -> "Server Released • Resources Cannot Be Edited";
+            case LIFECYCLE_PENDING -> "Server Operation Pending • Wait Before Editing Resources";
+            case CANCELLATION_PENDING -> "Cancellation Pending • Resources Cannot Be Edited";
+            case UNKNOWN -> "Server Status Unavailable • Resource Changes Are Blocked";
+            case ACTIVE -> "";
+        };
+    }
+
     private Async<ResourcePoolModels.Progress> mutate(ResourcePoolModels.Allocation allocation, MutationKind kind,
                                                        String ramMiB, String cpuPercent, String diskMiB,
                                                        Consumer<UUID> requestIdentity) {
         Objects.requireNonNull(allocation, "allocation");
+        if (allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
+            return Async.failed(new IllegalStateException(lifecycleMessage(allocation)));
+        }
         String key = allocation.poolId() + ":" + allocation.serverId();
         PendingMutation pending = mutations.get(key);
         if (pending == null) {
@@ -1492,7 +1525,15 @@ public final class ResourcePoolController {
                 return;
             }
             if (refreshFailure != null) {
+                mutations.remove(key, request);
                 result.fail(new IllegalStateException("Resource Authority Refresh Failed: " + message(refreshFailure)));
+                refresh(false);
+                return;
+            }
+            if (refreshed.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
+                mutations.remove(key, request);
+                result.fail(new IllegalStateException(lifecycleMessage(refreshed)));
+                refresh(false);
                 return;
             }
             request.authority = refreshed;
@@ -1627,11 +1668,84 @@ public final class ResourcePoolController {
         reads.forEach(Async::cancel);
     }
 
+    private void bindLive() {
+        String accountId = currentAccount();
+        LiveSession next = null;
+        if (!accountId.isBlank() && liveApi != null) {
+            try {
+                ReactorSessions sessions = liveApi.reactorSessions();
+                if (sessions != null) next = sessions.account();
+            } catch (IllegalStateException ignored) { }
+        }
+        if (next == liveSession && accountId.equals(liveAccount)) return;
+        detachLive();
+        liveSession = next;
+        liveAccount = accountId;
+        if (next == null) return;
+        long stamp = liveGeneration;
+        liveSubscription = next.subscribe("pools", message -> {
+            if (!("event".equals(message.op()) || "resync".equals(message.op()) || "error".equals(message.op()))) return;
+            ScreenManager.getInstance().execute(() -> {
+                if (!currentLive(stamp, accountId)) return;
+                if ("error".equals(message.op())) {
+                    liveReady = false;
+                    cancelPoll();
+                    schedulePoll();
+                    return;
+                }
+                JsonElement revision = message.payload().get("revision");
+                if (revision != null && revision.isJsonPrimitive() && revision.getAsJsonPrimitive().isString()
+                        && !revision.getAsString().isBlank()) liveReady = true;
+                queueLiveRefresh(stamp, accountId);
+            });
+        });
+        liveState = next.onState(connected -> ScreenManager.getInstance().execute(() -> {
+            if (!currentLive(stamp, accountId) || connected) return;
+            liveReady = false;
+            cancelPoll();
+            schedulePoll();
+        }));
+        next.start();
+    }
+
+    private boolean currentLive(long stamp, String accountId) {
+        return !disposed && stamp == liveGeneration && accountId.equals(currentAccount());
+    }
+
+    private void queueLiveRefresh(long stamp, String accountId) {
+        if (liveRefreshQueued) return;
+        liveRefreshQueued = true;
+        ScreenManager.getInstance().execute(() -> {
+            if (!currentLive(stamp, accountId)) return;
+            liveRefreshQueued = false;
+            refresh(false);
+        });
+    }
+
+    private void detachLive() {
+        liveGeneration++;
+        liveReady = false;
+        liveRefreshQueued = false;
+        closeSubscription(liveSubscription);
+        closeSubscription(liveState);
+        liveSubscription = null;
+        liveState = null;
+        liveSession = null;
+        liveAccount = "";
+    }
+
+    private static void closeSubscription(AutoCloseable subscription) {
+        if (subscription == null) return;
+        try { subscription.close(); }
+        catch (Exception ignored) { }
+    }
+
     public void dispose() {
         if (disposed) {
             return;
         }
         disposed = true;
+        detachLive();
         invalidateOptions();
         generation++;
         accountGeneration++;
