@@ -393,8 +393,23 @@ dependencies {
 
 tasks.compileJava {
     dependsOn(relocatedSnakeYaml)
-    if (useReStudioSourceDependencies) {
-        dependsOn(reStudioReleaseJarTasks)
+}
+
+if (useReStudioSourceDependencies) {
+    listOf("compileClasspath", "testCompileClasspath", "testRuntimeClasspath").forEach { name ->
+        configurations.named(name) {
+            attributes {
+                attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.CLASSES))
+            }
+        }
+    }
+    val testRuntimeResources = configurations.testRuntimeClasspath.get().incoming.artifactView {
+        attributes {
+            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.RESOURCES))
+        }
+    }.files
+    sourceSets.test {
+        runtimeClasspath += testRuntimeResources
     }
 }
 
@@ -533,7 +548,6 @@ dependencies {
     api(project(":NetworkCore"))
 
     if (useReStudioSourceDependencies) {
-        api(reStudioSourceJars)
         api("dev.restudio:rescreen:1.0")
         api("dev.restudio:remodel:1.0.0")
         api("dev.restudio:rebase:1.0-SNAPSHOT")
