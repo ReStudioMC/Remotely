@@ -7,6 +7,7 @@ import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.FileExplorerProviders;
+import restudio.rebase.backend.FileIndex;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.developer.search.BackupStartSearch;
@@ -17,6 +18,8 @@ import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceStartSearch;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.restudio.live.LiveFileIndex;
+import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -56,7 +59,7 @@ public final class StartSources implements AutoCloseable {
     private Async<Inventory> inventoryRequest;
     private long inventoryGeneration;
     private long inventoryRevision;
-    private long lifetimeGeneration;
+    private volatile long lifetimeGeneration;
     private long presentationGeneration;
     private boolean inventoryDirty = true;
     private boolean refreshQueued;
@@ -113,7 +116,9 @@ public final class StartSources implements AutoCloseable {
     private long startPublishedIndex = -1;
     private long startNavigationGeneration;
     private Object startApi;
-    private record StartFileBinding(String backend, String path, Map<String, String> credentials, Object owner, ServerScreenHost.StorageFiles files, DeveloperCapabilityProvider.FileWatch watcher) {
+    private record StartFileBinding(String backend, String path, Map<String, String> credentials, Object owner, ServerScreenHost.StorageFiles files,
+                                    DeveloperCapabilityProvider.FileWatch watcher, FileIndex index, LiveFileIndex ownedIndex,
+                                    String authority, Object api, long generation, String serverId, ReactorSessions sessions) {
         private StartFileBinding {
             credentials = Map.copyOf(credentials);
         }
@@ -122,7 +127,8 @@ public final class StartSources implements AutoCloseable {
     private record StartBackupBinding(StartFileBinding stamp, BackupStartSearch.Backend backend) {}
     private record StartMarketStamp(StartFileBinding source, String version, String loader) {}
     private record StartMarketBinding(StartMarketStamp stamp, ResourceStartSearch.Target target) {}
-    private record StartFileRows(StartFileBinding source, WorkspaceFileCatalog.Result result, String name, String serverId, Identifier icon, List<StartEntry> entries) {}
+    private record StartFileRows(StartFileBinding source, String authority, RemotePath root, String revision, String name, String serverId,
+                                 Identifier icon, long resultRevision, Map<WorkspaceFileIndex.Entry, StartEntry> rows, List<StartEntry> entries) {}
     private record Reference(Object value) {
         @Override
         public boolean equals(Object other) {
@@ -164,7 +170,8 @@ public final class StartSources implements AutoCloseable {
         start();
         ServerScreenHost.AccountIdentity account = host.accountIdentity();
         String user = account == null || !account.authenticated() ? "" : !account.subjectId().isBlank() ? "subject:" + account.subjectId() : "name:" + account.displayName();
-        return user + ":" + host.authenticationSession();
+        ReactorSessions sessions = remotelyClient.getApiClient() == null ? null : remotelyClient.getApiClient().reactorSessions();
+        return user + ":" + host.authenticationSession() + ":" + (sessions == null ? "" : sessions.authority());
     }
 
     public void attach(ServerManagerScreen view) {
@@ -582,7 +589,11 @@ public final class StartSources implements AutoCloseable {
         });
         if (changedSource) {
             startNavigationGeneration++;
-            startBindings.entrySet().removeIf(entry -> !currentStartSource(servers.get(entry.getKey()), entry.getValue()));
+            startBindings.entrySet().removeIf(entry -> {
+                if (currentStartSource(servers.get(entry.getKey()), entry.getValue())) return false;
+                closeStartIndex(entry.getValue());
+                return true;
+            });
         }
         startCatalog = List.copyOf(entries);
         startStamp = stamp;
@@ -608,22 +619,52 @@ public final class StartSources implements AutoCloseable {
             ServerModels.ClientServerView server = entry.getValue();
             StartFileBinding binding = startBindings.get(scope);
             if (binding == null || !currentStartSource(server, binding)) {
+                closeStartIndex(binding);
                 ServerScreenHost.ServerIdentity identity = host.identity(server);
                 Object source = host.iconTarget(server);
+                if (source == null) {
+                    startBindings.remove(scope);
+                    continue;
+                }
                 ServerScreenHost.StorageFiles files = host.storageFiles(source);
                 DeveloperCapabilityProvider developer = DeveloperCapabilityProviders.resolve(source, files.provider());
-                binding = new StartFileBinding(identity.backendType(), identity.path(), host.configurationTarget(source).backendCredentials(),
-                        host.fileSourceOwner(source), files, developer.fileWatch());
+                FileIndex index = files.provider().fileIndex();
+                LiveFileIndex owned = null;
+                Map<String, String> credentials = Map.copyOf(host.configurationTarget(source).backendCredentials());
+                String authority = startAuthority;
+                Object api = startApi;
+                long generation = lifetimeGeneration;
+                boolean reactor = "RESTUDIO".equalsIgnoreCase(identity.backendType());
+                String serverId = reactor ? credentials.getOrDefault("identifier", "") : host.detailsTarget(server).id();
+                if (reactor && serverId.isBlank()) serverId = Objects.requireNonNullElse(server.identifier, "");
+                ReactorSessions sessions = remotelyClient.getApiClient() == null ? null : remotelyClient.getApiClient().reactorSessions();
+                if (reactor && sessions != null && index == null && !serverId.isBlank()) {
+                    String target = serverId;
+                    owned = new LiveFileIndex(() -> {
+                        if (closed || generation != lifetimeGeneration || !authority.equals(currentStartAuthority())
+                                || api != remotelyClient.getApiClient() || sessions != remotelyClient.getApiClient().reactorSessions()) {
+                            throw new IllegalStateException("File Source Changed");
+                        }
+                        return sessions.server(target);
+                    });
+                    index = owned;
+                }
+                binding = new StartFileBinding(identity.backendType(), identity.path(), credentials,
+                        host.fileSourceOwner(source), files, developer.fileWatch(), index, owned, authority, api, generation, serverId, sessions);
                 startBindings.put(scope, binding);
             }
             ServerScreenHost.StorageFiles files = binding.files();
-            scopes.add(new WorkspaceFileCatalog.Scope(scope, files.provider(), files.root(), binding.watcher()));
+            scopes.add(new WorkspaceFileCatalog.Scope(scope, files.provider(), files.root(), binding.watcher(), binding.index()));
         }
         if (startFileIndex == null) {
             WorkspaceFileCatalog index = new WorkspaceFileCatalog(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
             startFileIndex = index;
+            setStartSearchRefresh(StartEntry.Category.FILES, index::refresh);
             index.onChanged(snapshot -> {
-                if (startFileIndex == index && !closed) publishStartEntries(snapshot);
+                if (startFileIndex == index && !closed) {
+                    publishStartEntries(snapshot);
+                    updateStartLoading();
+                }
             });
         }
         startFileIndex.setScopes(scopes);
@@ -779,7 +820,7 @@ public final class StartSources implements AutoCloseable {
                 startBackups.put(id, backup);
             }
             backups.add(new BackupStartSearch.Source(id, name, icon, source, backup.backend(), presentationGeneration));
-            actions.add(new ServerStartActions.Source(id, name, icon, source, host.iconTarget(server)));
+            actions.add(new ServerStartActions.Source(id, name, icon, source, Objects.requireNonNullElse(host.iconTarget(server), server)));
         }
         startLogSearch.setSources(logs);
         startBackupSearch.setSources(backups);
@@ -827,13 +868,20 @@ public final class StartSources implements AutoCloseable {
     private void updateStartLoading() {
         boolean loading = resourceStartSearch() && startResourceLoading
                 || startSearch.active() && startSearch.category() == StartEntry.Category.LOGS && startLogLoading
-                || startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS && startBackupLoading;
+                || startSearch.active() && startSearch.category() == StartEntry.Category.BACKUPS && startBackupLoading
+                || startSearch.active() && (startSearch.category() == null || startSearch.category() == StartEntry.Category.FILES)
+                && startFileIndex != null && startFileIndex.searching();
         setStartSearching(loading);
     }
 
     private void searchStart(StartMenuWidget.Search query) {
         startSearch = query;
-        if (startFileIndex != null) startFileIndex.prioritize(query.fileScopeIds() == null ? query.scopeIds() : query.fileScopeIds());
+        if (startFileIndex != null) {
+            List<String> selected = query.fileScopeIds() == null ? query.scopeIds() : query.fileScopeIds();
+            startFileIndex.prioritize(selected);
+            boolean files = query.active() && (query.category() == null || query.category() == StartEntry.Category.FILES);
+            startFileIndex.search(files ? query.query() : "", selected);
+        }
         if (startResourceSearch != null) startResourceSearch.search(query);
         if (startLogSearch != null) startLogSearch.search(query);
         if (startBackupSearch != null) startBackupSearch.search(query);
@@ -863,15 +911,23 @@ public final class StartSources implements AutoCloseable {
                 String serverId = host.detailsTarget(server).id();
                 Identifier icon = startServerIcon(server);
                 StartFileRows rows = startFileRows.get(scope);
-                if (rows == null || rows.source() != binding || rows.result() != result || !rows.name().equals(name) || !rows.serverId().equals(serverId) || !Objects.equals(rows.icon(), icon)) {
+                boolean presentation = rows != null && rows.source() == binding && rows.authority().equals(startAuthority)
+                        && rows.root().equals(result.scope().root()) && rows.name().equals(name) && rows.serverId().equals(serverId) && Objects.equals(rows.icon(), icon);
+                if (!presentation || !rows.revision().equals(result.files().sourceRevision()) || rows.resultRevision() != result.files().revision()) {
+                    Map<WorkspaceFileIndex.Entry, StartEntry> retained = new LinkedHashMap<>();
                     List<StartEntry> files = new ArrayList<>();
                     for (WorkspaceFileIndex.Entry entry : result.files().entries()) {
-                        files.add(new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), name + " / " + entry.relativePath(),
+                        StartEntry row = presentation ? rows.rows().get(entry) : null;
+                        if (row == null) row = new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), name + " / " + entry.relativePath(),
                                 StartEntry.Category.FILES, Identifier.icon(entry.directory() ? "folder.png" : "file.png"),
                                 () -> openStartFile(scope, entry), List.of(entry.relativePath())).withScope(scope, name).withBadge(icon)
-                                .withSelection(fileSelection(serverId, binding, scope, entry)));
+                                .withSelection(fileSelection(serverId, binding, scope, entry));
+                        retained.put(entry, row);
+                        files.add(row);
                     }
-                    rows = new StartFileRows(binding, result, name, serverId, icon, List.copyOf(files));
+                    if (presentation && retained.isEmpty() && (result.files().state() == WorkspaceFileIndex.State.IDLE || result.files().state() == WorkspaceFileIndex.State.INDEXING)) retained.putAll(rows.rows());
+                    rows = new StartFileRows(binding, startAuthority, result.scope().root(), result.files().sourceRevision(), name, serverId, icon,
+                            result.files().revision(), Map.copyOf(retained), List.copyOf(files));
                     startFileRows.put(scope, rows);
                 }
                 entries.addAll(rows.entries());
@@ -906,7 +962,7 @@ public final class StartSources implements AutoCloseable {
         if (startSearch.scopeIds().size() == 1) {
             WorkspaceFileCatalog.Result selected = snapshot.scopes().stream().filter(result -> result.scope().id().equals(startSearch.scopeId())).findFirst().orElse(null);
             if (selected != null && !selected.files().detail().isBlank()) {
-                setStartStatus(selected.files().detail());
+                setStartStatus(startFileStatus(selected.files().detail(), snapshot.detail()));
                 return;
             }
         }
@@ -914,7 +970,12 @@ public final class StartSources implements AutoCloseable {
                 : snapshot.scopes().stream().filter(result -> startSearch.scopeIds().contains(result.scope().id())).toList();
         int count = selected.stream().mapToInt(result -> result.files().entries().size()).sum();
         String detail = selected.stream().map(result -> result.files().detail()).filter(value -> !value.isBlank()).distinct().collect(Collectors.joining(". "));
-        setStartStatus(detail.isBlank() ? count + " Files And Folders Across " + selected.size() + " Servers" : detail);
+        setStartStatus(startFileStatus(detail.isBlank() ? count + " Files And Folders Across " + selected.size() + " Servers" : detail, snapshot.detail()));
+    }
+
+    private static String startFileStatus(String detail, String catalogDetail) {
+        if (catalogDetail.isBlank() || detail.equals(catalogDetail)) return detail;
+        return detail.isBlank() ? catalogDetail : detail + ". " + catalogDetail;
     }
 
     private void openStartFile(String scope, WorkspaceFileIndex.Entry entry) {
@@ -980,9 +1041,23 @@ public final class StartSources implements AutoCloseable {
         if (server == null || binding == null) return false;
         ServerScreenHost.ServerIdentity identity = host.identity(server);
         Object source = host.iconTarget(server);
+        if (source == null) return false;
+        Map<String, String> credentials = host.configurationTarget(source).backendCredentials();
+        if ("RESTUDIO".equalsIgnoreCase(identity.backendType())) {
+            String serverId = credentials.getOrDefault("identifier", "");
+            if (serverId.isBlank()) serverId = Objects.requireNonNullElse(server.identifier, "");
+            if (!binding.serverId().equals(serverId)) return false;
+            ReactorSessions sessions = remotelyClient.getApiClient() == null ? null : remotelyClient.getApiClient().reactorSessions();
+            if (binding.sessions() != sessions) return false;
+        }
         return binding.backend().equals(identity.backendType()) && binding.path().equals(identity.path())
-                && binding.credentials().equals(host.configurationTarget(source).backendCredentials())
+                && binding.authority().equals(startAuthority) && binding.api() == startApi && binding.generation() == lifetimeGeneration
+                && binding.credentials().equals(credentials)
                 && binding.owner() == host.fileSourceOwner(source);
+    }
+
+    private static void closeStartIndex(StartFileBinding binding) {
+        if (binding != null && binding.ownedIndex() != null) binding.ownedIndex().close();
     }
 
     private void dropStartFiles() {
@@ -1018,6 +1093,7 @@ public final class StartSources implements AutoCloseable {
         setStartSearchRefresh(StartEntry.Category.UPDATES, null);
         setStartSearchRefresh(StartEntry.Category.LOGS, null);
         setStartSearchRefresh(StartEntry.Category.BACKUPS, null);
+        setStartSearchRefresh(StartEntry.Category.FILES, null);
         setStartSearching(false);
         setStartResourceProviders(List.of());
         startResourceRevision++;
@@ -1026,6 +1102,7 @@ public final class StartSources implements AutoCloseable {
         startPublishedResources = -1;
         if (startFileIndex != null) startFileIndex.close();
         startFileIndex = null;
+        startBindings.values().forEach(StartSources::closeStartIndex);
         startBindings.clear();
         startBoundCatalog = -1;
         startPublishedIndex = -1;
