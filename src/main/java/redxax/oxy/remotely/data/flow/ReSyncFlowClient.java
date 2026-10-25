@@ -3841,7 +3841,7 @@ public class ReSyncFlowClient {
                 && directCall.authorityEpoch == envelope.authorityEpoch() && matchesServer(envelope)
                 && (core != null && core.matchesRejection(envelope) || typed != null && typed.matchesRejection(envelope));
             finishCoreResourceCall(directCall, null, new IllegalStateException(matches
-                ? "The server rejected the typed resource request" : "The rejected resource response did not match its request"));
+                ? rejectionMessage(envelope) : "The rejected resource response did not match its request"));
             return;
         }
         if (envelope.body() instanceof ProtocolBody.OptionInvalidationEvent event) {
@@ -6477,11 +6477,15 @@ public class ReSyncFlowClient {
             projection = CoreGraphResourceProjection.project(envelope, supportedCapabilities,
                 authoringPublication != null ? authoringPublication.binding() : null);
         } catch (RuntimeException exception) {
-            failCorePending(pending, "The server returned an invalid Core graph response.");
+            failCorePending(pending, coreResponseFailure(exception.getMessage()));
             return;
         }
-        if (!projection.accepted() || coreGraphType(projection.resource()) == null) {
-            failCorePending(pending, "The server returned an invalid Core graph response.");
+        if (!projection.accepted()) {
+            failCorePending(pending, coreResponseFailure(projection.rejectionReason()));
+            return;
+        }
+        if (coreGraphType(projection.resource()) == null) {
+            failCorePending(pending, "The Core graph response has an unsupported resource type.");
             return;
         }
         traceLifecycle(serverId, "wire_accepted", "serverId", serverId, "resourceKey",
@@ -6579,6 +6583,11 @@ public class ReSyncFlowClient {
         }
         UUID active = activeCoreListCorrelations.get(new CoreListKey(pending.type(), pending.query()));
         return active == null || active.equals(pending.correlationId());
+    }
+
+    private static String coreResponseFailure(String reason) {
+        if (reason == null || reason.isBlank()) return "The server returned an invalid Core graph response.";
+        return "The Core Graph Response Was Rejected. " + reason.substring(0, Math.min(512, reason.length())).strip();
     }
 
     private boolean validCoreEnvelope(ProtocolEnvelope<Map<String, Object>> envelope) {
