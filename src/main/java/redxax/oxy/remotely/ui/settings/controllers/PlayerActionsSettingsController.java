@@ -4,6 +4,7 @@ import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.managed.PlayerActionJson;
+import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -30,6 +31,7 @@ public class PlayerActionsSettingsController {
     private boolean actionsLoaded;
     private boolean actionsLoading;
     private volatile boolean closed;
+    private boolean deletingAction;
     private Async<Void> saveChain = Async.completed(null);
     private Setting setting;
     private IconButton createButton;
@@ -110,8 +112,8 @@ public class PlayerActionsSettingsController {
         return copy;
     }
 
-    private void saveActions(List<PlayerAction> actions, String successMessage) {
-        if (closed) return;
+    private Async<Void> saveActions(List<PlayerAction> actions, String successMessage) {
+        if (closed) return Async.failed(new IllegalStateException("Player Actions Are Closed"));
         List<PlayerAction> snapshot = sanitizeActions(actions);
         String json = PlayerActionJson.write(snapshot);
         loadedActions = new ArrayList<>(snapshot);
@@ -132,6 +134,7 @@ public class PlayerActionsSettingsController {
                 });
                 return null;
             });
+            return saveChain;
         }
     }
 
@@ -149,7 +152,7 @@ public class PlayerActionsSettingsController {
                 .imagePath("create.png")
                 .onClick(() -> showPlayerActionPopup(null))
                 .accentType(ThemeManager.getAccent("nice")).build();
-        createButton.setActive(actionsLoaded && files.available());
+        createButton.setActive(actionsLoaded && files.available() && !deletingAction);
         builder.addRow("", createButton);
         setting = builder.build();
         createRow = setting.getRows().getFirst();
@@ -165,7 +168,7 @@ public class PlayerActionsSettingsController {
 
     private void refreshRows() {
         if (setting == null) return;
-        createButton.setActive(actionsLoaded && files.available());
+        createButton.setActive(actionsLoaded && files.available() && !deletingAction);
         List<PopupWidget.PopupRow> rows = new ArrayList<>();
         rows.add(createRow);
         if (!actionsLoaded) {
@@ -194,13 +197,7 @@ public class PlayerActionsSettingsController {
 
             SquareButtonWidget deleteButton = new SquareButtonWidget.Builder()
                     .imagePath("delete.png")
-                    .onClick(() -> {
-                        PlayerAction currentAction = findAction(actionUuid);
-                        if (currentAction == null) return;
-                        List<PlayerAction> currentActions = new ArrayList<>(loadedActions);
-                        currentActions.removeIf(current -> actionUuid.equals(current.uuid));
-                        saveActions(currentActions, "Action '" + currentAction.name + "' Deleted.");
-                    })
+                    .onClick(() -> confirmDelete(actionUuid))
                     .accentType(ThemeManager.getAccent("danger"))
                     .build();
 
@@ -217,6 +214,46 @@ public class PlayerActionsSettingsController {
         if (!setting.getRows().equals(rows)) setting.setRows(rows);
         actionRows.clear();
         actionRows.putAll(next);
+    }
+
+    private void confirmDelete(String actionUuid) {
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        PlayerAction current = findAction(actionUuid);
+        if (screen == null || closed || deletingAction || current == null) return;
+        PlayerAction confirmed = copyAction(current);
+        MountableButtonWidget preview = new MountableButtonWidget.Builder(confirmed.name)
+                .description(confirmed.command)
+                .hiddenText(confirmed.icon)
+                .iconPath(confirmed.icon)
+                .build();
+        preview.setActive(false);
+        DeletionPopup.show(screen, List.of(preview), DeletionPopup.Action.permanent(popup -> {
+            if (closed || deletingAction) return;
+            PlayerAction action = findAction(actionUuid);
+            if (action == null || !confirmed.name.equals(action.name) || !confirmed.icon.equals(action.icon) || !confirmed.command.equals(action.command)) {
+                new Notification("Error", "Action Changed. Open Delete Again To Confirm.", Notification.Type.ERROR);
+                popup.hide();
+                return;
+            }
+            List<PlayerAction> previous = new ArrayList<>(loadedActions);
+            List<PlayerAction> remaining = new ArrayList<>(loadedActions);
+            remaining.removeIf(value -> actionUuid.equals(value.uuid));
+            deletingAction = true;
+            preview.setDescription("Deleting Action");
+            popup.getRows().getLast().getWidgets().forEach(widget -> widget.setActive(false));
+            saveActions(remaining, "Action '" + confirmed.name + "' Deleted.").whenComplete((ignored, error) -> ScreenManager.getInstance().execute(() -> {
+                deletingAction = false;
+                if (closed) return;
+                if (error == null) {
+                    popup.hide();
+                } else {
+                    loadedActions = previous;
+                    preview.setDescription(confirmed.command);
+                    popup.getRows().getLast().getWidgets().forEach(widget -> widget.setActive(true));
+                }
+                refreshActions();
+            }));
+        }));
     }
 
     private void refreshActions() {
@@ -240,13 +277,14 @@ public class PlayerActionsSettingsController {
     }
 
     private void showPlayerActionPopup(String actionUuid) {
+        if (closed || deletingAction) return;
         PlayerAction actionToEdit = findAction(actionUuid);
         boolean isEditing = actionToEdit != null;
         
         String title = isEditing ? "Edit Player Action" : "Create Player Action";
 
         PopupWidget.Builder builder = new PopupWidget.Builder(title)
-                .width(300)
+                .width(440)
                 .setResizable(false);
 
         TextInputWidget nameField = new TextInputWidget.Builder()
@@ -259,12 +297,14 @@ public class PlayerActionsSettingsController {
                 .placeholder("Icon Path (e.g., start.png)")
                 .build();
 
-        TextInputWidget commandField = new TextInputWidget.Builder()
-                .text(isEditing ? actionToEdit.command : "")
-                .placeholder("Command (you can reference $name and $uuid)")
-                .build();
+        CodeEditorWidget commandField = new CodeEditorWidget(0, 0, 420, 140);
+        commandField.setText(isEditing ? actionToEdit.command : "");
+        commandField.setMonospace(true);
+        commandField.setShowSearchNavigation(false);
+        commandField.setPlaceholder("One Command Per Line");
 
         builder.addTitleAction(isEditing ? "Save" : "Create", () -> {
+            if (closed || deletingAction) return;
             String name = nameField.getText().trim();
             String icon = iconField.getText().trim();
             String command = commandField.getText().trim();
@@ -292,7 +332,10 @@ public class PlayerActionsSettingsController {
 
         builder.addRow("Name", nameField);
         builder.addRow("Icon", iconField);
-        builder.addRow("Command", commandField);
+        builder.addRow(new PopupWidget.PopupRow.Builder("Commands", commandField)
+                .description("One Command Per Line. Use $name, $uuid, Or Custom Variables.")
+                .minHeight(140)
+                .build());
 
         PopupWidget popup = builder.build();
         ScreenManager.getInstance().getCurrentScreen().addDrawableChild(popup);

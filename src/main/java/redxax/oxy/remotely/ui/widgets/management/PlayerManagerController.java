@@ -1425,9 +1425,10 @@ public class PlayerManagerController {
             .replace("$name", player.getName())
             .replace("$uuid", player.getUuid().toString());
 
-        executeOperation(player, PlayerOperation.Type.COMMAND, command, false).whenComplete((v, e) -> {
-            if (e != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Error", e.getMessage(), Notification.Type.ERROR));
+        submitPlayerCommands(player, command).whenComplete((result, error) -> {
+            if (error != null || result == null || !result.success() && result.outcome() != PlayerActionResult.Outcome.SUBMITTED) {
+                String reason = error != null ? "No Confirmation Received. Refresh Before Trying Again" : result == null ? "No Result Received" : result.reason();
+                ScreenManager.getInstance().execute(() -> new Notification("Commands Not Confirmed", reason, Notification.Type.ERROR));
             } else {
                 refreshPlayerState();
             }
@@ -2024,6 +2025,26 @@ public class PlayerManagerController {
                 && snapshot.players().stream().noneMatch(value -> value.uuid().equals(player.getUuid()) && value.presence() == PlayerSnapshot.Presence.ONLINE)) return false;
         if ((type == PlayerOperation.Type.WHITELIST || type == PlayerOperation.Type.UNWHITELIST) && !isWhitelistEnabled()) return false;
         return canExecutePlayerAction(actionName(type));
+    }
+
+    public Async<PlayerOperationResult> submitPlayerCommands(UnifiedPlayer player, String text) {
+        List<String> commands = Arrays.stream((text == null ? "" : text).replace("\r\n", "\n").replace('\r', '\n').split("\n"))
+                .map(String::trim).filter(command -> !command.isEmpty()).toList();
+        if (commands.isEmpty()) return Async.completed(PlayerOperationResult.failed(UUID.randomUUID().toString(), "At Least One Command Is Required"));
+        ServerUiCapabilityProvider owner = capabilities;
+        long generation = serviceGeneration;
+        Async<PlayerOperationResult> chain = Async.completed(null);
+        for (String command : commands) {
+            chain = chain.thenCompose(previous -> {
+                if (previous != null && !previous.success() && previous.outcome() != PlayerActionResult.Outcome.SUBMITTED) return Async.completed(previous);
+                if (owner != capabilities || generation != serviceGeneration) {
+                    return Async.completed(PlayerOperationResult.failed(UUID.randomUUID().toString(), "The Server Connection Changed. Refresh To Check The Result"));
+                }
+                return AsyncTools.withTimeout(submitPlayerOperation(player, PlayerOperation.Type.COMMAND, command, false), TaskSchedulers.current(), Duration.ofSeconds(25))
+                        .thenApply(result -> previous != null && previous.outcome() == PlayerActionResult.Outcome.SUBMITTED && result.success() ? previous : result);
+            });
+        }
+        return chain;
     }
 
     public Async<PlayerOperationResult> submitPlayerOperation(UnifiedPlayer player, PlayerOperation.Type type, String text, boolean flag) {

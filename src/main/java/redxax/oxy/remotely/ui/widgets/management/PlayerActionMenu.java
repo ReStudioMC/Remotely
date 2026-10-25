@@ -138,7 +138,7 @@ public final class PlayerActionMenu {
             target.setDescription("Waiting For Confirmation");
             performCommand(player, controller, command.toString(), form[0], target);
         };
-        submit[0] = new IconButton.Builder().imagePath("start.png").hint("Run Command").size(18, 18).onClick(execute).build();
+        submit[0] = new IconButton.Builder().imagePath("start.png").hint("Run Commands").size(18, 18).onClick(execute).build();
         List<TextInputWidget> fields = new ArrayList<>(variables.values());
         for (int index = 0; index < fields.size(); index++) {
             int next = index + 1;
@@ -153,10 +153,9 @@ public final class PlayerActionMenu {
     }
 
     private static void performCommand(UnifiedPlayer player, PlayerManagerController controller, String command, PopupWidget form, MountableButtonWidget target) {
-        if (!controller.supportsPlayerOperation(player, PlayerOperation.Type.COMMAND)) return;
-        AsyncTools.withTimeout(controller.submitPlayerOperation(player, PlayerOperation.Type.COMMAND, command, false), TaskSchedulers.current(), Duration.ofSeconds(25))
+        controller.submitPlayerCommands(player, command)
                 .whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (failure == null && result != null && result.success()) { form.hide(); new Notification("Command", "Command Sent For " + PlayerDetails.name(player), Notification.Type.SUCCESS); }
+                    if (failure == null && result != null && result.success()) { form.hide(); new Notification("Commands", "Commands Sent For " + PlayerDetails.name(player), Notification.Type.SUCCESS); }
                     else if (failure == null && result != null && (result.outcome() == PlayerActionResult.Outcome.SUBMITTED || result.outcome() == PlayerActionResult.Outcome.UNKNOWN)) {
                         form.hide();
                         target.setDescription(result.outcome() == PlayerActionResult.Outcome.SUBMITTED ? "Sent. Awaiting Confirmation" : "Outcome Unknown");
