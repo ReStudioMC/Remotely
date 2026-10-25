@@ -50,7 +50,7 @@ func configureControllerStartup() error {
 	if err != nil { return err }
 	if selection == nil || selection.ServiceID == "" { return errors.New("Controller Service Must Be Enrolled Before Registering Startup") }
 	release := filepath.Join(root, "releases", selection.ManifestSHA256)
-	manifest, raw, err := readControllerManifest(filepath.Join(release, "manifest.json"), selection.ManifestSHA256)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), selection.ManifestSHA256)
 	if err != nil { return err }
 	if err := verifyControllerRelease(release, manifest, raw); err != nil { return err }
 	layout, err := readControllerAccountLayout(root)

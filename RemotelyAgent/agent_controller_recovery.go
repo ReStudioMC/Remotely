@@ -61,7 +61,7 @@ func recoverControllerLegacy(root, helperDigest string, original *controllerLega
 	if !controllerLegacyRecoverySupported(original) { return errors.New("Original Controller Has No Qualified Recovery Handoff") }
 	if !controllerDigest(helperDigest) { return errors.New("Controller Recovery Release Identity Is Invalid") }
 	release := filepath.Join(root, "releases", helperDigest)
-	manifest, raw, err := readControllerManifest(filepath.Join(release, "manifest.json"), helperDigest)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), helperDigest)
 	if err != nil { return err }
 	if err := verifyControllerRelease(release, manifest, raw); err != nil { return err }
 	java, _, _, err := controllerReleaseJava(release, manifest, nil, "", "", 0)

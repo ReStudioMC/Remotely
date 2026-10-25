@@ -11,6 +11,17 @@ import (
 	"strings"
 )
 
+func readControllerModernManifest(path, expected string) (*controllerManifest, []byte, error) {
+	manifest, raw, err := readControllerManifest(path, expected)
+	if err != nil {
+		return nil, nil, err
+	}
+	if manifest.ProtocolVersion != 7 || manifest.MinimumProtocolVersion != 6 {
+		return nil, nil, errors.New("Controller Execution Requires Protocol7 Minimum6. Preserve The Original Owner And Its Retirement Records")
+	}
+	return manifest, raw, nil
+}
+
 func validateControllerOriginalObservation(record *controllerLegacyInspection) error {
 	if record.SchemaVersion != 1 || record.MinimumProtocol != 6 || !controllerActivationPattern.MatchString(record.OperationID) || !controllerDigest(record.ManifestSHA256) || !controllerDigest(record.DiscoverySHA256) || !controllerToken(record.BuildID) || !controllerActivationPattern.MatchString(record.Epoch) || record.LockIdentity == "" {
 		return errors.New("Original Controller Observation Is Invalid")

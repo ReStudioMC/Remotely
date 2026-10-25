@@ -122,7 +122,7 @@ func cmdControllerPlan(args []string) {
 	path := flags.String("manifest","","Authenticated manifest path")
 	digest := flags.String("manifest-sha256","","Authenticated manifest identity")
 	if err := flags.Parse(args); err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(2) }
-	manifest, _, err := readControllerManifest(*path,*digest)
+	manifest, _, err := readControllerModernManifest(*path,*digest)
 	if err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
 	root, err := controllerInstallRoot()
 	if err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
@@ -147,7 +147,7 @@ func cmdControllerPlan(args []string) {
 }
 
 func installControllerFiles(manifestPath, digest, source string) (map[string]string,error) {
-	manifest, raw, err := readControllerManifest(manifestPath,digest)
+	manifest, raw, err := readControllerModernManifest(manifestPath,digest)
 	if err != nil { return nil,err }
 	executable, err := os.Executable()
 	if err != nil { return nil,err }

@@ -188,11 +188,11 @@ func controllerActivationOwner(root string, layout *controllerAccountLayout, pen
 	if pending.Owner != nil && sameControllerProcess(*pending.Owner, process) && next.Epoch != "" && next.Epoch != info.Epoch {
 		return nil, "", errors.New("Controller Activation Owner Epoch Changed")
 	}
-	manifest, _, err := readControllerManifest(filepath.Join(root, "releases", next.ManifestSHA256, "manifest.json"), next.ManifestSHA256)
+	manifest, _, err := readControllerModernManifest(filepath.Join(root, "releases", next.ManifestSHA256, "manifest.json"), next.ManifestSHA256)
 	if err != nil {
 		return nil, "", err
 	}
-	if manifest.BuildID != info.Build || manifest.ReleaseID != next.ReleaseID || info.ProtocolVersion < manifest.MinimumProtocolVersion || info.MinimumProtocolVersion > manifest.ProtocolVersion {
+	if manifest.BuildID != info.Build || manifest.ReleaseID != next.ReleaseID || info.ProtocolVersion != manifest.ProtocolVersion || info.MinimumProtocolVersion != manifest.MinimumProtocolVersion {
 		return nil, "", errors.New("Launched Controller Protocol Or Release Changed")
 	}
 	active, _, err := readControllerRetirement(layout.RuntimePath)
@@ -365,7 +365,7 @@ func resumeControllerActivation(root string, layout *controllerAccountLayout, se
 	}
 	next := pending.Next
 	release := filepath.Join(root, "releases", next.ManifestSHA256)
-	manifest, manifestRaw, err := readControllerManifest(filepath.Join(release, "manifest.json"), next.ManifestSHA256)
+	manifest, manifestRaw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), next.ManifestSHA256)
 	if err != nil {
 		return nil, true, err
 	}

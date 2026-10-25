@@ -213,7 +213,7 @@ func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, se
 		return nil, errors.New("Original Owner Retirement Requires Recovery Before Controller Launch")
 	}
 	release := filepath.Join(root, "releases", digest)
-	manifest, raw, err := readControllerManifest(filepath.Join(release, "manifest.json"), digest)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), digest)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +276,7 @@ func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, se
 			if !controllerAttachable(info.Ready) {
 				return nil, fmt.Errorf("Original Controller Is %s: %s", info.Ready, info.Detail)
 			}
-			if selected == nil || selected.ManifestSHA256 != digest || info.Build != manifest.BuildID || info.ProtocolVersion < manifest.MinimumProtocolVersion || info.MinimumProtocolVersion > manifest.ProtocolVersion || selected.ServiceID != "" && selected.ServiceID != info.ServiceID {
+			if selected == nil || selected.ManifestSHA256 != digest || info.Build != manifest.BuildID || info.ProtocolVersion != manifest.ProtocolVersion || info.MinimumProtocolVersion != manifest.MinimumProtocolVersion || selected.ServiceID != "" && selected.ServiceID != info.ServiceID {
 				return nil, errors.New("Existing Controller Must Drain And Shut Down Before Selecting Another Release")
 			}
 			if selected.JavaPath != java || selected.JavaSHA256 != javaDigest || selected.JavaBytes != javaBytes {
@@ -874,7 +874,7 @@ func recoverControllerPublications(root string, account *controllerAccountIdenti
 	if err != nil { return err }
 	if selected == nil || !controllerActivationPattern.MatchString(selected.LaunchID) { return errors.New("Original Publication Selection Is Required") }
 	release := filepath.Join(root, "releases", selected.ManifestSHA256)
-	manifest, raw, err := readControllerManifest(filepath.Join(release, "manifest.json"), selected.ManifestSHA256)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), selected.ManifestSHA256)
 	if err != nil { return err }
 	if err := verifyControllerRelease(release, manifest, raw); err != nil { return err }
 	java, digest, size, err := controllerReleaseJava(release, manifest, selected, selected.JavaPath, selected.JavaSHA256, selected.JavaBytes)
@@ -1190,6 +1190,9 @@ func inspectInstalledController(discovery *controllerDiscovery) (*controllerRemo
 	info, err := inspectControllerOwner(discovery)
 	if err != nil {
 		return nil, err
+	}
+	if info.ProtocolVersion != 7 || info.MinimumProtocolVersion != 6 {
+		return nil, errors.New("Installed Controller Requires Protocol7 Minimum6. Preserve The Original Owner For Retirement")
 	}
 	if !controllerAttachable(info.Ready) {
 		if info.Detail == "" {

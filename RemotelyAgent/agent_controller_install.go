@@ -145,7 +145,7 @@ func cmdControllerInstall(args []string) {
 }
 
 func installController(manifestPath, manifestDigest, payloadPath string) (map[string]string, error) {
-	manifest, raw, err := readControllerManifest(manifestPath, manifestDigest)
+	manifest, raw, err := readControllerModernManifest(manifestPath, manifestDigest)
 	if err != nil {
 		return nil, err
 	}
