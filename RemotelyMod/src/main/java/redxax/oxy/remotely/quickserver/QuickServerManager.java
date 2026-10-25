@@ -88,7 +88,6 @@ public final class QuickServerManager {
     private static final String SOURCE_WORLD_ID_KEY = "quickServer.sourceWorldId";
     private static final String SOURCE_INSTANCE_PATH_KEY = "quickServer.sourceInstancePath";
     private static final String SOURCE_GAME_DIR_KEY = "quickServer.sourceGameDir";
-    private static final String LAST_WORLD_SYNC_KEY = "quickServer.lastWorldSync";
     private static final String LAST_MOD_SYNC_KEY = "quickServer.lastModSync";
     private static final String LAST_SUPPORT_SYNC_KEY = "quickServer.lastSupportSync";
     private static final String SUPPORT_SYNC_DIRS_KEY = "quickServer.supportSyncDirs";
@@ -179,13 +178,16 @@ public final class QuickServerManager {
             if (instance == null) {
                 continue;
             }
-            ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
-            if (!instance.isLocalLifecyclePersistent()) {
-                stopLocalServerQuietly(instance);
-                waitForStop(instance);
-                syncServerWorldBack(instance);
+            try {
+                if (instance.isLocalLifecyclePersistent()) {
+                    ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
+                } else {
+                    QuickServerSyncManager.stopAndSyncBack(instance);
+                }
+                activeQuickServers.remove(instanceId);
+            } catch (Exception e) {
+                reportSyncFailure(instance, e);
             }
-            activeQuickServers.remove(instanceId);
         }
     }
 
@@ -270,9 +272,8 @@ public final class QuickServerManager {
                     serverDirty = isServerDirty(instance);
                 }
                 if (!alreadyRunning) {
-                    if (serverDirty && !startServer) {
-                        change(notification, "Recovery Pending", "Start Server To Recover", Notification.Type.WARN, null, false);
-                        return;
+                    if (serverDirty) {
+                        throw new IOException("Original World Recovery Is Still Pending");
                     }
                     change(notification, "Syncing World", world.worldName(), Notification.Type.INFO, null, true);
                     syncWorldToServer(world, instance);
@@ -359,23 +360,19 @@ public final class QuickServerManager {
         }
         new Thread(() -> {
             try {
-                ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
-                stopLocalServerQuietly(instance);
-                waitForStop(instance);
-                syncServerWorldBack(instance);
+                QuickServerSyncManager.stopAndSyncBack(instance);
                 activeQuickServers.remove(instanceId);
+            } catch (Exception e) {
+                reportSyncFailure(instance, e);
             } finally {
                 activeDisconnectStops.remove(instanceId);
             }
         }, "Remotely Quick Server Disconnect Stop").start();
     }
 
-    private static void stopLocalServerQuietly(Instance instance) {
-        try {
-            LocalServerControllerClient.stop(instance);
-        } catch (IOException e) {
-            RebaseLogger.log("Could not stop quick server " + instance.getName() + ": " + e.getMessage());
-        }
+    private static void reportSyncFailure(Instance instance, Exception failure) {
+        RebaseLogger.log("Could not sync quick server " + instance.getName() + ": " + cleanMessage(failure));
+        ScreenManager.getInstance().execute(() -> new Notification("Quick Server Sync Failed", cleanMessage(failure), Notification.Type.ERROR));
     }
 
     public static WorldContext currentWorld() {
@@ -724,55 +721,16 @@ public final class QuickServerManager {
 
     private static void syncWorldToServer(WorldContext world, Instance instance) throws IOException {
         saveCurrentWorld();
-        Path target = Path.of(instance.getPath()).resolve("world");
-        QuickServerSyncManager.syncWorld(world.worldPath(), target);
-        markServerClean(instance);
+        QuickServerSyncManager.syncWorldToServer(instance, world.worldPath());
     }
 
-    private static void syncServerWorldBack(Instance instance) {
-        syncServerWorldBack(instance, null);
-    }
-
-    private static void syncServerWorldBack(Instance instance, Notification notification) {
-        Notification progress = notification;
-        boolean standalone = progress == null;
-        try {
-            String sourceWorldPath = instance.getSettings().getProperty(SOURCE_WORLD_PATH_KEY, "");
-            if (sourceWorldPath.isBlank()) {
-                return;
-            }
-            Path source = Path.of(instance.getPath()).resolve("world");
-            Path target = Path.of(sourceWorldPath);
-            if (Files.isDirectory(source) && Files.isDirectory(target)) {
-                if (progress == null) {
-                    progress = new Notification.Builder().message("Syncing World Back").description(displayWorldName(target)).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
-                } else {
-                    change(progress, "Syncing World Back", displayWorldName(target), Notification.Type.INFO, null, true);
-                }
-                instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_SYNCING_BACK);
-                instance.save().join();
-                QuickServerSyncManager.syncWorld(source, target);
-                markServerClean(instance);
-                if (standalone) {
-                    change(progress, "World Synced", displayWorldName(target), Notification.Type.SUCCESS, null, false);
-                }
-            }
-        } catch (Exception e) {
-            Notification errorNotification = progress;
-            if (errorNotification == null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Quick Server Sync Failed", cleanMessage(e), Notification.Type.ERROR));
-            } else {
-                change(errorNotification, "Quick Server Sync Failed", cleanMessage(e), Notification.Type.ERROR, null, false);
-            }
-        }
+    private static void syncServerWorldBack(Instance instance, Notification notification) throws IOException {
+        change(notification, "Syncing World Back", instance.getName(), Notification.Type.INFO, null, true);
+        QuickServerSyncManager.syncBack(instance);
     }
 
     private static void resolveDirtyWorldState(WorldContext world, Instance instance, Notification notification, boolean startServer) throws IOException {
         if (!isServerDirty(instance)) {
-            return;
-        }
-        if (!serverWorldLooksNewer(instance)) {
-            markServerClean(instance);
             return;
         }
         if (startServer && sourceChangedAfterDirty(instance)) {
@@ -794,15 +752,7 @@ public final class QuickServerManager {
     }
 
     private static void markServerDirty(Instance instance) {
-        instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_SERVER_DIRTY);
-        instance.getSettings().setProperty(LAST_SERVER_DIRTY_KEY, Instant.now().toString());
-        instance.save().join();
-    }
-
-    private static void markServerClean(Instance instance) {
-        instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_CLEAN);
-        instance.getSettings().setProperty(LAST_WORLD_SYNC_KEY, Instant.now().toString());
-        instance.save().join();
+        QuickServerSyncManager.markServerDirty(instance);
     }
 
     private static boolean serverWorldLooksNewer(Instance instance) {
@@ -1371,10 +1321,6 @@ public final class QuickServerManager {
         };
     }
 
-    private static String displayWorldName(Path worldPath) {
-        return worldPath != null && worldPath.getFileName() != null ? worldPath.getFileName().toString() : "Singleplayer World";
-    }
-
     private static void prepareServer(Instance instance, Notification notification) throws IOException {
         InstanceFactory factory = new InstanceFactory();
         boolean preferredBuildResolved = resolvePreferredServerBuild(instance, factory);
@@ -1612,17 +1558,6 @@ public final class QuickServerManager {
             }
         } while ((current & 0x80) != 0);
         return value;
-    }
-
-    private static void waitForStop(Instance instance) {
-        long deadline = System.currentTimeMillis() + 30_000L;
-        while (System.currentTimeMillis() < deadline) {
-            LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
-            if (status == null || !status.knownSession || status.pid <= 0 || "STOPPED".equalsIgnoreCase(status.state) || "CRASHED".equalsIgnoreCase(status.state)) {
-                return;
-            }
-            sleep(500);
-        }
     }
 
     private static Path resolveWorldPath(IntegratedServer server) {

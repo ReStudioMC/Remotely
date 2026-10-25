@@ -20,13 +20,18 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 public final class QuickServerSyncManager {
     private static final String QUICK_SERVER_ENABLED_KEY = "quickServer.enabled";
     private static final String SOURCE_WORLD_PATH_KEY = "quickServer.sourceWorldPath";
     private static final String LAST_WORLD_SYNC_KEY = "quickServer.lastWorldSync";
+    private static final String LAST_SERVER_DIRTY_KEY = "quickServer.lastServerDirty";
+    private static final String SYNC_GENERATION_KEY = "quickServer.syncGeneration";
     private static final String SYNC_STATE_KEY = "quickServer.syncState";
     private static final String SYNC_STATE_CLEAN = "clean";
+    private static final String SYNC_STATE_SERVER_DIRTY = "serverDirty";
     private static final String SYNC_STATE_SYNCING_BACK = "syncingBack";
     private static final Set<String> WORLD_SYNC_EXCLUDES = Set.of("session.lock", "remotely-quick-server.properties");
     private static final Set<String> activeSyncs = BrowserSafeState.set();
@@ -44,53 +49,46 @@ public final class QuickServerSyncManager {
         if (!isQuickServer(instance) || instance.getInstanceId() == null || instance.getInstanceId().isBlank()) {
             return;
         }
-        String key = instance.getInstanceId();
-        if (!activeSyncs.add(key)) {
+        SyncStamp stamp = capture(instance);
+        if (!activeSyncs.add(stamp.id())) {
             return;
         }
         Thread.ofVirtual().name("Remotely Quick Server Sync Back").start(() -> {
             try {
-                if (!waitUntilStopped(instance)) {
-                    throw new IOException("Server Did Not Stop");
-                }
-                syncBack(instance);
+                syncBack(instance, stamp);
             } catch (Exception e) {
                 ScreenManager.getInstance().execute(() -> new Notification("Quick Server Sync Failed", cleanMessage(e), Notification.Type.ERROR));
             } finally {
-                activeSyncs.remove(key);
+                activeSyncs.remove(stamp.id());
             }
         });
     }
 
     public static void stopAndSyncBack(Instance instance) throws IOException {
-        if (!isQuickServer(instance)) {
-            return;
-        }
-        ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
+        SyncStamp stamp = reserve(instance);
         try {
+            requireCurrent(instance, stamp);
+            ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
             LocalServerControllerClient.stop(instance);
-        } catch (IOException e) {
-            LocalServerControllerModels.StatusResponse status = e instanceof LocalServerControllerClient.ControllerRequestException controllerException ? controllerException.getStatus() : null;
-            if (status == null || (!"STOPPED".equalsIgnoreCase(status.state) && !"CRASHED".equalsIgnoreCase(status.state))) {
-                throw e;
-            }
+            syncBack(instance, stamp);
+        } finally {
+            activeSyncs.remove(stamp.id());
         }
-        if (!waitUntilStopped(instance)) {
-            throw new IOException("Server Did Not Stop");
-        }
-        syncBack(instance);
     }
 
-    private static boolean waitUntilStopped(Instance instance) {
-        long deadline = System.currentTimeMillis() + 45_000L;
-        while (System.currentTimeMillis() < deadline) {
+    private static void waitUntilStopped(Instance instance, SyncStamp stamp) throws IOException {
+        long deadline = System.nanoTime() + 45_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            requireCurrent(instance, stamp);
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
-            if (status == null || !status.knownSession || status.pid <= 0 || isStoppedState(status.state)) {
-                return true;
+            if (status != null && status.ok && status.knownSession && status.current(instance) && !status.stopFailed
+                    && isStoppedState(status.state) && status.pids != null && status.pids.isEmpty()
+                    && !"RUNNING".equalsIgnoreCase(status.desiredState)) {
+                return;
             }
             sleep(500);
         }
-        return false;
+        throw new IOException("Server Stop Was Not Confirmed");
     }
 
     private static boolean isStoppedState(String state) {
@@ -98,22 +96,125 @@ public final class QuickServerSyncManager {
         return normalized.equals("STOPPED") || normalized.equals("CRASHED");
     }
 
-    private static void syncBack(Instance instance) throws IOException {
-        String sourceWorldPath = instance.getSettings().getProperty(SOURCE_WORLD_PATH_KEY, "");
-        if (sourceWorldPath.isBlank()) {
+    public static void syncBack(Instance instance) throws IOException {
+        SyncStamp stamp = reserve(instance);
+        try {
+            syncBack(instance, stamp);
+        } finally {
+            activeSyncs.remove(stamp.id());
+        }
+    }
+
+    private static void syncBack(Instance instance, SyncStamp stamp) throws IOException {
+        requireCurrent(instance, stamp);
+        if (SYNC_STATE_CLEAN.equalsIgnoreCase(stamp.state())) {
             return;
         }
-        Path source = Path.of(instance.getPath()).resolve("world");
-        Path target = Path.of(sourceWorldPath);
+        if (!SYNC_STATE_SERVER_DIRTY.equalsIgnoreCase(stamp.state()) && !SYNC_STATE_SYNCING_BACK.equalsIgnoreCase(stamp.state())) {
+            throw new IOException("No Pending World Sync Was Recorded");
+        }
+        waitUntilStopped(instance, stamp);
+        if (stamp.sourceWorldPath() == null || stamp.sourceWorldPath().isBlank()) {
+            throw new IOException("Original World Path Is Unavailable");
+        }
+        Path source = Path.of(stamp.path()).resolve("world");
+        Path target = Path.of(stamp.sourceWorldPath());
         if (!Files.isDirectory(source) || !Files.isDirectory(target)) {
-            return;
+            throw new IOException("Original World Directory Is Unavailable");
         }
-        instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_SYNCING_BACK);
-        instance.save().join();
+        stamp = changeState(instance, stamp, SYNC_STATE_SYNCING_BACK, false);
         syncWorld(source, target);
-        instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_CLEAN);
-        instance.getSettings().setProperty(LAST_WORLD_SYNC_KEY, Instant.now().toString());
-        instance.save().join();
+        waitUntilStopped(instance, stamp);
+        changeState(instance, stamp, SYNC_STATE_CLEAN, true);
+    }
+
+    public static void syncWorldToServer(Instance instance, Path source) throws IOException {
+        SyncStamp stamp = reserve(instance);
+        try {
+            requireCurrent(instance, stamp);
+            if (SYNC_STATE_SERVER_DIRTY.equalsIgnoreCase(stamp.state()) || SYNC_STATE_SYNCING_BACK.equalsIgnoreCase(stamp.state())) {
+                throw new IOException("Original World Recovery Is Still Pending");
+            }
+            syncWorld(source, Path.of(stamp.path()).resolve("world"));
+            changeState(instance, stamp, SYNC_STATE_CLEAN, true);
+        } finally {
+            activeSyncs.remove(stamp.id());
+        }
+    }
+
+    public static void markServerDirty(Instance instance) {
+        CompletableFuture<Void> saved;
+        synchronized (instance) {
+            instance.getSettings().setProperty(SYNC_GENERATION_KEY, UUID.randomUUID().toString());
+            instance.getSettings().setProperty(SYNC_STATE_KEY, SYNC_STATE_SERVER_DIRTY);
+            instance.getSettings().setProperty(LAST_SERVER_DIRTY_KEY, Instant.now().toString());
+            saved = instance.save();
+        }
+        saved.join();
+    }
+
+    private static SyncStamp reserve(Instance instance) throws IOException {
+        if (instance == null) throw new IOException("Original Quick Server Is Unavailable");
+        synchronized (instance) {
+            if (!isQuickServer(instance) || instance.getInstanceId() == null || instance.getInstanceId().isBlank()) {
+                throw new IOException("Original Quick Server Is Unavailable");
+            }
+            SyncStamp stamp = capture(instance);
+            if (!activeSyncs.add(stamp.id())) {
+                throw new IOException("Quick Server Sync Is Already Running");
+            }
+            return stamp;
+        }
+    }
+
+    private static SyncStamp capture(Instance instance) {
+        synchronized (instance) {
+            return new SyncStamp(instance.getInstanceId(), instance.getPath(), instance.getSettings().getProperty(SOURCE_WORLD_PATH_KEY),
+                    instance.getSettings().getProperty(SYNC_GENERATION_KEY), instance.getSettings().getProperty(LAST_SERVER_DIRTY_KEY),
+                    instance.getSettings().getProperty(SYNC_STATE_KEY), instance.getSettings().getProperty(LAST_WORLD_SYNC_KEY));
+        }
+    }
+
+    private static void requireCurrent(Instance instance, SyncStamp stamp) throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException("Quick Server Sync Interrupted");
+        }
+        if (!isQuickServer(instance) || !stamp.equals(capture(instance))) {
+            throw new IOException("Original Quick Server Sync Changed");
+        }
+    }
+
+    private static SyncStamp changeState(Instance instance, SyncStamp stamp, String state, boolean complete) throws IOException {
+        CompletableFuture<Void> saved;
+        SyncStamp changed = null;
+        try {
+            synchronized (instance) {
+                requireCurrent(instance, stamp);
+                instance.getSettings().setProperty(SYNC_STATE_KEY, state);
+                if (complete) instance.getSettings().setProperty(LAST_WORLD_SYNC_KEY, Instant.now().toString());
+                changed = capture(instance);
+                saved = instance.save();
+            }
+            saved.join();
+        } catch (RuntimeException failure) {
+            synchronized (instance) {
+                if (changed != null && changed.equals(capture(instance))) {
+                    restore(instance, SYNC_STATE_KEY, stamp.state());
+                    restore(instance, LAST_WORLD_SYNC_KEY, stamp.lastSync());
+                }
+            }
+            throw new IOException("Quick Server Sync State Could Not Be Saved", failure);
+        }
+        requireCurrent(instance, changed);
+        return changed;
+    }
+
+    private static void restore(Instance instance, String key, String value) {
+        if (value == null) instance.getSettings().remove(key);
+        else instance.getSettings().setProperty(key, value);
+    }
+
+    private record SyncStamp(String id, String path, String sourceWorldPath, String generation, String dirtyAt, String state, String lastSync) {
     }
 
     public static void syncWorld(Path source, Path target) throws IOException {
@@ -285,11 +386,12 @@ public final class QuickServerSyncManager {
         return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
     }
 
-    private static void sleep(long millis) {
+    private static void sleep(long millis) throws IOException {
         try {
             Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new IOException("Quick Server Sync Interrupted", e);
         }
     }
 }
