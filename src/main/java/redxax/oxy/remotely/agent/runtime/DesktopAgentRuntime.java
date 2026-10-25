@@ -52,7 +52,7 @@ public final class DesktopAgentRuntime {
         AuthorityFence connectionFence = new AuthorityFence(studio.authorityClock());
         DesktopAgentRegistry registry = new DesktopAgentRegistry(instances);
         Identity identity = new Identity(studio);
-        AgentConsent access = new AgentConsent(identity::principal, registry::owned, fence, connectionFence);
+        AgentConsent access = new AgentConsent(identity::principal, registry::owned, registry::taskOwned, fence, connectionFence);
         AgentDirectory[] owner = new AgentDirectory[1];
         Path agents = applicationDirectory.resolve("agents");
         DesktopAgentDiscovery discovery = new DesktopAgentDiscovery(Executors.IO, agents,

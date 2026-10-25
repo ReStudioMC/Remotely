@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.runtime;
 
+import restudio.rebase.agent.AgentAuthority.TaskOwner;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.agent.AgentException;
 import restudio.rebase.agent.AgentResult;
@@ -15,6 +16,7 @@ import restudio.rebase.controller.ControllerCatalogue;
 import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.controller.ControllerOwner;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.settings.ControllerSettingsClient;
 import restudio.rebase.settings.ControllerSettingsModels;
 import restudio.rebase.agent.server.AgentServerLogs;
@@ -46,10 +48,10 @@ import restudio.rebase.util.Executors;
 import restudio.rebase.util.RebaseLogger;
 import restudio.rebase.util.ssh.SSHManager;
 import restudio.rescreen.platform.Async;
+import restudio.resync.contract.canonical.CanonicalDigests;
 
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
-import restudio.resync.contract.canonical.CanonicalDigests;
 import java.util.LinkedHashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -71,6 +73,8 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private boolean admitting;
     private volatile boolean closed;
     private Async<?> preparation;
+    private Async<Void> admissionReady = Async.pending();
+    private Async<Void> admissionRefresh = Async.completed(null);
     private DesktopAgentWorkspace workspaces;
     private final Map<String, ControllerObservation> controllerObservations = new LinkedHashMap<>();
 
@@ -107,27 +111,53 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     }
 
     @Override
+    public Async<Void> awaitAdmission() {
+        refresh();
+        Async<Void> pending;
+        AdmissionChange change = null;
+        synchronized (publicationLock) {
+            Admission state = admission();
+            if (state == Admission.LOADING && admissionReady.isDone()) change = requestAdmission(instances.catalog().revision());
+            pending = admissionReady;
+        }
+        beginAdmission(change);
+        return isolated(pending);
+    }
+
+    private static <T> Async<T> isolated(Async<T> source) {
+        Async<T> view = Async.pending();
+        source.whenComplete((value, failure) -> {
+            if (failure == null) view.complete(value);
+            else view.fail(failure);
+        });
+        return view;
+    }
+
+    @Override
     public void retryAdmission() {
-        long ticket;
+        Async<Void> refreshed = Async.pending();
+        AdmissionChange change;
         synchronized (publicationLock) {
             if (closed) return;
-            ticket = generation;
+            change = requestAdmission(instances.catalog().revision());
+            admissionRefresh = refreshed;
         }
-        Map<ControllerTransport, ControllerUiAccess> controllers = new IdentityHashMap<>();
-        for (Instance.Binding binding : instances.catalog().bindings()) {
-            if (!binding.current() || binding.backend() == null) continue;
-            ControllerUiAccess access = binding.backend().getFeature(ControllerUiAccess.class).orElse(null);
-            if (access != null) controllers.putIfAbsent(access.transport(), access);
+        beginAdmission(change);
+        try {
+            Map<ControllerTransport, ControllerUiAccess> controllers = new IdentityHashMap<>();
+            for (Instance.Binding binding : instances.catalog().bindings()) {
+                if (!binding.current() || binding.backend() == null) continue;
+                ControllerUiAccess access = binding.backend().getFeature(ControllerUiAccess.class).orElse(null);
+                if (access != null) controllers.putIfAbsent(access.transport(), access);
+            }
+            Async.allOf(controllers.values().stream().map(ControllerUiAccess::refresh).toArray(Async<?>[]::new))
+                    .whenComplete((ignored, failure) -> {
+                        if (failure == null) refreshed.complete(null);
+                        else refreshed.fail(failure);
+                    });
+        } catch (RuntimeException failure) {
+            refreshed.fail(failure);
         }
-        Async.allOf(controllers.values().stream().map(ControllerUiAccess::refresh).toArray(Async<?>[]::new))
-                .whenComplete((ignored, failure) -> {
-                    AdmissionChange change;
-                    synchronized (publicationLock) {
-                        if (closed || ticket != generation) return;
-                        change = requestAdmission(instances.catalog().revision());
-                    }
-                    beginAdmission(change);
-                });
     }
 
     public AutoCloseable registerAuthorityPublication(AuthorityPublication publication) {
@@ -164,6 +194,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         try (OwnerPublications.Scope ignored = authority.open()) {
             requestedRevision = revision;
             generation++;
+            if (admissionReady.isDone()) admissionReady = Async.pending();
             resident = new Prepared(revision, new Snapshot(revision + ":loading:" + generation, resident.snapshot().servers()),
                     resident.entries(), resident.resources(), true, "Server Catalog Is Loading");
             AdmissionChange change = new AdmissionChange(!admitting, preparation);
@@ -186,13 +217,16 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         try {
             Executors.IO.execute(this::admit);
         } catch (RejectedExecutionException failure) {
+            AdmissionCompletion completion;
             synchronized (publicationLock) {
                 admitting = false;
                 if (closed) return;
                 try (OwnerPublications.Scope ignored = authority.open()) {
                     resident = new Prepared(requestedRevision, new Snapshot(requestedRevision + ":unavailable", List.of()), resident.entries(), resident.resources(), false, "Server Catalog Is Unavailable");
                 }
+                completion = finishAdmission(failure);
             }
+            deliver(completion);
             RebaseLogger.log("Agent catalog admission failed: " + failure.getMessage());
         }
     }
@@ -201,13 +235,16 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         long ticket;
         Prepared previous;
         InstanceManager.Catalog catalog;
+        Async<Void> refreshed;
         synchronized (publicationLock) {
             if (closed) return;
             ticket = generation;
             previous = resident;
             catalog = instances.catalog();
+            refreshed = admissionRefresh;
         }
         try {
+            await(isolated(refreshed), ticket, System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
             observeControllers(catalog, ticket);
             for (Instance.Binding binding : catalog.bindings()) {
                 if (binding.current() && binding.backend() == null && local(binding.metadata()) && binding.owner().getBackend() == null) {
@@ -219,6 +256,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             if (prepared.entries().values().stream().anyMatch(entry -> !entry.controllerCurrent())) {
                 throw new IllegalStateException("Server Controller Publication Changed");
             }
+            AdmissionCompletion completion = null;
             synchronized (publicationLock) {
                 if (closed) return;
                 if (ticket == generation && instances.catalogCurrent(catalog) && prepared.revision().equals(requestedRevision)) {
@@ -226,10 +264,15 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                         resident = prepared;
                         admitting = false;
                     }
-                    return;
+                    completion = finishAdmission(null);
                 }
             }
+            if (completion != null) {
+                deliver(completion);
+                return;
+            }
         } catch (RuntimeException failure) {
+            AdmissionCompletion completion = null;
             synchronized (publicationLock) {
                 if (closed) return;
                 if (ticket == generation && instances.catalogCurrent(catalog) && catalog.revision().equals(requestedRevision)) {
@@ -237,19 +280,48 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                         resident = new Prepared(requestedRevision, new Snapshot(requestedRevision + ":unavailable", List.of()), resident.entries(), resident.resources(), false, "Server Catalog Is Unavailable");
                         admitting = false;
                     }
-                    RebaseLogger.log("Agent catalog admission failed: " + failure.getMessage());
-                    return;
+                    completion = finishAdmission(failure);
                 }
             }
+            if (completion != null) {
+                deliver(completion);
+                RebaseLogger.log("Agent catalog admission failed: " + failure.getMessage());
+                return;
+            }
         }
+        AdmissionCompletion completion = null;
         synchronized (publicationLock) {
             if (closed) return;
             if (ticket == generation) {
                 admitting = false;
-                return;
+                completion = finishAdmission(new CancellationException("Server Catalog Admission Changed"));
             }
         }
+        if (completion != null) {
+            deliver(completion);
+            return;
+        }
         submitAdmission();
+    }
+
+    private AdmissionCompletion finishAdmission(Throwable failure) {
+        Async<Void> pending = admissionReady;
+        admissionReady = failure == null ? Async.completed(null) : Async.failed(failure);
+        admissionRefresh = Async.completed(null);
+        return new AdmissionCompletion(pending, admissionReady, generation);
+    }
+
+    private void deliver(AdmissionCompletion completion) {
+        synchronized (publicationLock) {
+            Async<Void> outcome = completion.ticket() == generation ? completion.outcome() : admissionReady;
+            outcome.whenComplete((ignored, failure) -> {
+                if (failure == null) completion.pending().complete(null);
+                else completion.pending().fail(failure);
+            });
+        }
+    }
+
+    private record AdmissionCompletion(Async<Void> pending, Async<Void> outcome, long ticket) {
     }
 
     private void requireAdmission(long ticket, InstanceManager.Catalog catalog) {
@@ -284,6 +356,8 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     public void close() {
         List<ControllerObservation> observations;
         Async<?> pending;
+        Async<Void> refreshed;
+        AdmissionCompletion completion;
         synchronized (publicationLock) {
             if (closed) return;
             try (OwnerPublications.Scope ignored = authority.open()) {
@@ -292,12 +366,16 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                 resident = new Prepared("closed", new Snapshot("closed", List.of()), Map.of(), Map.of(), false, "Server Catalog Is Closed");
                 pending = preparation;
                 preparation = null;
+                refreshed = admissionRefresh;
+                completion = finishAdmission(new IllegalStateException("Server Catalog Is Closed"));
                 observations = List.copyOf(controllerObservations.values());
                 controllerObservations.clear();
             }
         }
         instances.removeCatalogListener(invalidation);
+        deliver(completion);
         if (pending != null) pending.cancel();
+        refreshed.cancel();
         observations.forEach(ControllerObservation::close);
     }
 
@@ -489,6 +567,87 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     public boolean owned(String targetId) {
         Entry entry = current(targetId);
         return entry != null && entry.ownedBinding() && (local(entry.binding.metadata()) || entry.connected());
+    }
+
+    public boolean taskOwned(String targetId) {
+        return taskOwner(targetId) != null;
+    }
+
+    @Override
+    public TaskOwner taskOwner(String targetId) {
+        return owner(targetId, true, null);
+    }
+
+    @Override
+    public TaskOwner turnOwner(AgentTarget target) {
+        return owner(target.id(), false, target.connectionGeneration());
+    }
+
+    private TaskOwner owner(String targetId, boolean connected, String generation) {
+        if (closed) return null;
+        Instance.Binding binding = instances.registeredBinding(targetId);
+        if (binding == null || connected && !supported(binding) || generation != null && !generation.equals(binding.generation())) return null;
+        try {
+            TaskOwnership owner = new TaskOwnership(binding, connected);
+            return owner.current() ? owner : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private final class TaskOwnership implements TaskOwner {
+        private final String id;
+        private final Instance owner;
+        private final ServerBackend backend;
+        private final String backendStamp;
+        private final long connectionGeneration;
+        private final boolean connected;
+        private final boolean task;
+        private final SSHManager.ConnectionBinding connection;
+        private final ControllerUiAccess access;
+        private final ControllerBinding controller;
+
+        private TaskOwnership(Instance.Binding binding, boolean requireConnection) {
+            id = binding.metadata().id();
+            owner = binding.owner();
+            backend = binding.backend();
+            backendStamp = owner.backendStamp();
+            connectionGeneration = binding.connectionGeneration();
+            task = requireConnection;
+            connected = backend != null && backend.isConnected();
+            if (requireConnection && !connected) throw new IllegalStateException("Task Connection Is Unavailable");
+            connection = connected && backend instanceof SshBackend ssh ? ssh.captureConnection() : null;
+            access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+            controller = access == null ? null : Objects.requireNonNull(access.binding(), "controller binding");
+        }
+
+        @Override
+        public boolean current() {
+            try {
+                if (!bindingCurrent(instances.registeredBinding(id))) return false;
+                if ((backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null)) != access) return false;
+                if (access != null && !controllerIdentity(controller, access.binding())) return false;
+                return bindingCurrent(instances.registeredBinding(id));
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+
+        private boolean bindingCurrent(Instance.Binding live) {
+            return !closed && live != null && live.owner() == owner && live.backend() == backend && owner.currentBackend() == backend
+                    && live.connectionGeneration() == connectionGeneration && backendStamp.equals(owner.backendStamp())
+                    && (backend != null && backend.isConnected()) == connected && (!task || supported(live)) && (connection == null || connection.current());
+        }
+    }
+
+    private static boolean controllerIdentity(ControllerBinding expected, ControllerBinding live) {
+        if (expected == null || live == null || expected.scope() == null || live.scope() == null) return false;
+        ControllerScope before = expected.scope();
+        ControllerScope after = live.scope();
+        return Objects.equals(before.serviceId(), after.serviceId()) && Objects.equals(before.epoch(), after.epoch())
+                && Objects.equals(before.workspaceId(), after.workspaceId()) && Objects.equals(before.requestNamespace(), after.requestNamespace())
+                && expected.kind() == live.kind() && Objects.equals(expected.profileId(), live.profileId())
+                && Objects.equals(expected.instanceId(), live.instanceId()) && Objects.equals(expected.association(), live.association());
     }
 
     private Entry current(String id) {

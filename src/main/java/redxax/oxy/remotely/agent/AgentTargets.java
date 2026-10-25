@@ -1,9 +1,11 @@
 package redxax.oxy.remotely.agent;
 
+import restudio.rebase.agent.AgentAuthority.TaskOwner;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.agent.AgentTarget;
 import restudio.rebase.agent.server.AgentServerRegistry;
 import restudio.resync.contract.canonical.CanonicalDigests;
+import restudio.rescreen.platform.Async;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -22,6 +24,8 @@ public final class AgentTargets implements AgentServerRegistry {
     public record Availability(String revision, Admission admission, String detail) {
         public boolean available() { return admission == Admission.READY; }
     }
+
+    public record Stamp(String revision) { }
 
     private final AgentServerRegistry source;
     private Availability availability;
@@ -60,6 +64,15 @@ public final class AgentTargets implements AgentServerRegistry {
     public void retryAdmission() { source.retryAdmission(); }
 
     @Override
+    public TaskOwner taskOwner(String id) { return source.taskOwner(id); }
+
+    @Override
+    public TaskOwner turnOwner(AgentTarget target) { return source.turnOwner(target); }
+
+    @Override
+    public Async<Void> awaitAdmission() { return source.awaitAdmission(); }
+
+    @Override
     public synchronized Snapshot snapshot() {
         Snapshot next = Objects.requireNonNull(source.snapshot(), "server snapshot");
         synchronized (this) {
@@ -95,6 +108,21 @@ public final class AgentTargets implements AgentServerRegistry {
             selection = new Selection(CanonicalDigests.hex(CanonicalDigests.sha256((admitted.revision() + "\n" + String.join("\n", ids.stream().sorted().toList())).getBytes(StandardCharsets.UTF_8))), selected);
             return selection;
         }
+    }
+
+    public synchronized Stamp stamp(AgentContext context, Set<String> ids) {
+        Selection admitted = select(ids);
+        if (!admitted.revision().equals(context.stamp().targetRevision()) || !admitted.targets().equals(context.targets())) {
+            throw new IllegalStateException("Agent Selection Changed Before Sending");
+        }
+        Stamp stamp = new Stamp(resident.revision());
+        if (!current(stamp)) throw new IllegalStateException("Server Catalog Changed Before Sending");
+        return stamp;
+    }
+
+    public boolean current(Stamp stamp) {
+        if (stamp == null || source.admission() != Admission.READY || !stamp.revision().equals(source.snapshot().revision())) return false;
+        return source.admission() == Admission.READY && stamp.revision().equals(source.snapshot().revision());
     }
 
     @Override

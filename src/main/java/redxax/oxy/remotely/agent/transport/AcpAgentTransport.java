@@ -666,9 +666,14 @@ public final class AcpAgentTransport implements AgentTransport {
     public Async<JsonObject> prompt(AgentPrompt payload, Admission origin) { return prompt(payload, origin, () -> { }); }
 
     @Override
-    public Async<JsonObject> prompt(AgentPrompt payload, Admission origin, Runnable dispatched) { return prompt(payload, origin, dispatched, null); }
+    public Async<JsonObject> prompt(AgentPrompt payload, Admission origin, Runnable dispatched) {
+        return prompt(payload, origin == null ? null : new PromptAdmission(origin, origin), dispatched, null);
+    }
 
-    private Async<JsonObject> prompt(AgentPrompt payload, Admission origin, Runnable dispatched, Async<JsonObject> waiting) {
+    @Override
+    public Async<JsonObject> prompt(AgentPrompt payload, PromptAdmission origin, Runnable dispatched) { return prompt(payload, origin, dispatched, null); }
+
+    private Async<JsonObject> prompt(AgentPrompt payload, PromptAdmission origin, Runnable dispatched, Async<JsonObject> waiting) {
         PromptPlan plan;
         try {
             validatePrompt(payload);
@@ -694,7 +699,7 @@ public final class AcpAgentTransport implements AgentTransport {
         });
     }
 
-    private synchronized PromptPlan admitPrompt(Admission origin, Async<JsonObject> waiting) {
+    private synchronized PromptPlan admitPrompt(PromptAdmission origin, Async<JsonObject> waiting) {
         Ready value = ready;
         if (value == null || closed || !current.getAsBoolean()) throw new IllegalStateException("Agent Is Not Connected");
         if (waiting != null && waitingPrompt != waiting || waitingPrompt != null && waitingPrompt != waiting) throw new Stale();
@@ -708,9 +713,10 @@ public final class AcpAgentTransport implements AgentTransport {
         if (promptSequence == Long.MAX_VALUE) throw new IllegalStateException("Agent Prompt Identity Is Exhausted");
         Admission base = admission(controlEpoch, duplex);
         if (origin != null) {
-            origin.admit();
+            origin.dispatch().admit();
+            origin.response().admit();
             Admission channel = base;
-            base = new Admission(origin.authority(), () -> origin.identity().getAsBoolean() && channel.current());
+            base = new Admission(origin.response().authority(), () -> origin.response().identity().getAsBoolean() && channel.current());
         }
         long promptId = ++promptSequence;
         prompting = true;
@@ -722,10 +728,12 @@ public final class AcpAgentTransport implements AgentTransport {
         Admission prepared = narrow(response, () -> permissionPrompt == promptId);
         promptAdmission = prepared;
         executionAdmission = prepared;
-        return new PromptDispatch(value, promptId, prepared, response, settled);
+        Admission dispatch = origin == null ? prepared
+                : new Admission(origin.dispatch().authority(), () -> origin.dispatch().current() && prepared.current());
+        return new PromptDispatch(value, promptId, dispatch, response, settled);
     }
 
-    private Async<JsonObject> waitForControls(AgentPrompt payload, Admission origin, Runnable dispatched, Async<JsonObject> result, Async<Void> controls) {
+    private Async<JsonObject> waitForControls(AgentPrompt payload, PromptAdmission origin, Runnable dispatched, Async<JsonObject> result, Async<Void> controls) {
         controls.whenComplete((ignored, failure) -> {
             if (failure != null) {
                 synchronized (this) { if (waitingPrompt == result) waitingPrompt = null; }

@@ -42,6 +42,7 @@ public final class AgentConsent implements AgentAccess {
 
     private final Supplier<Principal> principals;
     private final Predicate<String> owned;
+    private final Predicate<String> taskOwned;
     private final AuthorityFence fence;
     private final AuthorityFence connectionFence;
     private Principal principal;
@@ -62,9 +63,14 @@ public final class AgentConsent implements AgentAccess {
     }
 
     public AgentConsent(Supplier<Principal> principals, Predicate<String> owned, AuthorityFence fence, AuthorityFence connectionFence) {
+        this(principals, owned, owned, fence, connectionFence);
+    }
+
+    public AgentConsent(Supplier<Principal> principals, Predicate<String> owned, Predicate<String> taskOwned, AuthorityFence fence, AuthorityFence connectionFence) {
         this.connectionFence = Objects.requireNonNull(connectionFence, "connectionFence");
         this.principals = Objects.requireNonNull(principals, "principals");
         this.owned = Objects.requireNonNull(owned, "owned");
+        this.taskOwned = Objects.requireNonNull(taskOwned, "taskOwned");
         this.fence = Objects.requireNonNull(fence, "fence");
     }
 
@@ -217,6 +223,25 @@ public final class AgentConsent implements AgentAccess {
             return AgentAuthority.Decision.deny("Allow The Exact Action For This Target In Agents");
         }
         return AgentAuthority.Decision.allow();
+    }
+
+    @Override
+    public synchronized AgentAuthority.Decision inspectTask(AgentContext context, AgentCapability capability, AgentTarget target, AgentInvocation invocation) {
+        refresh();
+        if (!context.authority().current()) return AgentAuthority.Decision.deny("Agent Authority Changed");
+        if (principal == null || !principal.userId().equals(context.userId())) return AgentAuthority.Decision.deny("Sign In To Use Agents");
+        Identity live = identity();
+        if (!live.grantRevision().equals(context.stamp().grantRevision()) || !live.policyRevision().equals(context.stamp().policyRevision())) {
+            return AgentAuthority.Decision.deny("Agent Consent Changed");
+        }
+        String targetId = target == null ? "" : target.id();
+        if (target != null && (!target.equals(context.target(targetId)) || !taskOwned.test(targetId))) {
+            return AgentAuthority.Decision.deny("This Selected Server Has No Owner Binding");
+        }
+        if (!grants(context, target).containsAll(capability.requiredGrants())) {
+            return AgentAuthority.Decision.deny("Allow The Exact Action For This Target In Agents");
+        }
+        return context.authority().current() ? AgentAuthority.Decision.allow() : AgentAuthority.Decision.deny("Agent Authority Changed");
     }
 
     private void refresh() {

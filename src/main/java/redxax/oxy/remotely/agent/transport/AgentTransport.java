@@ -77,6 +77,13 @@ public interface AgentTransport extends AutoCloseable {
         public Stale() { super("Agent Action Authority Or Admission Changed"); }
     }
 
+    record PromptAdmission(Admission dispatch, Admission response) {
+        public PromptAdmission {
+            Objects.requireNonNull(dispatch, "dispatch");
+            Objects.requireNonNull(response, "response");
+        }
+    }
+
     interface Duplex extends AutoCloseable {
         void start(Consumer<String> receive, Consumer<Throwable> closed);
         Async<Void> send(String message);
@@ -184,6 +191,9 @@ public interface AgentTransport extends AutoCloseable {
     }
     default Async<JsonObject> prompt(AgentPrompt prompt, Admission admission, Runnable dispatched) {
         return prompt(prompt, admission).thenApply(result -> { dispatched.run(); return result; });
+    }
+    default Async<JsonObject> prompt(AgentPrompt prompt, PromptAdmission admission, Runnable dispatched) {
+        return Async.failed(new IllegalStateException("This Transport Cannot Separate Prompt Dispatch And Response Authority"));
     }
     void cancel();
     @Override void close();

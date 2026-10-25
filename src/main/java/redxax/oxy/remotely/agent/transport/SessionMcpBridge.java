@@ -30,15 +30,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
 
 public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTransport.Authority {
     private static final String INVOCATION_META = "dev.restudio/invocation";
     private static final String ROUTERS = routers().toString();
     private static final Map<String, AgentSchema> ROUTER_INPUTS = routerInputs();
-    private static final int SEARCH_NODES = 6144;
-    private static final int SEARCH_CHARACTERS = 196608;
-    private static final Pattern CONTROLLER_REVISION = Pattern.compile("\\.r[0-9a-f]{64}$");
+    private static final int SEARCH_NODES = 2048;
+    private static final int SEARCH_CHARACTERS = 32768;
+    private static final List<String> FLAGS = List.of("includeTools", "includeSchemas", "includeOutputSchema");
     private final AgentSession session;
     private String projectedRevision;
     private String projectedGeneration;
@@ -61,13 +60,17 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
     @Override
     public AgentMcpEndpoint.Catalog catalog() {
         EffectiveCapabilityCatalog catalog = session.catalog();
-        return new AgentMcpEndpoint.Catalog("routers:4", ROUTERS, catalog.context().authority());
+        return new AgentMcpEndpoint.Catalog("routers:6", ROUTERS, catalog.context().authority());
     }
 
     @Override
     public Async<AgentMcpEndpoint.Reply> call(String name, JsonObject arguments, JsonObject request) {
         try {
-            AgentContext captured = session.context();
+            boolean observation = "capabilities.request".equals(name) && arguments.has("taskId") && arguments.has("action")
+                    && arguments.get("action").isJsonPrimitive() && "get".equals(arguments.get("action").getAsString());
+            boolean cancellation = "capabilities.request".equals(name) && arguments.has("taskId") && arguments.has("action")
+                    && arguments.get("action").isJsonPrimitive() && "cancel".equals(arguments.get("action").getAsString());
+            AgentContext captured = observation ? session.responseContext() : cancellation ? session.cancellationContext() : session.context();
             return dispatch(name, arguments, request, captured).thenApply(value -> new AgentMcpEndpoint.Reply(value, captured.authority()));
         } catch (RuntimeException unavailable) {
             return Async.failed(unavailable);
@@ -76,6 +79,12 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
 
     private Async<JsonObject> dispatch(String name, JsonObject arguments, JsonObject request, AgentContext captured) {
         try {
+            for (String flag : FLAGS) {
+                JsonElement value = arguments.get(flag);
+                if (value != null && (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isBoolean())) {
+                    throw new IllegalArgumentException(flag + " Must Be Boolean");
+                }
+            }
             AgentSchema schema = ROUTER_INPUTS.get(name);
             if (schema != null) arguments = schema.restore(arguments).getAsJsonObject();
             if ("capabilities.search".equals(name)) return Async.completed(search(arguments));
@@ -141,19 +150,20 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             JsonObject item = new JsonObject();
             item.addProperty("id", capability.id());
             item.addProperty("key", key(capability.id()));
+            item.addProperty("match", match.exact() ? "exact" : "related");
             item.addProperty("title", capability.title());
             item.addProperty("summary", capability.summary());
             item.addProperty("effect", capability.effect().name());
             item.addProperty("risk", capability.risk().name());
-            if (includeSchemas) {
-                item.add("inputSchema", capability.inputSchema().json());
-                item.addProperty("mutationRequired", capability.idempotency() == AgentCapability.Idempotency.REQUIRED);
-                item.addProperty("revisionRequired", capability.revision() == AgentCapability.Revision.REQUIRED);
-            }
+            item.addProperty("targetRequired", !capability.targetKinds().isEmpty());
+            item.addProperty("mutationRequired", capability.idempotency() == AgentCapability.Idempotency.REQUIRED);
+            item.addProperty("revisionRequired", capability.revision() == AgentCapability.Revision.REQUIRED);
+            boolean callable = false;
             JsonObject referenced = new JsonObject();
             if (capability.targetKinds().isEmpty()) {
                 String reason = match.targets().isEmpty() ? "Tool Is Unavailable" : blocked(match.targets().getFirst(), enabled);
                 item.addProperty("ready", reason.isEmpty());
+                callable = reason.isEmpty();
                 if (!reason.isEmpty()) item.addProperty("reason", reason);
             } else {
                 JsonArray ready = new JsonArray();
@@ -161,7 +171,10 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
                 for (EffectiveCapabilityCatalog.Card card : match.targets()) {
                     if (!targets.has(card.targetId())) note(referenced, catalog.context(), card.targetId());
                     String reason = blocked(card, enabled);
-                    if (reason.isEmpty()) ready.add(card.targetId());
+                    if (reason.isEmpty()) {
+                        ready.add(card.targetId());
+                        callable = true;
+                    }
                     else {
                         JsonObject target = new JsonObject();
                         target.addProperty("targetId", card.targetId());
@@ -173,6 +186,13 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
                 if (!unavailable.isEmpty()) item.add("unavailable", unavailable);
                 if (match.targetCount() > match.targets().size()) item.addProperty("moreTargets", match.targetCount() - match.targets().size());
             }
+            if (includeSchemas && callable) {
+                item.add("inputSchema", capability.inputSchema().json());
+                if (nodes(item) + nodes(referenced) > budget || item.toString().length() + referenced.toString().length() > characters) {
+                    item.remove("inputSchema");
+                    item.addProperty("schemaOmitted", "Schema Exceeds Search Budget. Use capabilities.describe For This Exact Tool");
+                }
+            } else if (includeSchemas) item.addProperty("schemaOmitted", "Tool Is Unavailable. capabilities.describe Can Read Its Schema If Needed");
             budget -= nodes(item) + nodes(referenced);
             characters -= item.toString().length() + referenced.toString().length();
             if (budget < 0 || characters < 0) break;
@@ -192,8 +212,15 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
     }
 
     private JsonObject context(JsonObject args) {
-        only(args, "targetId");
+        only(args, "targetId", "includeTools");
         String selected = AgentMcpEndpoint.optionalString(args, "targetId");
+        boolean includeTools = false;
+        if (args.has("includeTools")) {
+            JsonElement value = args.get("includeTools");
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isBoolean()) throw new IllegalArgumentException("includeTools Must Be Boolean");
+            includeTools = value.getAsBoolean();
+        }
+        if (includeTools && selected == null) throw new IllegalArgumentException("Select A targetId To List Ready Tools");
         EffectiveCapabilityCatalog catalog = session.catalog();
         JsonArray targets = new JsonArray();
         for (AgentTarget target : catalog.context().targets()) {
@@ -201,19 +228,25 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             int ready = 0;
             int unavailable = 0;
             Map<String, Integer> packs = new TreeMap<>();
+            Map<String, Integer> blockers = new TreeMap<>();
             JsonArray tools = new JsonArray();
             for (EffectiveCapabilityCatalog.Entry entry : catalog.entries()) {
                 if (!entry.targetId().equals(target.id())) continue;
                 if (entry.ready() && session.toolEnabled(entry.capability().id())) {
                     ready++;
                     packs.merge(entry.capability().pack(), 1, Integer::sum);
-                    if (selected != null) {
+                    if (selected != null && includeTools) {
                         JsonObject tool = new JsonObject();
                         tool.addProperty("key", key(entry.capability().id()));
                         tool.addProperty("title", entry.capability().title());
                         tools.add(tool);
                     }
-                } else unavailable++;
+                } else {
+                    unavailable++;
+                    String reason = !session.toolEnabled(entry.capability().id()) ? "disabledTools"
+                            : !entry.visible() ? "disabledPacks" : !entry.granted() ? "missingGrants" : "unavailableServices";
+                    blockers.merge(reason, 1, Integer::sum);
+                }
             }
             JsonObject item = new JsonObject();
             item.addProperty("targetId", target.id());
@@ -225,7 +258,12 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             JsonObject counts = new JsonObject();
             packs.forEach(counts::addProperty);
             item.add("packs", counts);
-            if (selected != null) item.add("tools", tools);
+            if (!blockers.isEmpty()) {
+                JsonObject blocked = new JsonObject();
+                blockers.forEach(blocked::addProperty);
+                item.add("blocked", blocked);
+            }
+            if (selected != null && includeTools) item.add("tools", tools);
             targets.add(item);
         }
         if (selected != null && targets.isEmpty()) throw new IllegalArgumentException("Target Is Not In This Session");
@@ -233,7 +271,12 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
         data.add("targets", targets);
         data.addProperty("catalogRevision", catalog.revision());
         data.addProperty("catalogGeneration", catalog.generation());
-        data.addProperty("next", selected == null ? "Pass A targetId To List Its Ready Tools" : "Pass Tool Keys To capabilities.describe For Input Schemas. Execute With The Exact name Returned By describe. Search With includeSchemas When You Need To Find Other Tools");
+        try {
+            data.addProperty("turnExpiresInMillis", session.responseContext().authority().remainingNanos() / 1_000_000L);
+        } catch (AgentException | IllegalStateException unavailable) {
+            data.add("turnExpiresInMillis", JsonNull.INSTANCE);
+        }
+        data.addProperty("next", "Use capabilities.search With A Narrow Query And includeSchemas For The Needed Action. Set targetId And includeTools:true Only When A Full Ready Tool List Is Needed");
         return result(AgentResult.success(data), null);
     }
 
@@ -347,7 +390,7 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
     }
 
     private static String key(String id) {
-        return id.startsWith("controller.") ? CONTROLLER_REVISION.matcher(id).replaceFirst("") : id;
+        return AgentCapability.key(id);
     }
 
     private synchronized List<String> select(List<String> requested, EffectiveCapabilityCatalog catalog) {
@@ -478,6 +521,7 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             item.addProperty("progress", task.progress());
             item.addProperty("message", AgentRedaction.text(task.message()));
             item.addProperty("cancellationSupported", task.cancellationSupported());
+            if (task.checkpoint() != null) item.add("checkpoint", task.checkpoint().json());
             data.add("task", item);
         }
         result.add("content", content(data));
@@ -559,7 +603,7 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
         JsonObject schemas = new JsonObject();
         schemas.addProperty("type", "boolean");
         search.add("includeSchemas", schemas);
-        tools.add(router("capabilities.search", "Find Capabilities", "Find Capabilities With Their Ready Target IDs. Start With A Target Name Or ID To List One Server. Use * Or An Empty Query To Browse. The targets Map Holds Target Names And Workspace Revisions. Follow Each Tool Summary For Resource Revisions. Set includeSchemas To Call Matches Without A Describe Step", schema(search, "query")));
+        tools.add(router("capabilities.search", "Find Capabilities", "Find Capabilities With Their Ready Target IDs. Use A Narrow Query For The Needed Action. The targets Map Holds Target Names And Workspace Revisions. Set includeSchemas To Call Ready Matches Without A Describe Step. Unavailable Or Oversized Schemas Are Omitted With A Reason And Remain Available Through capabilities.describe", schema(search, "query")));
         JsonObject selection = new JsonObject();
         JsonObject ids = new JsonObject();
         ids.addProperty("type", "array");
@@ -586,7 +630,8 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
         request.add("oneOf", choices);
         JsonObject scope = new JsonObject();
         scope.add("targetId", textSchema(512));
-        tools.add(router("capabilities.context", "Read Agent Context", "List Each Target With Its Name, Workspace expectedRevision And Ready Tool Counts In One Call. File And ReSync Resources Have Separate Revisions From Their Own Reads. Pass A targetId To List Its Ready Tools", schema(scope)));
+        scope.add("includeTools", schemas.deepCopy());
+        tools.add(router("capabilities.context", "Read Agent Context", "Read Target Names, Workspace expectedRevision, Ready Tool Counts, Blocked Categories And turnExpiresInMillis. The Remaining Turn Lifetime Is A Snapshot And Does Not Renew Authority. Null Means Unavailable. Use Narrow capabilities.search Queries For Actions. File And ReSync Resources Have Separate Revisions From Their Own Reads. Set targetId And includeTools:true Only When A Full Ready Tool List Is Needed", schema(scope)));
         tools.add(router("capabilities.request", "Capability Access And Tasks", "Diagnose Exact Tool Access Or Inspect, Cancel And Release Owned Tasks. Ready Tools Do Not Require This Step", request));
         JsonObject call = new JsonObject();
         call.add("name", textSchema(160));
