@@ -51,6 +51,7 @@ import java.time.Duration;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.managed.PlayerActionJson;
@@ -81,13 +82,17 @@ public class PlayerManagerController {
         public Actions { values = List.copyOf(values); }
     }
 
+    public interface DataSubscription extends AutoCloseable {
+        Async<Void> lifetime();
+        @Override void close();
+    }
+
     private static final Actions EMPTY_ACTIONS = new Actions(List.of());
-    private static final Map<String, PlayerManagerController> registry = new HashMap<>();
+    private static final Map<ServerUiCapabilityProvider.ObservationKey, PlayerManagerController> registry = new HashMap<>();
 
     private volatile Object instance;
     private volatile ServerUiCapabilityProvider capabilities;
     private final Runnable capabilityListener = this::capabilitiesChanged;
-    private PlayersContainer container;
     private final Set<PlayersContainer> playerPanes = BrowserSafeState.set();
     private PlayerService playerService;
     private PlayerDataManager playerDataManager;
@@ -96,8 +101,6 @@ public class PlayerManagerController {
 
     private IPlayerHistoryProvider historyProvider;
 
-    private TerminalWidget terminalWidget;
-    private boolean isInitialized = false;
     private boolean listenerRegistered = false;
     private ServerUiCapabilityProvider.ContentPlayerSource standardFileSource;
     private volatile Actions actionSnapshot = EMPTY_ACTIONS;
@@ -115,8 +118,11 @@ public class PlayerManagerController {
     private PolicyFailure policyFailure;
     private Async<Void> policyRead;
     private long streamGeneration;
-    private ServerUiCapabilityProvider.DataStream backgroundStream;
-    private final BrowserSafeState.BooleanValue backgroundDataStreamActive = new BrowserSafeState.BooleanValue();
+    private DataSource dataSource;
+    private DataSource parsingData;
+    private List<DataLine> parsingLines;
+    private boolean dataChanging;
+    private final List<DataLease> dataLeases = new ArrayList<>();
     private volatile boolean playerBaselineActive;
     private volatile boolean nextPlayerSnapshotBaseline;
     private String playerPresenceIdentity = "";
@@ -156,31 +162,39 @@ public class PlayerManagerController {
     }
 
     public static PlayerManagerController getOrCreate(Object instance, ServerUiCapabilityProvider capabilities) {
-        ServerUiCapabilityProvider selected = capabilities == null ? defaultCapabilities(instance) : capabilities;
+        ServerUiCapabilityProvider selected = (capabilities == null ? defaultCapabilities(instance) : capabilities).owner(instance);
+        ServerUiCapabilityProvider.ObservationKey key = selected.observationKey(instance);
+        PlayerManagerController controller;
         synchronized (registry) {
-            String key = serverKey(instance, selected);
-            PlayerManagerController c = registry.get(key);
-            if (c == null) {
-                c = new PlayerManagerController(instance, selected);
-                registry.put(key, c);
-            } else {
-                c.adoptCapabilities(instance, selected);
+            controller = registry.get(key);
+            if (controller == null) {
+                controller = new PlayerManagerController(instance, selected);
+                registry.put(key, controller);
             }
-            return c;
         }
+        controller.adoptCapabilities(instance, selected);
+        return controller;
     }
 
-    private synchronized void adoptCapabilities(Object current, ServerUiCapabilityProvider next) {
-        if (next == null || capabilities == next && instance == current) {
-            return;
-        }
-        capabilities.removeCapabilityListener(capabilityListener);
-        instance = current;
-        capabilities = next;
-        playerAvailability = capabilities.availability(instance, ServerUiCapabilityProvider.Capability.PLAYERS);
-        capabilities.addCapabilityListener(capabilityListener);
-        if (playerService != null) {
-            reinitializeService();
+    private void adoptCapabilities(Object current, ServerUiCapabilityProvider next) {
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) {
+                if (next == null || capabilities.sameOwner(next) && capabilities.sameTarget(instance, current)) return;
+                capabilities.removeCapabilityListener(capabilityListener);
+                instance = current;
+                capabilities = next;
+                playerAvailability = capabilities.availability(instance, ServerUiCapabilityProvider.Capability.PLAYERS);
+                capabilities.addCapabilityListener(capabilityListener);
+                if (playerService != null) {
+                    uiToken++;
+                    initializeService(true, ended);
+                    ensureListenerRegistered();
+                    syncPlayers();
+                }
+            }
+        } finally {
+            completeData(ended);
         }
     }
 
@@ -212,17 +226,11 @@ public class PlayerManagerController {
                 ? ServerUiCapabilityProvider.unavailable() : client.getServerUiCapabilityProvider();
     }
 
-    private static String serverKey(Object server, ServerUiCapabilityProvider capabilities) {
-        if (server == null) return "";
-        String id = capabilities == null ? "" : capabilities.serverId(server);
-        return id == null || id.isBlank() ? Integer.toHexString(System.identityHashCode(server)) : id;
-    }
-
     public void reloadProviders() {
         uiToken++;
         ensureServiceInitialized();
         ensureListenerRegistered();
-        if (container != null && playerService != null) container.syncUi(playerService.getRegistry().getAll());
+        publishPlayers();
     }
 
     private void ensureServiceInitialized() {
@@ -234,7 +242,7 @@ public class PlayerManagerController {
         uiToken++;
         initializeService(true);
         ensureListenerRegistered();
-        if (container != null && playerService != null) container.syncUi(playerService.getRegistry().getAll());
+        publishPlayers();
     }
 
     private void ensureListenerRegistered() {
@@ -254,7 +262,7 @@ public class PlayerManagerController {
             List<PlayerObservation> observers = List.copyOf(presenceObservers);
             ScreenManager.getInstance().execute(() -> {
                 if (source != playerService || generation != serviceGeneration) return;
-                if (container != null && token == uiToken) container.syncUi(snapshot);
+                if (token == uiToken) publishPlayers(source, generation, stableSnapshot);
                 for (PlayerObservation observation : observers) observation.accept(playerSnapshot);
                 for (Consumer<PlayerListSnapshot> listener : playerListeners) {
                     try {
@@ -268,11 +276,28 @@ public class PlayerManagerController {
     }
 
     private void initializeService(boolean shutdownExisting) {
-        synchronized (this) {
-            playerActionsLoadToken++;
-            actionSnapshot = EMPTY_ACTIONS;
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) { initializeService(shutdownExisting, ended); }
+        } finally {
+            completeData(ended);
         }
-        stopBackgroundDataStream();
+    }
+
+    private void initializeService(boolean shutdownExisting, List<DataEnd> ended) {
+        dataChanging = true;
+        try {
+            replacePlayerService(shutdownExisting, ended);
+        } finally {
+            dataChanging = false;
+        }
+        ensureBackgroundDataStream(ended);
+    }
+
+    private void replacePlayerService(boolean shutdownExisting, List<DataEnd> ended) {
+        playerActionsLoadToken++;
+        actionSnapshot = EMPTY_ACTIONS;
+        retireDataStream(new IllegalStateException("Server Data Source Changed"), ended);
         retirePolicies();
         if (playerAnalytics != null) playerAnalytics.close();
         playerAnalytics = null;
@@ -296,7 +321,6 @@ public class PlayerManagerController {
         unifiedPlayerSource = null;
         reSyncPlayerSource = null;
         listenerRegistered = false;
-        TerminalWidget tw = this.terminalWidget;
         Object api = capabilities.playerDataApi(instance);
 
         ServerUiCapabilityProvider.Availability availability = capabilities.availability(instance, ServerUiCapabilityProvider.Capability.PLAYERS);
@@ -307,21 +331,21 @@ public class PlayerManagerController {
         playerService.registerSource(unifiedPlayerSource);
         reSyncPlayerSource = new ReSyncPlayerSource();
         playerService.registerSource(reSyncPlayerSource);
-        for (IPlayerSource source : capabilities.supplementalPlayerSources(instance, tw)) {
+        for (IPlayerSource source : capabilities.supplementalPlayerSources(instance, null)) {
             if (source != null) playerService.registerSource(source);
         }
-        for (IActionExecutor executor : capabilities.supplementalPlayerActionExecutors(instance, tw)) {
+        for (IActionExecutor executor : capabilities.supplementalPlayerActionExecutors(instance, null)) {
             if (executor != null) playerService.registerExecutor(executor);
         }
 
-        ServerUiCapabilityProvider.HistorySources playerHistory = capabilities.playerHistory(instance, api, tw, name -> playerService.getRegistry().getAll().stream()
+        ServerUiCapabilityProvider.HistorySources playerHistory = capabilities.playerHistory(instance, api, null, name -> playerService.getRegistry().getAll().stream()
             .filter(p -> p.getName() != null && p.getName().equalsIgnoreCase(name))
             .map(UnifiedPlayer::getUuid)
             .findFirst().orElse(null)).orElse(null);
         IPlayerHistoryProvider standardHistory = playerHistory == null ? null : playerHistory.provider();
         this.historyProvider = new ControllerPlayerHistory(query -> capabilities.playerHistory(instance, query), () -> backendPlayers, standardHistory);
 
-        List<IPlayerSource> standardSources = capabilities.standardPlayerSources(instance, api, tw, playerHistory == null ? null : playerHistory.collector());
+        List<IPlayerSource> standardSources = capabilities.standardPlayerSources(instance, api, null, playerHistory == null ? null : playerHistory.collector());
         for (IPlayerSource source : standardSources) {
             if (source == null) continue;
             if (source instanceof ServerUiCapabilityProvider.ContentPlayerSource contentSource) {
@@ -387,37 +411,20 @@ public class PlayerManagerController {
             if (loadToken != playerActionsLoadToken || generation != serviceGeneration || owner != capabilities) {
                 return;
             }
-            if (container != null && playerService != null) {
-                container.syncUi(playerService.getRegistry().getAll());
-            }
+            publishPlayers();
         });
     }
 
     public void setUiBindings(PlayersContainer container, TerminalWidget terminalWidget) {
         if (container != null) playerPanes.add(container);
-        this.container = container;
-        boolean terminalChanged = this.terminalWidget != terminalWidget;
-        this.terminalWidget = terminalWidget;
-
-        if (!isInitialized || terminalChanged) {
-            if (terminalChanged && playerService != null) {
-                reinitializeService();
-            } else {
-                reloadProviders();
-            }
-            isInitialized = true;
-        } else {
-             if (container != null && playerService != null) container.syncUi(playerService.getRegistry().getAll());
-             refreshWhitelist().exceptionally(error -> null);
-             refreshPlayerFiles().exceptionally(error -> null);
-             syncPlayers();
-        }
+        ensureServiceInitialized();
+        ensureListenerRegistered();
+        publishPlayers();
         updatePlayerDemand();
     }
 
     public void releaseUiBinding(PlayersContainer pane) {
         playerPanes.remove(pane);
-        if (container == pane) container = null;
         updatePlayerDemand();
     }
 
@@ -431,6 +438,7 @@ public class PlayerManagerController {
         if (unifiedPlayerSource != null) unifiedPlayerSource.setDemand(demanded);
         if (reSyncPlayerSource != null) reSyncPlayerSource.setDemand(demanded);
         if (policyDemanded() && capabilities.residentPlayers(instance)) observePolicies();
+        ensureBackgroundDataStream();
     }
 
     private boolean policyDemanded() {
@@ -669,42 +677,239 @@ public class PlayerManagerController {
         playerService.endNotificationBatch();
     }
 
+    public DataSubscription observeData(BiConsumer<Integer, String> listener) {
+        Objects.requireNonNull(listener);
+        ensureServiceInitialized();
+        ensureListenerRegistered();
+        DataLease lease = new DataLease(listener);
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) {
+                if (dataLeases.size() >= 64) throw new IllegalStateException("Too Many Server Data Observers");
+                dataLeases.add(lease);
+                if (dataSource != null && !dataSource.retiring && !dataSource.settled && dataSource.current()) lease.source = dataSource;
+                ensureBackgroundDataStream(ended);
+            }
+        } finally {
+            completeData(ended);
+        }
+        return lease;
+    }
+
+    private boolean dataDemanded() {
+        return !dataLeases.isEmpty() || policyDemanded() && !capabilities.residentPlayers(instance) && isServerRunning();
+    }
+
     private void ensureBackgroundDataStream() {
-        if (!policyDemanded() || capabilities.residentPlayers(instance) || !isServerRunning() || !backgroundDataStreamActive.compareAndSet(false, true)) return;
-        Optional<ServerUiCapabilityProvider.DataStream> feature = capabilities.dataStream(instance);
-        if (feature.isEmpty()) {
-            backgroundDataStreamActive.set(false);
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) { ensureBackgroundDataStream(ended); }
+        } finally {
+            completeData(ended);
+        }
+    }
+
+    private void ensureBackgroundDataStream(List<DataEnd> ended) {
+        if (dataChanging) return;
+        if (dataSource != null) {
+            if (!dataSource.retiring && !dataSource.current()) retireDataStream(new IllegalStateException("Server Data Source Changed"), ended);
             return;
         }
-        String root = capabilities.serverDataRoot(instance);
+        if (!dataDemanded()) return;
+        Optional<ServerUiCapabilityProvider.DataStream> feature;
+        try { feature = capabilities.dataStream(instance); }
+        catch (RuntimeException failure) { endDataLeases(null, failure, ended); return; }
+        if (feature.isEmpty()) {
+            endDataLeases(null, new UnsupportedOperationException("Server Data Stream Is Unavailable"), ended);
+            return;
+        }
+        DataSource source = new DataSource(feature.get());
+        if (!source.current()) {
+            endDataLeases(null, new IllegalStateException("Server Data Source Changed"), ended);
+            return;
+        }
+        dataSource = source;
+        for (DataLease lease : dataLeases) {
+            lease.source = source;
+            lease.baseline = true;
+        }
+        String root = source.stream.root();
+        if (root == null) root = capabilities.serverDataRoot(instance);
         if (root == null) root = "";
+        root = root.replace('\\', '/');
         String prefix = root.isBlank() || root.endsWith("/") ? root : root + "/";
-        String logPath = prefix + "logs/latest.log";
         List<String> preLoadFiles = List.of("server.properties", "ops.json", "banned-players.json", "banned-ips.json", "whitelist.json", "usercache.json").stream()
                 .map(file -> prefix + file).toList();
-        long ticket = ++streamGeneration;
-        long generation = serviceGeneration;
-        ServerUiCapabilityProvider owner = capabilities;
-        Object server = instance;
-        StreamDataParser parser = new StreamDataParser(this);
-        backgroundStream = feature.get();
-        backgroundStream.streamData(logPath, preLoadFiles, (line, text) -> ScreenManager.getInstance().execute(() -> {
-            if (ticket == streamGeneration && generation == serviceGeneration && owner == capabilities && server == instance && policyDemanded()) parser.accept(line, text);
-        })).whenComplete((ignored, throwable) -> ScreenManager.getInstance().execute(() -> {
-            if (ticket != streamGeneration || generation != serviceGeneration) return;
-            endPlayerBaseline();
-            backgroundStream = null;
-            backgroundDataStreamActive.set(false);
-        }));
+        source.opening = true;
+        try {
+            source.stream.streamData(prefix + "logs/latest.log", preLoadFiles,
+                    (line, text) -> ScreenManager.getInstance().execute(() -> acceptData(source, line, text)))
+                    .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> settleData(source, failure)));
+        } catch (RuntimeException failure) {
+            source.settled = true;
+            source.failure = failure;
+        } finally {
+            source.opening = false;
+        }
+        if (source.retiring) stopDataSource(source, ended);
+        finishDataSource(source, ended);
+    }
+
+    private void acceptData(DataSource source, Integer number, String text) {
+        List<DataEnd> ended = new ArrayList<>();
+        List<DataLine> lines = new ArrayList<>();
+        try {
+            synchronized (this) {
+                if (dataSource != source || source.retiring) return;
+                if (!source.current()) {
+                    retireDataStream(new IllegalStateException("Server Data Source Changed"), ended);
+                    return;
+                }
+                if ("[REMOTELY_PLAYER_BASELINE_START]".equals(text == null ? null : text.trim())) source.baseline = true;
+                parsingData = source;
+                parsingLines = lines;
+                source.line = text;
+                try { source.parser.accept(number, text); }
+                finally { parsingData = null; parsingLines = null; source.line = null; }
+                if ("[REMOTELY_PLAYER_BASELINE_END]".equals(text == null ? null : text.trim())) source.baseline = false;
+            }
+        } finally {
+            completeData(ended);
+        }
+        for (DataLine line : List.copyOf(lines)) publishData(line);
+    }
+
+    private void settleData(DataSource source, Throwable failure) {
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) {
+                source.settled = true;
+                source.failure = failure;
+                finishDataSource(source, ended);
+            }
+        } finally {
+            completeData(ended);
+        }
+    }
+
+    private void finishDataSource(DataSource source, List<DataEnd> ended) {
+        if (dataSource != source || !source.settled || source.opening || source.stopping) return;
+        endPlayerBaseline();
+        dataSource = null;
+        endDataLeases(source, source.failure, ended);
+        if (source.retiring && dataDemanded() || dataLeases.stream().anyMatch(lease -> lease.source == null)) ensureBackgroundDataStream(ended);
+    }
+
+    private void endDataLeases(DataSource source, Throwable failure, List<DataEnd> ended) {
+        List<DataLease> selected = dataLeases.stream().filter(lease -> source == null || lease.source == source).toList();
+        dataLeases.removeAll(selected);
+        for (DataLease lease : selected) {
+            lease.closed = true;
+            ended.add(new DataEnd(lease, failure));
+        }
+    }
+
+    private void completeData(List<DataEnd> ended) {
+        for (DataEnd end : List.copyOf(ended)) {
+            if (end.failure() == null) end.lease().completion.complete(null);
+            else end.lease().completion.fail(end.failure());
+        }
     }
 
     private void stopBackgroundDataStream() {
-        streamGeneration++;
-        backgroundDataStreamActive.set(false);
+        List<DataEnd> ended = new ArrayList<>();
+        try {
+            synchronized (this) { stopBackgroundDataStream(ended); }
+        } finally {
+            completeData(ended);
+        }
+    }
+
+    private void stopBackgroundDataStream(List<DataEnd> ended) {
+        if (!dataDemanded()) retireDataStream(null, ended);
+    }
+
+    private void retireDataStream(Throwable failure, List<DataEnd> ended) {
+        DataSource source = dataSource;
+        if (source != null) source.retiring = true;
+        if (failure != null) endDataLeases(null, failure, ended);
+        if (source == null) return;
         endPlayerBaseline();
-        ServerUiCapabilityProvider.DataStream stream = backgroundStream;
-        backgroundStream = null;
-        if (stream != null) stream.stopStream();
+        stopDataSource(source, ended);
+    }
+
+    private void stopDataSource(DataSource source, List<DataEnd> ended) {
+        if (source.opening || source.stopRequested || source.settled) return;
+        source.stopRequested = true;
+        source.stopping = true;
+        try { source.stream.stopStream(); }
+        catch (RuntimeException failure) { endDataLeases(source, failure, ended); }
+        finally { source.stopping = false; }
+        finishDataSource(source, ended);
+    }
+
+    private record DataEnd(DataLease lease, Throwable failure) { }
+
+    private record DataLine(DataSource source, ServerUiCapabilityProvider provider, Object server, int number, String line,
+                            String output, boolean baseline, List<DataLease> recipients) { }
+
+    private final class DataSource {
+        private final long ticket = ++streamGeneration;
+        private final long generation = serviceGeneration;
+        private final ServerUiCapabilityProvider provider = capabilities;
+        private final Object server = instance;
+        private final ServerUiCapabilityProvider.DataStream stream;
+        private final StreamDataParser parser = new StreamDataParser(PlayerManagerController.this);
+        private String line;
+        private boolean baseline;
+        private boolean opening;
+        private boolean retiring;
+        private boolean stopRequested;
+        private boolean stopping;
+        private boolean settled;
+        private Throwable failure;
+
+        private DataSource(ServerUiCapabilityProvider.DataStream stream) { this.stream = stream; }
+
+        private boolean current() {
+            return ticket == streamGeneration && generation == serviceGeneration && provider == capabilities && server == instance && stream.current();
+        }
+    }
+
+    private final class DataLease implements DataSubscription {
+        private final BiConsumer<Integer, String> listener;
+        private final Async<Void> completion = Async.pending();
+        private final Async<Void> lifetime = Async.pending();
+        private DataSource source;
+        private boolean baseline;
+        private boolean closed;
+
+        private DataLease(BiConsumer<Integer, String> listener) {
+            this.listener = listener;
+            lifetime.onCancel(this::close);
+            completion.whenComplete((ignored, failure) -> {
+                if (failure == null) lifetime.complete(null);
+                else lifetime.fail(failure);
+            });
+        }
+
+        @Override public Async<Void> lifetime() { return lifetime; }
+
+        @Override
+        public void close() {
+            List<DataEnd> ended = new ArrayList<>();
+            try {
+                synchronized (PlayerManagerController.this) {
+                    if (closed) return;
+                    closed = true;
+                    dataLeases.remove(this);
+                    ended.add(new DataEnd(this, null));
+                    stopBackgroundDataStream(ended);
+                }
+            } finally {
+                completeData(ended);
+            }
+        }
     }
 
     public void refreshPlayerActions() {
@@ -738,7 +943,52 @@ public class PlayerManagerController {
     }
 
     public void handleLogOutput(int lineNumber, String line) {
-        capabilities.logOutput(instance, lineNumber, line);
+        DataLine notice;
+        synchronized (this) {
+            DataSource source = parsingData;
+            if (source != null && !currentData(source)) return;
+            notice = new DataLine(source, capabilities, instance, lineNumber, line, source == null ? line : source.line,
+                    source != null && source.baseline, List.copyOf(dataLeases));
+            if (source != null) {
+                parsingLines.add(notice);
+                return;
+            }
+        }
+        publishData(notice);
+    }
+
+    private boolean currentData(DataSource source) {
+        return dataSource == source && !source.retiring && !source.settled && source.current();
+    }
+
+    private void publishData(DataLine notice) {
+        synchronized (this) {
+            if (notice.source() != null && !currentData(notice.source()) || notice.provider() != capabilities || notice.server() != instance) return;
+        }
+        notice.provider().logOutput(notice.server(), notice.number(), notice.line());
+        if (notice.source() == null || notice.line() == null || "[REMOTELY_PLAYER_BASELINE_START]".equals(notice.line())
+                || "[REMOTELY_PLAYER_BASELINE_END]".equals(notice.line())) return;
+        for (DataLease lease : notice.recipients()) {
+            synchronized (this) {
+                if (!currentData(notice.source()) || notice.provider() != capabilities || notice.server() != instance) return;
+                if (lease.closed || lease.source != notice.source() || !dataLeases.contains(lease) || notice.baseline() && !lease.baseline) continue;
+            }
+            try { lease.listener.accept(notice.number(), notice.output()); }
+            catch (RuntimeException failure) {
+                List<DataEnd> ended = new ArrayList<>();
+                try {
+                    synchronized (this) {
+                        if (!lease.closed && dataLeases.remove(lease)) {
+                            lease.closed = true;
+                            ended.add(new DataEnd(lease, failure));
+                            stopBackgroundDataStream(ended);
+                        }
+                    }
+                } finally {
+                    completeData(ended);
+                }
+            }
+        }
     }
 
     public ServerUiCapabilityProvider.Availability playersAvailability() {
@@ -782,7 +1032,7 @@ public class PlayerManagerController {
         loadState = state;
         loadFailure = reason;
         ScreenManager.getInstance().execute(() -> {
-            if (container != null && playerService != null) container.syncUi(playerService.getRegistry().getAll());
+            publishPlayers();
         });
     }
 
@@ -1375,9 +1625,22 @@ public class PlayerManagerController {
     }
 
     private void syncPlayers() {
-        ScreenManager.getInstance().execute(() -> {
-            if (container != null && playerService != null) container.syncUi(playerService.getRegistry().getAll());
-        });
+        ScreenManager.getInstance().execute(this::publishPlayers);
+    }
+
+    private void publishPlayers() {
+        PlayerService source = playerService;
+        long generation = serviceGeneration;
+        if (source != null) publishPlayers(source, generation, List.copyOf(source.getRegistry().getAll()));
+    }
+
+    private void publishPlayers(PlayerService source, long generation, List<UnifiedPlayer> snapshot) {
+        List<PlayersContainer> panes;
+        synchronized (playerPanes) { panes = List.copyOf(playerPanes); }
+        for (PlayersContainer pane : panes) {
+            if (source != playerService || generation != serviceGeneration) return;
+            if (playerPanes.contains(pane)) pane.syncUi(snapshot);
+        }
     }
 
     public void setWhitelisted(UnifiedPlayer player, boolean value) {

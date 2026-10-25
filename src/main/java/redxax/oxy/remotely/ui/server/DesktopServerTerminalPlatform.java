@@ -30,12 +30,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 public final class DesktopServerTerminalPlatform implements ServerTerminalPlatform {
-    private static final long STATUS_POLL_MS = 2_000;
-    private static final long RESOURCE_POLL_MS = 7_500;
     private static final long LOCAL_START_GATE_MS = 15_000;
     private static final long LOCAL_START_GATE_POLL_MS = 250;
 
     private final Instance instance;
+    private ServerTerminal view;
     private volatile boolean attached;
     private volatile long attachment;
     private boolean localSessionAvailable;
@@ -45,8 +44,6 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     private Consumer<InstanceState> stateListener;
     private Consumer<InstanceOperation> operationListener;
     private GlyphPreviewRenderer glyphPreviewRenderer;
-    private long lastStatusPoll;
-    private long lastResourcePoll;
     private long lastStartRequested;
     private String recoveredStartOperationId = "";
     private String lastFailureNotice = "";
@@ -90,6 +87,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         if (instance == null) return;
         attachment++;
         attached = true;
+        view = terminal;
         stateListener = state -> applyState(terminal, state);
         operationListener = operation -> {
             boolean active = operation != null && operation.isActive()
@@ -118,30 +116,18 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         stateListener = null;
         operationListener = null;
         glyphPreviewRenderer = null;
+        view = null;
     }
 
     @Override
     public void tick(ServerTerminal terminal, long now) {
-        if (instance == null) return;
+        if (instance == null || !terminal.current()) return;
         if (!isLocal()) {
-            if (now - lastResourcePoll < RESOURCE_POLL_MS || instance.getBackend() == null) return;
-            lastResourcePoll = now;
+            if (!terminal.resourcesDue(now) || instance.currentBackend() == null) return;
             if (instance.getBackendConfig() != null && PteroBackend.isPanelType(instance.getBackendConfig().type)) {
-                instance.getBackend().getFeature(ResourceUsageFeature.class).ifPresent(feature -> feature.getResources().exceptionally(failure -> null));
+                instance.currentBackend().getFeature(ResourceUsageFeature.class).ifPresent(feature -> feature.getResources().exceptionally(failure -> null));
             }
-            return;
         }
-        if (now - lastStatusPoll < STATUS_POLL_MS) return;
-        lastStatusPoll = now;
-        Instance target = instance;
-        long requestedAttachment = attachment;
-        Thread.ofVirtual().name("Remotely Local Status Poll").start(() -> {
-            LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(target);
-            if (status == null || !status.ok || !status.knownSession) return;
-            ScreenManager.getInstance().execute(() -> {
-                if (attached && attachment == requestedAttachment) applyLocalStatus(terminal, status);
-            });
-        });
     }
 
     @Override
@@ -182,7 +168,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                     }
                 });
                 ScreenManager.getInstance().execute(() -> {
-                    if (!attached || attachment != requestedAttachment) return;
+                    if (!attached || !terminal.current() || attachment != requestedAttachment) return;
                     InstanceOperation operation = instance.getOperation();
                     if (operation == null || !operation.id().equals(stopOperationId)) return;
                     applyLocalStatus(terminal, status);
@@ -190,7 +176,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
             } catch (Exception exception) {
                 LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
                 ScreenManager.getInstance().execute(() -> {
-                    if (!attached || attachment != requestedAttachment || !isCurrentStopRequest(stopOperationId)) return;
+                    if (!attached || !terminal.current() || attachment != requestedAttachment || !isCurrentStopRequest(stopOperationId)) return;
                     if (status == null || !status.ok) {
                         LifecycleManager.unconfirmed(instance, stopOperationId, "Process Controller Unavailable");
                         notifyFailure(terminal, "Server Stop Unconfirmed", exception.getMessage());
@@ -266,7 +252,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
             if (status == null || !status.ok || !status.knownSession) return;
             ScreenManager.getInstance().execute(() -> {
-                if (attached && attachment == requestedAttachment) applyLocalStatus(terminal, status);
+                if (attached && terminal.current() && attachment == requestedAttachment) applyLocalStatus(terminal, status);
             });
         });
         return true;
@@ -280,23 +266,29 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public boolean useConsoleFallback(ServerTerminal terminal) {
         if (!(instance != null && instance.getBackend() instanceof ReStudioBackend backend) || !backend.useConsoleFallback()) return false;
-        terminal.enableFakeInput("> ", command -> backend.getExecution().sendCommand(command));
+        terminal.enableFakeInput("> ", command -> {
+            if (terminal.current() && instance.currentBackend() == backend) backend.getExecution().sendCommand(command);
+        });
         return true;
     }
 
     private void applyState(ServerTerminal terminal, InstanceState state) {
-        if (state == null) return;
+        if (state == null || !terminal.current()) return;
+        if (isLocal()) {
+            localSessionAvailable = state == InstanceState.RUNNING || state == InstanceState.STARTING || state == InstanceState.STOPPING;
+            if (localSessionAvailable && !terminal.isTerminalReady()) ScreenManager.getInstance().execute(terminal::start);
+        }
         terminal.acceptPlatformState(state.name());
         if (state == InstanceState.RUNNING && canStartTerminalFromInstanceState(isLocal()) && !terminal.isTerminalReady()) {
             ScreenManager.getInstance().execute(() -> {
-                if (!terminal.isTerminalReady()) {
+                if (terminal.current() && !terminal.isTerminalReady()) {
                     terminal.start();
                 }
             });
         }
         if (state == InstanceState.STARTING && canStartTerminalFromInstanceState(isLocal()) && !terminal.isTerminalReady()) {
             ScreenManager.getInstance().execute(() -> {
-                if (!terminal.isTerminalReady()) terminal.startServerProcess();
+                if (terminal.current() && !terminal.isTerminalReady()) terminal.startServerProcess();
             });
         }
         if ((state == InstanceState.STOPPED || state == InstanceState.CRASHED) && !terminal.platformDesiredRunning()) {
@@ -309,7 +301,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     }
 
     private void applyLocalStatus(ServerTerminal terminal, LocalServerControllerModels.StatusResponse status) {
-        if (attached && status != null) status.apply(instance, () -> applyAdmittedLocalStatus(terminal, status));
+        if (attached && terminal.current() && status != null) status.apply(instance, () -> applyAdmittedLocalStatus(terminal, status));
     }
 
     private void applyAdmittedLocalStatus(ServerTerminal terminal, LocalServerControllerModels.StatusResponse status) {
@@ -487,7 +479,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     }
 
     private boolean isStartOperationCurrent(String operationId) {
-        return instance != null && operationId != null && !operationId.isBlank()
+        return attached && view != null && view.current() && instance != null && operationId != null && !operationId.isBlank()
                 && LifecycleManager.isActiveOperation(instance, operationId, InstanceOperation.Type.START)
                 && instance.getState() != InstanceState.STOPPING
                 && !LifecycleManager.isStopPending(instance);

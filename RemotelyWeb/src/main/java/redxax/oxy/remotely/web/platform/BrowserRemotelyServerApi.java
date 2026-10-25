@@ -101,6 +101,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -153,6 +154,17 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     private final Map<String, Async<ReactorDemoPreview>> demoPreviews = new LinkedHashMap<>();
     private String demoAuthority = "";
     private final String apiBaseUrl;
+    interface ObservationResolver {
+        Optional<ObservationNamespace> resolve(BrowserRemotelyServerApi api, String targetId, List<String> authority);
+    }
+    interface ObservationLease extends AutoCloseable {
+        boolean current();
+        @Override void close();
+    }
+    private ObservationResolver observationResolver;
+    private String observationAuthority = "";
+    private String observationSubject = "";
+    private List<String> observationPartition = List.of();
     private final ServerModels.CheckoutDraft checkout;
     private final ServerModels.CheckoutMarkers checkoutMarkers = new ServerModels.CheckoutMarkers() {
         @Override
@@ -250,6 +262,35 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     }
 
     public BrowserReProxyAccess reProxy() { return reProxy; }
+
+    ObservationLease observeNamespaces(ObservationResolver resolver) {
+        ObservationResolver selected = Objects.requireNonNull(resolver);
+        observationResolver = selected;
+        return new ObservationLease() {
+            private boolean closed;
+            @Override public boolean current() { return !closed && observationResolver == selected; }
+            @Override public void close() {
+                if (closed) return;
+                closed = true;
+                if (observationResolver == selected) observationResolver = null;
+            }
+        };
+    }
+
+    @Override
+    public Optional<ObservationNamespace> observationNamespace(String targetId) {
+        BrowserLaunchSession.Metadata metadata = session();
+        String authority = BrowserLaunchSession.authorityKey();
+        ObservationResolver resolver = observationResolver;
+        if (closed || resolver == null || metadata == null || metadata.ticket().isBlank() || metadata.subjectId().isBlank() || authority.isBlank()
+                || !BrowserLaunchSession.authenticated() || !metadata.sameAuthority(BrowserLaunchSession.metadata())) return Optional.empty();
+        if (!authority.equals(observationAuthority) || !metadata.subjectId().equals(observationSubject)) {
+            observationAuthority = authority;
+            observationSubject = metadata.subjectId();
+            observationPartition = List.of("browser", apiBaseUrl, baseUrl, authority, observationSubject);
+        }
+        return resolver.resolve(this, targetId, observationPartition);
+    }
 
     @Override
     public ReactorSessions reactorSessions() {
@@ -926,7 +967,8 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 + '\u0000' + String.valueOf(server.description) + '\u0000' + String.valueOf(server.ip) + '\u0000' + server.port
                 + '\u0000' + String.valueOf(server.nodeName) + '\u0000' + String.valueOf(server.invocation) + '\u0000'
                 + String.valueOf(server.dockerImage) + '\u0000' + server.isSuspended + '\u0000' + server.isInstalling + '\u0000'
-                + String.valueOf(server.loader) + '\u0000' + String.valueOf(server.software) + '\u0000' + String.valueOf(server.version);
+                + String.valueOf(server.loader) + '\u0000' + String.valueOf(server.software) + '\u0000' + String.valueOf(server.version)
+                + '\u0000' + String.valueOf(server.backendType);
     }
 
     private static void notifyManagerListeners(Map<Object, Set<Consumer<ManagerSnapshot>>> registry, ManagerSnapshot snapshot) {

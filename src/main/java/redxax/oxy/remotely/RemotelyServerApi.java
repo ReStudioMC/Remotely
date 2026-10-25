@@ -25,10 +25,22 @@ import restudio.rebase.schedule.ServerScheduleModels;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Map;
 import java.util.UUID;
 
 public interface RemotelyServerApi {
+    record ObservationNamespace(List<String> namespace, String target) {
+        public ObservationNamespace {
+            namespace = List.copyOf(namespace);
+            target = Objects.requireNonNull(target);
+            if (namespace.isEmpty() || namespace.size() > 64 || target.isBlank() || target.length() > 4096
+                    || namespace.stream().anyMatch(value -> value.length() > 4096)) throw new IllegalArgumentException("Server Observation Namespace Is Invalid");
+        }
+    }
+
+    default Optional<ObservationNamespace> observationNamespace(String targetId) { return Optional.empty(); }
+
     default void configureLiveSessions(TaskScheduler scheduler) { }
 
     default ReactorSessions reactorSessions() { return null; }

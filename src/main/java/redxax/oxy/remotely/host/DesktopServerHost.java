@@ -56,8 +56,12 @@ import redxax.oxy.remotely.config.RemotelyGroup;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
 import redxax.oxy.remotely.config.DesktopSettingsScreenFactory;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
-import redxax.oxy.remotely.session.StreamDataParser;
 import redxax.oxy.remotely.session.TerminalSession;
+import redxax.oxy.remotely.session.TerminalObservation;
+import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
+import redxax.oxy.remotely.session.TerminalSessionManager.TerminalPartition;
+import restudio.rebase.collaboration.CollaborationAccess.Grant;
+import restudio.rebase.backend.feature.TerminalFeature;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.NetworkCreationMember;
@@ -148,7 +152,7 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rebase.storage.StorageBreakdownIndex;
 import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.backend.ExecutionProvider;
-import restudio.rebase.backend.impl.LocalBackend;
+import restudio.rebase.backend.impl.LocalTerminalFeature;
 import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.backend.crafty.CraftyClient;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
@@ -292,6 +296,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     private record SharedOwner(Instance instance, ServerBackend backend, BackendConfig config, String path, String account,
                                String stamp, Async<Server> binding, Runnable changed) { }
 
+    private final Map<List<String>, TerminalObservation.Admission> terminalAdmissions = new HashMap<>();
+    private long terminalAssociation;
     private final Set<Runnable> instanceListeners = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Runnable, Consumer<List<NetworkDefinition>>> networkListeners = new IdentityHashMap<>();
     private final Map<Runnable, DesktopNetworkManager> networkListenerOwners = new IdentityHashMap<>();
@@ -2357,9 +2363,13 @@ public final class DesktopServerHost implements ServerScreenHost {
             Map.Entry<String, ServerModels.ClientServerView> entry = iterator.next();
             String identifier = entry.getKey();
             ServerModels.ClientServerView server = entry.getValue();
-            if (restudioBridgeViews.get(identifier) == server && restudioBridgeInstances.containsKey(identifier)) continue;
+            Instance resident = restudioBridgeInstances.get(identifier);
+            BackendConfig residentConfig = resident == null ? null : resident.getBackendConfig();
+            if (restudioBridgeViews.get(identifier) == server && residentConfig != null && residentConfig.credentials != null
+                    && sameRestudioTerminalSource(server, restudioTerminalSource(residentConfig.credentials))) continue;
             Map<String, String> credentials = new LinkedHashMap<>();
             credentials.put("identifier", identifier);
+            credentials.put("uuid", Objects.toString(server.uuid, ""));
             credentials.put("host", server.sftpIp == null ? "" : server.sftpIp);
             credentials.put("port", String.valueOf(server.sftpPort));
             credentials.put("user", server.sftpUser == null ? "" : server.sftpUser);
@@ -2380,8 +2390,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             Instance instance = restudioBridgeInstances.get(identifier);
             if (instance == null) {
                 instance = new Instance(name, "unknown", "");
-                updateRestudioCredentials(instance, credentials);
             }
+            updateRestudioCredentials(instance, credentials, snapshot);
             if (!instance.observeHostedMetadata(instance.getBackendConfig(), instance.catalogBinding(),
                     new Instance.HostedMetadata(identifier, name, version, software, environment.get("BUILD")))) {
                 ServerModels.ClientServerView previous = restudioBridgeViews.get(identifier);
@@ -2389,7 +2399,6 @@ public final class DesktopServerHost implements ServerScreenHost {
                 else entry.setValue(previous);
                 continue;
             }
-            updateRestudioCredentials(instance, credentials);
             applyRestudioObservedState(instance, "", server.isSuspended, server.isInstalling);
             restudioBridgeInstances.put(identifier, instance);
             observations.add(new RestudioObservation(identifier, instance, server, instance.getOperation()));
@@ -4159,6 +4168,253 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public Async<TerminalObservation.Admission> terminalAdmission(Object target) {
+        try {
+            CollaborationGuestTarget guest = guest(target);
+            if (guest != null) {
+                Grant grant = guest.admittedGrant();
+                TerminalPartition partition = TerminalPartition.guest(grant);
+                BooleanSupplier current = () -> !closed && guest(target) == guest && guest.active()
+                        && partition.matches(guest.admittedGrant());
+                return Async.completed(admitTerminal(List.of("guest", guest.sessionId(), guest.id()), partition, current, changed -> {
+                    guest.capabilities().addCapabilityListener(changed);
+                    addInstanceChangeListener(changed);
+                    return () -> {
+                        guest.capabilities().removeCapabilityListener(changed);
+                        removeInstanceChangeListener(changed);
+                    };
+                }));
+            }
+            if (CollaborationComposition.isGuest(target)) return Async.failed(new SecurityException("The Shared Session Has Ended"));
+            if (target instanceof NewTerminalTargetProvider.Shell shell) return Async.completed(admitShell(shell));
+            if (target instanceof String localId) {
+                if (!(Rebase.get() instanceof RemotelyManager manager)) return Async.failed(new IllegalStateException("The Local Controller Is Unavailable"));
+                ControllerProjection projection = manager.controller().projection();
+                try { return Async.completed(admitLocalShell(manager, localId)); }
+                catch (ControllerProjection.Unavailable pending) {
+                    return projection.refresh().thenApply(ignored -> admitLocalShell(manager, localId));
+                }
+            }
+            Instance selected = instance(target);
+            if (selected == null && target instanceof ServerModels.ClientServerView view) selected = resolve(view);
+            if (selected == null) return Async.failed(new IllegalStateException("The Registered Server Is Unavailable"));
+            Instance instance = selected;
+            return Async.supplyAsync(instance::getBackend).thenCompose(backend -> {
+                if (backend == null || closed) return Async.failed(new IllegalStateException("The Server Backend Is Unavailable"));
+                ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
+                Async<Void> ready = access == null ? Async.completed(null) : access.ready("server-execution");
+                return ready.thenApply(ignored -> admitInstance(instance, backend, access));
+            });
+        } catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
+    private TerminalObservation.Admission admitLocalShell(RemotelyManager manager, String id) {
+        ControllerBinding binding = manager.controller().profile().binding();
+        TerminalPartition partition = controllerPartition("local-shell", binding);
+        ControllerProjection projection = manager.controller().projection();
+        BooleanSupplier current = () -> !closed && Rebase.get() == manager && !manager.controller().profile().removing()
+                && sameTerminalBinding(binding, manager.controller().profile().binding());
+        return admitTerminal(List.of("local-shell", binding.profileId(), id), partition, current, changed -> {
+            projection.addChangeListener(changed);
+            return () -> projection.removeChangeListener(changed);
+        });
+    }
+
+    private TerminalObservation.Admission admitShell(NewTerminalTargetProvider.Shell shell) {
+        InstanceManager instances = Rebase.get().getInstanceManager();
+        RemoteHost host = findHostById(instances, shell.hostId());
+        SSHManager ssh = host == null ? null : host.getExistingSshManager();
+        if (host == null || ssh == null || !"SSH".equalsIgnoreCase(host.getType())) throw new IllegalStateException("Connect This SSH Host First");
+        SSHManager.ConnectionBinding connection = ssh.captureConnection();
+        TerminalHost source = terminalHost(host);
+        TerminalPartition partition = TerminalPartition.selected("ssh-shell", source.identity());
+        BooleanSupplier selected = () -> !closed && findHostById(instances, shell.hostId()) == host && source.current(host);
+        BooleanSupplier current = () -> selected.getAsBoolean() && host.getExistingSshManager() == ssh && connection.current();
+        return admitTerminal(List.of("ssh-shell", shell.hostId(), shell.id()), partition, selected, current, changed -> {
+            AutoCloseable connected = ssh.observeConnections(event -> changed.run());
+            addInstanceChangeListener(changed);
+            return () -> { try { connected.close(); } finally { removeInstanceChangeListener(changed); } };
+        });
+    }
+
+    private TerminalObservation.Admission admitInstance(Instance instance, ServerBackend backend, ControllerUiAccess access) {
+        if (instance.currentBackend() != backend) throw new SecurityException("The Selected Server Backend Changed");
+        Instance.Binding committed = instance.catalogBinding();
+        if (committed == null) throw new SecurityException("The Registered Server Has No Committed Identity");
+        String id = committed.metadata().id();
+        String path = committed.metadata().path();
+        if (!id.equals(instance.getInstanceId()) || !path.equals(instance.getPath())) throw new SecurityException("Save The Server Target Before Opening Its Terminal");
+        String connection = instance.backendStamp();
+        RemoteHost host = findHost(instance);
+        TerminalHost sourceHost = host == null ? null : terminalHost(host);
+        SSHManager ssh = host == null ? null : host.getExistingSshManager();
+        SSHManager.ConnectionBinding sshConnection = ssh == null ? null : ssh.captureConnection();
+        TerminalFeature terminal = backend.getFeature(TerminalFeature.class).orElse(null);
+        if (terminal == null && !isLocalInstance(instance)) throw new UnsupportedOperationException("Terminal Attach Is Unavailable");
+        String identifier = restudioBridgeInstances.entrySet().stream().filter(entry -> entry.getValue() == instance).map(Map.Entry::getKey).findFirst().orElse("");
+        TerminalPartition partition;
+        BooleanSupplier selected;
+        if (!identifier.isBlank()) {
+            ReStudio studio = ReStudio.getInstance();
+            ReStudio.Authority authority = studio.authority();
+            if (authority == null || !restudioBridgeViews.containsKey(identifier)) throw new SecurityException("The Admitted Server Inventory Changed");
+            String endpoint = studio.getApi().getBaseUrl();
+            BackendConfig config = instance.getBackendConfig();
+            if (config == null || config.credentials == null) throw new SecurityException("The Admitted Server Source Is Unavailable");
+            Map<String, String> source = restudioTerminalSource(config.credentials);
+            if (source.get("uuid").isBlank()) throw new SecurityException("The Admitted Server Identity Is Unavailable");
+            if (!sameRestudioTerminalSource(restudioBridgeViews.get(identifier), source)) throw new SecurityException("The Admitted Server Source Changed");
+            partition = TerminalPartition.selected("hosted", List.of(endpoint, authority.userId(), authority.sessionId().toString(), identifier,
+                    source.get("uuid"), source.get("host"), source.get("port"), source.get("user")));
+            selected = () -> ReStudio.getInstance() == studio && studio.isAuthenticated() && studio.authority() != null
+                    && authority.userId().equals(studio.authority().userId()) && authority.sessionId().equals(studio.authority().sessionId())
+                    && endpoint.equals(studio.getApi().getBaseUrl()) && restudioBridgeInstances.get(identifier) == instance
+                    && currentTerminalSource(instance.getBackendConfig(), "RESTUDIO", source)
+                    && sameRestudioTerminalSource(restudioBridgeViews.get(identifier), source);
+        } else if (access != null) {
+            ControllerBinding binding = access.binding();
+            partition = controllerPartition("controller", binding);
+            selected = () -> registeredTerminal(instance, host) && instance.currentBackend() != null
+                    && instance.currentBackend().getFeature(ControllerUiAccess.class).map(value -> sameTerminalBinding(binding, value.binding())).orElse(false);
+        } else {
+            if (isLocalInstance(instance)) throw new IllegalStateException("The Registered Local Controller Is Unavailable");
+            List<String> source = new ArrayList<>(sourceHost == null ? List.of() : sourceHost.identity());
+            BackendConfig config = instance.getBackendConfig();
+            String type = config == null ? "" : Objects.toString(config.type, "");
+            source.add(type);
+            source.add(id);
+            source.add(path);
+            Map<String, String> credentials = config == null || config.credentials == null ? Map.of() : config.credentials;
+            Map<String, String> saved = new HashMap<>();
+            for (String key : List.of("hostId", "host", "apiUrl", "panelUrl", "port", "user", "serverId", "identifier", "registryPath")) {
+                String value = Objects.toString(credentials.get(key), "");
+                source.add(value);
+                saved.put(key, value);
+            }
+            Map<String, String> savedSource = Map.copyOf(saved);
+            partition = TerminalPartition.selected("provider", source);
+            selected = () -> registeredTerminal(instance, host) && currentTerminalSource(instance.getBackendConfig(), type, savedSource);
+        }
+        BooleanSupplier selection = () -> !closed && selected.getAsBoolean()
+                && id.equals(instance.getInstanceId()) && path.equals(instance.getPath()) && (sourceHost == null || sourceHost.current(host));
+        BooleanSupplier current = () -> selection.getAsBoolean() && instance.currentBackend() == backend && connection.equals(instance.backendStamp())
+                && (access == null || backend.getFeature(ControllerUiAccess.class).orElse(null) == access)
+                && backend.getFeature(TerminalFeature.class).orElse(null) == terminal
+                && (sshConnection == null || host.getExistingSshManager() == ssh && sshConnection.current());
+        List<String> key = List.of(partition.composition(), host == null ? "" : Objects.toString(host.hostId, ""), id);
+        return admitTerminal(key, partition, selection, current, changed -> {
+            Runnable observed = identifier.isBlank() ? changed : () -> application().execute(changed);
+            addInstanceChangeListener(observed);
+            addAuthStateListener(observed);
+            instance.addBackendListener(observed);
+            AutoCloseable controller = access == null ? () -> { } : access.observe(observed);
+            AutoCloseable connected = ssh == null ? () -> { } : ssh.observeConnections(event -> observed.run());
+            return () -> {
+                try { controller.close(); }
+                finally {
+                    try { connected.close(); }
+                    finally {
+                        instance.removeBackendListener(observed);
+                        removeInstanceChangeListener(observed);
+                        removeAuthStateListener(observed);
+                    }
+                }
+            };
+        });
+    }
+
+    private boolean registeredTerminal(Instance instance, RemoteHost host) {
+        InstanceManager instances = Rebase.get().getInstanceManager();
+        return host == null ? instances.getInstanceById(instance.getInstanceId()) == instance
+                : findHostById(instances, host.hostId) == host && instances.getRemoteInstancesById(host, instance.getInstanceId()).contains(instance);
+    }
+
+    private static boolean currentTerminalSource(BackendConfig config, String type, Map<String, String> saved) {
+        if (config == null || !type.equals(Objects.toString(config.type, ""))) return false;
+        Map<String, String> credentials = config.credentials == null ? Map.of() : config.credentials;
+        for (Map.Entry<String, String> entry : saved.entrySet()) {
+            if (!entry.getValue().equals(Objects.toString(credentials.get(entry.getKey()), ""))) return false;
+        }
+        return true;
+    }
+
+    private record TerminalHost(String id, String type, String address, int port, String user, String registry) {
+        private List<String> identity() { return List.of(id, type, address, Integer.toString(port), user, registry); }
+        private boolean current(RemoteHost host) {
+            return id.equals(host.hostId) && type.equals(host.getType()) && address.equals(host.getIp()) && port == host.getPort()
+                    && user.equals(host.getUser()) && Objects.equals(registry, Objects.toString(host.getInstanceRegistryPath(), ""));
+        }
+    }
+
+    private static TerminalHost terminalHost(RemoteHost host) {
+        return new TerminalHost(Objects.toString(host.hostId, ""), Objects.toString(host.getType(), ""), Objects.toString(host.getIp(), ""),
+                host.getPort(), Objects.toString(host.getUser(), ""), Objects.toString(host.getInstanceRegistryPath(), ""));
+    }
+
+    private static boolean sameTerminalBinding(ControllerBinding expected, ControllerBinding current) {
+        return current != null && expected.scope().serviceId().equals(current.scope().serviceId()) && expected.scope().epoch().equals(current.scope().epoch())
+                && expected.scope().workspaceId().equals(current.scope().workspaceId()) && expected.scope().requestNamespace().equals(current.scope().requestNamespace())
+                && expected.kind() == current.kind() && expected.profileId().equals(current.profileId()) && expected.instanceId().equals(current.instanceId())
+                && expected.association().equals(current.association());
+    }
+
+    private static TerminalPartition controllerPartition(String composition, ControllerBinding binding) {
+        ControllerAssociation association = binding.association();
+        return TerminalPartition.selected(composition, List.of(binding.scope().serviceId(), binding.scope().epoch(), binding.scope().workspaceId(),
+                binding.scope().requestNamespace(), binding.kind().name(), binding.profileId(), binding.instanceId(), association.state().name(),
+                association.source().name(), association.kind().name(), association.resourceId(), association.sourceId(), association.ownerId()));
+    }
+
+    private TerminalObservation.Admission admitTerminal(List<String> key, TerminalPartition partition, BooleanSupplier current,
+                                                       Function<Runnable, AutoCloseable> invalidation) {
+        return admitTerminal(key, partition, current, current, invalidation);
+    }
+
+    private synchronized TerminalObservation.Admission admitTerminal(List<String> key, TerminalPartition partition, BooleanSupplier selection,
+                                                                     BooleanSupplier current, Function<Runnable, AutoCloseable> invalidation) {
+        if (!current.getAsBoolean()) throw new SecurityException("The Selected Terminal Source Changed");
+        TerminalObservation.Admission previous = terminalAdmissions.get(key);
+        boolean same = previous != null && previous.selected() && previous.stamp().securityPartition().equals(partition);
+        if (same && previous.available()) return previous;
+        TargetStamp stamp = same ? previous.stamp() : new TargetStamp(partition, key.toString(), Long.toString(++terminalAssociation));
+        BooleanSupplier admittedSelection = () -> {
+            synchronized (DesktopServerHost.this) {
+                TerminalObservation.Admission value = terminalAdmissions.get(key);
+                if (value == null || !stamp.equals(value.stamp())) return false;
+            }
+            return terminalSelected(selection);
+        };
+        Function<Runnable, AutoCloseable> observe = changed -> invalidation.apply(() -> {
+            if (!terminalSelected(selection)) synchronized (DesktopServerHost.this) {
+                TerminalObservation.Admission value = terminalAdmissions.get(key);
+                if (value != null && stamp.equals(value.stamp())) terminalAdmissions.remove(key);
+            }
+            changed.run();
+        });
+        TerminalObservation.Admission admitted = new TerminalObservation.Admission(stamp, admittedSelection,
+                () -> admittedSelection.getAsBoolean() && current.getAsBoolean(), observe, "");
+        terminalAdmissions.put(List.copyOf(key), admitted);
+        return admitted;
+    }
+
+    private static boolean terminalSelected(BooleanSupplier selected) {
+        try { return selected.getAsBoolean(); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+
+    @Override
+    public AutoCloseable observeTerminalOutput(Object target, TerminalWidget terminal, Consumer<Runnable> publish) {
+        Instance instance = instance(target);
+        if (instance == null && target instanceof ServerModels.ClientServerView server) instance = resolve(server);
+        if (instance == null || isLocalInstance(instance)) return () -> { };
+        Instance selected = instance;
+        int[] sequence = {0};
+        Consumer<String> listener = line -> publish.accept(() -> selected.onLogOutput(++sequence[0], line));
+        terminal.addOutputListener(listener);
+        return () -> terminal.removeOutputListener(listener);
+    }
+
+    @Override
     public StandardOutputStateParser createStandardOutputParser(Object value) {
         return value instanceof Instance instance && isLocalInstance(instance) ? new JvmStandardOutputStateParser(instance) : null;
     }
@@ -4167,13 +4423,11 @@ public final class DesktopServerHost implements ServerScreenHost {
     public TerminalWidget createTerminal(RemotelyServerApi api, ServerModels.ClientServerView server, String id,
         int x, int y, int width, int height, TerminalSessionProvider provider) {
         if (CollaborationComposition.isGuest(server)) {
-            return ServerScreenHost.super.createTerminal(api, server, id, x, y, width, height, terminalProvider(api, server));
+            return ServerScreenHost.super.createTerminal(api, server, id, x, y, width, height, provider);
         }
         Instance instance = resolve(server);
         TerminalSessionProvider resolved = provider == null && instance != null ? new DesktopTerminalSessionProvider(instance) : provider;
-        String cacheId = instance == null || instance.getInstanceId() == null || instance.getInstanceId().isBlank()
-                ? id : instance.getInstanceId();
-        return ServerTerminal.getOrCreate(cacheId, this, api, server, x, y, width, height, resolved);
+        return new ServerTerminal(this, api, server, x, y, width, height, resolved);
     }
 
     @Override
@@ -4185,8 +4439,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height) {
-        ExecutionProvider execution = new LocalBackend(new BackendConfig("LOCAL", new LinkedHashMap<>()), null).getExecution();
-        return TerminalWidget.getOrCreate(execution, id, x, y, width, height, null);
+        return new TerminalWidget(x, y, width, height, localTerminalProvider(id));
     }
 
     @Override
@@ -4207,21 +4460,22 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height) {
-        TerminalSessionProvider provider = size -> {
-            RemoteHost host = findHostById(Rebase.get().getInstanceManager(), shell.hostId());
-            if (host == null || !"SSH".equalsIgnoreCase(host.getType())) {
-                throw new IllegalStateException("SSH Host Is Unavailable");
-            }
-            return new SshTerminalFeature(host.getSshManager(), null).openSession(size.columns(), size.rows(), null);
-        };
-        return TerminalWidget.getOrCreate(shell.id(), x, y, width, height, provider);
+    public TerminalSessionProvider localTerminalProvider(String id) {
+        TerminalFeature feature = new LocalTerminalFeature(null);
+        return size -> feature.openSession(size.columns(), size.rows(), null);
     }
 
     @Override
-    public void shutdownTerminal(String id) {
-        ServerTerminal.shutdown(id);
-        TerminalWidget.shutdownLocal(id);
+    public TerminalSessionProvider shellTerminalProvider(NewTerminalTargetProvider.Shell shell) {
+        RemoteHost host = findHostById(Rebase.get().getInstanceManager(), shell.hostId());
+        SSHManager ssh = host == null ? null : host.getExistingSshManager();
+        if (host == null || ssh == null || !"SSH".equalsIgnoreCase(host.getType())) throw new IllegalStateException("SSH Host Is Unavailable");
+        SSHManager.ConnectionBinding connection = ssh.captureConnection();
+        TerminalFeature feature = new SshTerminalFeature(ssh, null);
+        return size -> {
+            if (!connection.current() || findHostById(Rebase.get().getInstanceManager(), shell.hostId()) != host) throw new SecurityException("The SSH Connection Changed");
+            return feature.openSession(size.columns(), size.rows(), null);
+        };
     }
 
     @Override
@@ -4243,33 +4497,29 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public ServerScreenHost.TerminalDataStream terminalDataStream(RemotelyServerApi api, ServerModels.ClientServerView server) {
         Instance instance = resolve(server);
-        if (instance == null) {
-            return null;
-        }
-        Optional<ServerUiCapabilityProvider.DataStream> stream = DesktopServerUiCapabilities.desktop().dataStream(instance);
-        return stream.map(value -> new ServerScreenHost.TerminalDataStream() {
+        if (instance == null || isLocalInstance(instance) || DesktopServerUiCapabilities.desktop().dataStream(instance).isEmpty()) return null;
+        PlayerManagerController controller = PlayerManagerController.getOrCreate(instance, capabilities(server));
+        return new ServerScreenHost.TerminalDataStream() {
+            private PlayerManagerController.DataSubscription subscription;
+            private boolean stopped;
+
             @Override
-            public Async<Void> stream(BiConsumer<Integer, String> onLine) {
-                String root = instance.getPath() == null ? "" : instance.getPath().replace('\\', '/');
-                String prefix = root.isBlank() || root.endsWith("/") ? root : root + "/";
-                List<String> preLoadFiles = List.of("server.properties", "ops.json", "banned-players.json", "banned-ips.json", "whitelist.json", "usercache.json")
-                        .stream().map(file -> prefix + file).toList();
-                PlayerManagerController controller = PlayerManagerController.getOrCreate(instance, capabilities(server));
-                StreamDataParser parser = new StreamDataParser(controller);
-                BiConsumer<Integer, String> listener = (lineNumber, line) -> {
-                    parser.accept(lineNumber, line);
-                    if (onLine != null && !isStreamControlLine(line)) {
-                        onLine.accept(lineNumber, line);
-                    }
-                };
-                return JvmAsyncBridge.fromFuture(value.streamData(prefix + "logs/latest.log", preLoadFiles, listener));
+            public synchronized Async<Void> stream(BiConsumer<Integer, String> onLine) {
+                if (stopped) return Async.completed(null);
+                if (subscription == null) subscription = controller.observeData(onLine);
+                return subscription.lifetime();
             }
 
             @Override
-            public void stop() {
-                value.stopStream();
+            public synchronized void stop() {
+                stopped = true;
+                if (subscription != null) subscription.close();
+                subscription = null;
             }
-        }).orElse(null);
+
+            @Override
+            public boolean ownedSubscription() { return true; }
+        };
     }
 
     @Override
@@ -4305,36 +4555,42 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void configureTerminalInput(RemotelyServerApi api, ServerModels.ClientServerView server, TerminalWidget terminal) {
-        if (terminal == null) return;
+        if (!(terminal instanceof ServerTerminal view)) return;
         if (CollaborationComposition.isGuest(server)) {
             CollaborationGuestTarget guest = guest(server);
             if (guest == null || !guest.capabilities().action("terminal.sendCommand").available()) terminal.disableFakeInput();
-            else terminal.enableFakeInput("> ", command -> guest.capabilities().sendCommand(guest.view(), command).whenComplete((ignored, failure) -> {
-                if (failure != null) application().execute(() -> application().notify("Command Failed",
-                        failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR));
-            }));
+            else terminal.enableFakeInput("> ", command -> {
+                if (!view.current() || guest(server) != guest || !guest.capabilities().action("terminal.sendCommand").available()) return;
+                guest.capabilities().sendCommand(guest.view(), command).whenComplete((ignored, failure) -> {
+                    if (failure != null) application().execute(() -> {
+                        if (view.current()) application().notify("Command Failed", failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR);
+                    });
+                });
+            });
             return;
         }
         Instance instance = resolve(server);
         String backendType = terminalBackendType(server, instance);
-        switch (terminalInputRoute(backendType)) {
-            case DIRECT -> {
-                terminal.disableFakeInput();
-                return;
-            }
-            case BACKEND_API -> {
-                if (instance == null || instance.getBackend() == null || instance.getBackend().getExecution() == null) {
-                    terminal.disableFakeInput();
-                    return;
-                }
-            }
+        if (terminalInputRoute(backendType) == TerminalInputRoute.DIRECT) {
+            terminal.disableFakeInput();
+            return;
         }
-        ExecutionProvider execution = instance.getBackend().getExecution();
-        terminal.enableFakeInput("> ", command -> execution.sendCommand(command).whenComplete((ignored, failure) -> {
-            if (failure == null) return;
-            application().execute(() -> application().notify("Command Failed", failure.getMessage() == null ? "Command Failed" : failure.getMessage(),
-                    ReSyncNotificationLevel.ERROR));
-        }));
+        ServerBackend backend = instance == null ? null : instance.currentBackend();
+        ExecutionProvider execution = backend == null ? null : backend.getExecution();
+        if (execution == null) {
+            terminal.disableFakeInput();
+            return;
+        }
+        String connection = instance.backendStamp();
+        terminal.enableFakeInput("> ", command -> {
+            if (!view.current() || instance.currentBackend() != backend || !connection.equals(instance.backendStamp())) return;
+            execution.sendCommand(command).whenComplete((ignored, failure) -> {
+                if (failure == null) return;
+                application().execute(() -> {
+                    if (view.current()) application().notify("Command Failed", failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR);
+                });
+            });
+        });
     }
 
     static String terminalBackendType(ServerModels.ClientServerView server, Instance instance) {
@@ -4424,20 +4680,37 @@ public final class DesktopServerHost implements ServerScreenHost {
         return status;
     }
 
-    private static void updateRestudioCredentials(Instance instance, Map<String, String> credentials) {
+    private static void updateRestudioCredentials(Instance instance, Map<String, String> credentials, RestudioSnapshot snapshot) {
         if (instance == null || credentials == null) return;
         BackendConfig config = instance.getBackendConfig();
         if (config == null || !"RESTUDIO".equalsIgnoreCase(config.type)) {
             instance.setBackendConfig(new BackendConfig("RESTUDIO", new LinkedHashMap<>(credentials)));
             return;
         }
-        config.type = "RESTUDIO";
-        if (config.credentials == null) config.credentials = new LinkedHashMap<>();
+        Map<String, String> updated = new LinkedHashMap<>(config.credentials == null ? Map.of() : config.credentials);
         credentials.forEach((key, value) -> {
-            if (!"password".equals(key) || value != null && !value.isBlank() || !config.credentials.containsKey(key)) {
-                config.credentials.put(key, value);
+            if (!"password".equals(key) || value != null && !value.isBlank() || !updated.containsKey(key)) {
+                updated.put(key, value);
             }
         });
+        if (!currentTerminalSource(config, "RESTUDIO", restudioTerminalSource(updated))) {
+            snapshot.studio().retireLiveSession(updated.get("identifier"), snapshot.authority(), snapshot.endpoint());
+            instance.setBackendConfig(new BackendConfig("RESTUDIO", updated));
+            return;
+        }
+        config.credentials = updated;
+    }
+
+    private static Map<String, String> restudioTerminalSource(Map<String, String> credentials) {
+        return Map.of("identifier", Objects.toString(credentials.get("identifier"), ""), "uuid", Objects.toString(credentials.get("uuid"), ""),
+                "host", Objects.toString(credentials.get("host"), ""), "port", Objects.toString(credentials.get("port"), ""),
+                "user", Objects.toString(credentials.get("user"), ""));
+    }
+
+    private static boolean sameRestudioTerminalSource(ServerModels.ClientServerView server, Map<String, String> source) {
+        return server != null && source.get("identifier").equals(restudioIdentifier(server)) && source.get("uuid").equals(Objects.toString(server.uuid, ""))
+                && source.get("host").equals(Objects.toString(server.sftpIp, "")) && source.get("port").equals(Integer.toString(server.sftpPort))
+                && source.get("user").equals(Objects.toString(server.sftpUser, ""));
     }
 
     private static void applyRestudioObservedState(Instance instance, String value, boolean suspended, boolean installing) {
@@ -5202,17 +5475,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     private void retireRestudioInstance(Instance instance) {
         Map<Consumer<ServerScreenHost.ServerState>, Consumer<InstanceState>> listeners = stateListeners.remove(instance);
         if (listeners != null) listeners.values().forEach(instance::removeStateListener);
-        String id = instance.getInstanceId();
         Executors.IO.execute(() -> {
-            try {
-                client.getSessionManager().shutdown(instance);
-            } finally {
-                try {
-                    shutdownTerminal(id);
-                } finally {
-                    instance.setBackendConfig(null);
-                }
-            }
+            try { client.getSessionManager().shutdown(instance); }
+            finally { instance.setBackendConfig(null); }
         });
     }
 

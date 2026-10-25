@@ -141,6 +141,10 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
     }
 
     public Map<String, CapabilityDescriptor> actions() { return actions; }
+    @Override public ObservationKey observationKey(Object server) {
+        if (!owns(server)) throw new IllegalStateException("The Shared Server Target Changed");
+        return target.observationKey();
+    }
     @Override public Async<RemotelyServerApi.ServerCapabilities> refresh(ServerModels.ClientServerView server) {
         return owns(server) && target.active() ? Async.completed(inventory) : unavailable();
     }

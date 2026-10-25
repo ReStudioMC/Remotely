@@ -26,6 +26,8 @@ import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.session.TerminalSession;
+import redxax.oxy.remotely.session.TerminalObservation;
+import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentTarget;
@@ -283,6 +285,8 @@ public interface ServerScreenHost {
         Async<Void> stream(BiConsumer<Integer, String> onLine);
 
         void stop();
+
+        default boolean ownedSubscription() { return false; }
     }
 
     record HostView(String id, String name, String type, String address, int port, boolean connected, boolean panel,
@@ -851,14 +855,12 @@ public interface ServerScreenHost {
         return Async.completed(null);
     }
 
-    default Async<Void> attachTerminal(Object target, TerminalWidget terminal) {
-        detailsTarget(target).attachTerminal(terminal);
-        return Async.completed(null);
+    default Async<TerminalObservation.Admission> terminalAdmission(Object target) {
+        return Async.completed(TerminalObservation.Admission.unavailable("Admitted Terminal Target Is Unavailable"));
     }
 
-    default Async<Void> detachTerminal(Object target, TerminalWidget terminal) {
-        detailsTarget(target).detachTerminal();
-        return Async.completed(null);
+    default AutoCloseable observeTerminalOutput(Object target, TerminalWidget terminal, Consumer<Runnable> publish) {
+        return () -> { };
     }
 
     default void attachOutputParser(Object target, BiConsumer<Integer, String> parser) {
@@ -1531,21 +1533,30 @@ public interface ServerScreenHost {
     default TerminalWidget createTerminal(RemotelyServerApi api, ServerModels.ClientServerView server, String id,
                                           int x, int y, int width, int height, TerminalSessionProvider provider) {
         TerminalSessionProvider resolved = provider == null ? terminalProvider(api, server) : provider;
-        if (CollaborationComposition.isGuest(server)) return new ServerTerminal(this, api, server, x, y, width, height, resolved);
-        return ServerTerminal.getOrCreate(id, this, api, server, x, y, width, height, resolved);
+        return new ServerTerminal(this, api, server, x, y, width, height, resolved);
     }
 
 
     default TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height) {
-        return TerminalWidget.getOrCreate(id, x, y, width, height, null);
+        return new TerminalWidget(x, y, width, height, localTerminalProvider(id));
     }
 
-    default TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height) {
+    default TerminalSessionProvider localTerminalProvider(String id) { return TerminalWidget.localSession(); }
+
+    default TerminalSessionProvider shellTerminalProvider(NewTerminalTargetProvider.Shell shell) {
         throw new UnsupportedOperationException("SSH Host Terminals Require A Connected Desktop Host");
     }
 
-    default void shutdownTerminal(String id) {
-        ServerTerminal.shutdown(id);
+    default TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height, ViewLease lease) {
+        return new TerminalWidget(x, y, width, height, ServerTerminalPlatform.guard(localTerminalProvider(id), lease));
+    }
+
+    default TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height) {
+        return new TerminalWidget(x, y, width, height, shellTerminalProvider(shell));
+    }
+
+    default TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height, ViewLease lease) {
+        return new TerminalWidget(x, y, width, height, ServerTerminalPlatform.guard(shellTerminalProvider(shell), lease));
     }
 
     default void prepareTerminalStart(TerminalWidget terminal) {

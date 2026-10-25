@@ -57,6 +57,10 @@ import redxax.oxy.remotely.ui.server.CanonicalResourceContainerAdapter;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerTerminalPlatform;
 import redxax.oxy.remotely.ui.server.ServerTerminal;
+import redxax.oxy.remotely.session.TerminalObservation;
+import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
+import redxax.oxy.remotely.session.TerminalSessionManager.TerminalPartition;
+import restudio.rebase.collaboration.CollaborationAccess.Grant;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ClientServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
@@ -159,12 +163,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.function.Function;
 
 public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
@@ -188,6 +194,18 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private final ServerIconProvider iconProvider;
     private final FileExplorerProviders.Snapshot previousFileExplorerProviders;
     private final FileExplorerRuntime.Snapshot previousFileExplorerRuntime;
+    private final Map<List<String>, TerminalObservation.Admission> terminalAdmissions = new LinkedHashMap<>();
+    private long terminalAssociation;
+    private record TerminalSource(String identifier, String uuid, String backend) {
+        private static TerminalSource selected(ServerModels.ClientServerView server) {
+            return new TerminalSource(Objects.toString(server.identifier, ""), Objects.toString(server.uuid, ""), browserBackendType(server).toUpperCase(Locale.ROOT));
+        }
+    }
+    private record TerminalOwner(TerminalSource source, long association, String transport, RemotelyServerApi.ObservationNamespace namespace) { }
+    private final Map<String, TerminalOwner> terminalSources = new LinkedHashMap<>();
+    private Async<Void> terminalInventory;
+    private long terminalInventoryGeneration;
+    private BrowserRemotelyServerApi.ObservationLease observationRegistration;
     private final Map<String, ServerUiCapabilityProvider> capabilityProviders = new LinkedHashMap<>();
     private final Map<String, NexoGlyphPreviewAccess> glyphPreviews = new LinkedHashMap<>();
     private final Map<String, DeveloperCapabilityProvider> developerProviders = new LinkedHashMap<>();
@@ -281,6 +299,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         BrowserLaunchSession.addSessionExpiryListener(sessionExpiryListener);
         installCollaboration(remotelyClient == null ? null : remotelyClient.collaborationRuntime());
         observeAuthentication(false);
+        if (serverApi instanceof BrowserRemotelyServerApi browserApi) observationRegistration = browserApi.observeNamespaces(this::observationNamespace);
         installFileExplorerRuntime();
         FileEditorScreen.setEditorDecorationBinder(this::bindEditorDecoration);
         FileExplorerProviders.installDescriptorResolver(this, (type, credentials, serverId) -> {
@@ -456,6 +475,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     public void close() {
+        if (observationRegistration != null) { observationRegistration.close(); observationRegistration = null; }
         BrowserLaunchSession.removeAuthStateListener(authStateListener);
         BrowserLaunchSession.removeTicketListener(ticketListener);
         BrowserLaunchSession.removeSessionExpiryListener(sessionExpiryListener);
@@ -487,14 +507,122 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) return guest.capabilities();
         if (shared(server)) return ServerUiCapabilityProvider.unavailable();
+        if (serverApi instanceof BrowserRemotelyServerApi && (observationRegistration == null || !observationRegistration.current())) return ServerUiCapabilityProvider.unavailable();
         String serverId = serverId(server);
         if (serverId.isBlank() || serverApi == null) return ServerUiCapabilityProvider.unavailable();
+        TerminalOwner source = terminalSources.get(serverId);
+        if (source == null) {
+            terminalInventory();
+            return ServerUiCapabilityProvider.unavailable();
+        }
         ServerUiCapabilityProvider provider = capabilityProviders.get(serverId);
         if (provider != null) return provider;
-        provider = ServerUiCapabilityProvider.api(serverApi, flowManager);
+        RemotelyServerApi.ObservationNamespace admitted = serverApi.observationNamespace(serverId).orElse(null);
+        if (admitted == null) return ServerUiCapabilityProvider.unavailable();
+        source = terminalSources.get(serverId);
+        if (source == null) return ServerUiCapabilityProvider.unavailable();
+        provider = ServerUiCapabilityProvider.api(serverApi, flowManager, admitted.namespace());
         capabilityProviders.put(serverId, provider);
+        ServerUiCapabilityProvider selected = provider;
+        long association = source.association();
+        provider.addCapabilityListener(() -> terminalCapabilityChanged(serverId, selected, association, server));
         provider.refresh(server);
         return provider;
+    }
+
+    Optional<RemotelyServerApi.ObservationNamespace> observationNamespace(BrowserRemotelyServerApi api, String targetId, List<String> authority) {
+        observeAuthentication(true);
+        if (closed || serverApi != api || observationRegistration == null || !observationRegistration.current()
+                || !authenticated() || targetId == null) return Optional.empty();
+        TerminalOwner source = terminalSources.get(targetId);
+        if (source == null) return Optional.empty();
+        if (source.namespace() != null) return Optional.of(source.namespace());
+        List<String> namespace = new ArrayList<>(authority);
+        namespace.add(Long.toString(hostGeneration));
+        namespace.add(source.source().identifier());
+        namespace.add(source.source().uuid());
+        namespace.add(source.source().backend());
+        namespace.add(Long.toString(source.association()));
+        RemotelyServerApi.ObservationNamespace admitted = new RemotelyServerApi.ObservationNamespace(namespace, targetId);
+        terminalSources.put(targetId, new TerminalOwner(source.source(), source.association(), source.transport(), admitted));
+        return Optional.of(admitted);
+    }
+
+    private Async<Void> terminalInventory() {
+        if (terminalInventory != null) return terminalInventory;
+        BrowserRemotelyServerApi api = browserApi();
+        if (api == null || !authenticated()) return Async.failed(new SecurityException("The Browser Session Has Ended"));
+        HostContext context = captureContext();
+        long expected = terminalInventoryGeneration;
+        Async<Void> result = Async.pending();
+        terminalInventory = result;
+        api.getServers().whenComplete((servers, failure) -> execute(() -> {
+            if (!isCurrent(context)) { result.fail(new Async.Cancellation()); return; }
+            if (failure != null) { result.fail(failure); return; }
+            if (expected == terminalInventoryGeneration) retainTerminalSources(servers);
+            result.complete(null);
+        }));
+        return result;
+    }
+
+    private void retainTerminalSources(List<ServerModels.ClientServerView> servers) {
+        terminalInventoryGeneration++;
+        Map<String, TerminalSource> selections = new LinkedHashMap<>();
+        Set<String> ambiguous = new HashSet<>();
+        List<ServerUiCapabilityProvider> retired = new ArrayList<>();
+        for (ServerModels.ClientServerView server : servers) {
+            String id = serverId(server);
+            if (id.isBlank()) continue;
+            TerminalSource selected = TerminalSource.selected(server);
+            TerminalSource previous = selections.putIfAbsent(id, selected);
+            if (previous != null && !previous.equals(selected)) ambiguous.add(id);
+        }
+        ambiguous.forEach(selections::remove);
+        for (Map.Entry<String, TerminalSource> entry : selections.entrySet()) {
+            String id = entry.getKey();
+            TerminalSource selected = entry.getValue();
+            TerminalOwner previous = terminalSources.get(id);
+            if (previous != null && previous.source().equals(selected)) continue;
+            terminalSources.put(id, new TerminalOwner(selected, ++terminalAssociation, null, null));
+            ServerUiCapabilityProvider provider = capabilityProviders.remove(id);
+            if (provider != null) retired.add(provider);
+        }
+        for (String id : new ArrayList<>(terminalSources.keySet())) {
+            if (selections.containsKey(id)) continue;
+            terminalSources.remove(id);
+            ServerUiCapabilityProvider provider = capabilityProviders.remove(id);
+            if (provider != null) retired.add(provider);
+        }
+        retired.forEach(ServerUiCapabilityProvider::invalidate);
+    }
+
+    private void retireTerminalSources() {
+        terminalSources.clear();
+        terminalInventory = null;
+        terminalInventoryGeneration++;
+        List<ServerUiCapabilityProvider> retired = new ArrayList<>(capabilityProviders.values());
+        capabilityProviders.clear();
+        retired.forEach(ServerUiCapabilityProvider::invalidate);
+    }
+
+    private void terminalCapabilityChanged(String id, ServerUiCapabilityProvider provider, long association, ServerModels.ClientServerView server) {
+        if (closed || capabilityProviders.get(id) != provider) return;
+        TerminalOwner source = terminalSources.get(id);
+        if (source == null || source.association() != association) return;
+        ServerUiCapabilityProvider.Observation observation = provider.admittedObservation(server).orElse(null);
+        if (observation == null) return;
+        RemotelyServerApi.CapabilityAvailability action = observation.inventory().action("console.terminal");
+        if (!action.supported()) return;
+        String transport = Objects.toString(action.transport(), "");
+        if (Objects.equals(source.transport(), transport)) return;
+        if (source.transport() == null) {
+            terminalSources.put(id, new TerminalOwner(source.source(), association, transport, source.namespace()));
+            return;
+        }
+        terminalSources.put(id, new TerminalOwner(source.source(), ++terminalAssociation, transport, null));
+        capabilityProviders.remove(id, provider);
+        provider.invalidate();
+        notifyBrowserListeners(instanceChangeListeners);
     }
 
     @Override
@@ -657,8 +785,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             return Async.completed(List.of());
         }
         String authority = BrowserLaunchSession.authorityKey();
+        long selectedGeneration = terminalInventoryGeneration;
         return browserApi.getServers(allUsers).thenApply(servers -> {
             if (!authenticated() || !authority.equals(BrowserLaunchSession.authorityKey())) throw new Async.Cancellation();
+            if (selectedGeneration == terminalInventoryGeneration) retainTerminalSources(servers);
             return servers;
         });
     }
@@ -1446,6 +1576,125 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     @Override
+    public Async<TerminalObservation.Admission> terminalAdmission(Object target) {
+        try {
+            HostContext context = captureContext();
+            String authority = BrowserLaunchSession.authorityKey();
+            String endpoint = BrowserLaunchSession.apiBaseUrl();
+            if (!isCurrent(context) || context.subjectId().isBlank()) return Async.failed(new SecurityException("The Browser Session Has Ended"));
+            CollaborationGuestTarget guest = collaborationGuest(target);
+            if (guest != null) {
+                Grant grant = guest.admittedGrant();
+                TerminalPartition partition = TerminalPartition.guest(grant);
+                BooleanSupplier current = () -> isCurrent(context) && authority.equals(BrowserLaunchSession.authorityKey())
+                        && endpoint.equals(BrowserLaunchSession.apiBaseUrl()) && collaborationGuest(target) == guest && guest.active()
+                        && partition.matches(guest.admittedGrant());
+                return Async.completed(admitTerminal(List.of("guest", guest.sessionId(), guest.id()), partition, current, changed -> {
+                    guest.capabilities().addCapabilityListener(changed);
+                    addAuthStateListener(changed);
+                    addInstanceChangeListener(changed);
+                    return () -> {
+                        guest.capabilities().removeCapabilityListener(changed);
+                        removeAuthStateListener(changed);
+                        removeInstanceChangeListener(changed);
+                    };
+                }));
+            }
+            if (shared(target)) return Async.failed(new SecurityException("The Shared Session Has Ended"));
+            ServerModels.ClientServerView server = serverView(target);
+            String id = serverId(server);
+            if (server == null || id.isBlank()) return Async.failed(new IllegalStateException("The Server Target Is Unavailable"));
+            Async<Void> selected = terminalSources.containsKey(id) ? Async.completed(null) : terminalInventory();
+            return selected.thenCompose(ignored -> browserTerminalAdmission(server, context, authority, endpoint));
+        } catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
+    private Async<TerminalObservation.Admission> browserTerminalAdmission(ServerModels.ClientServerView server, HostContext context, String authority, String endpoint) {
+        String id = serverId(server);
+        TerminalOwner source = terminalSources.get(id);
+        if (source == null) return Async.failed(new SecurityException("The Registered Browser Server Is Unavailable"));
+        if (!isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || !endpoint.equals(BrowserLaunchSession.apiBaseUrl())) {
+            return Async.failed(new SecurityException("The Browser Session Has Ended"));
+        }
+        ServerUiCapabilityProvider provider = capabilities(server);
+        Async<?> ready = provider.admittedObservation(server).isPresent() ? Async.completed(null) : provider.refresh(server);
+        return ready.thenApply(ignored -> {
+            if (!isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || !endpoint.equals(BrowserLaunchSession.apiBaseUrl())
+                    || capabilityProviders.get(id) != provider || !currentTerminalSource(id, source)) throw new SecurityException("The Selected Browser Server Changed");
+            ServerUiCapabilityProvider.Observation admitted = provider.admittedObservation(server)
+                    .orElseThrow(() -> new SecurityException("The Admitted Server Capability Inventory Is Unavailable"));
+            if (!id.equals(admitted.target()) || !admitted.inventory().action("console.terminal").supported()) {
+                throw new SecurityException("Terminal Attach Is Unavailable For This Server");
+            }
+            String transport = Objects.toString(admitted.inventory().action("console.terminal").transport(), "");
+            terminalCapabilityChanged(id, provider, source.association(), server);
+            if (!currentTerminalSource(id, source) || capabilityProviders.get(id) != provider) throw new SecurityException("The Selected Terminal Transport Changed");
+            TerminalPartition partition = TerminalPartition.selected("browser", List.of(endpoint, context.subjectId(), authority,
+                    Long.toString(context.generation()), admitted.target(), source.source().identifier(), source.source().uuid(),
+                    source.source().backend(), Long.toString(source.association()), transport));
+            BooleanSupplier selection = () -> isCurrent(context) && authority.equals(BrowserLaunchSession.authorityKey())
+                    && endpoint.equals(BrowserLaunchSession.apiBaseUrl()) && capabilityProviders.get(id) == provider
+                    && currentTerminalSource(id, source);
+            BooleanSupplier current = () -> selection.getAsBoolean() && provider.admittedObservation(server).filter(value -> id.equals(value.target())
+                    && value.inventory().action("console.terminal").supported()
+                    && transport.equals(Objects.toString(value.inventory().action("console.terminal").transport(), ""))).isPresent();
+            return admitTerminal(List.of("browser", id), partition, selection, current, changed -> {
+                provider.addCapabilityListener(changed);
+                addAuthStateListener(changed);
+                addInstanceChangeListener(changed);
+                return () -> {
+                    provider.removeCapabilityListener(changed);
+                    removeAuthStateListener(changed);
+                    removeInstanceChangeListener(changed);
+                };
+            });
+        });
+    }
+
+    private boolean currentTerminalSource(String id, TerminalOwner expected) {
+        if (serverApi instanceof BrowserRemotelyServerApi && (observationRegistration == null || !observationRegistration.current())) return false;
+        TerminalOwner current = terminalSources.get(id);
+        return current != null && current.association() == expected.association() && current.source().equals(expected.source());
+    }
+
+    private TerminalObservation.Admission admitTerminal(List<String> key, TerminalPartition partition, BooleanSupplier current,
+                                                       Function<Runnable, AutoCloseable> invalidation) {
+        return admitTerminal(key, partition, current, current, invalidation);
+    }
+
+    private synchronized TerminalObservation.Admission admitTerminal(List<String> key, TerminalPartition partition, BooleanSupplier selection,
+                                                                     BooleanSupplier current, Function<Runnable, AutoCloseable> invalidation) {
+        if (!current.getAsBoolean()) throw new SecurityException("The Selected Terminal Source Changed");
+        TerminalObservation.Admission previous = terminalAdmissions.get(key);
+        boolean same = previous != null && previous.selected() && previous.stamp().securityPartition().equals(partition);
+        if (same && previous.available()) return previous;
+        TargetStamp stamp = same ? previous.stamp() : new TargetStamp(partition, key.toString(), Long.toString(++terminalAssociation));
+        BooleanSupplier selected = () -> {
+            synchronized (BrowserServerScreenHost.this) {
+                TerminalObservation.Admission value = terminalAdmissions.get(key);
+                if (value == null || !stamp.equals(value.stamp())) return false;
+            }
+            return terminalSelected(selection);
+        };
+        Function<Runnable, AutoCloseable> observe = changed -> invalidation.apply(() -> {
+            if (!terminalSelected(selection)) synchronized (BrowserServerScreenHost.this) {
+                TerminalObservation.Admission value = terminalAdmissions.get(key);
+                if (value != null && stamp.equals(value.stamp())) terminalAdmissions.remove(key);
+            }
+            changed.run();
+        });
+        TerminalObservation.Admission admitted = new TerminalObservation.Admission(stamp, selected,
+                () -> selected.getAsBoolean() && current.getAsBoolean(), observe, "");
+        terminalAdmissions.put(List.copyOf(key), admitted);
+        return admitted;
+    }
+
+    private static boolean terminalSelected(BooleanSupplier selected) {
+        try { return selected.getAsBoolean(); }
+        catch (RuntimeException unavailable) { return false; }
+    }
+
+    @Override
     public TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (shared(server)) return ServerScreenHost.super.terminalProvider(api, server);
         if (server == null || !(serverApi instanceof BrowserRemotelyServerApi browserApi)) {
@@ -1464,7 +1713,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public void configureTerminalInput(RemotelyServerApi api, ServerModels.ClientServerView server, TerminalWidget terminal) {
-        if (terminal == null) return;
+        if (!(terminal instanceof ServerTerminal view)) return;
         if (shared(server)) {
             CollaborationGuestTarget guest = collaborationGuest(server);
             if (guest == null || !guest.capabilities().action("terminal.sendCommand").available()) {
@@ -1474,7 +1723,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             HostContext context = captureContext();
             String authority = BrowserLaunchSession.authorityKey();
             terminal.enableFakeInput("> ", command -> {
-                if (!isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || collaborationGuest(server) != guest
+                if (!view.current() || !isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || collaborationGuest(server) != guest
                         || !guest.capabilities().action("terminal.sendCommand").available()) {
                     terminal.disableFakeInput();
                     return;
@@ -1482,7 +1731,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 guest.capabilities().sendCommand(guest.view(), command).whenComplete((ignored, failure) -> {
                     if (failure == null) return;
                     execute(() -> {
-                        if (!isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || collaborationGuest(server) != guest) return;
+                        if (!view.current() || !isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || collaborationGuest(server) != guest) return;
                         application.notify("Command Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
                     });
                 });
@@ -3080,7 +3329,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private void observeAuthentication(boolean clearOnChange) {
         boolean currentAuthenticated = BrowserLaunchSession.authenticated();
         String authority = currentAuthenticated ? BrowserLaunchSession.authorityKey() : "";
-        if (authenticationObserved && !observedCollaborationAuthority.equals(authority)) clearHostedShares();
+        boolean authorityChanged = authenticationObserved && !observedCollaborationAuthority.equals(authority);
+        if (authorityChanged) clearHostedShares();
         observedCollaborationAuthority = authority;
         ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
         String currentSubjectId = currentAuthenticated
@@ -3093,6 +3343,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         observedAuthenticated = currentAuthenticated;
         observedSubjectId = currentSubjectId;
         observedTicket = currentTicket;
+        if (clearOnChange && authorityChanged) retireTerminalSources();
         if (ticketChanged) {
             advanceResourceAuthGeneration();
             retireResourceContexts();
@@ -3132,8 +3383,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
         if (remotelyClient != null) remotelyClient.getSessionManager().shutdownAll();
         ServerTerminal.shutdownAll();
-        capabilityProviders.values().forEach(ServerUiCapabilityProvider::invalidate);
-        capabilityProviders.clear();
+        retireTerminalSources();
         glyphPreviews.values().forEach(NexoGlyphPreviewAccess::close);
         glyphPreviews.clear();
         developerProviders.clear();
@@ -3370,8 +3620,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private void handleBrowserInstanceChange(BrowserRemotelyServerApi.ManagerSnapshot snapshot) {
         if (snapshot == null || closed) return;
         long generation = hostGeneration;
+        String authority = BrowserLaunchSession.authorityKey();
         execute(() -> {
-            if (!isCurrentGeneration(generation) || !authenticated()) return;
+            if (!isCurrentGeneration(generation) || !authenticated() || !authority.equals(BrowserLaunchSession.authorityKey())) return;
+            retainTerminalSources(snapshot.instances());
             for (ServerModels.ClientServerView server : snapshot.instances()) {
                 ServerModels.ServerStatus status = snapshot.statuses().get(serverId(server));
                 if (status == null) continue;

@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
+import redxax.oxy.remotely.session.TerminalObservation.Status;
 import redxax.oxy.remotely.host.ApplicationHost;
 import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -25,7 +27,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class ServerTerminal extends TerminalWidget implements ServerTerminalLifecycle {
-    private static final Map<String, ServerTerminal> CACHE = new HashMap<>();
     private static final ApplicationHost EMPTY_APPLICATION = new ApplicationHost() {
         @Override
         public void setScreen(Screen screen) {
@@ -106,7 +107,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private boolean playersLoaded;
     private boolean playersLoading;
     private long nextPlayersLoad;
-    protected String cacheId;
+    private ViewLease lease;
     private boolean disposed;
     private boolean reconnecting;
     private boolean explicitDisconnect;
@@ -163,11 +164,23 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         this.accessButton = AnimatedButton.createRetained(0, 0, 150, 18, "Connect");
         this.accessButton.setAction(() -> {
             ServerTerminalPlatform.Access current = platform.access();
-            if (current != null && current.request() != null) current.request().run();
+            if (current() && current != null && current.request() != null) current.request().run();
         });
         addOutputListener(this::onTerminalOutput);
         setOnConnectionLost(this::handleConnectionLost);
         platform.configure(this);
+        retainedStoppedPaint = true;
+    }
+
+    public ServerTerminal(int x, int y, int width, int height, TerminalSessionProvider provider) {
+        this(null, null, null, x, y, width, height, provider);
+    }
+
+    public void bindLease(ViewLease lease) {
+        if (this.lease == lease) return;
+        if (this.lease != null) throw new IllegalStateException("Terminal View Is Already Bound");
+        this.lease = lease;
+        if (!current()) return;
         platform.attach(this);
         if (platform.followsServerState()) {
             loadRetainedOutput();
@@ -176,78 +189,14 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         }
     }
 
-    public ServerTerminal(int x, int y, int width, int height, TerminalSessionProvider provider) {
-        this(null, null, null, x, y, width, height, provider);
-    }
+    public boolean current() { return !disposed && lease != null && lease.current(); }
+    public boolean resourcesDue(long now) { return current() && lease.observation().resourcesDue(now); }
 
-    public static ServerTerminal getOrCreate(ServerScreenHost host, RemotelyServerApi api,
-                                              ServerModels.ClientServerView server, int x, int y,
-                                              int width, int height, TerminalSessionProvider provider) {
-        return getOrCreateCached(serverId(server), host, api, server, x, y, width, height, provider);
-    }
-
-    public static ServerTerminal getOrCreate(String id, ServerScreenHost host, RemotelyServerApi api,
-                                              ServerModels.ClientServerView server, int x, int y,
-                                              int width, int height, TerminalSessionProvider provider) {
-        return getOrCreateCached(id, host, api, server, x, y, width, height, provider);
-    }
-
-    private static ServerTerminal getOrCreateCached(String id, ServerScreenHost host, RemotelyServerApi api,
-                                                     ServerModels.ClientServerView server, int x, int y,
-                                                     int width, int height, TerminalSessionProvider provider) {
-        if (id == null || id.isBlank()) return new ServerTerminal(host, api, server, x, y, width, height, provider).retainStoppedPaint();
-        ServerTerminal stale;
-        synchronized (ServerTerminal.class) {
-            stale = CACHE.get(id);
-            if (stale != null && !stale.disposed) return stale;
-            if (stale != null) CACHE.remove(id, stale);
-        }
-        if (stale != null) {
-            TerminalWidget.removeCached(id, stale);
-            stale.shutdown();
-        }
-        ServerTerminal created = new ServerTerminal(host, api, server, x, y, width, height, provider).retainStoppedPaint();
-        created.cacheId = id;
-        ServerTerminal result;
-        synchronized (ServerTerminal.class) {
-            result = CACHE.get(id);
-            if (result == null || result.disposed) {
-                CACHE.put(id, created);
-                result = created;
-            }
-        }
-        if (result == created) {
-            TerminalWidget.putCached(id, created);
-            boolean registered;
-            synchronized (ServerTerminal.class) {
-                registered = CACHE.get(id) == created && !created.disposed;
-            }
-            if (!registered) TerminalWidget.removeCached(id, created);
-        } else {
-            created.shutdown();
-        }
-        return result;
-    }
-
-    public static void shutdown(String id) {
-        ServerTerminal terminal;
-        synchronized (ServerTerminal.class) {
-            terminal = CACHE.remove(id);
-        }
-        if (terminal != null) terminal.shutdown();
-    }
-
-    public static void shutdownAll() {
-        List<ServerTerminal> terminals;
-        synchronized (ServerTerminal.class) {
-            terminals = new ArrayList<>(CACHE.values());
-            CACHE.clear();
-        }
-        terminals.forEach(ServerTerminal::shutdown);
-    }
+    public static void shutdownAll() { }
 
     @Override
     public void start() {
+        if (!current()) return;
         if (platform.access() != null) return;
         if ((platform.followsServerState() && !isRunningState()) || !platform.canAttachTerminal(this)) {
             if (!platform.replacesStatusPolling()) refreshStatus();
@@ -259,6 +208,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void startServerProcess() {
+        if (!current()) return;
         if (!platform.beforeStartServerProcess(this)) return;
         super.startServerProcess();
         if (!platform.replacesStatusPolling()) refreshStatus();
@@ -275,13 +225,6 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         if (disposed) return;
         disposed = true;
         retainedOutputGeneration++;
-        String id = cacheId == null || cacheId.isBlank() ? serverId(server) : cacheId;
-        if (!id.isBlank()) {
-            synchronized (ServerTerminal.class) {
-                CACHE.remove(id, this);
-            }
-            TerminalWidget.removeCached(id, this);
-        }
         platform.detach(this);
         super.shutdown();
     }
@@ -330,7 +273,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         super.tick();
         consoleFallbackButton.tick();
         accessButton.tick();
-        if (disposed) return;
+        if (!current()) return;
         long now = System.currentTimeMillis();
         platform.tick(this, now);
         if (platform.followsServerState()) loadPlayers();
@@ -431,6 +374,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void notifyStartRequested() {
+        if (!current()) return;
         if (!platform.followsServerState()) return;
         retainedOutputGeneration++;
         desiredPower = DesiredPower.RUNNING;
@@ -453,6 +397,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void notifyStopRequested() {
+        if (!current()) return;
         if (!platform.followsServerState()) return;
         discardPendingInput();
         retainedOutputGeneration++;
@@ -476,10 +421,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public void stopProcessAsync() {
+        if (!current()) return;
         platform.stopProcessAsync(this);
     }
 
     private void onTerminalOutput(String message) {
+        if (!current()) return;
         if (!platform.followsServerState()) return;
         if (message == null || !message.contains("Server is offline.")) return;
         if (desiredPower == DesiredPower.STOPPED || explicitDisconnect) {
@@ -492,14 +439,14 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void refreshStatus() {
-        if (api == null || server == null || disposed || statusRequestInFlight) return;
+        if (api == null || server == null || !current() || statusRequestInFlight) return;
         statusRequestInFlight = true;
         long requestedStart = lastStartRequested;
         long requestedStop = lastStopRequested;
         try {
-            host.serverStatus(api, server).whenComplete((value, failure) -> host.application().execute(() -> {
+            lease.observation().status().whenComplete((value, failure) -> host.application().execute(() -> {
                 statusRequestInFlight = false;
-                if (disposed || failure != null || value == null || requestedStart != lastStartRequested || requestedStop != lastStopRequested) return;
+                if (!current() || failure != null || value == null || requestedStart != lastStartRequested || requestedStop != lastStopRequested) return;
                 applyStatus(value);
             }));
         } catch (Throwable failure) {
@@ -507,19 +454,19 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         }
     }
 
-    private void applyStatus(ServerModels.ServerStatus value) {
-        String observed = value.currentState == null ? "offline" : value.currentState.trim().toLowerCase(Locale.ROOT);
-        boolean stopping = !value.suspended && !value.installing && ("running".equals(observed) || "starting".equals(observed))
+    private void applyStatus(Status value) {
+        String observed = value.currentState() == null ? "offline" : value.currentState().trim().toLowerCase(Locale.ROOT);
+        boolean stopping = !value.suspended() && !value.installing() && ("running".equals(observed) || "starting".equals(observed))
                 && desiredPower == DesiredPower.STOPPED && lastStopRequested > 0
                 && System.currentTimeMillis() - lastStopRequested < STOP_GRACE_MS;
         if (stopping) return;
         state = observed;
-        if (value.suspended || value.installing) {
-            desiredPower = value.suspended ? DesiredPower.STOPPED : DesiredPower.RUNNING;
-            forceStoppedView = value.suspended;
-            explicitDisconnect = value.suspended;
-            setObservedState(value.suspended ? ServerScreenHost.ServerState.STOPPED : ServerScreenHost.ServerState.INSTALLING);
-            if (value.suspended || value.installing) stopProcess();
+        if (value.suspended() || value.installing()) {
+            desiredPower = value.suspended() ? DesiredPower.STOPPED : DesiredPower.RUNNING;
+            forceStoppedView = value.suspended();
+            explicitDisconnect = value.suspended();
+            setObservedState(value.suspended() ? ServerScreenHost.ServerState.STOPPED : ServerScreenHost.ServerState.INSTALLING);
+            if (value.suspended() || value.installing()) stopProcess();
             return;
         }
         if ("running".equals(state) || "starting".equals(state)) {
@@ -576,9 +523,10 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void handleConnectionLost(String reason) {
-        if (disposed) return;
+        if (!current()) return;
         if (platform.connectionLost(this, reason)) return;
         host.application().execute(() -> {
+            if (!current()) return;
             if (desiredPower == DesiredPower.STOPPED || explicitDisconnect) {
                 reconnecting = false;
                 forceStoppedView = true;
@@ -689,20 +637,20 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private void loadRetainedOutput() {
         if (host == null || server == null || liveOutputObserved) return;
         long generation = retainedOutputGeneration;
-        host.retainedTerminalOutput(api, server).whenComplete((output, failure) -> {
-            if (failure != null || output == null || output.isBlank() || disposed || liveOutputObserved
+        lease.observation().retainedOutput().whenComplete((output, failure) -> {
+            if (failure != null || output == null || output.isBlank() || !current() || liveOutputObserved
                     || generation != retainedOutputGeneration) return;
             host.application().execute(() -> tryAppendRetainedOutput(generation, output));
         });
     }
 
     private synchronized void tryAppendRetainedOutput(long generation, String output) {
-        if (disposed || liveOutputObserved || generation != retainedOutputGeneration || getHistoryLinesCount() != 0) return;
+        if (!current() || liveOutputObserved || generation != retainedOutputGeneration || getHistoryLinesCount() != 0) return;
         appendOutput(output);
     }
 
     private void loadPlayers() {
-        if (host == null || server == null || disposed || playersLoaded || playersLoading) return;
+        if (host == null || server == null || !current() || playersLoaded || playersLoading) return;
         long now = System.currentTimeMillis();
         if (now < nextPlayersLoad) return;
         nextPlayersLoad = now + 5000;
@@ -712,7 +660,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             playersLoading = true;
             provider.players(server).whenComplete((values, failure) -> host.application().execute(() -> {
                 playersLoading = false;
-                if (disposed || failure != null || values == null) return;
+                if (!current() || failure != null || values == null) return;
                 playersLoaded = true;
                 players.clear();
                 for (RemotelyServerApi.Player player : values) {
@@ -779,6 +727,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private void useConsoleFallback() {
+        if (!current()) return;
         if (!platform.useConsoleFallback(this)) return;
         reconnecting = false;
         reconnectReason = "";

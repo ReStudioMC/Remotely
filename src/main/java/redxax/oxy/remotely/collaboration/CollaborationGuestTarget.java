@@ -51,6 +51,7 @@ import redxax.oxy.remotely.ui.settings.controllers.ControllerProxySettings;
 
 import redxax.oxy.remotely.data.flow.FlowManager;
 import restudio.rebase.collaboration.ServerCollaborationModels.Authorization;
+import restudio.rebase.collaboration.CollaborationAccess;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
@@ -429,6 +430,15 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     public CollaborationFileSystem files() { return files; }
     public CollaborationTerminalProvider terminal() { return terminal; }
     public Authorization authorization() { return authorization; }
+    public CollaborationAccess.Grant admittedGrant() {
+        if (!active()) throw new IllegalStateException("Collaboration Session Has Ended");
+        return access.admittedGrant();
+    }
+    public ServerUiCapabilityProvider.ObservationKey observationKey() {
+        CollaborationAccess.Stamp stamp = admittedGrant().stamp();
+        return new ServerUiCapabilityProvider.ObservationKey(List.of("collaboration", accountId, stamp.issuer().kind().name(), stamp.issuer().id(),
+                stamp.issuer().epoch(), stamp.principal().id(), stamp.target().generation(), stamp.sessionId(), stamp.revision()), stamp.target().id());
+    }
     public String accountId() { return accountId; }
     public String sessionId() { return authorization.sessionId(); }
     public int maxMessageBytes() { return maxMessageBytes; }

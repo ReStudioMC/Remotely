@@ -43,8 +43,13 @@ import restudio.rebase.backend.feature.TerminalFeature;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.BackendConfig;
+import restudio.rebase.backend.feature.ControllerUiAccess;
+import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.restudio.ReStudio;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmDeveloperCapabilityProvider;
@@ -58,6 +63,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -65,6 +71,50 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 
 public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider {
+    @Override
+    default ObservationKey observationKey(Object server) {
+        if (!(server instanceof Instance instance)) return ServerUiCapabilityProvider.super.observationKey(server);
+        Instance.Binding committed = instance.catalogBinding();
+        if (committed == null || !committed.metadata().id().equals(instance.getInstanceId())
+                || !Objects.equals(committed.metadata().path(), instance.getPath())) throw new IllegalStateException("Save The Server Target Before Observing Its Players");
+        BackendConfig config = instance.getBackendConfig();
+        String type = config == null ? "LOCAL" : Objects.toString(config.type, "LOCAL").toUpperCase(Locale.ROOT);
+        List<String> fields = new ArrayList<>(List.of("hostId", "host", "apiUrl", "panelUrl", "port", "user", "serverId", "identifier", "registryPath"));
+        if ("RESTUDIO".equals(type)) fields.add("uuid");
+        Map<String, String> source = new LinkedHashMap<>();
+        List<String> namespace = new ArrayList<>(List.of("desktop", type, Objects.toString(committed.metadata().path(), "")));
+        for (String key : fields) {
+            String value = config == null || config.credentials == null ? "" : Objects.toString(config.credentials.get(key), "");
+            source.put(key, value);
+            namespace.add(value);
+        }
+        ServerBackend backend = instance.getBackend();
+        String connection = instance.backendStamp();
+        ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        if (access != null) {
+            ControllerBinding binding = access.binding();
+            ControllerAssociation association = binding.association();
+            namespace.addAll(List.of("controller", binding.scope().serviceId(), binding.scope().epoch(), binding.scope().workspaceId(),
+                    binding.scope().requestNamespace(), binding.kind().name(), binding.profileId(), binding.instanceId(), association.state().name(),
+                    association.source().name(), association.kind().name(), association.resourceId(), association.sourceId(), association.ownerId()));
+        }
+        if ("RESTUDIO".equals(type)) {
+            ReStudio studio = ReStudio.getInstance();
+            ReStudio.Authority authority = studio == null ? null : studio.authority();
+            if (authority == null) throw new IllegalStateException("Sign In To Observe This Server");
+            namespace.addAll(List.of("hosted", studio.getApi().getBaseUrl(), authority.userId(), authority.sessionId().toString()));
+        }
+        BackendConfig current = instance.getBackendConfig();
+        if (!type.equals(current == null ? "LOCAL" : Objects.toString(current.type, "LOCAL").toUpperCase(Locale.ROOT))) throw new IllegalStateException("The Registered Server Source Changed");
+        for (String key : fields) {
+            String value = current == null || current.credentials == null ? "" : Objects.toString(current.credentials.get(key), "");
+            if (!source.get(key).equals(value)) throw new IllegalStateException("The Registered Server Source Changed");
+        }
+        if (instance.currentBackend() != backend || !connection.equals(instance.backendStamp()) || !committed.metadata().id().equals(instance.getInstanceId())
+                || !Objects.equals(committed.metadata().path(), instance.getPath())) throw new IllegalStateException("The Registered Server Source Changed");
+        return new ObservationKey(namespace, committed.metadata().id());
+    }
+
     @Override
     default Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
         if (server instanceof Instance instance && instance.getBackend() != null) {
@@ -1077,17 +1127,63 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override
         public Optional<ServerUiCapabilityProvider.DataStream> dataStream(Instance instance) {
-            if (instance == null || instance.getBackend() == null) {
-                return Optional.empty();
+            if (instance == null) return Optional.empty();
+            ServerBackend backend = instance.getBackend();
+            if (backend == null) return Optional.empty();
+            String stamp;
+            String root;
+            synchronized (instance) {
+                if (instance.currentBackend() != backend) return Optional.empty();
+                stamp = instance.backendStamp();
+                root = instance.getPath();
             }
-            return instance.getBackend().getFeature(DataStreamFeature.class).map(feature -> new ServerUiCapabilityProvider.DataStream() {
+            return backend.getFeature(DataStreamFeature.class).map(feature -> new ServerUiCapabilityProvider.DataStream() {
+                private final Async<Void> lifetime = Async.pending();
+                private final Runnable changed = () -> { if (!current()) stopStream(); };
+                private boolean opened;
+                private volatile boolean stopped;
+                private volatile boolean settled;
+
                 @Override
-                public Async<Void> streamData(String logPath, List<String> preLoadFiles, BiConsumer<Integer, String> onLine) {
-                    return JvmAsyncBridge.fromFuture(feature.streamData(logPath, preLoadFiles, onLine));
+                public String root() { return root; }
+
+                @Override
+                public boolean current() {
+                    synchronized (instance) {
+                        return instance.currentBackend() == backend && stamp.equals(instance.backendStamp()) && Objects.equals(root, instance.getPath());
+                    }
                 }
 
                 @Override
-                public void stopStream() {
+                public synchronized Async<Void> streamData(String logPath, List<String> preLoadFiles, BiConsumer<Integer, String> onLine) {
+                    if (opened) return Async.failed(new IllegalStateException("Server Data Source Is Already Open"));
+                    opened = true;
+                    if (!current()) return Async.failed(new IllegalStateException("Server Data Source Changed"));
+                    instance.addBackendListener(changed);
+                    try {
+                        feature.streamData(logPath, preLoadFiles, (number, text) -> {
+                            if (stopped || settled || !current()) return;
+                            onLine.accept(number, text);
+                        }).whenComplete((ignored, failure) -> {
+                            synchronized (this) { settled = true; }
+                            instance.removeBackendListener(changed);
+                            if (!current()) lifetime.fail(new IllegalStateException("Server Data Source Changed"));
+                            else if (failure != null) lifetime.fail(failure);
+                            else lifetime.complete(null);
+                        });
+                        if (!current()) stopStream();
+                    } catch (RuntimeException failure) {
+                        settled = true;
+                        instance.removeBackendListener(changed);
+                        lifetime.fail(failure);
+                    }
+                    return lifetime;
+                }
+
+                @Override
+                public synchronized void stopStream() {
+                    if (!opened || stopped || settled) return;
+                    stopped = true;
                     feature.stopStream();
                 }
             });
@@ -1214,6 +1310,21 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
     final class BoundDesktopServerUiCapabilities implements DesktopServerUiCapabilities {
         private final Instance instance;
+
+        @Override
+        public boolean sameOwner(ServerUiCapabilityProvider other) {
+            return other instanceof BoundDesktopServerUiCapabilities bound && instance == bound.instance;
+        }
+
+        @Override
+        public ServerUiCapabilityProvider owner(Object server) {
+            return server == instance ? DesktopServerUiCapabilities.desktop() : this;
+        }
+
+        @Override
+        public ObservationKey observationKey(Object server) {
+            return DesktopServerUiCapabilities.desktop().observationKey(instance);
+        }
 
         @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
         @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }

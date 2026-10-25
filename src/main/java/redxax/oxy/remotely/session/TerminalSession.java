@@ -3,9 +3,7 @@ package redxax.oxy.remotely.session;
 import redxax.oxy.remotely.ui.server.containers.PlayersContainer;
 import redxax.oxy.remotely.ui.server.ResourceContainerAdapter;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
-import restudio.rebase.api.unified.internal.StandardOutputStateParser;
 import restudio.rebase.ui.widgets.TerminalWidget;
-import java.util.function.BiConsumer;
 
 public class TerminalSession {
     private final Object tabId;
@@ -14,9 +12,8 @@ public class TerminalSession {
     private boolean isLocalTerminalMode;
 
     private TerminalWidget terminalWidget;
-    private StandardOutputStateParser standardParser;
-    private BiConsumer<Integer, String> streamDataParser;
-    private ServerScreenHost.TerminalDataStream dataStream;
+    private TerminalSessionManager.ViewLease lease;
+    private ServerScreenHost host;
     private ResourceContainerAdapter resourceContainer;
     private PlayersContainer playersContainer;
 
@@ -39,14 +36,12 @@ public class TerminalSession {
     public TerminalWidget getTerminalWidget() { return terminalWidget; }
     public void setTerminalWidget(TerminalWidget terminalWidget) { this.terminalWidget = terminalWidget; }
 
-    public StandardOutputStateParser getStandardParser() { return standardParser; }
-    public void setStandardParser(StandardOutputStateParser standardParser) { this.standardParser = standardParser; }
-
-    public BiConsumer<Integer, String> getStreamDataParser() { return streamDataParser; }
-    public void setStreamDataParser(BiConsumer<Integer, String> streamDataParser) { this.streamDataParser = streamDataParser; }
-
-    public ServerScreenHost.TerminalDataStream getDataStream() { return dataStream; }
-    public void setDataStream(ServerScreenHost.TerminalDataStream dataStream) { this.dataStream = dataStream; }
+    void setLease(TerminalSessionManager.ViewLease lease) { this.lease = lease; }
+    public TerminalSessionManager.ViewLease lease() { return lease; }
+    public boolean current() { return lease != null && lease.current(); }
+    public void close() { if (lease != null) lease.close(); }
+    public void setHost(ServerScreenHost host) { this.host = host; }
+    public ServerScreenHost host() { return host; }
 
     public ResourceContainerAdapter getResourceContainer() { return resourceContainer; }
     public void setResourceContainer(ResourceContainerAdapter resourceContainer) { this.resourceContainer = resourceContainer; }
@@ -55,15 +50,12 @@ public class TerminalSession {
     public void setPlayersContainer(PlayersContainer playersContainer) { this.playersContainer = playersContainer; }
 
     public void cleanup() {
-        ServerScreenHost.TerminalDataStream stream = dataStream;
-        dataStream = null;
-        if (stream != null) {
-            stream.stop();
-        }
-        if (resourceContainer != null) {
-            resourceContainer.cleanup();
+        host = null;
+        try { if (resourceContainer != null) resourceContainer.cleanup(); }
+        finally {
             resourceContainer = null;
+            try { if (playersContainer != null) playersContainer.cleanup(); }
+            finally { playersContainer = null; }
         }
-        playersContainer = null;
     }
 }

@@ -36,6 +36,7 @@ import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -43,6 +44,25 @@ import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
 
 public interface ServerUiCapabilityProvider {
+    default boolean sameOwner(ServerUiCapabilityProvider other) { return this == other; }
+
+    default boolean sameTarget(Object previous, Object current) { return previous == current; }
+
+    default ServerUiCapabilityProvider owner(Object server) { return this; }
+
+    record ObservationKey(List<String> namespace, String target) {
+        public ObservationKey {
+            namespace = List.copyOf(namespace);
+            target = Objects.requireNonNull(target);
+            if (namespace.isEmpty() || namespace.size() > 64 || target.isBlank() || target.length() > 4096
+                    || namespace.stream().anyMatch(value -> value.length() > 4096)) throw new IllegalArgumentException("Server Observation Identity Is Invalid");
+        }
+    }
+
+    default ObservationKey observationKey(Object server) {
+        throw new IllegalStateException("Server Observation Authority Is Unavailable");
+    }
+
     enum Capability {
         FILES("files.list"),
         CONSOLE("console.command"),
@@ -319,6 +339,13 @@ public interface ServerUiCapabilityProvider {
     default void removeCapabilityListener(Runnable listener) {
     }
 
+    record Observation(String target, RemotelyServerApi.ServerCapabilities inventory) {
+    }
+
+    default Optional<Observation> admittedObservation(Object server) {
+        return Optional.empty();
+    }
+
     default List<IPlayerSource> supplementalPlayerSources(Object server, TerminalWidget terminal) {
         return List.of();
     }
@@ -430,6 +457,10 @@ public interface ServerUiCapabilityProvider {
         Async<Void> streamData(String logPath, List<String> preLoadFiles, BiConsumer<Integer, String> onLine);
 
         void stopStream();
+
+        default boolean current() { return true; }
+
+        default String root() { return null; }
     }
 
     static ServerUiCapabilityProvider unavailable() {
@@ -437,16 +468,21 @@ public interface ServerUiCapabilityProvider {
     }
 
     static ServerUiCapabilityProvider api(RemotelyServerApi api) {
-        return new ApiServerUiCapabilityProvider(api, null);
+        return new ApiServerUiCapabilityProvider(api, null, List.of());
     }
 
     static ServerUiCapabilityProvider api(RemotelyServerApi api, FlowManager flowManager) {
-        return new ApiServerUiCapabilityProvider(api, flowManager);
+        return new ApiServerUiCapabilityProvider(api, flowManager, List.of());
+    }
+
+    static ServerUiCapabilityProvider api(RemotelyServerApi api, FlowManager flowManager, List<String> namespace) {
+        return new ApiServerUiCapabilityProvider(api, flowManager, namespace);
     }
 
     final class ApiServerUiCapabilityProvider implements ServerUiCapabilityProvider {
         private final RemotelyServerApi api;
         private final FlowManager flowManager;
+        private final List<String> observationNamespace;
         private final Map<String, InventoryRead> inventories = new LinkedHashMap<>();
         private long inventoryGeneration;
 
@@ -454,6 +490,7 @@ public interface ServerUiCapabilityProvider {
             private final long generation;
             private final Async<RemotelyServerApi.ServerCapabilities> completion = Async.pending();
             private RemotelyServerApi.ServerCapabilities inventory;
+            private Observation observation;
             private Availability availability = Availability.loading("Server Capabilities Are Loading");
 
             private InventoryRead(long generation) { this.generation = generation; }
@@ -499,9 +536,30 @@ public interface ServerUiCapabilityProvider {
             if (changed) List.copyOf(capabilityListeners).forEach(Runnable::run);
         }
 
-        private ApiServerUiCapabilityProvider(RemotelyServerApi api, FlowManager flowManager) {
+        private ApiServerUiCapabilityProvider(RemotelyServerApi api, FlowManager flowManager, List<String> namespace) {
             this.api = api;
             this.flowManager = flowManager;
+            this.observationNamespace = List.copyOf(namespace);
+        }
+
+        @Override
+        public ObservationKey observationKey(Object server) {
+            String id = serverId(server);
+            Optional<RemotelyServerApi.ObservationNamespace> admitted = api == null ? Optional.empty() : api.observationNamespace(id);
+            RemotelyServerApi.ObservationNamespace selected = admitted.orElseThrow(() -> new IllegalStateException("Server Observation Authority Has Not Been Admitted"));
+            if (!observationNamespace.isEmpty() && !observationNamespace.equals(selected.namespace())) throw new IllegalStateException("Server Observation Authority Changed");
+            return new ObservationKey(selected.namespace(), selected.target());
+        }
+
+        @Override
+        public boolean sameOwner(ServerUiCapabilityProvider other) {
+            return other instanceof ApiServerUiCapabilityProvider selected && api == selected.api;
+        }
+
+        @Override
+        public boolean sameTarget(Object previous, Object current) {
+            return previous instanceof ServerModels.ClientServerView && current instanceof ServerModels.ClientServerView
+                    && observationKey(previous).equals(observationKey(current));
         }
 
         @Override
@@ -668,6 +726,14 @@ public interface ServerUiCapabilityProvider {
         }
 
         @Override
+        public Optional<Observation> admittedObservation(Object server) {
+            synchronized (inventories) {
+                InventoryRead read = inventories.get(serverId(server));
+                return read == null ? Optional.empty() : Optional.ofNullable(read.observation);
+            }
+        }
+
+        @Override
         public Async<RemotelyServerApi.ServerCapabilities> refresh(ServerModels.ClientServerView server) {
             String serverId = requiredId(server);
             InventoryRead read;
@@ -675,12 +741,17 @@ public interface ServerUiCapabilityProvider {
                 InventoryRead previous = inventories.get(serverId);
                 if (previous != null && !previous.completion.isDone()) return inventoryView(previous.completion);
                 read = new InventoryRead(++inventoryGeneration);
+                if (previous != null) {
+                    read.inventory = previous.inventory;
+                    read.observation = previous.observation;
+                }
                 inventories.put(serverId, read);
             }
             notifyCapabilityListeners();
             try {
                 requiredApi().getServerCapabilities(serverId).whenComplete((inventory, failure) -> {
                     Throwable problem = failure == null && inventory == null ? new IllegalStateException("Server Capability Inventory Is Unavailable") : failure;
+                    if (problem == null && !serverId.equals(inventory.serverId())) problem = new IllegalStateException("Server Capability Target Changed");
                     synchronized (inventories) {
                         InventoryRead current = inventories.get(serverId);
                         if (current != read || current.generation != read.generation) {
@@ -689,8 +760,12 @@ public interface ServerUiCapabilityProvider {
                         }
                         if (problem == null) {
                             read.inventory = inventory;
+                            Observation next = new Observation(serverId, inventory);
+                            if (!next.equals(read.observation)) read.observation = next;
                             read.availability = Availability.supported();
                         } else {
+                            read.inventory = null;
+                            read.observation = null;
                             read.availability = Availability.failed(problem.getMessage() == null || problem.getMessage().isBlank()
                                 ? "Server Capability Inventory Is Unavailable. Retry The Action" : problem.getMessage());
                         }
@@ -701,7 +776,11 @@ public interface ServerUiCapabilityProvider {
                 });
             } catch (RuntimeException failure) {
                 synchronized (inventories) {
-                    if (inventories.get(serverId) == read) read.availability = Availability.failed("Server Capability Inventory Is Unavailable. Retry The Action");
+                    if (inventories.get(serverId) == read) {
+                        read.inventory = null;
+                        read.observation = null;
+                        read.availability = Availability.failed("Server Capability Inventory Is Unavailable. Retry The Action");
+                    }
                 }
                 read.completion.fail(failure);
                 notifyCapabilityListeners();
