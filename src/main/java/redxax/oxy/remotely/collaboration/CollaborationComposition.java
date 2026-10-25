@@ -5,6 +5,8 @@ import restudio.rebase.collaboration.ServerCollaborationOwner;
 import restudio.rebase.collaboration.ServerCollaborationModels;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.collaboration.CollaborationGuestAccess;
+import restudio.rebase.collaboration.CollaborationService;
+import redxax.oxy.remotely.ui.collaboration.CollaborationCursors;
 import restudio.rebase.collaboration.CollaborationRecovery;
 import restudio.rebase.collaboration.CollaborationGuestSessions;
 import restudio.rebase.collaboration.CollaborationControllerTransport;
@@ -81,6 +83,9 @@ public final class CollaborationComposition implements AutoCloseable {
     private final Map<String, ServerCollaborationOwner> remoteOwners = new LinkedHashMap<>();
     private final Map<String, Consumer<Snapshot>> ownerListeners = new LinkedHashMap<>();
     private RemotelyClient attachedClient;
+    private CollaborationCursors cursors;
+    private final Map<String, CursorAttempt> cursorAttempts = new LinkedHashMap<>();
+    private record CursorAttempt(String session, long retryAt) { }
     private final CollaborationGuests guests = new CollaborationGuests();
     private final Supplier<String> accountAuthority;
     private final Supplier<String> accountSubject;
@@ -285,6 +290,10 @@ public final class CollaborationComposition implements AutoCloseable {
                 if (directoryLoading == work) directoryLoading = null;
                 if (closed || !expected.equals(currentAuthority())) return;
                 refreshConnections(runtime.snapshot());
+                RemotelyClient client = attachedClient;
+                if (failure == null && client != null) client.getHost().execute(() -> {
+                    if (expected.equals(currentAuthority())) notifyOwner(client, runtime.snapshot());
+                });
             }
         });
     }
@@ -308,6 +317,7 @@ public final class CollaborationComposition implements AutoCloseable {
         joinFailures.clear();
         directory = Map.of();
         connections = Map.of();
+        cursorAttempts.clear();
         presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
         closeRemoteOwners();
         owners.clear();
@@ -391,6 +401,10 @@ public final class CollaborationComposition implements AutoCloseable {
     public synchronized void attach(RemotelyClient client) {
         if (closed || listener != null) return;
         attachedClient = client;
+        if (cursors == null) {
+            cursors = new CollaborationCursors(client, this);
+            onClose(cursors::close);
+        }
         if (!ready) { showRecoveryFailure(); return; }
         onClose(CollaborationScreen.installServers(ReStudioCommunityProviders.current(), runtime, scheduler, accountAuthority, this::hostControls,
                 (screen, server) -> { if (!closed) open(screen, server, client); }, this::serverPanel));
@@ -406,6 +420,7 @@ public final class CollaborationComposition implements AutoCloseable {
         if (closed || !authority.equals(currentAuthority())) return;
         snapshot = ownerSnapshot(snapshot);
         guests.discover(accountSubject.get(), snapshot.servers());
+        guests.loadAppearances(accountSubject.get(), snapshot.servers(), runtime::appearance, runtime::presentationChanged);
         Map<String, Server> listed = new LinkedHashMap<>();
         snapshot.servers().forEach(server -> listed.put(server.id(), server));
         directory = Map.copyOf(listed);
@@ -561,7 +576,7 @@ public final class CollaborationComposition implements AutoCloseable {
         if (closed || !ready || !authority.equals(currentAuthority())) return List.of();
         return guests.views().stream().filter(view -> {
             Server server = directory.get(view.identifier);
-            return server != null && !owners.containsKey(server.sourceId());
+            return server != null && (!server.ownerId().equals(accountSubject.get()) || server.enabled());
         }).toList();
     }
 
@@ -624,6 +639,35 @@ public final class CollaborationComposition implements AutoCloseable {
                 refreshConnections(runtime.snapshot());
             }
         }));
+    }
+
+    public synchronized CollaborationService cursorService(String resourceId, boolean attach) {
+        if (closed || !ready || !authority.equals(currentAuthority())) return null;
+        CollaborationGuestAccess guest = runtime.guest(resourceId);
+        if (guest != null) return guest.collaboration();
+        CollaborationService service = runtime.collaboration(resourceId);
+        if (service != null) return service;
+        if (!attach) return null;
+        Server server = directory.get(resourceId);
+        if (server == null || !server.ownerId().equals(accountSubject.get()) || !server.enabled() || !server.hostingAllowed()
+                || server.session() == null || !"ACTIVE".equals(server.session().state()) || joining.containsKey(resourceId)) return null;
+        CursorAttempt previous = cursorAttempts.get(resourceId);
+        if (previous == null || !previous.session().equals(server.session().id()) || previous.retryAt() <= System.currentTimeMillis()) {
+            cursorAttempts.put(resourceId, new CursorAttempt(server.session().id(), System.currentTimeMillis() + 30000));
+            connect(resourceId);
+        }
+        return null;
+    }
+
+    public synchronized void cursorScreen(Screen screen, Supplier<CollaborationCursors.View> view) {
+        if (cursors != null) cursors.bind(screen, view);
+    }
+
+    public synchronized String cursorResource(Object target) {
+        if (closed || attachedClient == null || target == null) return "";
+        CollaborationGuestTarget guest = guest(target);
+        if (guest != null) return guest.id();
+        return Objects.requireNonNullElse(attachedClient.getHost().serverScreenHost(attachedClient).collaborationResourceId(target), "");
     }
 
     public void openShared(Screen parent, RemotelyClient client) {

@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -241,6 +242,8 @@ public final class CollaborationOverlay {
                 anchor.getHeight());
         }
     }
+
+    public void retainCursors(Set<String> sessions) { cursors.keySet().retainAll(sessions); }
 
     public void tick() {
         badges.values().forEach(IconButton::tick);

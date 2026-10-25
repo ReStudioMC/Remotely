@@ -8,6 +8,7 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.ui.collaboration.CollaborationCursors;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
@@ -29,6 +30,7 @@ import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
@@ -597,6 +599,11 @@ public class ServerConfigurationScreen extends ReScreen {
 
         settingsScreen = new SettingsScreen(parent, configurationUi.title(), settingsByTab, this::saveConfiguration,
                 combinedCleanup, initialTab) {
+            @Override public Map<String, Widget> collaborationContainers() {
+                Map<String, Widget> result = new LinkedHashMap<>(super.collaborationContainers());
+                if (tabs().getActiveTab() != null) result.put("main", tabs().getActiveTab().getContainer());
+                return result;
+            }
             @Override
             public void init() {
                 super.init();
@@ -615,6 +622,13 @@ public class ServerConfigurationScreen extends ReScreen {
                 super.removed();
             }
         };
+        if (isEditMode && remotelyClient != null && remotelyClient.collaboration() != null) {
+            remotelyClient.collaboration().cursorScreen(settingsScreen, () -> {
+                String resource = remotelyClient.collaboration().cursorResource(originalInstance.raw());
+                String tab = settingsScreen.tabs().getActiveTab() == null ? "" : settingsScreen.tabs().getActiveTab().getName();
+                return resource.isBlank() ? null : new CollaborationCursors.View(resource, "screen", "/", "settings:" + tab);
+            });
+        }
         settingsScreen.focusSetting(initialSetting);
         if (poolCreation != null || parent instanceof ResourcePoolScreen) {
             settingsScreen.enableNavigation(parent);

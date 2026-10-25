@@ -1,5 +1,10 @@
 package redxax.oxy.remotely.flow.ui;
 
+import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.ui.server.ServerIconProvider;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
+import redxax.oxy.remotely.util.TaskSchedulers;
+
 import redxax.oxy.remotely.flow.ui.studio.CommandBindingContext;
 import java.util.HashMap;
 import java.util.Deque;
@@ -114,6 +119,7 @@ import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
 import redxax.oxy.remotely.flow.ui.studio.TabStudioPreviewView;
 import redxax.oxy.remotely.ui.collaboration.CollaborationOverlay;
+import redxax.oxy.remotely.ui.collaboration.CollaborationPoint;
 import redxax.oxy.remotely.ui.collaboration.CollaborationVisuals;
 import redxax.oxy.remotely.ui.collaboration.DesignerCollaborationAuthority;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
@@ -123,7 +129,7 @@ import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.config.Config;
-import restudio.rescreen.game.MinecraftAssetReference;
+import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -160,9 +166,11 @@ import restudio.resync.contract.install.ReSyncInstallationStatus;
 import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.*;
 import java.util.Map;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -569,6 +577,23 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private IconButton welcomeServerButton;
     private AnimatedWidget workspaceConflictButton;
     private boolean startupProbeRunning;
+    private long startupProbeGeneration;
+    private Async<StartupProbeOutcome> startupProbeRequest;
+    private ServerScreenHost startupHost;
+    private Object startupStateTarget;
+    private boolean startupTargetKnown;
+    private Consumer<ServerScreenHost.ServerState> startupStateListener;
+    private long startupStateBinding;
+    private long startupStateRevision;
+    private ServerScreenHost.ServerIdentity welcomeServerIdentity;
+    private long welcomeIconGeneration;
+    private Identifier welcomeServerIcon;
+    private boolean lifecycleClosed;
+    private final Runnable welcomeIconChanged = () -> ScreenManager.getInstance().execute(() -> {
+        if (lifecycleClosed) return;
+        startupTargetKnown = false;
+        refreshWelcomeServerIcon(true);
+    });
     private boolean setupRunning;
     private ReSyncInstallationStatus installationStatus;
     private boolean installationActionRunning;
@@ -578,13 +603,19 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private boolean studioChromeBuilt;
     private boolean liveStudioWorkspaceRequested;
     private boolean liveStudioFullEditorMode;
-    private boolean lifecycleClosed;
     private long lastStartupProbeAt;
+    private String reSyncUpdateChannel = "";
+    private long reSyncUpdateGeneration;
+    private RemotelyServerApi.ReSyncReadinessReason startupReadinessReason = RemotelyServerApi.ReSyncReadinessReason.UNKNOWN;
+
+    private record StartupTarget(ServerScreenHost.ServerIdentity identity, ServerScreenHost.ServerState state, long revision) {
+    }
 
     private enum StudioStartupState {
         LOADING,
         NOT_SUPPORTED,
         SETUP,
+        SECURE_CONNECTION_REPAIR,
         INSTALLING,
         INSTALLED,
         SERVER_STOPPED,
@@ -604,45 +635,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         boolean sourceIsInput;
     }
 
-    private static final class WorkspacePoint {
-        private static final double SPEED = 22.0;
-        private double x;
-        private double y;
-        private double targetX;
-        private double targetY;
-        private boolean initialized;
-
-        private void target(double x, double y) {
-            if (!initialized) {
-                this.x = x;
-                this.y = y;
-                initialized = true;
-            }
-            targetX = x;
-            targetY = y;
-        }
-
-        private void start(double x, double y) {
-            this.x = x;
-            this.y = y;
-            targetX = x;
-            targetY = y;
-            initialized = true;
-        }
-
-        private void update(float delta) {
-            double factor = 1.0 - Math.exp(-SPEED * Math.max(0.0F, delta));
-            x += (targetX - x) * factor;
-            y += (targetY - y) * factor;
-            if (Math.abs(targetX - x) < 0.05 && Math.abs(targetY - y) < 0.05) {
-                x = targetX;
-                y = targetY;
-            }
-        }
-
-        private boolean settled() {
-            return x == targetX && y == targetY;
-        }
+    private static final class WorkspacePoint extends CollaborationPoint {
     }
 
     private record NodeSelectorVariant(NodeDefinition.PinDefinition selectorPin, String option) {
@@ -8510,7 +8503,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (stableWorkspaceDocument == null && graph != null && !workspaceSnapshotPending()) {
             activateWorkspaceGraph(graph);
         }
-        if (!studioMode || startupState == StudioStartupState.INSTALLING
+        if (!studioMode || lifecycleClosed) {
+            return;
+        }
+        refreshWelcomeServerIcon(false);
+        if (reSyncUpdateRunning || startupState == StudioStartupState.INSTALLING
             || startupState == StudioStartupState.MIGRATION_PREPARED) {
             return;
         }
@@ -8523,7 +8520,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             return;
         }
-        if (liveStudioWorkspaceRequested) {
+        boolean offline = showOfflineStartup(startupTarget());
+        if (startupState == StudioStartupState.INSTALLED) {
+            if (!startupProbeRunning) {
+                beginStartupProbe(false);
+            }
+            return;
+        }
+        if (liveStudioWorkspaceRequested && !offline) {
             if (connectionState == ReSyncFlowClient.ConnectionState.CONNECTING
                 && (startupState != StudioStartupState.LOADING || startupIcon == null
                 || !Objects.equals(startupIcon.getMessage(), "Loading...\nConnecting To ReSync"))) {
@@ -8581,8 +8585,138 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 .onClick(this::openServerScreen)
                 .build();
             welcomeServerButton.setVisible(false);
+            refreshWelcomeServerIcon(true);
         }
         updateStartupWidgets();
+    }
+
+    private ServerScreenHost startupHost() {
+        if (startupHost == null && !lifecycleClosed) {
+            FlowManager manager = FlowManager.getInstance();
+            ApplicationHost application = manager == null ? null : manager.getApplicationHost();
+            if (application != null) {
+                startupHost = application.serverScreenHost(RemotelyClient.INSTANCE);
+                startupHost.addInstanceChangeListener(welcomeIconChanged);
+            }
+        }
+        return startupHost;
+    }
+
+    private Object startupTargetValue(ServerScreenHost host) {
+        if (startupTargetKnown) {
+            return startupStateTarget;
+        }
+        Object target;
+        if (startupServer != null) {
+            target = host.iconTarget(startupServer);
+            if (target == null) target = startupServer;
+        } else {
+            FlowManager manager = FlowManager.getInstance();
+            target = manager == null ? null : manager.getInstanceByServerId(serverId);
+        }
+        startupTargetKnown = true;
+        if (startupStateTarget != target) {
+            if (startupStateListener != null) host.removeStateListener(startupStateTarget, startupStateListener);
+            startupStateTarget = target;
+            long binding = ++startupStateBinding;
+            startupStateRevision++;
+            startupStateListener = state -> ScreenManager.getInstance().execute(() -> {
+                if (lifecycleClosed || binding != startupStateBinding) return;
+                startupStateRevision++;
+                cancelStartupProbe();
+                showOfflineStartup(startupTarget());
+            });
+            if (target != null) host.addStateListener(target, startupStateListener);
+        }
+        return target;
+    }
+
+    private StartupTarget startupTarget() {
+        if (lifecycleClosed) {
+            return null;
+        }
+        ServerScreenHost host = startupHost();
+        Object target = host == null ? null : startupTargetValue(host);
+        return target == null ? null : new StartupTarget(host.identity(target), host.state(target), startupStateRevision);
+    }
+
+    private boolean showOfflineStartup(StartupTarget target) {
+        if (target == null || target.state() != ServerScreenHost.ServerState.STOPPED
+            && target.state() != ServerScreenHost.ServerState.CRASHED) {
+            return false;
+        }
+        if (startupState == StudioStartupState.LOADING || startupState == StudioStartupState.READY
+            || startupState == StudioStartupState.SECURE_CONNECTION_REPAIR) {
+            cancelStartupProbe();
+            setStartupState(StudioStartupState.SERVER_STOPPED, "Server Is Offline\nStart The Server To Use ReSync", "stop.png", false);
+        }
+        return true;
+    }
+
+    private void refreshWelcomeServerIcon(boolean load) {
+        if (lifecycleClosed || welcomeServerButton == null) {
+            return;
+        }
+        ServerScreenHost host = startupHost();
+        Object target = host == null ? null : startupTargetValue(host);
+        if (target == null) {
+            return;
+        }
+        ServerScreenHost.ServerIdentity identity = host.identity(target);
+        boolean changed = !Objects.equals(welcomeServerIdentity, identity);
+        welcomeServerIdentity = identity;
+        ServerIconProvider icons = host.iconProvider();
+        Identifier quick = icons.getQuickIconId(target);
+        if (!Objects.equals(welcomeServerIcon, quick)) {
+            welcomeServerIcon = quick;
+            welcomeServerButton.setIcon(quick == null ? Identifier.icon("server.png") : quick);
+            load = true;
+        }
+        if (!load && !changed) {
+            return;
+        }
+        long generation = ++welcomeIconGeneration;
+        Consumer<Identifier> loaded = icon -> ScreenManager.getInstance().execute(() -> {
+            StartupTarget current = startupTarget();
+            if (lifecycleClosed || generation != welcomeIconGeneration || current == null || !identity.equals(current.identity())
+                || target != startupTargetValue(host) || icons != host.iconProvider()) {
+                return;
+            }
+            Identifier resident = icons.getQuickIconId(startupTargetValue(host));
+            welcomeServerIcon = resident;
+            welcomeServerButton.setIcon(resident == null ? Identifier.icon("server.png") : resident);
+        });
+        icons.loadIconIdAsync(target, loaded);
+        if (load || changed) {
+            icons.loadRemoteIconAsync(target, () -> ScreenManager.getInstance().execute(() -> {
+                if (!lifecycleClosed && generation == welcomeIconGeneration && target == startupTargetValue(host)
+                    && icons == host.iconProvider()) {
+                    icons.loadIconIdAsync(target, loaded);
+                }
+            }));
+        }
+    }
+
+    private void cancelStartupProbe() {
+        if (!startupProbeRunning && startupProbeRequest == null) {
+            return;
+        }
+        startupProbeGeneration++;
+        startupProbeRunning = false;
+        Async<StartupProbeOutcome> request = startupProbeRequest;
+        startupProbeRequest = null;
+        if (request != null) {
+            request.cancel();
+        }
+    }
+
+    private void closeStartupStatus() {
+        cancelStartupProbe();
+        welcomeIconGeneration++;
+        if (startupHost != null) {
+            startupHost.removeInstanceChangeListener(welcomeIconChanged);
+            if (startupStateListener != null) startupHost.removeStateListener(startupStateTarget, startupStateListener);
+        }
     }
 
     private void updateStartupWidgets() {
@@ -8617,29 +8751,43 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (setupReSyncButton != null) {
             boolean migration = state == StudioStartupState.MIGRATION_REQUIRED && installationStatus != null;
-            setupReSyncButton.setMessage(migration ? installationStatus.actionLabel() : "Setup ReSync");
-            setupReSyncButton.setHint(migration ? "Preserve The Old Data And Prepare A Clean ReSync Workspace" : "Setup ReSync");
-            setupReSyncButton.setVisible(showSetupButton && !setupRunning);
+            boolean update = state != StudioStartupState.SETUP && (reSyncUpdateAvailable
+                || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE);
+            String action = migration ? installationStatus.actionLabel() : update ? "Update ReSync"
+                : state == StudioStartupState.SECURE_CONNECTION_REPAIR ? "Open Server"
+                : state == StudioStartupState.LOADING ? "Retry Connection" : "Setup ReSync";
+            setupReSyncButton.setMessage(action);
+            setupReSyncButton.setHint(migration ? "Preserve The Old Data And Prepare A Clean ReSync Workspace" : action);
+            setupReSyncButton.setVisible((showSetupButton || update && state != StudioStartupState.READY
+                && state != StudioStartupState.INSTALLED && state != StudioStartupState.INSTALLING) && !setupRunning && !reSyncUpdateRunning);
         }
         if (welcomeServerButton != null) {
-            welcomeServerButton.setVisible(state == StudioStartupState.INSTALLED);
+            welcomeServerButton.setVisible(state == StudioStartupState.INSTALLED || state == StudioStartupState.SERVER_STOPPED
+                || state == StudioStartupState.LOADING || state == StudioStartupState.SECURE_CONNECTION_REPAIR
+                    && (reSyncUpdateAvailable || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE));
         }
         updateStartupWidgets();
     }
 
     private void beginStartupProbe(boolean force) {
+        if (reSyncUpdateRunning) {
+            return;
+        }
         FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
             setStartupState(StudioStartupState.NOT_SUPPORTED, "Not Supported\nReSync Is Missing", "stop.png", false);
             return;
         }
+        StartupTarget target = startupTarget();
+        boolean offline = showOfflineStartup(target);
         long now = System.currentTimeMillis();
         if (!force && startupProbeRunning) {
             return;
         }
-        if (!force && now - lastStartupProbeAt < 800) {
+        if (!force && now - lastStartupProbeAt < 5_000) {
             return;
         }
+        cancelStartupProbe();
         startupProbeRunning = true;
         lastStartupProbeAt = now;
         manager.ensureFlowClientForStartup(serverId, startupServer, true);
@@ -8648,11 +8796,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             enterStudioReadyState();
             return;
         }
-        if (force && startupState != StudioStartupState.INSTALLING && startupState != StudioStartupState.INSTALLED) {
+        if (force && !offline && startupState != StudioStartupState.INSTALLING && startupState != StudioStartupState.INSTALLED) {
             setStartupState(StudioStartupState.LOADING, "Loading...\nDetecting ReSync", "remotely.png", false);
         }
         long generation = lifecycleTaskGeneration;
-        probeStartupStateAsync(generation);
+        probeStartupStateAsync(generation, ++startupProbeGeneration, target);
     }
 
     protected final boolean submitLifecycleTask(Runnable task) {
@@ -8674,49 +8822,85 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return !lifecycleClosed && generation == lifecycleTaskGeneration;
     }
 
-    private void probeStartupStateAsync(long generation) {
+    private void probeStartupStateAsync(long generation, long probeGeneration, StartupTarget target) {
         if (!lifecycleTaskCurrent(generation)) {
             return;
         }
+        long updateGeneration = reSyncUpdateGeneration;
+        BooleanSupplier providerCurrent = reSyncProvisioningService.readFence(serverId, startupServer);
         Async<Optional<ReSyncInstallationStatus>> installation;
         try {
             installation = reSyncProvisioningService.installationStatus(serverId, startupServer);
         } catch (RuntimeException | Error failure) {
             installation = Async.completed(Optional.empty());
         }
-        installation.handle((status, failure) -> failure == null && status != null ? status.orElse(null) : null)
+        Async<StartupProbeOutcome> source = installation.handle((status, failure) -> failure == null && status != null ? status.orElse(null) : null)
             .thenCompose(status -> {
-                if (status != null && status.blocksStartup()) {
-                    return Async.completed(new StartupProbeOutcome(status, new ReSyncProvisioningService.StartupProbeResult(
-                        ReSyncProvisioningService.StartupStatus.MIGRATION_REQUIRED, false, false)));
-                }
-                Async<ReSyncProvisioningService.StartupProbeResult> probe;
-                try {
-                    probe = reSyncProvisioningService.computeStartupState(serverId, startupServer, loaderHint);
-                } catch (RuntimeException | Error failure) {
-                    probe = Async.failed(failure);
-                }
-                return probe.handle((result, failure) -> new StartupProbeOutcome(status,
-                    failure == null && result != null ? result : new ReSyncProvisioningService.StartupProbeResult(
-                        ReSyncProvisioningService.StartupStatus.SETUP, false, false)));
-            }).whenComplete((outcome, failure) -> {
-                StartupProbeOutcome resolved = failure == null && outcome != null ? outcome
-                    : new StartupProbeOutcome(null, new ReSyncProvisioningService.StartupProbeResult(
-                        ReSyncProvisioningService.StartupStatus.SETUP, false, false));
-                ScreenManager.getInstance().execute(() -> applyStartupProbe(generation, resolved));
+                Async<StartupProbeOutcome> continuation = Async.pending();
+                ScreenManager.getInstance().execute(() -> {
+                    if (!lifecycleTaskCurrent(generation) || updateGeneration != reSyncUpdateGeneration
+                        || probeGeneration != startupProbeGeneration || !Objects.equals(target, startupTarget()) || !providerCurrent.getAsBoolean()) {
+                        continuation.complete(null);
+                        return;
+                    }
+                    if (status != null && status.blocksStartup()) {
+                        continuation.complete(new StartupProbeOutcome(status, new ReSyncProvisioningService.StartupProbeResult(
+                            ReSyncProvisioningService.StartupStatus.MIGRATION_REQUIRED, false, false)));
+                        return;
+                    }
+                    Async<ReSyncProvisioningService.StartupProbeResult> probe;
+                    try {
+                        probe = Objects.requireNonNull(reSyncProvisioningService.computeStartupState(serverId, startupServer, loaderHint));
+                    } catch (RuntimeException | Error failure) {
+                        probe = Async.failed(failure);
+                    }
+                    probe.whenComplete((result, failure) -> continuation.complete(new StartupProbeOutcome(status,
+                        failure == null && result != null ? result : new ReSyncProvisioningService.StartupProbeResult(
+                            ReSyncProvisioningService.StartupStatus.LOADING, false, false,
+                            RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE, lifecycleFailure(failure, "ReSync Could Not Be Checked")))));
+                });
+                return continuation;
             });
+        Async<StartupProbeOutcome> projection = Async.pending();
+        source.whenComplete((outcome, failure) -> {
+            if (failure == null) {
+                projection.complete(outcome);
+            } else {
+                projection.fail(failure);
+            }
+        });
+        startupProbeRequest = Async.withTimeout(projection, TaskSchedulers.current(), Duration.ofSeconds(5));
+        startupProbeRequest.whenComplete((outcome, failure) -> {
+            StartupProbeOutcome resolved = failure == null && outcome != null ? outcome
+                : new StartupProbeOutcome(null, new ReSyncProvisioningService.StartupProbeResult(
+                    ReSyncProvisioningService.StartupStatus.LOADING, false, false,
+                    RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE, lifecycleFailure(failure, "ReSync Could Not Be Checked")));
+            ScreenManager.getInstance().execute(() -> {
+                if (providerCurrent.getAsBoolean()) applyStartupProbe(generation, updateGeneration, probeGeneration, target, resolved);
+                else if (probeGeneration == startupProbeGeneration) cancelStartupProbe();
+            });
+        });
     }
 
-    private void applyStartupProbe(long generation, StartupProbeOutcome outcome) {
-        if (!lifecycleTaskCurrent(generation)) {
+    private void applyStartupProbe(long generation, long updateGeneration, long probeGeneration, StartupTarget target, StartupProbeOutcome outcome) {
+        if (!lifecycleTaskCurrent(generation) || updateGeneration != reSyncUpdateGeneration || probeGeneration != startupProbeGeneration) {
             return;
         }
+        startupProbeGeneration++;
         startupProbeRunning = false;
+        startupProbeRequest = null;
+        StartupTarget current = startupTarget();
+        if (!Objects.equals(target, current)) {
+            return;
+        }
         ReSyncInstallationStatus resolvedStatus = outcome.installationStatus();
         ReSyncProvisioningService.StartupProbeResult resolvedResult = outcome.result();
+        if (!resolvedResult.current()) {
+            return;
+        }
         installationStatus = resolvedStatus;
         applyInstallationStatusToContentBrowser();
-        if (resolvedStatus != null && resolvedStatus.blocksStartup()) {
+        if (resolvedStatus != null && resolvedStatus.blocksStartup() && startupState != StudioStartupState.INSTALLED) {
             setStartupState(StudioStartupState.MIGRATION_REQUIRED,
                 resolvedStatus.title() + "\n" + resolvedStatus.summary() + "\nYour Existing Files Will Stay Untouched",
                 "stop.png", true);
@@ -8727,17 +8911,31 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             enterStudioReadyState();
             return;
         }
-        if (startupState == StudioStartupState.INSTALLING) {
+        if ((resolvedResult.status() == ReSyncProvisioningService.StartupStatus.LOADING
+            || resolvedResult.status() == ReSyncProvisioningService.StartupStatus.READY) && showOfflineStartup(current)) {
             return;
+        }
+        if (startupState == StudioStartupState.INSTALLING || startupState == StudioStartupState.INSTALLED) {
+            return;
+        }
+        startupReadinessReason = resolvedResult.readinessReason();
+        String selectedChannel = ReSyncProvisioningService.releaseChannel();
+        if (resolvedResult.status() != ReSyncProvisioningService.StartupStatus.SETUP
+            && resolvedResult.status() != ReSyncProvisioningService.StartupStatus.NOT_SUPPORTED
+            && !selectedChannel.equals(reSyncUpdateChannel)) {
+            refreshReSyncUpdateAvailabilityAsync();
         }
         if (resolvedResult.updateChecked()) {
             updateReSyncAvailability(resolvedResult.updateAvailable());
         }
         StudioStartupState resolvedState = startupStateFor(resolvedResult.status());
         switch (resolvedState) {
-            case READY -> enterStudioReadyState();
-            case NOT_SUPPORTED -> setStartupState(StudioStartupState.NOT_SUPPORTED, "ReSync Is Not On This Server\nBukkit-Based Server Required", "close.png", false);
+            case READY -> setStartupState(StudioStartupState.LOADING, "Loading...\nConnecting To ReSync", "remotely.png", false);
+            case NOT_SUPPORTED -> setStartupState(StudioStartupState.NOT_SUPPORTED, "ReSync Is Not Supported\nPaper Or Velocity Required", "close.png", false);
             case SERVER_STOPPED -> setStartupState(StudioStartupState.SERVER_STOPPED, "Server Is Offline\nStart The Server To Use ReSync", "stop.png", false);
+            case SECURE_CONNECTION_REPAIR -> setStartupState(StudioStartupState.SECURE_CONNECTION_REPAIR,
+                resolvedResult.readinessMessage().isBlank() ? "ReSync Connection Needs Repair\nOpen The Server To Review Its Configuration"
+                    : resolvedResult.readinessMessage(), "stop.png", true);
             case SETUP -> setStartupState(StudioStartupState.SETUP, "Setup ReSync\nInstall And Configure", "ReSync.png", true);
             case MIGRATION_REQUIRED -> setStartupState(StudioStartupState.MIGRATION_REQUIRED,
                 "Old ReSync Data Needs Your Choice\nYour Existing Files Will Stay Untouched", "stop.png", true);
@@ -8746,7 +8944,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             case LOADING -> {
                 ReSyncFlowClient.ConnectionState connectionState = manager != null
                     ? manager.getFlowClientConnectionState(serverId) : ReSyncFlowClient.ConnectionState.DISCONNECTED;
-                if (connectionState == ReSyncFlowClient.ConnectionState.CONNECTING) {
+                if (!resolvedResult.readinessMessage().isBlank()) {
+                    setStartupState(StudioStartupState.LOADING, resolvedResult.readinessMessage(), "stop.png",
+                        resolvedResult.readinessReason() == RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE);
+                } else if (connectionState == ReSyncFlowClient.ConnectionState.CONNECTING) {
                     setStartupState(StudioStartupState.LOADING, "Loading...\nConnecting To ReSync", "remotely.png", false);
                 } else {
                     setStartupState(StudioStartupState.LOADING, "ReSync Connection Failed\nRetrying", "remotely.png", false);
@@ -8757,7 +8958,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private StudioStartupState startupStateFor(ReSyncProvisioningService.StartupStatus status) {
         if (status == null) {
-            return StudioStartupState.SETUP;
+            return StudioStartupState.LOADING;
         }
         return switch (status) {
             case READY -> StudioStartupState.READY;
@@ -8766,12 +8967,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             case LOADING -> StudioStartupState.LOADING;
             case SERVER_STOPPED -> StudioStartupState.SERVER_STOPPED;
             case MIGRATION_REQUIRED -> StudioStartupState.MIGRATION_REQUIRED;
-            case SECURE_CONNECTION_REPAIR -> StudioStartupState.SETUP;
+            case SECURE_CONNECTION_REPAIR -> StudioStartupState.SECURE_CONNECTION_REPAIR;
         };
     }
 
     private void updateReSyncAvailability(boolean available) {
         reSyncUpdateAvailable = available;
+        if (startupIcon != null && startupIcon.isVisible() && startupState != StudioStartupState.INSTALLING
+            && startupState != StudioStartupState.INSTALLED && startupState != StudioStartupState.READY) {
+            setStartupState(startupState, startupIcon.getMessage(), "stop.png",
+                setupReSyncButton != null && setupReSyncButton.isVisible());
+        }
     }
 
     private void refreshReSyncUpdateAvailabilityAsync() {
@@ -8779,6 +8985,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         reSyncUpdateProbeRunning = true;
+        String channel = ReSyncProvisioningService.releaseChannel();
+        long updateGeneration = reSyncUpdateGeneration;
+        reSyncUpdateChannel = channel;
         long generation = lifecycleTaskGeneration;
         Async<Boolean> probe;
         try {
@@ -8793,7 +9002,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     if (!lifecycleTaskCurrent(generation)) {
                         return;
                     }
+                    if (updateGeneration != reSyncUpdateGeneration) return;
                     reSyncUpdateProbeRunning = false;
+                    if (!channel.equals(ReSyncProvisioningService.releaseChannel())) {
+                        updateReSyncAvailability(false);
+                        return;
+                    }
                     updateReSyncAvailability(resolved);
                 });
             });
@@ -8815,6 +9029,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void enterStudioReadyState() {
+        cancelStartupProbe();
         startupState = StudioStartupState.READY;
         if (startupIcon != null) startupIcon.setVisible(false);
         if (startupCloseButton != null) startupCloseButton.setVisible(false);
@@ -8848,7 +9063,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             showReSyncInstallationStatus(installationStatus);
             return;
         }
-        runSetupFlow();
+        if (startupState == StudioStartupState.SETUP) {
+            runSetupFlow();
+        } else if (reSyncUpdateAvailable || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE) {
+            runUpdateFlow();
+        } else if (startupState == StudioStartupState.SECURE_CONNECTION_REPAIR) {
+            openServerScreen();
+        } else {
+            beginStartupProbe(true);
+        }
     }
 
     @Override
@@ -8878,6 +9101,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         installationActionRunning = true;
+        cancelStartupProbe();
         setStartupState(StudioStartupState.INSTALLING, "Preparing A Clean ReSync Workspace...\nYour Old Data Will Be Preserved",
             "remotely.png", false);
         long generation = lifecycleTaskGeneration;
@@ -8922,10 +9146,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void runSetupFlow() {
-        if (setupRunning) {
+        if (setupRunning || reSyncUpdateRunning) {
             return;
         }
         setupRunning = true;
+        reSyncUpdateGeneration++;
+        cancelStartupProbe();
+        reSyncUpdateProbeRunning = false;
         setStartupState(StudioStartupState.INSTALLING, "Installing ReSync...", "remotely.png", false);
         long generation = lifecycleTaskGeneration;
         setupReSyncAsync(generation);
@@ -8970,7 +9197,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (reason != null && !reason.isBlank()) {
                 new Notification("ReSync", reason, Notification.Type.ERROR);
             }
-            setStartupState(StudioStartupState.SETUP, "Setup ReSync\nInstall And Configure", "ReSync.png", true);
+            setStartupState(StudioStartupState.LOADING, reason == null || reason.isBlank() ? "ReSync Setup Failed" : reason, "stop.png", true);
+            beginStartupProbe(false);
         });
     }
 
@@ -8979,6 +9207,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         reSyncUpdateRunning = true;
+        reSyncUpdateGeneration++;
+        cancelStartupProbe();
+        reSyncUpdateProbeRunning = false;
         new Notification("ReSync", "Updating ReSync...", Notification.Type.INFO);
         long generation = lifecycleTaskGeneration;
         updateReSyncAsync(generation);
@@ -9014,6 +9245,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 if (startupState == StudioStartupState.READY) {
                     showUpdatedNotification();
                 } else {
+                    setStartupState(StudioStartupState.INSTALLED, reSyncProvisioningService.updatedMessage(serverId, startupServer), "ReSync.png", false);
                     new Notification("ReSync", "Updated! Restart Server To Activate", Notification.Type.SUCCESS);
                 }
                 return;
@@ -11306,7 +11538,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (serverId != null) {
             CLOSING_LIVE_SCREENS.remove(serverId);
         }
-        runCleanup(this::closeCoreLiveWorkspace, lifecycleTasks::close, () -> leaveWorkspace(null),
+        runCleanup(this::closeStartupStatus, this::closeCoreLiveWorkspace, lifecycleTasks::close, () -> leaveWorkspace(null),
             this::clearWorkspaceState, this::clearWorkspaceUpdates);
     }
 
@@ -11438,7 +11670,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 continue;
             }
             WorkspacePoint point = workspaceNodePositions.computeIfAbsent(nodeId, ignored -> new WorkspacePoint());
-            if (!point.initialized) {
+            if (!point.initialized()) {
                 point.start(widget.getX(), widget.getY());
             }
             point.target(node.x(), node.y());
@@ -14845,7 +15077,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 continue;
             }
             WorkspacePoint position = workspaceNodePositions.computeIfAbsent(nodeId, ignored -> new WorkspacePoint());
-            if (!position.initialized) {
+            if (!position.initialized()) {
                 position.start(widget.getX(), widget.getY());
             }
             position.target(x, y);
@@ -14902,7 +15134,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                         continue;
                     }
                     WorkspacePoint position = workspaceNodePositions.computeIfAbsent(entry.getKey(), ignored -> new WorkspacePoint());
-                    if (!position.initialized || !Objects.equals(workspaceNodeAuthors.get(entry.getKey()), awareness.authorSessionId())) {
+                    if (!position.initialized() || !Objects.equals(workspaceNodeAuthors.get(entry.getKey()), awareness.authorSessionId())) {
                         position.start(widget.getX(), widget.getY());
                     }
                     JsonArray target = entry.getValue().getAsJsonArray();

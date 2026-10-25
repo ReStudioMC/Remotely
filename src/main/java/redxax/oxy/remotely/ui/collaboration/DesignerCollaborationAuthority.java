@@ -34,7 +34,8 @@ public final class DesignerCollaborationAuthority {
     private record EncodedSelectorItems(List<ItemSelectorWidget.CollaborationItem> items, JsonArray encoded) {
     }
 
-    public record RemoteFocus(JsonArray path, int color) {
+    public record RemoteFocus(JsonArray path, int color, boolean strict) {
+        public RemoteFocus(JsonArray path, int color) { this(path, color, false); }
     }
 
     public static final class RemoteWidgetState {
@@ -77,10 +78,14 @@ public final class DesignerCollaborationAuthority {
     }
 
     public static Widget resolve(Screen screen, JsonElement pathElement) {
+        return resolve(screen, pathElement, false);
+    }
+
+    public static Widget resolve(Screen screen, JsonElement pathElement, boolean strict) {
         if (screen == null || pathElement == null || !pathElement.isJsonArray()) {
             return null;
         }
-        return ScreenCollaborationSurface.resolve(screen, decodePath(pathElement.getAsJsonArray()));
+        return ScreenCollaborationSurface.resolve(screen, decodePath(pathElement.getAsJsonArray()), strict);
     }
 
     public static JsonObject widgetStates(Screen screen) {
@@ -190,12 +195,23 @@ public final class DesignerCollaborationAuthority {
         JsonArray path = encodePath(pointer.targetPath());
         if (target != null && !path.isEmpty()) {
             state.add("path", path);
+            if (!(target instanceof Container)) {
+                state.addProperty("widgetX", Math.clamp((double) (mouseX - target.getX()) / Math.max(1, target.getWidth()), 0.0, 1.0));
+                state.addProperty("widgetY", Math.clamp((double) (mouseY - target.getY()) / Math.max(1, target.getHeight()), 0.0, 1.0));
+            }
         }
         if (target instanceof DropDownWidget<?> dropdown && !path.isEmpty()
             && dropdown.isMouseOverScreenOverlay(mouseX, mouseY)) {
             state.addProperty("extended", true);
             state.addProperty("x", Math.clamp((double) (mouseX - target.getX()) / Math.max(1, target.getWidth()), 0.0, 1.0));
             state.addProperty("y", mouseY - target.getY());
+            state.addProperty("dropdown", true);
+            DropDownWidget.CollaborationPoint point = dropdown.collaborationPoint(mouseX, mouseY);
+            if (point != null) {
+                if (point.option() != null) state.addProperty("option", point.option());
+                state.addProperty("dropdownX", point.x());
+                state.addProperty("dropdownY", point.y());
+            }
             return state;
         }
         if (pointerContainer != null) {
@@ -224,13 +240,16 @@ public final class DesignerCollaborationAuthority {
             return null;
         }
         if (state.has("path") || state.has("containerPath")) {
-            Widget target = state.has("path") ? resolve(screen, state.get("path")) : null;
+            boolean strict = state.has("widgetX") && state.has("widgetY") || booleanValue(state.get("strict"));
+            Widget target = state.has("path") ? resolve(screen, state.get("path"), strict) : null;
+            if (strict && state.has("path") && target == null) return null;
             double x = number(state.get("x"), 0.5);
             double y = number(state.get("y"), 0.5);
             int pointerX;
             int pointerY;
-            Widget containerTarget = state.has("containerPath") ? resolve(screen, state.get("containerPath")) : target;
-            if (containerTarget instanceof Container container && booleanValue(state.get("content"))) {
+            Widget containerTarget = state.has("containerPath") ? resolve(screen, state.get("containerPath"), strict) : target;
+            boolean widgetPoint = state.has("widgetX") && state.has("widgetY") && !booleanValue(state.get("extended"));
+            if (!widgetPoint && containerTarget instanceof Container container && booleanValue(state.get("content"))) {
                 Container.CollaborationPosition position = container.collaborationPosition(
                     new Container.CollaborationPoint(x, y, booleanValue(state.get("viewport"))));
                 if (!position.visible()) {
@@ -241,6 +260,12 @@ public final class DesignerCollaborationAuthority {
             if (target == null || !target.isVisible()) {
                 return null;
             }
+            if (booleanValue(state.get("dropdown"))) {
+                if (!(target instanceof DropDownWidget<?> dropdown) || !state.has("dropdownX") || !state.has("dropdownY")) return null;
+                DropDownWidget.CollaborationPosition position = dropdown.collaborationPosition(new DropDownWidget.CollaborationPoint(
+                        state.has("option") ? state.get("option").getAsString() : null, number(state.get("dropdownX"), 0.5), number(state.get("dropdownY"), 0.5)));
+                return position == null ? null : new Pointer(position.x(), position.y());
+            }
             if (booleanValue(state.get("extended"))) {
                 pointerX = target.getX() + (int) Math.round(Math.clamp(x, 0.0, 1.0) * target.getWidth());
                 pointerY = target.getY() + (int) Math.round(y);
@@ -249,8 +274,14 @@ public final class DesignerCollaborationAuthority {
                         ? new Pointer(pointerX, pointerY) : null;
                 }
             } else {
-                pointerX = target.getX() + (int) Math.round(Math.clamp(x, 0.0, 1.0) * target.getWidth());
-                pointerY = target.getY() + (int) Math.round(Math.clamp(y, 0.0, 1.0) * target.getHeight());
+                pointerX = target.getX() + (int) Math.round(Math.clamp(widgetPoint ? number(state.get("widgetX"), 0.5) : x, 0.0, 1.0) * target.getWidth());
+                pointerY = target.getY() + (int) Math.round(Math.clamp(widgetPoint ? number(state.get("widgetY"), 0.5) : y, 0.0, 1.0) * target.getHeight());
+            }
+            if (widgetPoint) {
+                for (Widget ancestor : ScreenCollaborationSurface.ancestors(screen, target)) {
+                    if (ancestor instanceof Container container && (pointerX < container.getX() || pointerX > container.getX() + container.getWidth()
+                            || pointerY < container.getContentTop() || pointerY > container.getContentTop() + container.getContentHeight())) return null;
+                }
             }
             Container panelContainer = panelContainer(screen, state.get("path"));
             if (panelContainer != null && (pointerX < panelContainer.getX() || pointerX > panelContainer.getX() + panelContainer.getWidth()
@@ -268,13 +299,14 @@ public final class DesignerCollaborationAuthority {
     }
 
     public static void applyFocusAccents(Screen screen, Collection<RemoteFocus> focuses) {
-        clearFocusAccents(screen);
-        if (screen == null || focuses == null || focuses.isEmpty()) {
+        if (screen == null) return;
+        if (focuses == null || focuses.isEmpty()) {
+            clearFocusAccents(screen);
             return;
         }
         Map<AnimatedWidget, List<Integer>> colors = new LinkedHashMap<>();
         for (RemoteFocus focus : focuses) {
-            Widget target = focus != null ? resolve(screen, focus.path()) : null;
+            Widget target = focus != null ? resolve(screen, focus.path(), focus.strict()) : null;
             if (!(target instanceof AnimatedWidget animated)) {
                 continue;
             }
@@ -295,9 +327,11 @@ public final class DesignerCollaborationAuthority {
             entry.getKey().setCollaborationAccent(accent);
             accented.add(entry.getKey());
         }
-        if (!accented.isEmpty()) {
-            ACCENTED.put(screen, accented);
+        for (AnimatedWidget previous : ACCENTED.getOrDefault(screen, Set.of())) {
+            if (!accented.contains(previous)) previous.setCollaborationAccent(null);
         }
+        if (accented.isEmpty()) ACCENTED.remove(screen);
+        else ACCENTED.put(screen, accented);
     }
 
     public static Widget focused(Screen screen) {
