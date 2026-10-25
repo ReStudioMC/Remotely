@@ -232,7 +232,8 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     synchronized void restoreAppearance(ServerExecutionRequests.Appearance value) {
         appearanceRevision = value.revision();
         view.software = value.software();
-        view.loader = value.loader();
+        view.loader = value.loader().isBlank() || "NONE".equalsIgnoreCase(value.loader()) ? value.software() : value.loader();
+        view.version = value.version();
         Map<String, String> environment = new LinkedHashMap<>(view.environment);
         environment.put("collaboration.icon", value.icon());
         view.environment = environment;

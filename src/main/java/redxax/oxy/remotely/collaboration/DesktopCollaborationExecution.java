@@ -8,6 +8,8 @@ import restudio.rebase.collaboration.jvm.CollaborationNativeFiles;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonArray;
 import redxax.oxy.remotely.ui.server.DesktopServerUiCapabilities;
+import redxax.oxy.remotely.ui.server.ServerIconProvider;
+import restudio.rebase.backend.ServerExecutionRequests.Appearance;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.ExecutionProvider;
 import restudio.rebase.backend.ExecutionAdmission;
@@ -30,10 +32,15 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
+import restudio.resync.contract.canonical.CanonicalDigests;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -47,7 +54,13 @@ import java.util.function.Consumer;
 
 public final class DesktopCollaborationExecution extends CapabilityCollaborationExecution {
     private final ServerBackend backend;
+    private final Instance target;
     private final boolean hostedControls;
+    private ServerIconProvider icons = ServerIconProvider.logical();
+    private IconStamp appearanceStamp;
+    private Appearance appearance;
+    private long iconRetryAt;
+    private record IconStamp(String software, String loader, String version, Path path, Object key, long size, FileTime modified) { }
 
     public DesktopCollaborationExecution(DesktopServerUiCapabilities capabilities, Instance target, ServerBackend backend,
                                          Console console, Guard guard, Clock clock, TaskScheduler scheduler) {
@@ -59,6 +72,7 @@ public final class DesktopCollaborationExecution extends CapabilityCollaboration
                                          Guard guard, Clock clock, TaskScheduler scheduler) {
         super(CollaborationServerSources.from(capabilities, target), files, access, console, guard, clock, scheduler);
         this.backend = Objects.requireNonNull(backend);
+        this.target = Objects.requireNonNull(target);
         hostedControls = false;
     }
 
@@ -67,7 +81,45 @@ public final class DesktopCollaborationExecution extends CapabilityCollaboration
                                          Guard guard, Clock clock, TaskScheduler scheduler) {
         super(CollaborationServerSources.from(capabilities, target), files, access, controls, console, guard, clock, scheduler);
         this.backend = Objects.requireNonNull(backend);
+        this.target = Objects.requireNonNull(target);
         hostedControls = true;
+    }
+
+    public void icons(ServerIconProvider icons) { this.icons = Objects.requireNonNull(icons); }
+
+    @Override public Async<Appearance> appearance() {
+        return background(() -> {
+            String software = Objects.requireNonNullElse(target.getServerSoftwareType(), "");
+            String loader = target.getModLoader() == null ? "" : target.getModLoader().name();
+            String version = Objects.requireNonNullElse(target.getMinecraftVersion(), "");
+            long now = System.currentTimeMillis();
+            boolean loadRemote = now >= iconRetryAt;
+            if (loadRemote) iconRetryAt = now + 30000;
+            Object resolved = icons.resolveIconPath(target, loadRemote, null).orElse(null);
+            Path path = resolved instanceof Path value && Files.isRegularFile(value) ? value : null;
+            BasicFileAttributes attributes = path == null ? null : Files.readAttributes(path, BasicFileAttributes.class);
+            IconStamp stamp = new IconStamp(software, loader, version, path, attributes == null ? null : attributes.fileKey(),
+                    attributes == null ? 0 : attributes.size(), attributes == null ? null : attributes.lastModifiedTime());
+            if (stamp.equals(appearanceStamp)) return appearance;
+            String icon = "";
+            if (attributes != null && attributes.size() <= 262144) {
+                byte[] bytes;
+                try (var input = Files.newInputStream(path)) { bytes = input.readNBytes(262145); }
+                BasicFileAttributes after = Files.readAttributes(path, BasicFileAttributes.class);
+                if (bytes.length > 262144 || attributes.size() != after.size() || !attributes.lastModifiedTime().equals(after.lastModifiedTime())
+                        || !Objects.equals(attributes.fileKey(), after.fileKey())) throw new IOException("Server Icon Changed While Reading");
+                if (bytes.length >= 24 && ByteBuffer.wrap(bytes, 0, 8).getLong() == 0x89504e470d0a1a0aL
+                        && ByteBuffer.wrap(bytes, 12, 4).getInt() == 0x49484452) {
+                    int width = ByteBuffer.wrap(bytes, 16, 4).getInt();
+                    int height = ByteBuffer.wrap(bytes, 20, 4).getInt();
+                    if (width > 0 && width <= 512 && height > 0 && height <= 512) icon = "data:image/png;base64," + Base64.getEncoder().encodeToString(bytes);
+                }
+            }
+            String revision = CanonicalDigests.hex(CanonicalDigests.sha256((software + '\u0000' + loader + '\u0000' + version + '\u0000' + icon).getBytes(StandardCharsets.UTF_8)));
+            appearance = new Appearance(revision, software, loader, icon, version);
+            appearanceStamp = stamp;
+            return appearance;
+        });
     }
 
     private static RemoteFileSystemProvider provider(ServerBackend backend) {

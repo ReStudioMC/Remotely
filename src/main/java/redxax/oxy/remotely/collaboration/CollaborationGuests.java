@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 public final class CollaborationGuests implements CollaborationGuestSessions, AutoCloseable {
     private final Map<String, CollaborationGuestTarget> sessions = new LinkedHashMap<>();
@@ -35,6 +36,9 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
     private final Map<String, Identity> identities = new LinkedHashMap<>();
     private static final ControllerCodec<Appearance> APPEARANCE = CollaborationControllerCodecs.create().require(Appearance.class);
     private final Map<String, Appearance> appearances = new LinkedHashMap<>();
+    private final Map<String, Appearance> publishedAppearances = new LinkedHashMap<>();
+    private final Map<String, AppearanceLoad> appearanceLoads = new LinkedHashMap<>();
+    private record AppearanceLoad(String revision, long retryAt) { }
     private KeyValueStore store;
     private String subject = "";
     private record Identity(String owner, String source, String kind) {
@@ -50,6 +54,8 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
                     ServerIconProvider.releaseSharedIcon(views.remove(id));
                     identities.remove(id);
                     appearances.remove(id);
+                    publishedAppearances.remove(id);
+                    appearanceLoads.remove(id);
                     forget(id);
                     sessions.values().removeIf(target -> {
                         if (!target.id().equals(id)) return false;
@@ -65,6 +71,8 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
                     ClientServerView old = views.remove(server.id());
                     if (old != null) ServerIconProvider.releaseSharedIcon(old);
                     appearances.remove(server.id());
+                    publishedAppearances.remove(server.id());
+                    appearanceLoads.remove(server.id());
                     forget(server.id());
                     sessions.values().removeIf(target -> {
                         if (!target.id().equals(server.id())) return false;
@@ -88,9 +96,55 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
                     }
                 }
                 view.name = server.name();
+                if (connected(server.id())) continue;
+                Appearance published = server.appearance();
+                Appearance retained = publishedAppearances.get(server.id());
+                if (published != null && retained != null && published.revision().equals(retained.revision())) published = retained;
+                Appearance previousAppearance = appearances.get(server.id());
+                if (published != null && (previousAppearance == null || !published.revision().equals(previousAppearance.revision()))) {
+                    appearanceLoads.remove(server.id());
+                    appearances.put(server.id(), published);
+                    apply(view, published);
+                }
             }
         }
         retired.forEach(CollaborationGuestTarget::close);
+    }
+
+    public void loadAppearances(String account, List<Server> servers, Function<Server, Async<Appearance>> load, Runnable changed) {
+        synchronized (sessions) {
+            if (!subject.equals(account)) return;
+            for (Server server : servers) {
+                Appearance published = server.appearance();
+                if (published == null || server.ownerId().equals(account) || connected(server.id())) continue;
+                Appearance retained = publishedAppearances.get(server.id());
+                if (retained != null && retained.revision().equals(published.revision())) continue;
+                AppearanceLoad previous = appearanceLoads.get(server.id());
+                if (previous != null && previous.revision().equals(published.revision()) && previous.retryAt() > System.currentTimeMillis()) continue;
+                ClientServerView view = views.get(server.id());
+                if (view == null) continue;
+                AppearanceLoad request = new AppearanceLoad(published.revision(), Long.MAX_VALUE);
+                appearanceLoads.put(server.id(), request);
+                load.apply(server).whenComplete((appearance, failure) -> ScreenManager.getInstance().execute(() -> {
+                    synchronized (sessions) {
+                        if (!subject.equals(account) || views.get(server.id()) != view || appearanceLoads.get(server.id()) != request
+                                || !Identity.of(server).equals(identities.get(server.id()))) return;
+                        if (failure != null || appearance == null || !published.revision().equals(appearance.revision())) {
+                            appearanceLoads.put(server.id(), new AppearanceLoad(published.revision(), System.currentTimeMillis() + 30000));
+                            return;
+                        }
+                        appearances.put(server.id(), appearance);
+                        publishedAppearances.put(server.id(), appearance);
+                        if (!connected(server.id())) apply(view, appearance);
+                    }
+                    changed.run();
+                }));
+            }
+        }
+    }
+
+    private boolean connected(String serverId) {
+        return sessions.values().stream().anyMatch(target -> target.id().equals(serverId) && target.active());
     }
 
     private void selectAccount(String account, List<CollaborationGuestTarget> retired) {
@@ -102,6 +156,8 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
         views.clear();
         identities.clear();
         appearances.clear();
+        publishedAppearances.clear();
+        appearanceLoads.clear();
         subject = selected;
         try { store = subject.isBlank() ? null : ScreenManager.getInstance().getHostActionHandler().persistentStore("collaboration.appearance." + subject); }
         catch (RuntimeException failure) { store = null; }
@@ -141,7 +197,8 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
 
     private static void apply(ClientServerView view, Appearance value) {
         view.software = value.software();
-        view.loader = value.loader();
+        view.loader = value.loader().isBlank() || "NONE".equalsIgnoreCase(value.loader()) ? value.software() : value.loader();
+        view.version = value.version();
         view.environment.put("collaboration.icon", value.icon());
     }
 
@@ -169,13 +226,16 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
             if (!changed) {
                 sessions.put(authorization.sessionId(), target);
                 views.put(server.id(), target.view());
+                appearanceLoads.remove(server.id());
                 Identity identity = Identity.of(server);
                 Identity previousIdentity = identities.put(server.id(), identity);
                 if (previousIdentity != null && !previousIdentity.equals(identity)) {
                     appearances.remove(server.id());
+                    publishedAppearances.remove(server.id());
                     forget(server.id());
                 }
                 Appearance appearance = appearances.get(server.id());
+                if (appearance == null) appearance = server.appearance();
                 if (appearance == null) appearance = read(server);
                 if (appearance != null) {
                     appearances.put(server.id(), appearance);
@@ -241,7 +301,7 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
 
     public void clear() {
         List<CollaborationGuestTarget> previous;
-        synchronized (sessions) { previous = List.copyOf(sessions.values()); sessions.clear(); views.values().forEach(ServerIconProvider::releaseSharedIcon); views.clear(); identities.clear(); appearances.clear(); store = null; subject = ""; }
+        synchronized (sessions) { previous = List.copyOf(sessions.values()); sessions.clear(); views.values().forEach(ServerIconProvider::releaseSharedIcon); views.clear(); identities.clear(); appearances.clear(); publishedAppearances.clear(); appearanceLoads.clear(); store = null; subject = ""; }
         previous.forEach(CollaborationGuestTarget::close);
     }
 
