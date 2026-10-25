@@ -1,5 +1,7 @@
 package redxax.oxy.remotely;
 
+import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
+
 import redxax.oxy.remotely.network.HostedNetworkClient;
 
 import com.google.gson.Gson;
@@ -9,12 +11,14 @@ import redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceApi;
 import redxax.oxy.remotely.ui.server.HostedNetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.Rebase;
 import restudio.rebase.backend.feature.BackupOperations;
 import restudio.rebase.minecraft.GameVersion;
 import restudio.rebase.restudio.ReStudio;
+import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rebase.restudio.ReStudioEnvironment;
 import restudio.rebase.restudio.api.ReStudioApiClient;
 import restudio.rebase.restudio.api.ReStudioApiException;
@@ -82,6 +86,21 @@ public final class DesktopRemotelyServerApi implements RemotelyServerApi {
     public DesktopRemotelyServerApi(ReStudioApiClient delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.networks = new HostedNetworkClient(delegate.async()::hostedNetworkRequest);
+    }
+
+    @Override
+    public void configureLiveSessions(TaskScheduler scheduler) {
+        ReStudio.getInstance().configureLiveSessions(scheduler);
+    }
+
+    @Override
+    public ReactorSessions reactorSessions() {
+        return ReStudio.getInstance().reactorSessions();
+    }
+
+    @Override
+    public void closeLiveSessions() {
+        ReStudio.getInstance().closeLiveSessions();
     }
 
     @Override
@@ -706,12 +725,22 @@ public final class DesktopRemotelyServerApi implements RemotelyServerApi {
 
     @Override
     public Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId) {
-        return JvmAsyncBridge.fromFuture(delegate.provisionReSync(serverId));
+        return JvmAsyncBridge.fromFuture(delegate.provisionReSync(serverId, ReSyncProvisioningService.releaseChannel()));
+    }
+
+    @Override
+    public Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId, String channel) {
+        return JvmAsyncBridge.fromFuture(delegate.provisionReSync(serverId, channel));
     }
 
     @Override
     public Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId) {
-        return JvmAsyncBridge.fromFuture(delegate.updateReSync(serverId));
+        return JvmAsyncBridge.fromFuture(delegate.updateReSync(serverId, ReSyncProvisioningService.releaseChannel()));
+    }
+
+    @Override
+    public Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId, String channel) {
+        return JvmAsyncBridge.fromFuture(delegate.updateReSync(serverId, channel));
     }
 
     @Override

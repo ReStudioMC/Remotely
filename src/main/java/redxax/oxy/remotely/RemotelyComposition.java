@@ -7,6 +7,7 @@ import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.StartSources;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.live.ReactorNotices;
 
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClientFactory;
@@ -92,6 +93,8 @@ public final class RemotelyComposition {
 
     private final StartCatalog startCatalog = new StartCatalog();
     private StartSources startSources;
+    private ReactorNotices reactorNotices;
+    private RemotelyServerApi liveApi;
     private final RemotelyApplication application;
     private final Environment environment;
     private final ApplicationHost host;
@@ -211,6 +214,7 @@ public final class RemotelyComposition {
     public void closeResources() {
         RuntimeException failure = null;
         failure = closeResource(failure, this::closeAgents);
+        failure = closeResource(failure, this::closeLiveFeatures);
         if (serverSettingsCatalogService != null) failure = closeResource(failure, serverSettingsCatalogService::close);
         failure = closeResource(failure, serverIconProvider::close);
         ServerSettingsRegistry.StorageSnapshot snapshot = serverSettingsRegistryStorageSnapshot;
@@ -371,12 +375,28 @@ public final class RemotelyComposition {
         if (initializationHook != null) {
             initializationHook.accept(client);
         }
+        liveApi = client.getApiClient();
+        if (liveApi != null) liveApi.configureLiveSessions(scheduler);
+        reactorNotices = new ReactorNotices(client);
     }
 
     public void cleanupPlatform(RemotelyClient client) {
         if (platformCleaned) return;
+        closeLiveFeatures();
         if (cleanupHook != null) cleanupHook.accept(client);
         platformCleaned = true;
+    }
+
+    private void closeLiveFeatures() {
+        ReactorNotices notices = reactorNotices;
+        RemotelyServerApi api = liveApi;
+        reactorNotices = null;
+        liveApi = null;
+        try {
+            if (notices != null) notices.close();
+        } finally {
+            if (api != null) api.closeLiveSessions();
+        }
     }
 
     public Screen createRootScreen(RemotelyClient client) {

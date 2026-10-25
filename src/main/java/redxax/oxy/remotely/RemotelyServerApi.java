@@ -10,6 +10,7 @@ import restudio.rebase.backend.player.PlayerActionResult;
 import redxax.oxy.remotely.network.HostedNetworkClient;
 
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.feature.BackupOperations;
 import redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceApi;
@@ -17,6 +18,7 @@ import redxax.oxy.remotely.ui.server.NetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolClient;
+import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rebase.resource.marketplace.HostedModpackSelection;
 import restudio.rebase.schedule.ServerScheduleModels;
 
@@ -27,6 +29,12 @@ import java.util.Map;
 import java.util.UUID;
 
 public interface RemotelyServerApi {
+    default void configureLiveSessions(TaskScheduler scheduler) { }
+
+    default ReactorSessions reactorSessions() { return null; }
+
+    default void closeLiveSessions() { }
+
     record WorldInstall(UUID requestId, String url, String filename, String target, boolean replace, String properties, String bukkit) {
         public boolean sameIntent(WorldInstall other) {
             return other != null && Objects.equals(url, other.url) && Objects.equals(filename, other.filename)
@@ -426,6 +434,18 @@ public interface RemotelyServerApi {
     Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId);
 
     Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId);
+
+    default Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId, String channel) {
+        if ("stable".equals(channel)) return provisionReSync(serverId);
+        if (!"dev".equals(channel)) return Async.failed(new IllegalArgumentException("Release Channel Must Be Stable Or Dev"));
+        return Async.failed(new UnsupportedOperationException("ReSync Release Channel Is Unavailable"));
+    }
+
+    default Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId, String channel) {
+        if ("stable".equals(channel)) return updateReSync(serverId);
+        if (!"dev".equals(channel)) return Async.failed(new IllegalArgumentException("Release Channel Must Be Stable Or Dev"));
+        return Async.failed(new UnsupportedOperationException("ReSync Release Channel Is Unavailable"));
+    }
 
     record PlayerList(boolean supported, List<Player> players) {
         public PlayerList {

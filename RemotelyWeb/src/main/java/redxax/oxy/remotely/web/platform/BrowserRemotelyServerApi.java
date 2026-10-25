@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
+import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
+
 import restudio.rebase.minecraft.PlayerRead;
 import restudio.rebase.minecraft.PlayerReadWire;
 
@@ -36,6 +38,12 @@ import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.EditorCommandRegistry;
 import restudio.rebase.backend.StoredEditorSettings;
+import restudio.rebase.backend.FileIndex;
+import restudio.rebase.backend.ResourceUsage;
+import restudio.rebase.restudio.live.LiveFileIndex;
+import restudio.rebase.restudio.live.LiveSession;
+import restudio.rebase.restudio.live.LiveStatistics;
+import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rescreen.platform.browser.BrowserKeyValueStore;
 import restudio.rebase.backend.TerminalSession;
 import restudio.rebase.backend.TerminalSessionProvider;
@@ -114,6 +122,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     private static final Duration JOB_POLL_DELAY = Duration.ofMillis(200);
     private static final Duration MANAGER_POLL_INITIAL_DELAY = Duration.ofSeconds(1);
     private static final Duration MANAGER_POLL_PERIOD = Duration.ofSeconds(15);
+    private static final long MANAGER_LIVE_POLL_MILLIS = 60_000L;
     private static final Duration BROWSER_READ_FAILURE_COOLDOWN = Duration.ofSeconds(2);
     private static final Duration BROWSER_READ_DENIED_COOLDOWN = Duration.ofSeconds(30);
     private static final Duration BROWSER_READ_CACHE = Duration.ofMillis(750);
@@ -129,6 +138,16 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     private final Clock clock;
     private final TaskScheduler scheduler;
     private final WebSocketTransport webSocket;
+    private final ReactorSessions liveSessions;
+    private final Map<String, BrowserLiveMetrics> liveMetrics = new LinkedHashMap<>();
+    private final Map<String, LiveFileIndex> liveFiles = new LinkedHashMap<>();
+    private String liveStamp = "";
+    private LiveSession managerSession;
+    private AutoCloseable managerEvents;
+    private AutoCloseable managerStates;
+    private boolean managerLiveHealthy;
+    private String managerRevision = "";
+    private long managerLastPoll;
     private final BrowserReSyncMarketplaceApi marketplace;
     private final BrowserApplicationHost host;
     private final Map<String, Async<ReactorDemoPreview>> demoPreviews = new LinkedHashMap<>();
@@ -210,6 +229,8 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         resourcePools = new ResourcePoolClient(this::resourcePoolRequest);
         networks = new HostedNetworkClient(this::resourcePoolRequest);
         this.apiBaseUrl = Objects.requireNonNull(apiBaseUrl, "apiBaseUrl");
+        liveSessions = new ReactorSessions(webSocket, scheduler, this::liveAuthority, this::liveEndpoint);
+        liveStamp = liveAuthority();
         reProxy = new BrowserReProxyAccess(transport, clock, scheduler);
         BrowserLaunchSession.addAuthStateListener(browserReadAuthListener);
         BrowserLaunchSession.addTicketListener(browserReadTicketListener);
@@ -230,6 +251,74 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     public BrowserReProxyAccess reProxy() { return reProxy; }
 
+    @Override
+    public ReactorSessions reactorSessions() {
+        prepareLiveSessions();
+        return liveSessions;
+    }
+
+    @Override
+    public void closeLiveSessions() {
+        liveStamp = liveAuthority();
+        releaseManagerSession();
+        List<BrowserLiveMetrics> metrics = List.copyOf(liveMetrics.values());
+        List<LiveFileIndex> files = List.copyOf(liveFiles.values());
+        liveMetrics.clear();
+        liveFiles.clear();
+        managerPollGeneration++;
+        Async<ManagerSnapshot> request = managerPollRequest;
+        managerPollRequest = null;
+        managerPollInFlight = false;
+        managerPollRequested = false;
+        managerSnapshot = null;
+        managerLastPoll = 0;
+        cancel(request);
+        metrics.forEach(BrowserLiveMetrics::close);
+        files.forEach(LiveFileIndex::close);
+        liveSessions.reset();
+    }
+
+    private String liveAuthority() {
+        BrowserLaunchSession.Metadata current = session();
+        String authority = BrowserLaunchSession.authorityKey();
+        if (closed || current == null || current.ticket().isBlank() || authority.isBlank()) return "";
+        return apiBaseUrl + "|" + baseUrl + "|" + authority + "|" + BrowserLaunchSession.impersonationToken();
+    }
+
+    private void prepareLiveSessions() {
+        if (!Objects.equals(liveStamp, liveAuthority())) closeLiveSessions();
+    }
+
+    private Async<LiveSession.Endpoint> liveEndpoint(String serverId) {
+        String authority = liveAuthority();
+        if (authority.isBlank()) return Async.failed(new IllegalStateException("Sign In Required"));
+        String endpoint = serverId.isEmpty() ? "/remotely-web/live/ticket" : "/remotely-web/servers/" + path(serverId) + "/live-ticket";
+        return apiRequest("POST", endpoint, "{}").thenApply(body -> {
+            if (!authority.equals(liveAuthority())) throw new Async.Cancellation();
+            JsonObject value = BrowserJson.object(body);
+            String url = BrowserJson.string(value, "url");
+            URI address = URI.create(url);
+            if (!("wss".equals(address.getScheme()) || "ws".equals(address.getScheme())) || address.getHost() == null
+                    || address.getUserInfo() != null || address.getFragment() != null) throw new IllegalArgumentException("Live Endpoint Is Invalid");
+            List<String> protocols = BrowserJson.strings(value, "protocols");
+            if (protocols.size() != 2 || !protocols.contains("restudio.live.v1")
+                    || protocols.stream().noneMatch(protocol -> protocol.matches("restudio\\.live\\.ticket\\.[A-Za-z0-9_-]{43}"))) {
+                throw new IllegalArgumentException("Live Protocols Are Invalid");
+            }
+            return new LiveSession.Endpoint(url, WebSocketOptions.subprotocols(protocols), "");
+        });
+    }
+
+    FileIndex fileIndex(String serverId) {
+        prepareLiveSessions();
+        String id = requireServerId(serverId);
+        String authority = liveAuthority();
+        return liveFiles.computeIfAbsent(id, ignored -> new LiveFileIndex(() -> {
+            if (authority.isBlank() || !authority.equals(liveAuthority())) throw new IllegalStateException("Browser Session Expired");
+            return liveSessions.server(id);
+        }));
+    }
+
     public void close() {
         reProxy.close();
         BrowserLaunchSession.removeAuthStateListener(browserReadAuthListener);
@@ -246,6 +335,12 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
             browserReadValues.clear();
         }
         requests.forEach(BrowserReadOwner::cancelOwner);
+        TaskScheduler.ScheduledTask polling = managerPollingTask;
+        managerPollingTask = null;
+        if (polling != null) polling.cancel();
+        closeAllTerminals();
+        closeLiveSessions();
+        liveSessions.close();
         clearDemoPreviews();
     }
 
@@ -254,6 +349,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     }
 
     private void invalidateBrowserReadCache() {
+        prepareLiveSessions();
         if (!Objects.equals(demoAuthority, demoAuthority())) clearDemoPreviews();
         List<BrowserReadOwner> requests;
         synchronized (browserReadLock) {
@@ -546,6 +642,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     }
 
     private void ensureManagerPolling() {
+        ensureManagerSession();
         if (managerPollingTask != null && !managerPollingTask.isCancelled()) return;
         managerPollingTask = scheduler.scheduleAtFixedRate(this::requestManagerPoll,
                 MANAGER_POLL_INITIAL_DELAY, MANAGER_POLL_PERIOD);
@@ -553,6 +650,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     private void stopManagerPollingIfUnused() {
         if (hasManagerListeners()) return;
+        releaseManagerSession();
         TaskScheduler.ScheduledTask task = managerPollingTask;
         managerPollingTask = null;
         if (task != null) task.cancel();
@@ -565,12 +663,69 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         managerSnapshot = null;
     }
 
+    private void ensureManagerSession() {
+        prepareLiveSessions();
+        if (closed || liveAuthority().isBlank() || managerSession != null || !hasManagerListeners()) return;
+        try {
+            LiveSession session = liveSessions.account();
+            managerSession = session;
+            managerEvents = session.subscribe("servers", message -> scheduler.execute(() -> {
+                if (closed || managerSession != session || !hasManagerListeners()) return;
+                if ("error".equals(message.op())) {
+                    managerLiveHealthy = false;
+                    return;
+                }
+                if (!"event".equals(message.op()) && !"resync".equals(message.op())) return;
+                String revision = BrowserJson.string(message.payload(), "revision");
+                if (revision.isBlank()) managerLiveHealthy = false;
+                else {
+                    managerLiveHealthy = session.connected();
+                    if ("event".equals(message.op()) && revision.equals(managerRevision)) return;
+                    managerRevision = revision;
+                }
+                requestManagerPoll(true);
+            }));
+            managerStates = session.onState(connected -> scheduler.execute(() -> {
+                if (managerSession != session) return;
+                if (!connected) {
+                    managerLiveHealthy = false;
+                    managerRevision = "";
+                }
+            }));
+            session.start();
+        } catch (RuntimeException failure) {
+            releaseManagerSession();
+        }
+    }
+
+    private void releaseManagerSession() {
+        managerSession = null;
+        managerLiveHealthy = false;
+        managerRevision = "";
+        releaseLiveSubscription(managerEvents);
+        releaseLiveSubscription(managerStates);
+        managerEvents = null;
+        managerStates = null;
+    }
+
+    private static void releaseLiveSubscription(AutoCloseable subscription) {
+        if (subscription == null) return;
+        try {
+            subscription.close();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void requestManagerPoll() {
         requestManagerPoll(false);
     }
 
     private void requestManagerPoll(boolean explicit) {
-        if (!hasManagerListeners() || !BrowserLaunchSession.authenticated()) return;
+        if (closed || !hasManagerListeners() || !BrowserLaunchSession.authenticated()) return;
+        ensureManagerSession();
+        if (!explicit && managerSnapshot != null && managerLiveHealthy && managerSession != null && managerSession.connected()
+                && managerNetworkListeners.isEmpty() && managerRuntimeListeners.isEmpty()
+                && clock.millis() - managerLastPoll < MANAGER_LIVE_POLL_MILLIS) return;
         if (managerPollInFlight) {
             if (explicit) managerPollRequested = true;
             return;
@@ -578,9 +733,10 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         managerPollInFlight = true;
         managerPollRequested = false;
         long generation = managerPollGeneration;
+        String authority = liveStamp;
         Async<ManagerSnapshot> request = fetchManagerSnapshot(!managerInstanceListeners.isEmpty());
         managerPollRequest = request;
-        request.whenComplete((snapshot, failure) -> scheduler.execute(() -> finishManagerPoll(generation, request, snapshot, failure)));
+        request.whenComplete((snapshot, failure) -> scheduler.execute(() -> finishManagerPoll(generation, authority, request, snapshot, failure)));
     }
 
     private Async<ManagerSnapshot> fetchManagerSnapshot(boolean includeStates) {
@@ -600,8 +756,12 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 || statusValues == null || !statusValues.isJsonObject()) {
             throw new IllegalArgumentException("Manager Snapshot Is Incomplete");
         }
-        List<ServerModels.ClientServerView> servers = BrowserJson.objects(response, "servers").stream()
-                .map(BrowserRemotelyServerApi::serverView).map(ServerView::toModel).toList();
+        for (String name : List.of("partial", "complete")) {
+            JsonElement flag = response.get(name);
+            if (flag != null && (!flag.isJsonPrimitive() || !flag.getAsJsonPrimitive().isBoolean()
+                    || flag.getAsBoolean() == name.equals("partial"))) throw new IllegalArgumentException("Manager Snapshot Is Incomplete");
+        }
+        List<ServerModels.ClientServerView> servers = managerServers(serverValues.getAsJsonArray());
         List<ServerScreenHost.NetworkView> networks = HostedNetworkOverviewProvider.views(networkValues);
         Set<String> serverIds = new HashSet<>();
         servers.forEach(server -> serverIds.add(serverId(server)));
@@ -622,8 +782,26 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         return new ManagerSnapshot(servers, networks, statuses);
     }
 
+    private static List<ServerModels.ClientServerView> managerServers(JsonArray values) {
+        List<ServerModels.ClientServerView> servers = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (JsonElement value : values) {
+            if (value == null || !value.isJsonObject()) throw new IllegalArgumentException("Manager Inventory Is Incomplete");
+            ServerModels.ClientServerView server = serverView(value.getAsJsonObject()).toModel();
+            String id = serverId(server);
+            if (id.isBlank() || id.length() > 128 || !id.matches("[A-Za-z0-9_-]+")) throw new IllegalArgumentException("Manager Inventory Is Incomplete");
+            if (!ids.add(id)) throw new IllegalArgumentException("Manager Inventory Is Ambiguous");
+            servers.add(server);
+        }
+        return List.copyOf(servers);
+    }
+
     private Async<ManagerSnapshot> fetchLegacyManagerSnapshot(boolean includeStates) {
-        Async<List<ServerModels.ClientServerView>> servers = getServers();
+        Async<List<ServerModels.ClientServerView>> servers = request("GET", "/servers", null).thenApply(body -> {
+            JsonElement values = BrowserJson.parse(body);
+            if (!values.isJsonArray()) throw new IllegalArgumentException("Manager Inventory Is Incomplete");
+            return managerServers(values.getAsJsonArray());
+        });
         Async<List<ServerScreenHost.NetworkView>> networks = getNetworks();
         return Async.allOf(servers, networks).thenCompose(ignored -> {
             List<ServerModels.ClientServerView> serverValues = servers.getNow(List.of());
@@ -651,29 +829,59 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         });
     }
 
-    private void finishManagerPoll(long generation, Async<ManagerSnapshot> request, ManagerSnapshot snapshot, Throwable failure) {
+    private void finishManagerPoll(long generation, String authority, Async<ManagerSnapshot> request, ManagerSnapshot snapshot, Throwable failure) {
         if (generation != managerPollGeneration || request != managerPollRequest) return;
+        if (!authority.equals(liveAuthority()) || !authority.equals(liveStamp)) {
+            prepareLiveSessions();
+            return;
+        }
         managerPollRequest = null;
         managerPollInFlight = false;
-        if (failure == null && snapshot != null && hasManagerListeners() && BrowserLaunchSession.authenticated()) {
-            publishManagerSnapshot(snapshot);
+        if (failure == null && snapshot != null && !managerPollRequested && hasManagerListeners() && BrowserLaunchSession.authenticated()) {
+            managerLastPoll = clock.millis();
+            publishManagerSnapshot(snapshot, generation, authority);
         }
         if (managerPollRequested && hasManagerListeners()) {
             managerPollRequested = false;
-            scheduler.schedule(this::requestManagerPoll, Duration.ZERO);
+            scheduler.schedule(() -> requestManagerPoll(true), Duration.ZERO);
         }
     }
 
-    private void publishManagerSnapshot(ManagerSnapshot current) {
+    private void publishManagerSnapshot(ManagerSnapshot current, long generation, String authority) {
         ManagerSnapshot previous = managerSnapshot;
         current = retainManagerStatuses(previous, current);
         managerSnapshot = current;
+        if (!managerPollRequested) retireManagerTargets(previous, current, generation, authority);
+        if (!currentManagerSnapshot(current, generation, authority)) return;
         boolean instancesChanged = previous == null || !sameServers(previous.instances(), current.instances())
                 || !sameStatuses(previous.statuses(), current.statuses());
         boolean networksChanged = previous == null || !Objects.equals(previous.networks(), current.networks());
         if (instancesChanged) notifyManagerListeners(managerInstanceListeners, current);
         if (networksChanged) notifyManagerListeners(managerNetworkListeners, current);
         if (networksChanged) notifyManagerListeners(managerRuntimeListeners, current);
+    }
+
+    private boolean currentManagerSnapshot(ManagerSnapshot snapshot, long generation, String authority) {
+        return !closed && managerSnapshot == snapshot && generation == managerPollGeneration
+                && authority.equals(liveStamp) && authority.equals(liveAuthority());
+    }
+
+    private void retireManagerTargets(ManagerSnapshot previous, ManagerSnapshot current, long generation, String authority) {
+        Set<String> present = new HashSet<>();
+        current.instances().forEach(server -> present.add(serverId(server)));
+        Set<String> candidates = new HashSet<>(liveFiles.keySet());
+        candidates.addAll(liveMetrics.keySet());
+        candidates.addAll(liveSessions.serverIds());
+        if (previous != null) previous.instances().forEach(server -> candidates.add(serverId(server)));
+        candidates.removeAll(present);
+        for (String id : candidates) {
+            if (!currentManagerSnapshot(current, generation, authority) || managerPollRequested) return;
+            LiveFileIndex files = liveFiles.remove(id);
+            BrowserLiveMetrics metrics = liveMetrics.remove(id);
+            liveSessions.retire(id);
+            if (files != null) files.close();
+            if (metrics != null) metrics.close();
+        }
     }
 
     static ManagerSnapshot retainManagerStatuses(ManagerSnapshot previous, ManagerSnapshot current) {
@@ -783,7 +991,26 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     @Override
     public Async<ServerModels.ServerStats> getServerResources(String serverId) {
-        return get("/servers/" + path(serverId) + "/stats", BrowserRemotelyServerApi::serverStats);
+        try {
+            return metrics(serverId).resources();
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    Async<ResourceUsage> resourceUsage(String serverId) {
+        try {
+            return metrics(serverId).usage();
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    private BrowserLiveMetrics metrics(String serverId) {
+        prepareLiveSessions();
+        String id = requireServerId(serverId);
+        return liveMetrics.computeIfAbsent(id, ignored -> new BrowserLiveMetrics(liveSessions.server(id), clock,
+                () -> get("/servers/" + path(id) + "/stats", LiveStatistics::parse)));
     }
 
     @Override
@@ -2181,7 +2408,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
             TerminalSize resolvedSize = size == null ? new TerminalSize(120, 32) : size;
             TerminalTransport[] holder = new TerminalTransport[1];
             TerminalTransport terminal = BrowserLaunchSession.metadata().demo()
-                    ? new BrowserConsoleTransport(listener -> openTerminal(resolvedServerId, listener), () -> removeActiveTerminal(holder[0]))
+                    ? new BrowserConsoleTransport(reactorSessions().server(resolvedServerId), () -> removeActiveTerminal(holder[0]))
                     : new BrowserSshTerminalTransport(() -> browserSshSession(resolvedServerId), resolvedSize,
                             () -> removeActiveTerminal(holder[0]));
             holder[0] = terminal;
@@ -2261,8 +2488,12 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     @Override
     public Async<String> getReSyncVersion(String serverId) {
-        if (isMissingReSync(missingReSyncServers, serverId) || isMissingReSync(missingReSyncVersions, serverId)) return Async.completed("");
-        return reStudioRequest("GET", serverId, "version").thenApply(value -> BrowserJson.string(BrowserJson.object(value), "version"))
+        if (isMissingReSync(missingReSyncVersions, serverId)) return Async.completed("");
+        return reStudioRequest("GET", serverId, "version").thenApply(value -> {
+                    String version = BrowserJson.string(BrowserJson.object(value), "version");
+                    if (version.isBlank()) throw new IllegalStateException("ReSync Version Is Unavailable");
+                    return version;
+                })
                 .exceptionallyCompose(failure -> {
                     if (!isNotFound(failure)) return Async.failed(failure);
                     rememberMissingReSync(missingReSyncVersions, serverId);
@@ -2272,14 +2503,26 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     @Override
     public Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId) {
+        return provisionReSync(serverId, ReSyncProvisioningService.releaseChannel());
+    }
+
+    @Override
+    public Async<ServerModels.ReSyncProvisionResult> provisionReSync(String serverId, String channel) {
+        ReSyncProvisioningService.requireChannel(channel);
         clearMissingReSync(serverId);
-        return reStudioRequest("POST", serverId, "provision").thenApply(value -> reSyncProvision(BrowserJson.object(value)));
+        return reStudioRequest("POST", serverId, "provision?channel=" + channel).thenApply(value -> reSyncProvision(BrowserJson.object(value)));
     }
 
     @Override
     public Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId) {
+        return updateReSync(serverId, ReSyncProvisioningService.releaseChannel());
+    }
+
+    @Override
+    public Async<ServerModels.ReSyncProvisionResult> updateReSync(String serverId, String channel) {
+        ReSyncProvisioningService.requireChannel(channel);
         clearMissingReSync(serverId);
-        return reStudioRequest("POST", serverId, "update").thenApply(value -> reSyncProvision(BrowserJson.object(value)));
+        return reStudioRequest("POST", serverId, "update?channel=" + channel).thenApply(value -> reSyncProvision(BrowserJson.object(value)));
     }
 
     private Async<Void> job(String endpoint, Object body) {
@@ -3474,25 +3717,6 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
         return result;
     }
 
-    private static ServerModels.ServerStats serverStats(JsonObject value) {
-        ServerModels.ServerStats result = new ServerModels.ServerStats();
-        result.currentState = first(value, "currentState", "current_state");
-        result.isSuspended = firstBoolean(value, false, "isSuspended", "is_suspended", "suspended");
-        JsonObject source = child(value, "resources");
-        if (!source.entrySet().isEmpty()) {
-            ServerModels.ServerResources resources = new ServerModels.ServerResources();
-            resources.memoryBytes = BrowserJson.longValue(source, "memory_bytes", BrowserJson.longValue(source, "memoryBytes", 0));
-            resources.cpuAbsolute = BrowserJson.decimal(source, "cpu_absolute", BrowserJson.decimal(source, "cpuAbsolute", 0));
-            resources.diskBytes = BrowserJson.longValue(source, "disk_bytes", BrowserJson.longValue(source, "diskBytes", 0));
-            resources.networkRxBytes = BrowserJson.longValue(source, "network_rx_bytes", BrowserJson.longValue(source, "networkRxBytes", 0));
-            resources.networkTxBytes = BrowserJson.longValue(source, "network_tx_bytes", BrowserJson.longValue(source, "networkTxBytes", 0));
-            resources.uptime = BrowserJson.longValue(source, "uptime", 0);
-            resources.limits = limits(child(source, "limits"));
-            result.resources = resources;
-        }
-        return result;
-    }
-
     private static ServerHealthResponse serverHealth(JsonObject value, String serverId) {
         ServerHealthResponse result = new ServerHealthResponse();
         result.status = BrowserJson.string(value, "status");
@@ -4624,7 +4848,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     }
 
     private Async<String> apiRequestOnce(String method, String endpoint, String body, boolean retry) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(BrowserLaunchSession.apiBaseUrl() + endpoint))
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(apiBaseUrl + endpoint))
                 .header("Accept", "application/json")
                 .timeout(Duration.ofSeconds(20));
         if (body != null) {

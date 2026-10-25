@@ -85,6 +85,7 @@ import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.FileExplorerRuntime;
+import restudio.rebase.backend.FileIndex;
 import restudio.rebase.backend.FileTags;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
@@ -195,6 +196,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private final Map<String, HostContext> developerBindingRequests = new LinkedHashMap<>();
     private final Map<String, List<Consumer<DeveloperCapabilityProvider.Workspace.Binding>>> developerBindingWaiters = new LinkedHashMap<>();
     private final Map<String, ServerState> serverStates = new LinkedHashMap<>();
+    private final Map<String, Long> stateRevisions = new LinkedHashMap<>();
+    private long stateRevision;
     private final Map<String, Long> powerTransitions = new LinkedHashMap<>();
     private final Map<String, List<Consumer<ServerState>>> stateListeners = new LinkedHashMap<>();
     private final Map<String, InitialStateRequest> stateRequests = new LinkedHashMap<>();
@@ -618,17 +621,16 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (!isCurrent(context) || server == null || browserApi == null || serverId(server).isBlank()) {
             return Async.failed(new UnsupportedOperationException("Server Statistics Are Unavailable"));
         }
-        return browserApi.getServerResources(serverId(server)).thenApply(stats -> {
+        return browserApi.resourceUsage(serverId(server)).thenApply(stats -> {
             if (!isCurrent(context)) return emptyMetrics(server);
-            if (stats == null || stats.resources == null) {
+            if (stats == null) {
                 return clearMetrics(server);
             }
-            long limit = stats.resources.limits == null || stats.resources.limits.memory == null
-                    ? memoryLimit(server) : stats.resources.limits.memory * 1024L * 1024L;
+            long limit = stats.memoryLimitBytes() > 0 ? stats.memoryLimitBytes() : memoryLimit(server);
             refreshPlayerMetrics(server, browserApi, context);
             PlayerMetrics players = playerMetrics.getOrDefault(serverId(server), new PlayerMetrics(0, 0));
-            return new ServerScreenHost.ServerMetrics(stats.resources.uptime, stats.resources.cpuAbsolute,
-                stats.resources.memoryBytes, limit, players.players(), players.maxPlayers());
+            return new ServerScreenHost.ServerMetrics(stats.uptimeMs(), stats.cpuPercent(),
+                stats.memoryBytes(), limit, players.players(), players.maxPlayers());
         }).exceptionally(failure -> {
             if (!isCurrent(context)) return emptyMetrics(server);
             if (isSessionExpired(failure)) {
@@ -1675,6 +1677,49 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
         requestInitialState(server);
         return ServerState.UNKNOWN;
+    }
+
+    Async<ServerModels.ServerStatus> reSyncStatus(RemotelyServerApi provider, String id,
+                                                ServerModels.ClientServerView server, BooleanSupplier providerCurrent) {
+        HostContext context = captureContext();
+        String authority = BrowserLaunchSession.authorityKey();
+        ServerModels.ClientServerView target = server;
+        BrowserRemotelyServerApi inventory = browserApi();
+        ServerModels.ClientServerView registered = inventory == null ? null
+            : inventory.cachedServers().stream().filter(value -> id.equals(serverId(value))).findFirst().orElse(null);
+        if (registered != null) {
+            if (target != null && target.uuid != null && !target.uuid.isBlank() && !Objects.equals(target.uuid, registered.uuid)) {
+                return Async.failed(new Async.Cancellation());
+            }
+            target = registered;
+        }
+        if (target == null || !id.equals(serverId(target)) || provider != serverApi || !providerCurrent.getAsBoolean()
+            || !isCurrent(context)) return Async.failed(new Async.Cancellation());
+        ServerModels.ClientServerView selected = target;
+        ServerIdentity identity = identity(selected);
+        String uuid = selected.uuid;
+        long revision = stateRevisions.getOrDefault(id, 0L);
+        Long transition = powerTransitions.get(id);
+        Async<ServerModels.ServerStatus> result = Async.pending();
+        provider.getServerStatus(id).whenComplete((status, failure) -> execute(() -> {
+            ServerModels.ClientServerView resident = inventory == null ? null
+                : inventory.cachedServers().stream().filter(value -> id.equals(serverId(value))).findFirst().orElse(null);
+            if (!isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || provider != serverApi
+                || !providerCurrent.getAsBoolean() || !identity.equals(identity(selected)) || !id.equals(serverId(selected))
+                || !Objects.equals(uuid, selected.uuid) || registered != null && resident == null
+                || resident != null && (!Objects.equals(uuid, resident.uuid) || !identity.backendType().equals(identity(resident).backendType()))
+                || revision != stateRevisions.getOrDefault(id, 0L) || !Objects.equals(transition, powerTransitions.get(id))) {
+                result.fail(new Async.Cancellation());
+                return;
+            }
+            if (failure != null || status == null) {
+                result.fail(failure == null ? new IllegalStateException("Server Status Is Unavailable") : failure);
+                return;
+            }
+            applyPolledServerState(selected, status.installing ? ServerState.INSTALLING : ServerState.parse(status.currentState));
+            result.complete(status);
+        }));
+        return result;
     }
 
     @Override
@@ -3097,6 +3142,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         developerBindingRequests.clear();
         developerBindingWaiters.clear();
         serverStates.clear();
+        stateRevisions.clear();
         stateListeners.clear();
         stateRequests.clear();
         playerMetrics.clear();
@@ -3371,6 +3417,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         observed.installing = server.isInstalling;
         capabilities(server).observeStatus(server, observed);
         ServerState previous = serverStates.put(id, state);
+        if (state != previous) stateRevisions.put(id, ++stateRevision);
         trimStateCache();
         if (state == previous) return;
         List<Consumer<ServerState>> listeners = stateListeners.get(id);
@@ -3476,6 +3523,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             String removable = serverStates.keySet().stream().filter(id -> !stateListeners.containsKey(id)).findFirst().orElse(null);
             if (removable == null) return;
             serverStates.remove(removable);
+            stateRevisions.remove(removable);
             powerTransitions.remove(removable);
         }
     }
@@ -3624,6 +3672,9 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         private final ServerModels.ClientServerView server;
         private final String serverId;
         private final BrowserServerFileTransfer transfer;
+        private final HostContext context;
+        private final String authority;
+        private FileIndex index;
 
         private BrowserServerFileSystemProvider(BrowserServerScreenHost owner, BrowserRemotelyServerApi api, ServerUiCapabilityProvider capabilities,
                                                 ServerModels.ClientServerView server) {
@@ -3633,12 +3684,24 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             this.server = server == null ? new ServerModels.ClientServerView() : server;
             this.serverId = serverId(this.server);
             this.transfer = new BrowserServerFileTransfer(api, this.serverId);
+            this.context = owner.captureContext();
+            this.authority = BrowserLaunchSession.authorityKey();
+        }
+
+        @Override
+        public synchronized FileIndex fileIndex() {
+            if (!owner.isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || serverId.isBlank()) return null;
+            ServerUiCapabilityProvider.Availability availability = capabilities.availability(server, "files.list");
+            if (!availability.available() && !availability.retryable()) return null;
+            if (index == null) index = api.fileIndex(serverId);
+            return index;
         }
 
         @Override
         public Map<String, CapabilityDescriptor> capabilities() {
             return Map.of(
                     CapabilityIds.FILES, capability(CapabilityIds.FILES, "files.list"),
+                    CapabilityIds.SEARCH, capability(CapabilityIds.SEARCH, "files.list"),
                     CapabilityIds.TRASH, capability(CapabilityIds.TRASH, "files.version", "files.trash", "files.trash-list", "files.restore", "files.purge"),
                     CapabilityIds.COMPRESS, capability(CapabilityIds.COMPRESS, "files.compress"),
                     CapabilityIds.DECOMPRESS, capability(CapabilityIds.DECOMPRESS, "files.decompress"),
@@ -3658,7 +3721,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             }
             CapabilityDescriptor available = CapabilityIds.TRASH.equals(id)
                     ? capability(id, "files.version", "files.trash")
-                    : capability(id, CapabilityIds.FILES.equals(id) ? "files.list" : id);
+                    : capability(id, CapabilityIds.FILES.equals(id) || CapabilityIds.SEARCH.equals(id) ? "files.list" : id);
             if (!available.available()) return available;
             if (CapabilityIds.COPY.equals(operation) && sources != null && destination != null) {
                 RemotePath targetDirectory = normalized(destination);
