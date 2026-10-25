@@ -2,8 +2,8 @@ package redxax.oxy.remotely.ui.widgets.management;
 
 import restudio.rebase.minecraft.player.PlayerItem;
 import redxax.oxy.remotely.flow.ui.ItemIconPreview;
-import restudio.rescreen.game.MinecraftGameItems;
-import restudio.rescreen.game.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 
 import java.util.LinkedHashMap;
 import java.util.Map;

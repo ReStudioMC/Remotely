@@ -4,8 +4,8 @@ import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.OptionCatalogCache;
 import redxax.oxy.remotely.data.flow.OptionCatalogItem;
 import redxax.oxy.remotely.flow.data.CustomContentDefinition;
-import restudio.rescreen.game.MinecraftGameItems;
-import restudio.rescreen.game.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 
 import java.util.LinkedHashMap;
 import java.util.List;

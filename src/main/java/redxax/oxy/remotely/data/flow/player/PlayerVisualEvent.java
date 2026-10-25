@@ -3,7 +3,7 @@ package redxax.oxy.remotely.data.flow.player;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.data.player.management.PlayerContainerSnapshot;
-import restudio.rescreen.game.MinecraftPlayerAnimation;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 
 import java.util.UUID;
 

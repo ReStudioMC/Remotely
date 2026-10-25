@@ -7,7 +7,7 @@ import redxax.oxy.remotely.data.player.management.PlayerSectionState;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
-import restudio.rescreen.game.MinecraftPlayerAnimation;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerEffect;
 import restudio.rebase.minecraft.player.PlayerItem;

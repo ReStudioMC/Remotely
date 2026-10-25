@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.flow.ui;
 
-import restudio.rescreen.game.MinecraftAssetReference;
+import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.PaintFragment;

@@ -11,7 +11,7 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.RecipeSlotTarget;
 import redxax.oxy.remotely.flow.ui.studio.RecipeStationLayout;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
-import restudio.rescreen.game.MinecraftAssetReference;
+import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReKeyEvent;

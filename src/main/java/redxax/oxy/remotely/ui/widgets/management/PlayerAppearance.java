@@ -6,10 +6,10 @@ import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerItem;
 import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
-import restudio.rescreen.game.MinecraftGameEntities;
-import restudio.rescreen.game.MinecraftRenderItem;
-import restudio.rescreen.game.MinecraftPlayerAnimation;
-import restudio.rescreen.game.MinecraftPlayerParticles;
+import redxax.restudio.Remodel.minecraft.MinecraftGameEntities;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerParticles;
 import restudio.rescreen.platform.IDrawContext;
 
 import java.util.LinkedHashMap;

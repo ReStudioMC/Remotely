@@ -251,7 +251,7 @@ val verifyBrowserGraph by tasks.registering {
             "restudio/rebase/ui/screens/marketplace/MarketplaceReviewScreen",
             "restudio/rescreen/ui/rescreen/ReScreen",
             "restudio/rescreen/ui/widgets/CompactBindingWidget",
-            "restudio/rescreen/game/MinecraftGameEntities"
+            "redxax/restudio/Remodel/minecraft/MinecraftGameEntities"
         )
         val leaks = mutableListOf<String>()
         val classBytes = linkedMapOf<String, ByteArray>()
