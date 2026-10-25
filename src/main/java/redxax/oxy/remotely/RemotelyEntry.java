@@ -121,8 +121,8 @@ public class RemotelyEntry extends ReStudioEntry {
             getRemotelyConfigManager().resumePanorama();
             active.install();
             StartupTiming.mark("remotely.session.start.ready");
-        })).thenCompose(ignored -> task.background("Migrating Saved Data", DesktopRemotelyPaths::migrateLegacyAppDataAsync))
-                .thenCompose(migration -> task.await("Migrating Saved Data", migration))
+        })).thenCompose(ignored -> task.background("Migrating Saved Data", () -> task.await("Migrating Saved Data", DesktopRemotelyPaths.migrateLegacyAppDataAsync())))
+                .thenCompose(migration -> migration)
                 .thenCompose(ignored -> task.ui("Opening Server Manager", this::finishStartup))
                 .thenCompose(ignored -> task.background("Starting Background Services", () -> {
                     RemotelyInit.startCommon();
