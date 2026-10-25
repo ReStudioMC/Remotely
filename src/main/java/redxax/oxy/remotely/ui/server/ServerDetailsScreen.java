@@ -43,6 +43,7 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.*;
@@ -661,6 +662,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     protected void setupHeader(){
         header().addRight("close.png", this::closeScreen, "Close");
+        header().addRight("history.png", this::showRecovery, "Review Recovery");
         if (screenHost().supports(ServerScreenHost.Action.RESYNC_STUDIO)) header().addRight("ReSync.png", this::openReSyncStudio, "ReSync");
         if (screenHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) header().addRight("explorer.png", this::exploreInstanceFiles, "File Explorer");
         if (screenHost().supports(ServerScreenHost.Action.SERVER_CONFIGURATION)) header().addRight("edit.png", this::openInstanceSettings, "Server Settings");
@@ -1173,7 +1175,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         resourcePoolButton.setVisible(found != null);
         if (found != null) {
             boolean pendingRestart = poolPendingRestart(found);
-            String hint = pendingRestart ? "Pool Resources • Pending Restart" : "Pool Resources • " + poolTitle(found.state().name());
+            String hint = found.serverState() != ResourcePoolModels.ServerState.ACTIVE
+                    ? ResourcePoolController.lifecycleMessage(found)
+                    : pendingRestart ? "Pool Resources • Pending Restart" : "Pool Resources • " + poolTitle(found.state().name());
             if (progress != null) {
                 hint += " • " + poolTitle(progress.operation().state().name());
             }
@@ -1189,6 +1193,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         PopupWidget[] popup = new PopupWidget[1];
         PopupWidget.Builder builder = new PopupWidget.Builder("Pool Resources").width(380)
                 .onClose(() -> popup[0].hide());
+        if (allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
+            builder.addRow(poolDetail("Server", ResourcePoolController.lifecycleMessage(allocation)));
+        }
         builder.addRow(poolDetail("Desired", poolCompute(allocation.desired())));
         builder.addRow(poolDetail("Reserved", poolCompute(allocation.reserved())));
         builder.addRow(poolDetail("Effective", poolCompute(allocation.effective())));
@@ -1202,7 +1209,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (activePoolProgress != null) {
             builder.addRow(poolDetail("Progress", poolProgress(activePoolProgress)));
         }
-        if (allocation.state() == ResourcePoolModels.AllocationState.ACTIVE) {
+        if (allocation.editable() && allocation.state() == ResourcePoolModels.AllocationState.ACTIVE) {
             builder.addTitleAction("Disable", () -> {
                 popup[0].hide();
                 disablePoolResources(allocation);
@@ -1544,7 +1551,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 .thenCompose(connection -> reProxyAction(context, current, account, () -> ReProxyManager.startServer(screenHost().reProxyTarget(context.instance)))).whenComplete((ignored, failure) -> screenHost().application().execute(() -> {
                     reProxyConnecting.remove(current.key());
                     if (!reProxyCurrent(context, current, account)) return;
-                    if (failure != null) reProxyFailure(failure);
+                    if (failure != null) {
+                        reProxyFailure(failure);
+                        if (ReProxyManager.missingConnection(failure)) showReProxyAddresses(context);
+                    }
                     else screenHost().application().notify("Server Connected", ReProxyManager.getForwardedAddress(current), ReSyncNotificationLevel.SUCCESS);
                     onViewChanged(context, null);
                 }));
@@ -3308,6 +3318,19 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     private TabContext getActiveContext() {
         return tabs().getActiveTab() == null ? null : tabContexts.get(tabs().getActiveTab());
+    }
+
+    public Object collaborationTarget() {
+        TabContext context = getActiveContext();
+        return context == null ? null : context.instance;
+    }
+
+    public String collaborationView() { return getActiveTerminalWidget() != null ? "terminal" : currentViewName(getActiveContext()); }
+
+    @Override public Map<String, Widget> collaborationContainers() {
+        Map<String, Widget> result = new LinkedHashMap<>(super.collaborationContainers());
+        if (tabsManager != null && tabs().getActiveTab() != null) result.put("main", tabs().getActiveTab().getContainer());
+        return result;
     }
 
     private void registerTab(TabsManager.Tab tab, TabContext context) {

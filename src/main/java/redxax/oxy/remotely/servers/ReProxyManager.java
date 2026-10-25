@@ -87,6 +87,23 @@ public final class ReProxyManager {
     private ReProxyManager() {
     }
 
+    private static final class MissingConnection extends IllegalStateException {
+        private final ReProxyClient api;
+        private final long generation;
+        private final ReProxyTarget target;
+
+        private MissingConnection(ServerJob<?> job) {
+            super("The Saved Connection Is Missing. Choose An Address For This Server");
+            api = job.api;
+            generation = job.generation;
+            target = job.target;
+        }
+    }
+
+    public static boolean missingConnection(Throwable failure) {
+        return failure instanceof MissingConnection;
+    }
+
     public record Status(String instanceId, String connectionId, String bindingId, String phase, String reason, List<Endpoint> endpoints, String address, int localPort) {
         public Status {
             endpoints = List.copyOf(endpoints);
@@ -416,7 +433,7 @@ public final class ReProxyManager {
         if (target == null) return null;
         if (!target.connectionId().isBlank()) {
             Connection connection = knownConnections.get(target.connectionId());
-            if (connection == null) throw new IllegalStateException("The Saved Server Connection Is Unavailable");
+            if (connection == null) return null;
             if (!target.matches(connection.binding()) && !legacyAttachment(target, connection)) throw new IllegalStateException("The Saved Connection Belongs To Another Server");
             return connection;
         }
@@ -573,7 +590,13 @@ public final class ReProxyManager {
         checkServerJob(job);
         String id = connectionId == null || connectionId.isBlank() ? job.target.connectionId() : connectionId;
         if (!job.target.connectionId().isBlank() && !job.target.connectionId().equals(id)) throw new IllegalStateException("The Saved Server Connection Changed");
-        if (!id.isBlank()) return serverJobRequest(job, job.api.connection(id)).thenCompose(connection -> awaitServer(job, connection, 0, activate));
+        if (!id.isBlank()) return serverJobRequest(job, job.api.connection(id)).exceptionallyCompose(failure -> {
+            checkServerJob(job);
+            if (failure instanceof ReProxyClient.Failure response && response.status() == 404 && id.equals(job.target.connectionId())) {
+                return Async.failed(new MissingConnection(job));
+            }
+            return Async.failed(failure);
+        }).thenCompose(connection -> awaitServer(job, connection, 0, activate));
         return serverJobRequest(job, serverSummary()).thenCompose(ignored -> {
             checkServerJob(job);
             Connection connection = serverConnection(job.target);
@@ -804,7 +827,16 @@ public final class ReProxyManager {
     }
 
     public static Async<Connection> prepareServer(ReProxyTarget target, String addressId, AddressSpec address) {
-        return serverQueue(target, job -> prepareServer(job, addressId, address));
+        Async<Connection> request = serverQueue(target, job -> prepareServer(job, addressId, address));
+        return request.exceptionallyCompose(failure -> {
+            if (!(failure instanceof MissingConnection missing) || address == null && (addressId == null || addressId.isBlank())
+                    || !missing.target.equals(target)) return Async.failed(failure);
+            ReProxyTarget replacement = new ReProxyTarget(target.id(), target.name(), target.port(), target.binding());
+            return serverQueue(replacement, job -> {
+                if (job.api != missing.api || job.generation != missing.generation) throw new Async.Cancellation();
+                return prepareServer(job, addressId, address);
+            });
+        });
     }
 
     private static Async<Connection> prepareServer(ServerJob<?> job, String addressId, AddressSpec address) {
@@ -2033,7 +2065,7 @@ public final class ReProxyManager {
     }
 
     private static boolean readFailure(Throwable failure) {
-        return failure instanceof ReProxyClient.Failure response && response.resourceRead();
+        return failure instanceof MissingConnection || failure instanceof ReProxyClient.Failure response && response.resourceRead();
     }
 
     private static void requireRuntime() {
