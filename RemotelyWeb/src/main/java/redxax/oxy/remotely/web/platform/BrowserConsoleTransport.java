@@ -1,35 +1,31 @@
 package redxax.oxy.remotely.web.platform;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import restudio.rebase.backend.TerminalCapability;
 import restudio.rebase.backend.TerminalSize;
 import restudio.rebase.backend.TerminalTransport;
-import restudio.rescreen.platform.Async;
-import restudio.rescreen.platform.websocket.BinaryWebSocket;
-import restudio.rescreen.platform.websocket.BinaryWebSocketListener;
+import restudio.rebase.restudio.live.LiveSession;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
-final class BrowserConsoleTransport implements TerminalTransport, BinaryWebSocketListener {
-    private final Function<BinaryWebSocketListener, Async<BinaryWebSocket>> connector;
+final class BrowserConsoleTransport implements TerminalTransport {
+    private final LiveSession session;
     private final Runnable removeAction;
     private final StringBuilder input = new StringBuilder();
     private Consumer<String> output;
     private Consumer<String> disconnect;
-    private Async<BinaryWebSocket> pending;
-    private BinaryWebSocket socket;
+    private AutoCloseable outputSubscription;
+    private AutoCloseable stateSubscription;
     private boolean started;
-    private boolean ready;
     private boolean closed;
 
-    BrowserConsoleTransport(Function<BinaryWebSocketListener, Async<BinaryWebSocket>> connector, Runnable removeAction) {
-        this.connector = Objects.requireNonNull(connector);
+    BrowserConsoleTransport(LiveSession session, Runnable removeAction) {
+        this.session = Objects.requireNonNull(session);
         this.removeAction = Objects.requireNonNull(removeAction);
     }
 
@@ -61,12 +57,7 @@ final class BrowserConsoleTransport implements TerminalTransport, BinaryWebSocke
             String command = input.toString();
             input.setLength(0);
             if (command.isBlank()) continue;
-            JsonObject message = new JsonObject();
-            message.addProperty("event", "send command");
-            JsonArray args = new JsonArray();
-            args.add(command);
-            message.add("args", args);
-            socket.sendText(message.toString()).whenComplete((ignored, failure) -> {
+            session.sendLegacy("send command", List.of(command)).whenComplete((ignored, failure) -> {
                 if (failure != null) terminate("Server Command Failed");
             });
             if (closed) return;
@@ -75,7 +66,7 @@ final class BrowserConsoleTransport implements TerminalTransport, BinaryWebSocke
 
     @Override
     public synchronized boolean isConnected() {
-        return ready && !closed && socket != null && socket.isOpen();
+        return started && !closed && session.connected();
     }
 
     @Override
@@ -95,58 +86,44 @@ final class BrowserConsoleTransport implements TerminalTransport, BinaryWebSocke
         if (closed || started) return;
         started = true;
         try {
-            pending = Objects.requireNonNull(connector.apply(this));
-            pending.whenComplete((connected, failure) -> {
+            AutoCloseable nextOutput = session.legacy("console output", this::onOutputMessage);
+            if (closed) {
+                release(nextOutput);
+                return;
+            }
+            outputSubscription = nextOutput;
+            AutoCloseable nextState = session.onState(connected -> {
                 synchronized (this) {
-                    pending = null;
-                    if (closed) {
-                        if (connected != null) connected.close(1000, "Console Closed");
-                        return;
+                    if (closed) return;
+                    if (!connected) {
+                        input.setLength(0);
                     }
-                    if (failure != null || connected == null) terminate("Server Console Connection Failed");
-                    else socket = connected;
                 }
             });
+            if (closed) {
+                release(nextState);
+                return;
+            }
+            stateSubscription = nextState;
+            session.start();
         } catch (RuntimeException failure) {
             terminate("Server Console Connection Failed");
         }
     }
 
-    @Override
-    public synchronized void onOpen(BinaryWebSocket connected) {
-        if (closed) connected.close(1000, "Console Closed");
-        else socket = connected;
-    }
-
-    @Override
-    public synchronized void onText(String text) {
+    private synchronized void onOutputMessage(JsonObject message) {
         if (closed || !started) return;
         try {
-            if (text == null || text.length() > 65_536) throw new IllegalArgumentException("Console Frame Is Invalid");
-            JsonObject message = BrowserJson.object(text);
-            String event = BrowserJson.string(message, "event");
-            if ("auth success".equals(event)) ready = true;
-            else if ("console output".equals(event)) {
-                JsonElement args = message.get("args");
-                if (args == null || !args.isJsonArray()) throw new IllegalArgumentException("Console Output Is Invalid");
-                for (JsonElement line : args.getAsJsonArray()) {
-                    if (!line.isJsonPrimitive()) throw new IllegalArgumentException("Console Output Is Invalid");
-                    if (output != null) output.accept(line.getAsString() + "\r\n");
-                }
+            JsonElement args = message.get("args");
+            if (args == null || !args.isJsonArray()) throw new IllegalArgumentException("Console Output Is Invalid");
+            for (JsonElement line : args.getAsJsonArray()) {
+                if (!line.isJsonPrimitive()) throw new IllegalArgumentException("Console Output Is Invalid");
+                if (output != null) output.accept(line.getAsString() + "\r\n");
+                if (closed) return;
             }
         } catch (RuntimeException failure) {
             terminate("Server Console Frame Is Invalid");
         }
-    }
-
-    @Override
-    public void onClose(int statusCode, String reason) {
-        terminate("Server Console Disconnected");
-    }
-
-    @Override
-    public void onError(Throwable error) {
-        terminate("Server Console Connection Failed");
     }
 
     @Override
@@ -186,11 +163,20 @@ final class BrowserConsoleTransport implements TerminalTransport, BinaryWebSocke
     private synchronized void terminate(String reason) {
         if (closed) return;
         closed = true;
-        ready = false;
         input.setLength(0);
-        if (pending != null) pending.cancel();
-        if (socket != null) socket.close(1000, "Console Closed");
+        release(outputSubscription);
+        release(stateSubscription);
+        outputSubscription = null;
+        stateSubscription = null;
         removeAction.run();
         if (disconnect != null) disconnect.accept(reason);
+    }
+
+    private static void release(AutoCloseable subscription) {
+        if (subscription == null) return;
+        try {
+            subscription.close();
+        } catch (Exception ignored) {
+        }
     }
 }

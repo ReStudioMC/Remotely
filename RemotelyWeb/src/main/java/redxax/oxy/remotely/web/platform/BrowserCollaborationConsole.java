@@ -20,7 +20,7 @@ public final class BrowserCollaborationConsole implements Console {
         Objects.requireNonNull(output);
         Objects.requireNonNull(failure);
         boolean[] closed = { false };
-        BrowserConsoleTransport observer = new BrowserConsoleTransport(listener -> api.openTerminal(serverId, listener), () -> { });
+        BrowserConsoleTransport observer = new BrowserConsoleTransport(api.reactorSessions().server(serverId), () -> { });
         observer.start(text -> { if (!closed[0]) output.accept(text); }, reason -> {
             if (!closed[0]) failure.accept(new IllegalStateException(reason));
         });
