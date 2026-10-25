@@ -2,15 +2,19 @@ package redxax.oxy.remotely.rematrix.mc;
 
 import com.mojang.authlib.GameProfile;
 import com.mojang.blaze3d.platform.NativeImage;
+//#if MC >= 1.21.4
+import com.google.gson.Gson;
+import com.mojang.serialization.JsonOps;
+//#endif
 import java.awt.image.BufferedImage;
 import java.lang.reflect.Method;
 import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -21,8 +25,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
@@ -31,6 +33,7 @@ import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.client.player.AbstractClientPlayer;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.core.ClientAsset;
 //#endif
@@ -52,12 +55,11 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.RenderPipelines;
 //#endif
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
-//#if MC >= 26.1
+//#if MC >= 1.21.6
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 //#endif
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
-import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 //#if MC >= 1.21.1
 import net.minecraft.core.registries.BuiltInRegistries;
 //#endif
@@ -107,7 +109,7 @@ import net.minecraft.world.entity.player.PlayerModelPart;
 import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 //#endif
-//#if MC >= 1.21.1 && MC < 1.21.9
+//#if MC < 1.21.9
 //$$ import net.minecraft.world.entity.player.PlayerModelPart;
 //#endif
 import net.minecraft.world.item.Item;
@@ -130,18 +132,34 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import redxax.oxy.remotely.rematrix.*;
 import redxax.oxy.remotely.rematrix.ReContext;
-import redxax.restudio.Remodel.util.SkinFetcher;
+import redxax.oxy.remotely.rematrix.ModelView;
+import redxax.oxy.remotely.rematrix.mc.MinecraftModelBackend.Submission;
+import redxax.restudio.Remodel.graphics.CaptureException;
+//#if MC >= 1.21.6
+import net.minecraft.client.renderer.entity.EntityRenderer;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
+import org.joml.Matrix3x2f;
+import redxax.oxy.remotely.mixin.accessor.ModelGuiAccessor;
+//#else
+//$$ import redxax.oxy.remotely.mixin.accessor.ModelEntityAccessor;
+//$$ import com.mojang.blaze3d.platform.Lighting;
+//$$ import com.mojang.blaze3d.systems.RenderSystem;
+//#if MC < 1.21.5
+//$$ import redxax.oxy.remotely.mixin.accessor.ModelLightAccessor;
+//#endif
+//#endif
+import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.debug.DebugDrawStats;
-import restudio.rescreen.game.MinecraftGameItem;
-import restudio.rescreen.game.MinecraftGameEntity;
-import restudio.rescreen.game.MinecraftGameEntities;
-import restudio.rescreen.game.MinecraftGameItems;
-import restudio.rescreen.game.MinecraftRenderEntity;
+import redxax.restudio.Remodel.minecraft.MinecraftGameItem;
+import redxax.restudio.Remodel.minecraft.MinecraftGameEntity;
+import redxax.restudio.Remodel.minecraft.MinecraftGameEntities;
+import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
-import restudio.rescreen.game.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.platform.ClipRect;
 import restudio.rescreen.text.StyledText;
 import restudio.rescreen.render.TextRenderer;
@@ -153,10 +171,9 @@ public final class RematrixContext implements ReContext {
     private static final Map<StyledTextKey, FormattedCharSequence> STYLED_TEXT_CACHE = new LinkedHashMap<>(256, 0.75f, true);
     private static final Consumer<BufferedImage> IMAGE_RELEASE_LISTENER = RematrixContext::releaseTexture;
     private static final Map<MinecraftRenderItem, ItemStack> ITEM_STACK_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final long PLAYER_SKIN_RETRY_DELAY_MS = 60000L;
-    private static final Map<String, BufferedImage> PLAYER_SKIN_CACHE = new ConcurrentHashMap<>();
-    private static final Map<String, Long> PLAYER_SKIN_FAILURES = new ConcurrentHashMap<>();
-    private static final Set<String> PLAYER_SKIN_FETCHING = ConcurrentHashMap.newKeySet();
+    //#if MC >= 1.21.4
+    private static final Gson MODEL_DATA_JSON = new Gson();
+    //#endif
     private static final AtomicInteger PREVIEW_ENTITY_IDS = new AtomicInteger(-1);
     private static final int SELECTION_COLOR = 0xFF0000FF;
     private static final float PLAYER_HEAD_MOUSE_Y_OFFSET = 0.32f;
@@ -171,12 +188,6 @@ public final class RematrixContext implements ReContext {
     private static final Map<RoundedKey, int[]> ROUNDED_CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static final Map<GradientKey, int[]> GRADIENT_CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static int roundedValues;
-    private static final ClassValue<NativeMethods> NATIVE_METHODS = new ClassValue<>() {
-        @Override
-        protected NativeMethods computeValue(Class<?> type) {
-            return new NativeMethods();
-        }
-    };
 
     static {
         ResourceManager.getInstance().addImageReleaseListener(IMAGE_RELEASE_LISTENER);
@@ -197,22 +208,10 @@ public final class RematrixContext implements ReContext {
     private int nativeScissorDepth;
     private final ReTextureCache textures;
     private final ReTextBridge textBridge;
-    private EntityRenderDispatcher entityRenderDispatcher;
-    private boolean entityRenderDispatcherChecked;
-
-    private static final class NativeMethods {
-        private boolean dispatcherChecked;
-        private Method dispatcherMethod;
-        private Field dispatcherField;
-        private Method entityRenderStateExtractor;
-        private Method guiEntityRenderer;
-        private boolean entityRenderStateExtractorChecked;
-        private boolean guiEntityRendererChecked;
-        private Method inventoryEntityRenderer;
-        private boolean inventoryEntityRendererChecked;
-        private Method inventoryMouseEntityRenderer;
-        private boolean inventoryMouseEntityRendererChecked;
-    }
+    private ModelStatus modelStatus = ModelStatus.READY;
+    private static int nativeIdentity;
+    private static final Map<ItemStack, NativeItem> NATIVE_ITEMS = new IdentityHashMap<>();
+    private static final Map<Entity, NativeEntity> NATIVE_ENTITIES = new WeakHashMap<>();
 
     //#if MC >= 26.1
     public RematrixContext(@NotNull GuiGraphicsExtractor graphics) {
@@ -311,111 +310,233 @@ public final class RematrixContext implements ReContext {
         return graphics;
     }
 
-    @Override
-    public void drawItem(Object item, int x, int y, int z) {
-        if (item == null) return;
-        ItemStack renderStack = null;
-        if (item instanceof ItemStack stack) {
-            renderStack = stack;
-        } else {
-            MinecraftRenderItem renderItem = adaptRenderItem(item);
-            renderStack = ITEM_STACK_CACHE.get(renderItem);
-            if (renderStack == null) {
-                renderStack = createItemStack(renderItem);
-                if (renderStack != null && !renderStack.isEmpty()) {
-                    ITEM_STACK_CACHE.put(renderItem, renderStack);
-                }
-            }
+    @Override public ModelStatus modelStatus() { return modelStatus; }
+
+    @Override public void drawModel(ModelView view) { modelStatus = MinecraftModels.model(this, view).status(); }
+
+    float modelScale() {
+        return Math.max(0.25f, Math.min(8, (float) Minecraft.getInstance().getWindow().getGuiScale() * transformPoseScale()));
+    }
+
+    ClipRect modelClip() {
+        var window = Minecraft.getInstance().getWindow();
+        ClipRect clip = new ClipRect(0, 0, window.getGuiScaledWidth(), window.getGuiScaledHeight());
+        float[] scissor = ((McScissorStack) scissors).stack.peek();
+        if (scissor != null) clip = clip.intersect(new ClipRect(scissor[0] * scissorScale, scissor[1] * scissorScale,
+                (scissor[0] + scissor[2]) * scissorScale, (scissor[1] + scissor[3]) * scissorScale));
+        //#if MC >= 1.21.6
+        var pose = graphics.pose();
+        return clip.inverseTransform(pose.m00(), pose.m01(), pose.m10(), pose.m11(), pose.m20(), pose.m21());
+        //#else
+        //$$ var pose = graphics.pose().last().pose();
+        //$$ if (pose.m02() != 0 || pose.m12() != 0 || pose.m20() != 0 || pose.m21() != 0 || pose.m03() != 0 || pose.m13() != 0 || pose.m23() != 0 || pose.m33() != 1) return null;
+        //$$ return clip.inverseTransform(pose.m00(), pose.m01(), pose.m10(), pose.m11(), pose.m30(), pose.m31());
+        //#endif
+    }
+
+    void submitModel(MinecraftModelBackend backend, Submission submission, int x, int y, int z, int width, int height) {
+        //#if MC >= 1.21.6
+        ScreenRectangle clip = null;
+        float[] scissor = ((McScissorStack) scissors).stack.peek();
+        if (scissor != null) {
+            int left = (int) Math.floor(alignedScissorEdge(scissor[0] * scissorScale));
+            int top = (int) Math.floor(alignedScissorEdge(scissor[1] * scissorScale));
+            int right = (int) Math.ceil(alignedScissorEdge((scissor[0] + scissor[2]) * scissorScale));
+            int bottom = (int) Math.ceil(alignedScissorEdge((scissor[1] + scissor[3]) * scissorScale));
+            clip = new ScreenRectangle(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
         }
-        if (renderStack == null || renderStack.isEmpty()) return;
-        renderItemWithScissor(renderStack, x, y, z);
+        RemodelRenderState state = new RemodelRenderState(backend, submission, new Matrix3x2f(graphics.pose()), clip, x, y, width, height);
+        //#if MC >= 26.1
+        ((ModelGuiAccessor) graphics).remotely$modelState().addPicturesInPictureState(state);
+        //#else
+        //$$ ((ModelGuiAccessor) graphics).remotely$modelState().submitPicturesInPictureState(state);
+        //#endif
+        //#else
+        //$$ restoreAfter(() -> {
+        //$$     graphics.flush();
+        //$$     try (MinecraftModelBackend.Lease lease = backend.draw(submission)) {
+        //$$         restoreAfter(() -> lease.blit(this, x, y, z), graphics::flush);
+        //$$     }
+        //$$ }, () -> MinecraftModels.consumed(submission));
+        //#endif
     }
 
-    @Override
-    public void drawItemPreview(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean paused) {
-        if (item == null) return;
-        matrices.push();
-        restoreAfter(() -> {
-            matrices.translate(x + 8.0f, y + 8.0f, z);
-            matrices.scale(scale, scale, scale);
-            matrices.rotate(rotationX, 1.0f, 0.0f, 0.0f);
-            matrices.rotate(rotationY, 0.0f, 1.0f, 0.0f);
-            drawItem(item, -8, -8, z);
-        }, matrices::pop);
+    @Override public void drawItem(Object item, int x, int y, int z) {
+        drawItemModel(item, x, y, z, 1, 0, 0, false);
     }
 
-    @Override
-    public void drawEntity(Object entity, int x, int y, int z, int size) {
-        drawEntityPreview(entity, x, y, z, size, 30.0f, 0.0f, false);
+    @Override public void drawItemPreview(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean paused) {
+        drawItemModel(item, x, y, z, scale, rotationX, rotationY, true);
     }
 
-    @Override
-    public void drawPlayer(Object player, int x, int y, int z, int size) {
-        drawPlayerPreview(player, x, y, z, size, 30.0f, 0.0f, false);
-    }
-
-    @Override
-    public void drawEntityPreview(Object entity, int x, int y, int z, int size, float yaw, float pitch, boolean paused) {
-        if (entity == null || size <= 0) return;
-        Entity renderEntity = adaptEntityInstance(entity, false);
-        if (renderEntity == null) return;
-        renderEntityUnclipped(renderEntity, x, y, z, size, yaw, pitch);
-    }
-
-    @Override
-    public void drawPlayerPreview(Object player, int x, int y, int z, int size, float yaw, float pitch, boolean paused) {
-        if (size <= 0) return;
-        MinecraftRenderEntity renderEntity = adaptRenderPlayer(player);
-        Entity playerEntity = adaptEntityInstance(renderEntity, true);
-        if (playerEntity == null) return;
-        drawPreviewParticles(renderEntity, x, y, z, size, pitch, true);
-        renderEntityUnclipped(playerEntity, x, y, z, size, yaw, pitch);
-        drawPreviewParticles(renderEntity, x, y, z, size, pitch, false);
-    }
-
-    @Override
-    public void drawEntityMousePreview(Object entity, int x, int y, int z, int size, int mouseX, int mouseY, boolean paused) {
-        drawEntityRelativeMousePreview(entity, x, y, z, size, mouseX - (x + size / 2.0f), mouseY - (y + size / 2.0f), paused);
-    }
-
-    @Override
-    public void drawPlayerMousePreview(Object player, int x, int y, int z, int size, int mouseX, int mouseY, boolean paused) {
-        drawPlayerRelativeMousePreview(player, x, y, z, size, mouseX - (x + size / 2.0f), mouseY - (y + size / 2.0f), paused);
-    }
-
-    @Override
-    public void drawEntityRelativeMousePreview(Object entity, int x, int y, int z, int size, float relativeMouseX, float relativeMouseY, boolean paused) {
-        if (entity == null || size <= 0) return;
-        Entity renderEntity = adaptEntityInstance(entity, false);
-        if (renderEntity == null) return;
-        float yaw = (float) Math.atan(-relativeMouseX / 40.0f) * 20.0f;
-        float pitch = (float) Math.atan(-relativeMouseY / 40.0f) * 20.0f;
-        renderEntityUnclipped(renderEntity, x, y, z, size, yaw, pitch);
-    }
-
-    @Override
-    public void drawPlayerRelativeMousePreview(Object player, int x, int y, int z, int size, float relativeMouseX, float relativeMouseY, boolean paused) {
-        if (size <= 0) return;
-        MinecraftRenderEntity renderEntity = adaptRenderPlayer(player);
-        Entity playerEntity = adaptEntityInstance(renderEntity, true);
-        if (playerEntity == null) return;
-        int mouseX = Math.round(x + size / 2.0f + relativeMouseX);
-        int mouseY = Math.round(y + size / 2.0f + relativeMouseY + playerPreviewHeadMouseYOffset(size));
-        float pitch = (float) Math.atan(-(relativeMouseY + playerPreviewHeadMouseYOffset(size)) / 40.0f) * 20.0f;
-        drawPreviewParticles(renderEntity, x, y, z, size, pitch, true);
-        renderEntityUnclipped(playerEntity, x, y, z, size, 0.0f, 0.0f, mouseX, mouseY);
-        drawPreviewParticles(renderEntity, x, y, z, size, pitch, false);
-    }
-
-    private void drawPreviewParticles(MinecraftRenderEntity entity, int x, int y, int z, int size, float pitch, boolean behind) {
-        if (entity.particles() == null || entity.particles().count() == 0) return;
-        matrices.push();
-        try {
-            matrices.translate(0, 0, z);
-            PREVIEW_PARTICLES.draw(this, entity, x, y, size, pitch, behind);
-        } finally {
-            matrices.pop();
+    private void drawItemModel(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean preview) {
+        if (item == null || scale <= 0) { modelStatus = ModelStatus.READY; return; }
+        MinecraftRenderItem value = adaptRenderItem(item);
+        MinecraftModels.Result result;
+        if (item instanceof ItemStack stack) result = MinecraftModels.nativeTarget(nativeItem(stack), preview ? 6 : 5);
+        else if (value != null) result = MinecraftModels.item(this, value, x, y, z, scale, rotationX, rotationY, preview);
+        else { modelStatus = ModelStatus.UNAVAILABLE; return; }
+        modelStatus = result.status();
+        if (!result.fallback()) return;
+        if (!MinecraftModels.nativeAssetsAllowed() || !nativeItemPose(scale, rotationX, rotationY, preview)) {
+            modelStatus = ModelStatus.UNAVAILABLE;
+            return;
         }
+        modelStatus = MinecraftModels.fallback(result, () -> {
+            ItemStack stack = item instanceof ItemStack nativeStack ? nativeStack : ITEM_STACK_CACHE.computeIfAbsent(value, this::createItemStack);
+            if (stack == null || stack.isEmpty()) return false;
+            ItemStack snapshot = stack.copy();
+            matrices.push();
+            restoreAfter(() -> {
+                if (preview) {
+                    matrices.translate(x + 8, y + 8, z);
+                    matrices.scale(scale, scale, scale);
+                    //#if MC < 1.21.6
+                    //$$ matrices.rotate(rotationX, 1, 0, 0);
+                    //$$ matrices.rotate(rotationY, 0, 1, 0);
+                    //#endif
+                    renderItemWithScissor(snapshot, -8, -8, 0);
+                } else renderItemWithScissor(snapshot, x, y, z);
+            }, matrices::pop);
+            return true;
+        });
+    }
+
+    private boolean nativeItemPose(float scale, float rotationX, float rotationY, boolean preview) {
+        if (!Float.isFinite(scale) || !Float.isFinite(rotationX) || !Float.isFinite(rotationY)) return false;
+        //#if MC >= 1.21.6
+        if (preview && (rotationX % 360 != 0 || rotationY % 360 != 0)) return false;
+        //#endif
+        return true;
+    }
+
+    @Override public void drawEntity(Object entity, int x, int y, int z, int size) {
+        drawEntityPreview(entity, x, y, z, size, 30, 0, false);
+    }
+
+    @Override public void drawPlayer(Object player, int x, int y, int z, int size) {
+        drawPlayerPreview(player, x, y, z, size, 30, 0, false);
+    }
+
+    @Override public void drawEntityPreview(Object entity, int x, int y, int z, int size, float yaw, float pitch, boolean paused) {
+        drawEntityModel(entity, x, y, z, size, yaw, pitch, paused, false, false, 0, 0);
+    }
+
+    @Override public void drawPlayerPreview(Object player, int x, int y, int z, int size, float yaw, float pitch, boolean paused) {
+        drawEntityModel(player, x, y, z, size, yaw, pitch, paused, true, false, 0, 0);
+    }
+
+    @Override public void drawEntityMousePreview(Object entity, int x, int y, int z, int size, int mouseX, int mouseY, boolean paused) {
+        drawEntityRelativeMousePreview(entity, x, y, z, size, mouseX - (x + size / 2f), mouseY - (y + size / 2f), paused);
+    }
+
+    @Override public void drawPlayerMousePreview(Object player, int x, int y, int z, int size, int mouseX, int mouseY, boolean paused) {
+        drawPlayerRelativeMousePreview(player, x, y, z, size, mouseX - (x + size / 2f), mouseY - (y + size / 2f), paused);
+    }
+
+    @Override public void drawEntityRelativeMousePreview(Object entity, int x, int y, int z, int size, float mouseX, float mouseY, boolean paused) {
+        drawEntityModel(entity, x, y, z, size, 0, 0, paused, false, true, mouseX, mouseY);
+    }
+
+    @Override public void drawPlayerRelativeMousePreview(Object player, int x, int y, int z, int size, float mouseX, float mouseY, boolean paused) {
+        drawEntityModel(player, x, y, z, size, 0, 0, paused, true, true, mouseX, mouseY);
+    }
+
+    private void drawEntityModel(Object value, int x, int y, int z, int size, float yaw, float pitch, boolean paused, boolean player, boolean mouse, float mouseX, float mouseY) {
+        if (size <= 0 || value == null) { modelStatus = ModelStatus.READY; return; }
+        MinecraftRenderEntity entity;
+        try { entity = player ? adaptRenderPlayer(value) : adaptRenderEntity(value); }
+        catch (CaptureException failure) {
+            if (failure.reason() != CaptureException.Reason.CAPACITY) throw failure;
+            modelStatus = ModelStatus.UNAVAILABLE;
+            return;
+        }
+        MinecraftModels.Result result;
+        if (value instanceof Entity nativeEntity) result = MinecraftModels.nativeTarget(nativeEntity(nativeEntity), 7);
+        else if (entity != null) result = MinecraftModels.entity(this, entity, x, y, z, size, yaw, pitch, paused, mouse, mouseX, mouseY);
+        else { modelStatus = ModelStatus.UNAVAILABLE; return; }
+        modelStatus = result.status();
+        if (!result.fallback()) return;
+        if (!MinecraftModels.nativeAssetsAllowed() || !nativeEntityTransform() || !Float.isFinite(yaw) || !Float.isFinite(pitch)
+                || mouse && (!Float.isFinite(mouseX) || !Float.isFinite(mouseY))
+                || !(value instanceof Entity) && !nativeEntityData(entity)) {
+            modelStatus = ModelStatus.UNAVAILABLE;
+            return;
+        }
+        modelStatus = MinecraftModels.fallback(result, () -> {
+            //#if MC < 1.21.5
+            //$$ try (MinecraftModelState state = new MinecraftModelState()) {
+            //#endif
+            Entity target = value instanceof Entity nativeEntity ? nativeEntity : createEntity(entity);
+            if (target == null || target.level() != Minecraft.getInstance().level || Minecraft.getInstance().player == null) return false;
+            EntityRenderDispatcher dispatcher = entityRenderDispatcher();
+            if (dispatcher == null || dispatcher.camera == null) return false;
+            float nativeYaw = mouse ? (float) Math.atan(-mouseX / 40f) * 20f : yaw;
+            float nativePitch = mouse ? (float) Math.atan(-(mouseY + (player ? playerPreviewHeadMouseYOffset(size) : 0)) / 40f) * 20f : pitch;
+            return renderEntityDirect(target, x, y, z, size, nativeYaw, nativePitch, null, null);
+            //#if MC < 1.21.5
+            //$$ }
+            //#endif
+        });
+    }
+
+    private boolean nativeEntityTransform() {
+        //#if MC >= 1.21.6
+        var pose = graphics.pose();
+        return pose.m01() == 0 && pose.m10() == 0 && Float.isFinite(pose.m00()) && pose.m00() > 0 && pose.m00() == pose.m11()
+                && Float.isFinite(pose.m20()) && Float.isFinite(pose.m21());
+        //#else
+        //$$ return true;
+        //#endif
+    }
+
+    private boolean nativeEntityData(MinecraftRenderEntity entity) {
+        if (entity == null || entity.animation() != null || entity.particles() != null && entity.particles().count() > 0) return false;
+        if (!entity.isPlayer() && (entity.texture() != null || entity.skin() != null)) return false;
+        for (String field : new String[]{"model", "modelPath", "bbmodel"}) if (entity.tag().get(field) != null) return false;
+        return true;
+    }
+
+    private static NativeItem nativeItem(ItemStack stack) {
+        NativeItem cached = NATIVE_ITEMS.get(stack);
+        if (cached != null && ItemStack.matches(cached.snapshot(), stack)) return cached;
+        if (NATIVE_ITEMS.size() >= 256) NATIVE_ITEMS.clear();
+        NativeItem result = new NativeItem(stack.copy(), ++nativeIdentity);
+        NATIVE_ITEMS.put(stack, result);
+        return result;
+    }
+
+    private static NativeEntity nativeEntity(Entity entity) {
+        Object skin = null;
+        if (entity instanceof AbstractClientPlayer player) {
+            //#if MC >= 1.21.1
+            skin = player.getSkin();
+            //#else
+            //$$ skin = player.getSkinTextureLocation();
+            //#endif
+        }
+        NativeEntity old = NATIVE_ENTITIES.get(entity);
+        boolean current = old != null && old.uuid().equals(entity.getUUID()) && old.type() == entity.getType() && Objects.equals(old.skin(), skin);
+        if (current && entity instanceof LivingEntity living) {
+            EquipmentSlot[] slots = EquipmentSlot.values();
+            current = old.equipment().size() == slots.length;
+            for (int i = 0; current && i < slots.length; i++) current = ItemStack.matches(old.equipment().get(i).snapshot(), living.getItemBySlot(slots[i]));
+        }
+        if (current) return old;
+        List<NativeItem> equipment = new ArrayList<>();
+        if (entity instanceof LivingEntity living) for (EquipmentSlot slot : EquipmentSlot.values()) equipment.add(new NativeItem(living.getItemBySlot(slot).copy(), ++nativeIdentity));
+        NativeEntity result = new NativeEntity(entity.getUUID(), entity.getType(), List.copyOf(equipment), skin, ++nativeIdentity);
+        NATIVE_ENTITIES.put(entity, result);
+        return result;
+    }
+
+    private record NativeItem(ItemStack snapshot, int identity) {
+        @Override public int hashCode() { return identity; }
+        @Override public boolean equals(Object other) { return other instanceof NativeItem item && item.identity == identity; }
+    }
+    private record NativeEntity(UUID uuid, EntityType<?> type, List<NativeItem> equipment, Object skin, int identity) {
+        @Override public int hashCode() { return identity; }
+        @Override public boolean equals(Object other) { return other instanceof NativeEntity entity && entity.identity == identity; }
     }
 
     @Override
@@ -592,17 +713,6 @@ public final class RematrixContext implements ReContext {
         return null;
     }
 
-    private Entity adaptEntityInstance(Object entity, boolean forcePlayer) {
-        if (entity instanceof Entity nativeEntity) {
-            return nativeEntity;
-        }
-        MinecraftRenderEntity renderEntity = forcePlayer ? adaptRenderPlayer(entity) : adaptRenderEntity(entity);
-        if (renderEntity == null) {
-            return null;
-        }
-        return createEntity(renderEntity);
-    }
-
     private MinecraftRenderEntity adaptRenderPlayer(Object player) {
         if (player instanceof MinecraftRenderEntity renderEntity) {
             return renderEntity.isPlayer() ? renderEntity : new MinecraftRenderEntity("minecraft:player", renderEntity.name(), renderEntity.texture(), renderEntity.skin(), renderEntity.slim(), renderEntity.baby(), renderEntity.tag(), renderEntity.animation(), renderEntity.particles());
@@ -615,9 +725,9 @@ public final class RematrixContext implements ReContext {
             return MinecraftGameEntities.player(name);
         }
         if (player instanceof Map<?, ?> map) {
-            return MinecraftGameEntities.playerFromMap(map);
+            return MinecraftGameEntities.playerFromMap(map, MinecraftModels.access());
         }
-        return MinecraftGameEntities.player(null);
+        return null;
     }
 
     private MinecraftRenderEntity adaptRenderEntity(Object entity) {
@@ -631,7 +741,7 @@ public final class RematrixContext implements ReContext {
             return MinecraftRenderEntity.of(id);
         }
         if (entity instanceof Map<?, ?> map) {
-            return MinecraftGameEntities.fromMap(map);
+            return MinecraftGameEntities.fromMap(map, MinecraftModels.access());
         }
         return null;
     }
@@ -688,7 +798,7 @@ public final class RematrixContext implements ReContext {
         //#endif
         if (entity != null) {
             assignPreviewEntityId(entity);
-            applyRenderEntityData(entity, renderEntity);
+            if (!applyRenderEntityData(entity, renderEntity)) return null;
             prepareSyntheticPreviewEntity(entity);
             retainEntity(key, entity);
             return entity;
@@ -698,7 +808,7 @@ public final class RematrixContext implements ReContext {
 
     private EntityKey entityKey(MinecraftRenderEntity entity) {
         EntityKey key = ENTITY_KEYS.get(entity);
-        long skinRevision = ResourceManager.getInstance().imageRevision(entity.skin());
+        long skinRevision = MinecraftModels.imageRevision(entity);
         if (key == null || key.skinRevision() != skinRevision) {
             key = new EntityKey(entity, skinRevision);
             if (ENTITY_KEYS.size() >= 256) ENTITY_KEYS.clear();
@@ -717,54 +827,49 @@ public final class RematrixContext implements ReContext {
     }
 
     private Level currentEntityLevel(Minecraft minecraft) {
-        if (minecraft.level != null) {
-            return minecraft.level;
-        }
-        return minecraft.player != null ? minecraft.player.level() : null;
+        return minecraft.level;
     }
 
     private LivingEntity createPlayerEntity(MinecraftRenderEntity renderEntity, EntityKey key) {
         Minecraft minecraft = Minecraft.getInstance();
-        if (isCurrentPlayerRequest(renderEntity)) {
-            return minecraft.player;
-        }
-        if (minecraft.level == null) {
-            return minecraft.player;
-        }
+        if (minecraft.level == null || isCurrentPlayerRequest(renderEntity)) return null;
         Entity cached = ENTITY_CACHE.get(key);
         if (cached instanceof LivingEntity livingEntity) {
-            if (shouldRecreatePlayerEntity(renderEntity, cached)) {
-                ENTITY_CACHE.remove(key);
-            } else {
-                prepareSyntheticPreviewEntity(livingEntity);
-                return livingEntity;
-            }
+            prepareSyntheticPreviewEntity(livingEntity);
+            return livingEntity;
         }
         String name = renderEntity.name() != null && !renderEntity.name().isBlank() ? renderEntity.name() : "Player";
         String skinUsername = previewPlayerSkinUsername(renderEntity);
         String profileName = skinUsername != null && !skinUsername.isBlank() ? skinUsername : name;
-        UUID uuid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + profileName).getBytes(StandardCharsets.UTF_8));
+        UUID uuid = previewPlayerUuid(renderEntity, profileName);
+        if (uuid == null) return null;
         //#if MC >= 1.21.1 || MC >= 26.1
         PlayerSkin skin = previewPlayerSkin(renderEntity);
-        RemotePlayer player = skin != null ? new PreviewRemotePlayer(minecraft.level, new GameProfile(uuid, profileName), skin) : new RemotePlayer(minecraft.level, new GameProfile(uuid, profileName));
+        if (skin == null) return null;
+        RemotePlayer player = new PreviewRemotePlayer(minecraft.level, new GameProfile(uuid, profileName), skin);
         //#endif
         //#if MC < 1.21.1 && MC < 26.1
-        //$$ RemotePlayer player = new RemotePlayer(minecraft.level, new GameProfile(uuid, profileName));
+        //$$ BufferedImage skin = previewPlayerSkinImage(renderEntity);
+        //$$ if (skin == null) return null;
+        //$$ ReTextureHandle texture = textures.getTexture(skin);
+        //$$ if (!(texture.getId() instanceof ResourceLocation location)) return null;
+        //$$ RemotePlayer player = new PreviewRemotePlayer(minecraft.level, new GameProfile(uuid, profileName), location, renderEntity.slim());
         //#endif
         assignPreviewEntityId(player);
-        applyRenderEntityData(player, renderEntity);
+        if (!applyRenderEntityData(player, renderEntity)) return null;
         prepareSyntheticPreviewEntity(player);
         retainEntity(key, player);
         return player;
     }
 
-    private boolean shouldRecreatePlayerEntity(MinecraftRenderEntity renderEntity, Entity cached) {
-        //#if MC >= 1.21.1 || MC >= 26.1
-        return !(cached instanceof PreviewRemotePlayer) && previewPlayerSkinImage(renderEntity) != null;
-        //#endif
-        //#if MC < 1.21.1 && MC < 26.1
-        //$$ return false;
-        //#endif
+    private UUID previewPlayerUuid(MinecraftRenderEntity entity, String name) {
+        for (String key : new String[]{"uuid", "UUID", "playerUuid"}) {
+            Object value = entity.tag().get(key);
+            if (value instanceof UUID uuid) return uuid;
+            if (value != null) try { return UUID.fromString(value.toString()); }
+            catch (IllegalArgumentException invalid) { return null; }
+        }
+        return UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
     }
 
     //#if MC >= 1.21.1 || MC >= 26.1
@@ -820,46 +925,8 @@ public final class RematrixContext implements ReContext {
     }
     //#endif
 
-    private BufferedImage previewPlayerSkinImage(MinecraftRenderEntity renderEntity) {
-        var skinId = renderEntity.skin();
-        if (skinId != null) {
-            BufferedImage image = ResourceManager.getInstance().resolveImage(skinId);
-            if (image != null) {
-                return image;
-            }
-        }
-        String username = previewPlayerSkinUsername(renderEntity);
-        if (username == null || username.isBlank()) {
-            return null;
-        }
-        String key = username.toLowerCase(Locale.ROOT);
-        BufferedImage cached = PLAYER_SKIN_CACHE.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        long lastFailure = PLAYER_SKIN_FAILURES.getOrDefault(key, 0L);
-        if (lastFailure > 0L && System.currentTimeMillis() - lastFailure < PLAYER_SKIN_RETRY_DELAY_MS) {
-            return null;
-        }
-        if (PLAYER_SKIN_FETCHING.add(key)) {
-            String fetchUsername = username;
-            CompletableFuture.supplyAsync(() -> SkinFetcher.getSkin(fetchUsername))
-                .thenAccept(skin -> {
-                    if (skin != null) {
-                        PLAYER_SKIN_CACHE.put(key, skin);
-                        PLAYER_SKIN_FAILURES.remove(key);
-                    } else {
-                        PLAYER_SKIN_FAILURES.put(key, System.currentTimeMillis());
-                    }
-                    PLAYER_SKIN_FETCHING.remove(key);
-                })
-                .exceptionally(error -> {
-                    PLAYER_SKIN_FAILURES.put(key, System.currentTimeMillis());
-                    PLAYER_SKIN_FETCHING.remove(key);
-                    return null;
-                });
-        }
-        return null;
+    private BufferedImage previewPlayerSkinImage(MinecraftRenderEntity entity) {
+        return MinecraftModels.skinImage(entity);
     }
 
     private String previewPlayerSkinUsername(MinecraftRenderEntity renderEntity) {
@@ -892,9 +959,10 @@ public final class RematrixContext implements ReContext {
             && renderEntity.tag().isEmpty();
     }
 
-    private void applyRenderEntityData(Entity entity, MinecraftRenderEntity renderEntity) {
+    private boolean applyRenderEntityData(Entity entity, MinecraftRenderEntity renderEntity) {
         String name = renderEntity.name();
         Map<String, Object> tag = renderEntity.tag();
+        if (entity instanceof LivingEntity livingEntity && !applyEquipment(livingEntity, tag)) return false;
         if ((name == null || name.isBlank()) && tag != null) {
             name = stringValue(tag.get("CustomName"));
             if (name == null) {
@@ -910,8 +978,8 @@ public final class RematrixContext implements ReContext {
                 baby = booleanValue(tag.get("IsBaby"), booleanValue(tag.get("baby"), false));
             }
             applyBabyFlag(livingEntity, baby);
-            applyEquipment(livingEntity, tag);
         }
+        return true;
     }
 
     private void prepareSyntheticPreviewEntity(Entity entity) {
@@ -931,15 +999,18 @@ public final class RematrixContext implements ReContext {
         //#endif
     }
 
-    private void applyEquipment(LivingEntity entity, Map<String, Object> tag) {
+    private boolean applyEquipment(LivingEntity entity, Map<String, Object> tag) {
         Object equipment = tag != null ? tag.get("equipment") : null;
         Map<?, ?> equipmentMap = equipment instanceof Map<?, ?> map ? mergedEquipmentMap(tag, map) : tag != null ? tag : Map.of();
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.MAINHAND, "mainHand", "main_hand", "mainhand", "hand");
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.OFFHAND, "offHand", "off_hand", "offhand");
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.HEAD, "helmet", "head");
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.CHEST, "chestplate", "chest");
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.LEGS, "leggings", "legs");
-        applyEquipmentSlot(entity, equipmentMap, EquipmentSlot.FEET, "boots", "feet");
+        Map<EquipmentSlot, ItemStack> prepared = new EnumMap<>(EquipmentSlot.class);
+        if (!prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.MAINHAND, "mainHand", "main_hand", "mainhand", "hand")
+                || !prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.OFFHAND, "offHand", "off_hand", "offhand")
+                || !prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.HEAD, "helmet", "head")
+                || !prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.CHEST, "chestplate", "chest")
+                || !prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.LEGS, "leggings", "legs")
+                || !prepareEquipmentSlot(prepared, equipmentMap, EquipmentSlot.FEET, "boots", "feet")) return false;
+        prepared.forEach(entity::setItemSlot);
+        return true;
     }
 
     private Map<String, Object> mergedEquipmentMap(Map<String, Object> tag, Map<?, ?> equipment) {
@@ -963,23 +1034,36 @@ public final class RematrixContext implements ReContext {
         }
     }
 
-    private void applyEquipmentSlot(LivingEntity entity, Map<?, ?> equipment, EquipmentSlot slot, String... keys) {
+    private boolean prepareEquipmentSlot(Map<EquipmentSlot, ItemStack> prepared, Map<?, ?> equipment, EquipmentSlot slot, String... keys) {
         Object value = firstEquipmentValue(equipment, keys);
-        if (value == null) {
-            entity.setItemSlot(slot, ItemStack.EMPTY);
-            return;
+        if (value == null || value instanceof Map<?, ?> map && map.isEmpty()) {
+            prepared.put(slot, ItemStack.EMPTY);
+            return true;
+        }
+        if (value instanceof ItemStack stack) {
+            prepared.put(slot, stack.copy());
+            return true;
         }
         MinecraftGameItem item = adaptRenderItem(value);
-        if (item == null || item.isEmpty()) {
-            entity.setItemSlot(slot, ItemStack.EMPTY);
-            return;
+        if (item == null && value instanceof Map<?, ?> map) {
+            Object id = map.get("id");
+            if (id == null) id = map.get("material");
+            if (id == null) id = map.get("type");
+            String normalizedId = MinecraftGameItems.normalizeId(stringValue(id));
+            if (normalizedId != null && normalizedId.endsWith(":air")) {
+                prepared.put(slot, ItemStack.EMPTY);
+                return true;
+            }
+        }
+        if (item == null) return false;
+        if (item.isEmpty()) {
+            prepared.put(slot, ItemStack.EMPTY);
+            return true;
         }
         ItemStack stack = createItemStack(item);
-        if (stack == null || stack.isEmpty()) {
-            entity.setItemSlot(slot, ItemStack.EMPTY);
-            return;
-        }
-        entity.setItemSlot(slot, stack);
+        if (stack == null || stack.isEmpty()) return false;
+        prepared.put(slot, stack);
+        return true;
     }
 
     private Object firstEquipmentValue(Map<?, ?> equipment, String... keys) {
@@ -1046,21 +1130,17 @@ public final class RematrixContext implements ReContext {
         return fallback;
     }
 
-    private void renderEntityUnclipped(Entity entity, int x, int y, int z, int size, float yaw, float pitch) {
-        renderEntityUnclipped(entity, x, y, z, size, yaw, pitch, null, null);
-    }
-
-    private void renderEntityUnclipped(Entity entity, int x, int y, int z, int size, float yaw, float pitch, Integer mouseX, Integer mouseY) {
-        renderEntityDirect(entity, x, y, z, size, yaw, pitch, mouseX, mouseY);
-    }
-
-    private void renderEntityDirect(Entity entity, int x, int y, int z, int size, float yaw, float pitch, Integer mouseX, Integer mouseY) {
+    private boolean renderEntityDirect(Entity entity, int x, int y, int z, int size, float yaw, float pitch, Integer mouseX, Integer mouseY) {
         matrices.push();
         try {
             matrices.translate(0.0f, 0.0f, z);
+            //#if MC >= 1.21.6
             int screenX = Math.round(transformPoseX(x, y));
             int screenY = Math.round(transformPoseY(x, y));
             int screenSize = Math.max(1, Math.round(size * transformPoseScale()));
+            //#else
+            //$$ int screenX = x, screenY = y, screenSize = size;
+            //#endif
             Float screenMouseX = mouseX != null && mouseY != null ? transformPoseX(mouseX, mouseY) : null;
             Float screenMouseY = mouseX != null && mouseY != null ? transformPoseY(mouseX, mouseY) : null;
             float oldYRot = entity.getYRot();
@@ -1075,7 +1155,7 @@ public final class RematrixContext implements ReContext {
                 try {
                     applyPreviewRotations(entity, livingEntity, yaw, pitch);
                     syncEntityOldRot(entity);
-                    renderEntityPose(entity, livingEntity, screenX, screenY, screenSize, yaw, pitch, screenMouseX, screenMouseY);
+                    return renderEntityPose(entity, livingEntity, screenX, screenY, screenSize, yaw, pitch, screenMouseX, screenMouseY);
                 } finally {
                     entity.setYRot(oldYRot);
                     entity.setXRot(oldXRot);
@@ -1085,13 +1165,12 @@ public final class RematrixContext implements ReContext {
                     livingEntity.yBodyRotO = oldBodyRotO;
                     livingEntity.yHeadRotO = oldHeadRotO;
                 }
-                return;
             }
             entity.setYRot(180.0f + yaw * 2.0f);
             entity.setXRot(-pitch);
             syncEntityOldRot(entity);
             try {
-                renderEntityPose(entity, null, screenX, screenY, screenSize, yaw, pitch, screenMouseX, screenMouseY);
+                return renderEntityPose(entity, null, screenX, screenY, screenSize, yaw, pitch, screenMouseX, screenMouseY);
             } finally {
                 entity.setYRot(oldYRot);
                 entity.setXRot(oldXRot);
@@ -1121,19 +1200,63 @@ public final class RematrixContext implements ReContext {
         livingEntity.yHeadRotO = livingEntity.yHeadRot;
     }
 
-    private void renderEntityPose(Entity entity, LivingEntity livingEntity, int screenX, int screenY, int size, float yaw, float pitch, Float mouseX, Float mouseY) {
-        boolean rendered = false;
-        pushIdentityPose();
-        try {
-            if (livingEntity != null) {
-                rendered = invokeInventoryEntityRenderer(livingEntity, screenX, screenY, size, yaw, pitch, mouseX, mouseY);
-            }
-            if (!rendered) {
-                invokeGuiEntityRenderer(entity, screenX, screenY, size, yaw, pitch);
-            }
-        } finally {
-            popIdentityPose();
-        }
+    private boolean renderEntityPose(Entity entity, LivingEntity living, int x, int y, int size, float yaw, float pitch, Float mouseX, Float mouseY) {
+        EntityRenderDispatcher dispatcher = entityRenderDispatcher();
+        if (dispatcher == null || dispatcher.getRenderer(entity) == null) return false;
+        float scale = Math.max(1, size / 2f);
+        Vector3f translation = new Vector3f(0, entity.getBbHeight() / 2f, 0);
+        Quaternionf rotation = previewBodyRotation(yaw, pitch);
+        Quaternionf camera = previewHeadRotation(pitch);
+        //#if MC >= 1.21.6
+        EntityRenderState state = freshEntityState(entity);
+        if (state == null) return false;
+        int padding = Math.max(96, size * 2);
+        int x0 = x - padding, y0 = y - padding, x1 = x + size + padding, y1 = y + size + padding;
+        //#if MC >= 26.1
+        graphics.entity(state, scale, translation, rotation, camera, x0, y0, x1, y1);
+        //#else
+        //$$ graphics.submitEntityRenderState(state, scale, translation, rotation, camera, x0, y0, x1, y1);
+        //#endif
+        return true;
+        //#else
+        //$$ Quaternionf currentCamera = dispatcher.cameraOrientation();
+        //$$ if (currentCamera == null) return false;
+        //$$ Quaternionf oldCamera = new Quaternionf(currentCamera);
+        //$$ boolean oldShadow = ((ModelEntityAccessor) dispatcher).remotely$modelShadow();
+        //#if MC >= 1.21.5
+        //$$ Vector3f[] lights = RenderSystem.getShaderLights();
+        //#else
+        //$$ Vector3f[] lights = ModelLightAccessor.remotely$modelLights();
+        //#endif
+        //$$ if (lights == null || lights.length != 2 || lights[0] == null || lights[1] == null) return false;
+        //$$ Vector3f light0 = new Vector3f(lights[0]), light1 = new Vector3f(lights[1]);
+        //$$ graphics.flush();
+        //$$ graphics.pose().pushPose();
+        //$$ try {
+        //$$     graphics.pose().translate(x + size / 2f, y + size / 2f, 50);
+        //$$     graphics.pose().scale(scale, scale, -scale);
+        //$$     graphics.pose().translate(translation.x(), translation.y(), translation.z());
+        //$$     graphics.pose().mulPose(rotation);
+        //$$     Lighting.setupForEntityInInventory();
+        //$$     dispatcher.overrideCameraOrientation(new Quaternionf(camera).conjugate().rotateY((float) Math.PI));
+        //$$     dispatcher.setRenderShadow(false);
+        //#if MC >= 1.21.4
+        //$$     graphics.drawSpecial(buffers -> dispatcher.render(entity, 0, 0, 0, 1f, graphics.pose(), buffers, 15728880));
+        //#else
+        //$$     RenderSystem.runAsFancy(() -> dispatcher.render(entity, 0, 0, 0, 0, 1f, graphics.pose(), graphics.bufferSource(), 15728880));
+        //#endif
+        //$$     graphics.flush();
+        //$$     return true;
+        //$$ } finally {
+        //$$     try { graphics.flush(); }
+        //$$     finally {
+        //$$         dispatcher.overrideCameraOrientation(oldCamera);
+        //$$         dispatcher.setRenderShadow(oldShadow);
+        //$$         RenderSystem.setShaderLights(light0, light1);
+        //$$         graphics.pose().popPose();
+        //$$     }
+        //$$ }
+        //#endif
     }
 
     private float transformPoseX(float x, float y) {
@@ -1170,370 +1293,39 @@ public final class RematrixContext implements ReContext {
         return scale > 0.0f ? scale : 1.0f;
     }
 
-    private void pushIdentityPose() {
-        //#if MC >= 1.21.6 || MC >= 26.1
-        matrices.push();
-        graphics.pose().identity();
-        //#endif
-        //#if MC < 1.21.6 && MC < 26.1
-        //$$ graphics.pose().pushPose();
-        //$$ graphics.pose().last().pose().identity();
-        //#endif
-    }
-
-    private void popIdentityPose() {
-        //#if MC >= 1.21.6 || MC >= 26.1
-        matrices.pop();
-        //#endif
-        //#if MC < 1.21.6 && MC < 26.1
-        //$$ graphics.pose().popPose();
-        //#endif
-    }
-
-    private boolean invokeGuiEntityRenderer(Entity entity, int x, int y, int size, float yaw, float pitch) {
-        Object state = entityRenderState(entity);
-        if (state == null) {
-            return false;
-        }
-        float scale = Math.max(1.0f, size / 2.0f);
-        Quaternionf bodyRotation = previewBodyRotation(yaw, pitch);
-        Quaternionf headRotation = previewHeadRotation(pitch);
-        int[] bounds = expandedEntityBounds(x, y, size);
-        //#if MC >= 26.1
-        if (state instanceof EntityRenderState renderState) {
-            try {
-                graphics.entity(renderState, scale, entityPreviewTranslation(), bodyRotation, headRotation, bounds[0], bounds[1], bounds[2], bounds[3]);
-                return true;
-            } catch (Exception ignored) {
-            }
-        }
-        //#endif
-        Method renderMethod = guiEntityRenderer();
-        if (renderMethod == null) {
-            return false;
-        }
-        try {
-            renderMethod.invoke(graphics, state, scale, entityPreviewTranslation(), bodyRotation, headRotation, bounds[0], bounds[1], bounds[2], bounds[3]);
-            return true;
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private Object entityRenderState(Entity entity) {
-        //#if MC >= 26.1
-        EntityRenderDispatcher dispatcher = entityRenderDispatcher();
-        return dispatcher != null ? dispatcher.extractEntity(entity, 1.0f) : null;
-        //#endif
-        //#if MC < 26.1
-        //$$ Method method = entityRenderStateExtractor();
-        //$$ if (method == null) {
-        //$$     return null;
-        //$$ }
-        //$$ try {
-        //$$     return method.invoke(entityRenderDispatcher(), entity, 1.0f);
-        //$$ } catch (Exception ignored) {
-        //$$     return null;
-        //$$ }
-        //#endif
-    }
-
-    private Method entityRenderStateExtractor() {
-        EntityRenderDispatcher dispatcher = entityRenderDispatcher();
-        if (dispatcher == null) return null;
-        NativeMethods methods = NATIVE_METHODS.get(dispatcher.getClass());
-        if (methods.entityRenderStateExtractorChecked) {
-            return methods.entityRenderStateExtractor;
-        }
-        methods.entityRenderStateExtractorChecked = true;
-        Method fallback = null;
-        for (Method method : dispatcher.getClass().getMethods()) {
-            if (!isEntityRenderStateExtractor(method)) {
-                continue;
-            }
-            if (isEntityRenderStateType(method.getReturnType())) {
-                method.setAccessible(true);
-                methods.entityRenderStateExtractor = method;
-                return method;
-            }
-            if (fallback == null) {
-                fallback = method;
-            }
-        }
-        if (fallback != null) {
-            fallback.setAccessible(true);
-            methods.entityRenderStateExtractor = fallback;
-            return fallback;
-        }
-        return null;
-    }
-
     private EntityRenderDispatcher entityRenderDispatcher() {
-        if (entityRenderDispatcherChecked) {
-            return entityRenderDispatcher;
-        }
-        entityRenderDispatcherChecked = true;
-        Minecraft minecraft = Minecraft.getInstance();
-        NativeMethods methods = NATIVE_METHODS.get(minecraft.getClass());
-        try {
-            if (methods.dispatcherMethod != null) {
-                entityRenderDispatcher = (EntityRenderDispatcher) methods.dispatcherMethod.invoke(minecraft);
-                return entityRenderDispatcher;
-            }
-            if (methods.dispatcherField != null) {
-                entityRenderDispatcher = (EntityRenderDispatcher) methods.dispatcherField.get(minecraft);
-                return entityRenderDispatcher;
-            }
-        } catch (ReflectiveOperationException ignored) {
-            methods.dispatcherChecked = false;
-            methods.dispatcherMethod = null;
-            methods.dispatcherField = null;
-        }
-        if (methods.dispatcherChecked) return null;
-        methods.dispatcherChecked = true;
-        for (Method method : minecraft.getClass().getMethods()) {
-            if (method.getParameterCount() == 0 && EntityRenderDispatcher.class.isAssignableFrom(method.getReturnType())) {
-                try {
-                    method.setAccessible(true);
-                    entityRenderDispatcher = (EntityRenderDispatcher) method.invoke(minecraft);
-                    methods.dispatcherMethod = method;
-                    return entityRenderDispatcher;
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        Class<?> current = minecraft.getClass();
-        while (current != null) {
-            for (var field : current.getDeclaredFields()) {
-                if (EntityRenderDispatcher.class.isAssignableFrom(field.getType())) {
-                    try {
-                        field.setAccessible(true);
-                        entityRenderDispatcher = (EntityRenderDispatcher) field.get(minecraft);
-                        methods.dispatcherField = field;
-                        return entityRenderDispatcher;
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-            current = current.getSuperclass();
-        }
-        return null;
+        return Minecraft.getInstance().getEntityRenderDispatcher();
     }
 
-    private boolean isEntityRenderStateExtractor(Method method) {
-        Class<?>[] types = method.getParameterTypes();
-        Class<?> returnType = method.getReturnType();
-        return types.length == 2
-            && types[0].isAssignableFrom(Entity.class)
-            && types[1] == float.class
-            && returnType != void.class
-            && returnType != int.class
-            && !returnType.isPrimitive()
-            && !Entity.class.isAssignableFrom(returnType);
+    //#if MC >= 1.21.6
+    private <T extends Entity> EntityRenderState freshEntityState(T entity) {
+        EntityRenderer<? super T, ?> renderer = entityRenderDispatcher().getRenderer(entity);
+        if (renderer == null) return null;
+        return freshEntityState(renderer, entity);
     }
 
-    private Method guiEntityRenderer() {
-        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
-        if (methods.guiEntityRendererChecked) {
-            return methods.guiEntityRenderer;
-        }
-        methods.guiEntityRendererChecked = true;
-        Method fallback = null;
-        for (Method method : graphics.getClass().getMethods()) {
-            if (!isGuiEntityRenderer(method)) {
-                continue;
-            }
-            if (isEntityRenderStateType(method.getParameterTypes()[0])) {
-                method.setAccessible(true);
-                methods.guiEntityRenderer = method;
-                return method;
-            }
-            if (fallback == null) {
-                fallback = method;
-            }
-        }
-        if (fallback != null) {
-            fallback.setAccessible(true);
-            methods.guiEntityRenderer = fallback;
-            return fallback;
-        }
-        return null;
-    }
-
-    private boolean isGuiEntityRenderer(Method method) {
-        Class<?>[] types = method.getParameterTypes();
-        return types.length == 9
-            && !types[0].isPrimitive()
-            && types[1] == float.class
-            && types[2].isAssignableFrom(Vector3f.class)
-            && types[3].isAssignableFrom(Quaternionf.class)
-            && types[4].isAssignableFrom(Quaternionf.class)
-            && types[5] == int.class
-            && types[6] == int.class
-            && types[7] == int.class
-            && types[8] == int.class;
-    }
-
-    private boolean invokeInventoryEntityRenderer(LivingEntity entity, int x, int y, int size, float yaw, float pitch, Float mouseX, Float mouseY) {
-        //#if MC >= 26.1
-        try {
-            int[] bounds = expandedEntityBounds(x, y, size);
-            float centerX = (bounds[0] + bounds[2]) * 0.5f;
-            float centerY = (bounds[1] + bounds[3]) * 0.5f;
-            float actualCenterX = x + size * 0.5f;
-            float actualCenterY = y + size * 0.5f;
-            float previewMouseX = mouseX != null ? mouseX + centerX - actualCenterX : mouseCoordinate(centerX, yaw);
-            float previewMouseY = mouseY != null ? mouseY + centerY - actualCenterY : mouseCoordinate(centerY, pitch);
-            InventoryScreen.extractEntityInInventoryFollowsMouse(graphics, bounds[0], bounds[1], bounds[2], bounds[3], Math.max(1, size / 2), 0.0f, previewMouseX, previewMouseY, entity);
-            return true;
-        } catch (Exception ignored) {
-        }
+    private static <T extends Entity, S extends EntityRenderState> S freshEntityState(EntityRenderer<T, S> renderer, T entity) {
+        //#if MC >= 1.21.9
+        S state = renderer.createRenderState(entity, 1f);
+        //#else
+        //$$ S state = renderer.createRenderState();
+        //$$ renderer.extractRenderState(entity, state, 1f);
         //#endif
-        Method mouseMethod = inventoryMouseEntityRenderer();
-        if (mouseMethod != null) {
-            try {
-                int[] bounds = expandedEntityBounds(x, y, size);
-                float centerX = (bounds[0] + bounds[2]) * 0.5f;
-                float centerY = (bounds[1] + bounds[3]) * 0.5f;
-                float actualCenterX = x + size * 0.5f;
-                float actualCenterY = y + size * 0.5f;
-                float previewMouseX = mouseX != null ? mouseX + centerX - actualCenterX : mouseCoordinate(centerX, yaw);
-                float previewMouseY = mouseY != null ? mouseY + centerY - actualCenterY : mouseCoordinate(centerY, pitch);
-                mouseMethod.invoke(null, graphics, bounds[0], bounds[1], bounds[2], bounds[3], Math.max(1, size / 2), 0.0f, previewMouseX, previewMouseY, entity);
-                return true;
-            } catch (Exception ignored) {
-            }
-        }
-        Method method = inventoryEntityRenderer();
-        if (method == null) {
-            return false;
-        }
-        try {
-            float scale = Math.max(1.0f, size / 2.0f);
-            if (method.getParameterCount() == 10 && method.getParameterTypes()[6].isAssignableFrom(Vector3f.class)) {
-                Quaternionf bodyRotation = previewBodyRotation(yaw, pitch);
-                Quaternionf headRotation = previewHeadRotation(pitch);
-                int[] bounds = expandedEntityBounds(x, y, size);
-                method.invoke(null, graphics, bounds[0], bounds[1], bounds[2], bounds[3], scale, entityPreviewTranslation(), bodyRotation, headRotation, entity);
-                return true;
-            }
-            method.invoke(null, graphics, x + size / 2, y + size, Math.max(1, size / 2), yaw * 2.0f, pitch, entity);
-            return true;
-        } catch (Exception ignored) {
-            return false;
-        }
+        //#if MC < 1.21.11
+        //$$ state.hitboxesRenderState = null;
+        //#endif
+        //#if MC >= 1.21.10
+        state.lightCoords = 15728880;
+        //#endif
+        return state;
     }
+    //#endif
 
-    private Method inventoryEntityRenderer() {
-        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
-        if (methods.inventoryEntityRendererChecked) {
-            return methods.inventoryEntityRenderer;
-        }
-        methods.inventoryEntityRendererChecked = true;
-        for (Method method : InventoryScreen.class.getDeclaredMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (Modifier.isStatic(method.getModifiers()) && isModernInventoryEntityRenderer(types)) {
-                method.setAccessible(true);
-                methods.inventoryEntityRenderer = method;
-                return method;
-            }
-        }
-        for (Method method : InventoryScreen.class.getDeclaredMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (Modifier.isStatic(method.getModifiers()) && isLegacyInventoryEntityRenderer(types)) {
-                method.setAccessible(true);
-                methods.inventoryEntityRenderer = method;
-                return method;
-            }
-        }
-        return null;
-    }
-
-    private Method inventoryMouseEntityRenderer() {
-        NativeMethods methods = NATIVE_METHODS.get(graphics.getClass());
-        if (methods.inventoryMouseEntityRendererChecked) {
-            return methods.inventoryMouseEntityRenderer;
-        }
-        methods.inventoryMouseEntityRendererChecked = true;
-        for (Method method : InventoryScreen.class.getDeclaredMethods()) {
-            Class<?>[] types = method.getParameterTypes();
-            if (Modifier.isStatic(method.getModifiers()) && isMouseInventoryEntityRenderer(types)) {
-                method.setAccessible(true);
-                methods.inventoryMouseEntityRenderer = method;
-                return method;
-            }
-        }
-        return null;
-    }
-
-    private int[] expandedEntityBounds(int x, int y, int size) {
-        int padding = Math.max(96, size * 2);
-        return new int[]{x - padding, y - padding, x + size + padding, y + size + padding};
-    }
-
-    private float playerPreviewHeadMouseYOffset(int size) {
-        return size * PLAYER_HEAD_MOUSE_Y_OFFSET;
-    }
-
-    private Vector3f entityPreviewTranslation() {
-        return new Vector3f();
-    }
-
-    private float mouseCoordinate(float center, float rotation) {
-        return center - (float) Math.tan(rotation / 20.0f) * 40.0f;
-    }
-
+    private float playerPreviewHeadMouseYOffset(int size) { return size * PLAYER_HEAD_MOUSE_Y_OFFSET; }
     private Quaternionf previewBodyRotation(float yaw, float pitch) {
-        return new Quaternionf().rotateZ((float) Math.PI).rotateX((float) Math.toRadians(pitch)).rotateY((float) Math.toRadians(yaw * 2.0f));
+        return new Quaternionf().rotateZ((float) Math.PI).rotateX((float) Math.toRadians(pitch)).rotateY((float) Math.toRadians(yaw * 2));
     }
-
-    private Quaternionf previewHeadRotation(float pitch) {
-        return new Quaternionf().rotateX((float) Math.toRadians(pitch));
-    }
-
-    private boolean isModernInventoryEntityRenderer(Class<?>[] types) {
-        return types.length == 10
-            && types[0].isInstance(graphics)
-            && types[1] == int.class
-            && types[2] == int.class
-            && types[3] == int.class
-            && types[4] == int.class
-            && (types[5] == int.class || types[5] == float.class)
-            && types[6].isAssignableFrom(Vector3f.class)
-            && types[7].isAssignableFrom(Quaternionf.class)
-            && types[8].isAssignableFrom(Quaternionf.class)
-            && types[9].isAssignableFrom(LivingEntity.class);
-    }
-
-    private boolean isMouseInventoryEntityRenderer(Class<?>[] types) {
-        return types.length == 10
-            && types[0].isInstance(graphics)
-            && types[1] == int.class
-            && types[2] == int.class
-            && types[3] == int.class
-            && types[4] == int.class
-            && types[5] == int.class
-            && types[6] == float.class
-            && types[7] == float.class
-            && types[8] == float.class
-            && types[9].isAssignableFrom(LivingEntity.class);
-    }
-
-    private boolean isLegacyInventoryEntityRenderer(Class<?>[] types) {
-        return types.length == 7
-            && types[0].isInstance(graphics)
-            && types[1] == int.class
-            && types[2] == int.class
-            && types[3] == int.class
-            && types[4] == float.class
-            && types[5] == float.class
-            && types[6].isAssignableFrom(LivingEntity.class);
-    }
-
-    private boolean isEntityRenderStateType(Class<?> type) {
-        return type.getName().equals("net.minecraft.client.renderer.entity.state.EntityRenderState")
-            || type.getSimpleName().equals("EntityRenderState");
-    }
+    private Quaternionf previewHeadRotation(float pitch) { return new Quaternionf().rotateX((float) Math.toRadians(pitch)); }
 
     private void renderItemWithScissor(ItemStack stack, int x, int y, int z) {
         renderItemDirect(stack, x, y, z);
@@ -1546,13 +1338,43 @@ public final class RematrixContext implements ReContext {
         //#if MC >= 1.21.6 && MC < 26.1
         //$$ graphics.renderItem(stack, x, y, 0);
         //#endif
-        //#if MC >= 1.21.4 && MC < 1.21.6
-        //$$ graphics.renderItem(stack, x, y, 0, 0);
-        //#endif
-        //#if MC >= 1.20.1 && MC < 1.21.4
-        //$$ graphics.renderItem(stack, x, y, 0, 0);
+        //#if MC >= 1.20.1 && MC < 1.21.6
+        //$$ try (ItemRenderState state = new ItemRenderState()) {
+        //$$     graphics.flush();
+        //$$     graphics.renderItem(stack, x, y, 0, 0);
+        //$$ }
         //#endif
     }
+
+    //#if MC < 1.21.6
+    //$$ private final class ItemRenderState implements AutoCloseable {
+    //$$     private final PoseStack.Pose pose = graphics.pose().last();
+    //$$     private final Vector3f light0;
+    //$$     private final Vector3f light1;
+    //$$
+    //$$     private ItemRenderState() {
+    //#if MC >= 1.21.5
+    //$$         Vector3f[] lights = RenderSystem.getShaderLights();
+    //#else
+    //$$         Vector3f[] lights = ModelLightAccessor.remotely$modelLights();
+    //#endif
+    //$$         if (lights == null || lights.length != 2 || lights[0] == null || lights[1] == null) {
+    //$$             throw new CaptureException(CaptureException.Reason.UNSUPPORTED, "Native Item Lighting Cannot Be Restored");
+    //$$         }
+    //$$         light0 = new Vector3f(lights[0]);
+    //$$         light1 = new Vector3f(lights[1]);
+    //$$     }
+    //$$
+    //$$     @Override public void close() {
+    //$$         Throwable failure = MinecraftModels.release(null, graphics::flush);
+    //$$         failure = MinecraftModels.release(failure, () -> {
+    //$$             while (graphics.pose().last() != pose) graphics.pose().popPose();
+    //$$         });
+    //$$         failure = MinecraftModels.release(failure, () -> RenderSystem.setShaderLights(light0, light1));
+    //$$         MinecraftModels.throwFailure(failure);
+    //$$     }
+    //$$ }
+    //#endif
 
     private ItemStack createItemStack(MinecraftGameItem item) {
         if (item == null || item.id() == null || item.id().isBlank()) return ItemStack.EMPTY;
@@ -1580,15 +1402,15 @@ public final class RematrixContext implements ReContext {
         }
         //#if MC >= 1.21.11 || MC >= 26.1
         rl = Identifier.fromNamespaceAndPath(namespace, path);
-        ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElseGet(this::barrierItemStack);
+        ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElse(ItemStack.EMPTY);
         //#endif
         //#if MC >= 1.21.1 && MC < 1.21.11
         //$$ rl = ResourceLocation.fromNamespaceAndPath(namespace, path);
-        //$$ ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElseGet(this::barrierItemStack);
+        //$$ ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElse(ItemStack.EMPTY);
         //#endif
         //#if MC < 1.21.1
         //$$ rl = new ResourceLocation(namespace, path);
-        //$$ ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElseGet(this::barrierItemStack);
+        //$$ ItemStack stack = BuiltInRegistries.ITEM.getOptional(rl).map(this::createItemStackSafely).orElse(ItemStack.EMPTY);
         //#endif
         if (stack == null || stack.isEmpty()) {
             return ItemStack.EMPTY;
@@ -1607,22 +1429,7 @@ public final class RematrixContext implements ReContext {
             //#endif
         }
         applyItemModelComponent(stack, item);
-        Integer modelData = item.modelData();
-        if (modelData == null) {
-            modelData = customModelDataComponent(item);
-        }
-        if (modelData != null) {
-            //#if MC >= 1.21.4
-            stack.set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(modelData.floatValue()), List.of(), List.of(), List.of()));
-            //#endif
-            //#if MC >= 1.21.1 && MC < 1.21.4
-            //$$ stack.set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(modelData));
-            //#endif
-            //#if MC < 1.21.1
-            //$$ CompoundTag tag = stack.getOrCreateTag();
-            //$$ tag.putInt("CustomModelData", modelData);
-            //#endif
-        }
+        if (!applyCustomModelData(stack, item)) return ItemStack.EMPTY;
         applyItemVisualComponents(stack, item);
         List<String> lore = item.lore();
         if (lore != null && !lore.isEmpty()) {
@@ -1806,12 +1613,44 @@ public final class RematrixContext implements ReContext {
         //#endif
     }
 
-    private Integer customModelDataComponent(MinecraftGameItem item) {
-        Map<String, Object> components = components(item);
-        if (components.isEmpty()) {
-            return null;
-        }
-        return integerObject(firstComponentValue(components, "minecraft:custom_model_data", "custom_model_data"));
+    private boolean applyCustomModelData(ItemStack stack, MinecraftGameItem item) {
+        Object value = firstComponentValue(components(item), "minecraft:custom_model_data", "custom_model_data");
+        if (value == null && item.tag() != null) value = firstComponentValue(item.tag(), "CustomModelData", "custom_model_data");
+        if (value == null) value = item.modelData();
+        if (value == null) return true;
+        //#if MC >= 1.21.4
+        CustomModelData modelData;
+        if (value instanceof Number number) {
+            float model = number.floatValue();
+            if (!Float.isFinite(model)) return false;
+            modelData = new CustomModelData(List.of(model), List.of(), List.of(), List.of());
+        } else if (value instanceof Map<?, ?> map) {
+            for (Object key : map.keySet()) if (!Set.of("floats", "flags", "strings", "colors").contains(key)) return false;
+            if (map.get("colors") instanceof List<?> colors) {
+                for (Object color : colors) {
+                    if (color instanceof Number number && (!Double.isFinite(number.doubleValue()) || number.doubleValue() != number.intValue())) return false;
+                }
+            }
+            try {
+                modelData = CustomModelData.CODEC.parse(JsonOps.INSTANCE, MODEL_DATA_JSON.toJsonTree(map)).result().orElse(null);
+            } catch (IllegalArgumentException failure) {
+                return false;
+            }
+            if (modelData == null) return false;
+            for (Float model : modelData.floats()) if (!Float.isFinite(model)) return false;
+        } else return false;
+        stack.set(DataComponents.CUSTOM_MODEL_DATA, modelData);
+        //#else
+        //$$ Integer modelData = value instanceof Number number && Double.isFinite(number.doubleValue())
+        //$$         && number.doubleValue() == number.intValue() ? number.intValue() : null;
+        //$$ if (modelData == null) return false;
+        //#if MC >= 1.21.1
+        //$$ stack.set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(modelData));
+        //#else
+        //$$ stack.getOrCreateTag().putInt("CustomModelData", modelData);
+        //#endif
+        //#endif
+        return true;
     }
 
     private Integer dyedItemColor(MinecraftGameItem item) {
@@ -2050,14 +1889,12 @@ public final class RematrixContext implements ReContext {
     private ItemStack createItemStackSafely(Item item) {
         try {
             return new ItemStack(item);
-        } catch (Throwable ignored) {
+        } catch (RuntimeException ignored) {
             return ItemStack.EMPTY;
         }
     }
 
-    private ItemStack barrierItemStack() {
-        return createItemStackSafely(Items.BARRIER);
-    }
+
 
     private Component toNativeItemName(MinecraftTextComponent component) {
         return toNativeComponent(component).copy().withStyle(style -> style.withItalic(false));
@@ -2722,7 +2559,33 @@ public final class RematrixContext implements ReContext {
     }
     //#endif
 
+    //#if MC < 1.21.1
+    //$$ private static final class PreviewRemotePlayer extends RemotePlayer {
+    //$$     private final ResourceLocation texture;
+    //$$     private final boolean slim;
+    //$$     private PreviewRemotePlayer(ClientLevel level, GameProfile profile, ResourceLocation texture, boolean slim) {
+    //$$         super(level, profile);
+    //$$         this.texture = texture;
+    //$$         this.slim = slim;
+    //$$     }
+    //$$     @Override public ResourceLocation getSkinTextureLocation() { return texture; }
+    //$$     @Override public String getModelName() { return slim ? "slim" : "default"; }
+    //$$     @Override public boolean isModelPartShown(PlayerModelPart part) { return true; }
+    //$$ }
+    //#endif
+
     private record CachedTexture(ReTextureHandle handle, DynamicTexture texture, NativeImage image, long revision) {
+    }
+
+    static void resourcesReloaded() {
+        ENTITY_CACHE.clear(); ENTITY_KEYS.clear(); ITEM_STACK_CACHE.clear();
+        NATIVE_ITEMS.clear(); NATIVE_ENTITIES.clear();
+        entityCacheLevel = null;
+        Throwable failure = MinecraftModels.release(null, PREVIEW_PARTICLES::close);
+        List<CachedTexture> released;
+        synchronized (TEXTURE_CACHE) { released = List.copyOf(TEXTURE_CACHE.values()); TEXTURE_CACHE.clear(); }
+        for (CachedTexture texture : released) failure = MinecraftModels.release(failure, () -> closeTexture(texture));
+        MinecraftModels.throwFailure(failure);
     }
 
     private static void releaseTexture(BufferedImage image) {
@@ -2886,6 +2749,15 @@ public final class RematrixContext implements ReContext {
         //#if MC >= 1.21.6 || MC >= 26.1
         graphics.nextStratum();
         return true;
+        //#elseif MC >= 1.20.1 && MC < 1.21.5
+        //$$ graphics.flush();
+        //$$ MinecraftLegacyState.beginLayer();
+        //$$ return true;
+        //#elseif MC >= 1.21.5
+        //$$ graphics.flush();
+        //$$ var depth = Minecraft.getInstance().getMainRenderTarget().getDepthTexture();
+        //$$ if (depth != null) RenderSystem.getDevice().createCommandEncoder().clearDepthTexture(depth, 1);
+        //$$ return true;
         //#else
         //$$ return false;
         //#endif

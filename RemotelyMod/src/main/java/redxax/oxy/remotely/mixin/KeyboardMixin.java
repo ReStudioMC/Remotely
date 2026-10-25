@@ -237,8 +237,7 @@ public class KeyboardMixin {
 
     @Unique
     private boolean remotely$requestStartup(int action, int key, int modifiers) {
-        if (key != InputConstants.KEY_X || (modifiers & InputConstants.MOD_ALT) == 0
-                || (modifiers & (InputConstants.MOD_SHIFT | InputConstants.MOD_CONTROL)) != 0) return false;
+        if (!remotely$shouldToggle(key, modifiers)) return false;
         if (action == InputConstants.PRESS) {
             InitializationManager.openServerManager();
             remotely$skipNextToggleChar();

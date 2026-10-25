@@ -22,6 +22,7 @@ import net.minecraft.network.chat.Component;
 import redxax.oxy.remotely.adapters.MinecraftDrawContextAdapter;
 import redxax.oxy.remotely.host.MinecraftMouseInput;
 import restudio.rescreen.config.Config;
+import restudio.rescreen.Main;
 import restudio.rescreen.platform.input.ReDropEvent;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReKey;
@@ -73,10 +74,10 @@ public class RematrixScreen extends Screen {
         sm.setWindowHandle(handle);
         Config.animScaleFactor = Config.targetScaleFactor = Config.configManager.getGuiScale();
         try {
-            Field f = restudio.rescreen.Main.class.getDeclaredField("window");
+            Field f = Main.class.getDeclaredField("window");
             f.setAccessible(true);
             f.setLong(null, handle);
-        } catch (Throwable ignored) {}
+        } catch (ReflectiveOperationException ignored) {}
         int windowWidth = Minecraft.getInstance().getWindow().getWidth();
         int windowHeight = Minecraft.getInstance().getWindow().getHeight();
         sm.updateDimensions(windowWidth, windowHeight);
@@ -84,7 +85,7 @@ public class RematrixScreen extends Screen {
         float persistedScale = Config.configManager != null ? Config.configManager.getGuiScale() : mcScale;
         sm.setGuiScale(persistedScale);
         boolean shouldSetScreen = true;
-        restudio.rescreen.ui.core.Screen current = sm.getCurrentScreen();
+        var current = sm.getCurrentScreen();
         if (current != null && libScreen != null) {
             if (current == libScreen) {
                 shouldSetScreen = false;
@@ -127,7 +128,7 @@ public class RematrixScreen extends Screen {
         var pose = guiGraphics.pose();
         pose.pushMatrix();
         float frameDelta = deltaSeconds;
-        restoreAfter(() -> {
+        renderModels(() -> {
             pose.scale(renderScale, renderScale);
             sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), frameDelta);
             sm.processTasks();
@@ -189,7 +190,7 @@ public class RematrixScreen extends Screen {
         //$$ pose.pushPose();
         //#endif
     //$$     float frameDelta = deltaSeconds;
-    //$$     restoreAfter(() -> {
+    //$$     renderModels(() -> {
         //#if MC >= 1.21.6
         //$$     pose.scale(renderScale, renderScale);
         //#else
@@ -234,7 +235,7 @@ public class RematrixScreen extends Screen {
     //$$
     //$$     poseStack.pushPose();
     //$$     float frameDelta = deltaSeconds;
-    //$$     restoreAfter(() -> {
+    //$$     renderModels(() -> {
     //$$         poseStack.scale(renderScale, renderScale, 1f);
     //$$         sm.render(libCtx, (int) (mouseX * mouseScale), (int) (mouseY * mouseScale), frameDelta);
     //$$         sm.processTasks();
@@ -399,6 +400,18 @@ public class RematrixScreen extends Screen {
     //$$ }
     //#endif
 
+    private static void renderModels(Runnable render, Runnable cleanup) {
+        try { restoreAfter(render, cleanup); }
+        catch (RuntimeException | Error failure) {
+            MinecraftModels.release(failure, MinecraftModels::endFrame);
+            throw failure;
+        } finally {
+            //#if MC < 1.21.6
+            //$$ MinecraftModels.endFrame();
+            //#endif
+        }
+    }
+
     @Override
     public void onClose() {
         closeExplicitly();
@@ -416,7 +429,7 @@ public class RematrixScreen extends Screen {
             reopenAfterMinecraftClose();
             return;
         }
-        restudio.rescreen.ui.core.Screen current = sm.getCurrentScreen();
+        var current = sm.getCurrentScreen();
         if (current != null) current.removed();
         sm.setScreen(null);
         suspendedScreen = null;
@@ -494,7 +507,7 @@ public class RematrixScreen extends Screen {
     }
 
     private void closeDesktopSuperScreen() {
-        restudio.rescreen.ui.core.Screen superScreen = sm.getDesktopSuperScreen();
+        var superScreen = sm.getDesktopSuperScreen();
         if (superScreen != null) {
             superScreen.close();
         }

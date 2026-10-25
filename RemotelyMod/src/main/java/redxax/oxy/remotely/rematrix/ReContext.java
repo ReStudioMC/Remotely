@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.rematrix;
 
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
+import redxax.restudio.Remodel.api.ModelDraw;
+import redxax.restudio.Remodel.graphics.ModelViewport;
 
 public interface ReContext {
     ReMatrixStack matrices();
@@ -8,6 +10,12 @@ public interface ReContext {
     ReTextureCache textures();
     ReTextBridge text();
     Object graphics();
+    enum ModelStatus { READY, PENDING, UNSUPPORTED, UNAVAILABLE, BACKEND_DEFECT }
+    void drawModel(ModelView view);
+    default void drawModel(ModelDraw model, int x, int y, int z, ModelViewport viewport) {
+        drawModel(new ModelView(x, y, z, viewport, model));
+    }
+    default ModelStatus modelStatus() { return ModelStatus.UNAVAILABLE; }
     void drawItem(Object item, int x, int y, int z);
     default void drawEntity(Object entity, int x, int y, int z, int size) {
     }

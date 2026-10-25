@@ -3,9 +3,9 @@ package redxax.oxy.remotely.rematrix.mc;
 import net.minecraft.client.Minecraft;
 import redxax.oxy.remotely.host.MinecraftNativeGameAssets;
 import restudio.rescreen.game.MinecraftGameAssets;
-import restudio.rescreen.game.MinecraftPlayerAnimation;
-import restudio.rescreen.game.MinecraftPlayerParticles;
-import restudio.rescreen.game.MinecraftRenderEntity;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
+import redxax.restudio.Remodel.minecraft.MinecraftPlayerParticles;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.util.ResourceManager;
 
@@ -15,7 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 
-final class MinecraftPreviewParticles {
+final class MinecraftPreviewParticles implements AutoCloseable {
     private final MinecraftNativeGameAssets assets = new MinecraftNativeGameAssets();
     private final Minecraft minecraft = Minecraft.getInstance();
     private final BufferedImage[] sprites = new BufferedImage[10];
@@ -62,7 +62,7 @@ final class MinecraftPreviewParticles {
             float depth = pz * (float) Math.cos(yawRadians) - px * (float) Math.sin(yawRadians);
             if ((depth > 0) != behind) continue;
             int sprite = switch (particles.kind(index)) {
-                case EFFECT -> Math.clamp(particles.frame(index), 0, 7);
+                case EFFECT -> Math.max(0, Math.min(7, particles.frame(index)));
                 case TRIAL_OMEN -> 8;
                 case RAID_OMEN -> 9;
             };
@@ -158,6 +158,22 @@ final class MinecraftPreviewParticles {
     private void retry(int sprite) {
         lookedUp[sprite] = false;
         retryAt[sprite] = System.nanoTime() + 5_000_000_000L;
+    }
+
+    @Override public void close() {
+        revision = Long.MIN_VALUE;
+        Async<?>[] cancelled = pending.clone();
+        Arrays.fill(pending, null);
+        Throwable failure = null;
+        for (Async<?> request : cancelled) if (request != null) failure = MinecraftModels.release(failure, request::cancel);
+        for (MinecraftGameAssets.SpriteImage sprite : loadedSprites) if (sprite != null) failure = MinecraftModels.release(failure, sprite::close);
+        Arrays.fill(loadedSprites, null);
+        Arrays.fill(sprites, null);
+        Arrays.fill(lookedUp, false);
+        Arrays.fill(retryAt, 0);
+        for (BufferedImage image : tints.values()) failure = MinecraftModels.release(failure, () -> release.accept(image));
+        tints.clear();
+        MinecraftModels.throwFailure(failure);
     }
 
     private record Tint(int sprite, int color) {}
