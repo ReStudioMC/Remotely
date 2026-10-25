@@ -126,7 +126,7 @@ public interface ServerScreenHost {
             return switch (value.trim().toUpperCase(Locale.ROOT)) {
                 case "OFFLINE", "STOPPED" -> STOPPED;
                 case "STARTING", "STARTED" -> STARTING;
-                case "RUNNING", "ONLINE" -> RUNNING;
+                case "RUNNING", "ONLINE", "SAVING", "SAVED" -> RUNNING;
                 case "STOPPING" -> STOPPING;
                 case "CRASHED", "FAILED" -> CRASHED;
                 case "INSTALLING", "INSTALL" -> INSTALLING;
@@ -919,6 +919,21 @@ public interface ServerScreenHost {
 
     default Async<List<ServerModels.ClientServerView>> restudioServers() {
         return Async.completed(List.of());
+    }
+
+    record RestudioInventory(long revision, boolean allUsers, List<ServerModels.ClientServerView> servers) {
+        public RestudioInventory {
+            servers = List.copyOf(servers);
+        }
+    }
+
+    default RestudioInventory restudioInventory() {
+        return null;
+    }
+
+    default RestudioInventory restudioInventory(boolean allUsers) {
+        RestudioInventory inventory = restudioInventory();
+        return inventory != null && inventory.allUsers() == allUsers ? inventory : null;
     }
 
     default List<RemotelyRecentItem> recentRestudioItems() {

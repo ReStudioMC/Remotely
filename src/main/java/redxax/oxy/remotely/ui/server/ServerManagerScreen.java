@@ -162,6 +162,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private final List<ServerModels.ClientServerView> restudioInstances = new ArrayList<>();
     private final Map<String, ServerModels.ClientServerView> restudioServerViews = new HashMap<>();
     private String restudioInstancesAccount = "";
+    private long restudioInventoryRevision;
     private final Map<String, ServerModels.ClientServerView> browserServers = new LinkedHashMap<>();
     private final ServerIconManager iconManager;
     private final ServerScreenHost.InstanceRefresh instanceRefresh;
@@ -193,6 +194,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private final Runnable runtimeChangeListener = this::queueServerRefresh;
     private final Runnable authStateListener = this::refreshForAuthStateChange;
     private List<ServerModels.ClientServerView> collaborationViews = List.of();
+    private List<SharedCard> collaborationCards = List.of();
+    private record SharedCard(String id, String name, String version, String software, String loader, String icon) { }
     private final Consumer<Snapshot> collaborationListener = this::collaborationChanged;
     private boolean collaborationListening;
     private boolean serverRefreshQueued;
@@ -974,7 +977,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             clearRestudioModels();
             return;
         }
-        if (!hasCurrentRestudioAccount() && !restudioFetchInFlight) {
+        ServerScreenHost.RestudioInventory inventory = serverHost().restudioInventory(allUsers);
+        if (inventory != null && inventory.revision() != restudioInventoryRevision && !restudioFetchInFlight) {
+            restudioInventoryRevision = inventory.revision();
+            applyRestudioServers(inventory.servers(), accountKey(serverHost().accountIdentity()));
+        } else if (!hasCurrentRestudioAccount() && !restudioFetchInFlight) {
             fetchReStudioServers();
         }
     }
@@ -1007,8 +1014,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ScreenManager.getInstance().execute(() -> {
             if (!reactiveRefreshEnabled || remotelyClient.collaboration() == null) return;
             List<ServerModels.ClientServerView> current = remotelyClient.collaboration().views();
-            if (current.equals(collaborationViews)) return;
+            List<SharedCard> cards = current.stream().map(server -> new SharedCard(server.identifier, server.name, server.version, server.software,
+                    server.loader, server.environment == null ? "" : server.environment.get("collaboration.icon"))).toList();
+            if (current.equals(collaborationViews) && cards.equals(collaborationCards)) return;
             collaborationViews = current;
+            collaborationCards = cards;
             refreshCollaborationTab();
         });
     }
@@ -1032,6 +1042,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ScreenManager.getInstance().execute(() -> {
             if (!reactiveRefreshEnabled) return;
             startSources().changed();
+            ensureCurrentRestudioInventory();
             queueServerRefresh();
         });
     }
@@ -1852,26 +1863,36 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 restudioTab.getWidget().setAccent(ThemeManager.getDefaultAccent());
             }
             if (e != null) {
-                new Notification("Error fetching ReStudio servers", e.getMessage(), Notification.Type.ERROR);
+                if (e instanceof Async.Cancellation) return;
+                ServerScreenHost.RestudioInventory inventory = serverHost().restudioInventory(requestAllUsers);
+                if (inventory != null) {
+                    restudioInventoryRevision = inventory.revision();
+                    applyRestudioServers(inventory.servers(), requestAccount);
+                }
+                new Notification("Error Fetching ReStudio Servers", rootMessage(e), Notification.Type.ERROR);
                 if (restudioTab != null && restudioTab.getWidget() != null) {
                     restudioTab.getWidget().setAccent(ThemeManager.getAccent("danger"));
                 }
                 return;
             }
-            restudioInstances.clear();
-            restudioInstances.addAll(servers == null ? List.of() : servers);
-            restudioServerViews.clear();
-            if (servers != null) servers.forEach(server -> restudioServerViews.put(serverId(server), server));
-            restudioInstancesAccount = requestAccount;
-            remotelyClient.cacheReStudioServerViews(restudioServerViews);
-
-            for (TabsManager.Tab tab : tabs().getTabs()) {
-                if ("RESTUDIO_MARKER".equals(tab.getData())) {
-                    loadServersForTab(tab);
-                    break;
-                }
+            ServerScreenHost.RestudioInventory inventory = serverHost().restudioInventory(requestAllUsers);
+            if (inventory != null) {
+                restudioInventoryRevision = inventory.revision();
+                applyRestudioServers(inventory.servers(), requestAccount);
+            } else {
+                applyRestudioServers(servers, requestAccount);
             }
         }));
+    }
+
+    private void applyRestudioServers(List<ServerModels.ClientServerView> servers, String account) {
+        restudioInstances.clear();
+        restudioInstances.addAll(servers == null ? List.of() : servers);
+        restudioServerViews.clear();
+        if (servers != null) servers.forEach(server -> restudioServerViews.put(serverId(server), server));
+        restudioInstancesAccount = account;
+        remotelyClient.cacheReStudioServerViews(restudioServerViews);
+        refreshReStudioTabs();
     }
 
     private void onHostTabContextMenu(TabsManager.Tab tab) {
@@ -3368,6 +3389,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         restudioInstances.clear();
         restudioServerViews.clear();
         restudioInstancesAccount = "";
+        restudioInventoryRevision = 0;
         remotelyClient.cacheReStudioServerViews(restudioServerViews);
     }
 
