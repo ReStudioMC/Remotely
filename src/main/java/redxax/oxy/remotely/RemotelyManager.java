@@ -364,9 +364,9 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                     requireControllerAttempt(generation);
                     if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
                     if (controllerBackupsStarted) return;
+                    backupManager.start();
+                    controllerBackupsStarted = true;
                 }
-                backupManager.start();
-                synchronized (this) { controllerBackupsStarted = true; }
             });
         } catch (RuntimeException failure) {
             work = CompletableFuture.failedFuture(failure);
@@ -473,16 +473,16 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             servicesDraining = true;
             controllerStarted = false;
             if (drainingServices != null && !drainingServices.isCompletedExceptionally()) return drainingServices.copy();
-            CompletableFuture<Void> starting = controllerStartup != null ? controllerStartup : controllerConnection;
-            CompletableFuture<Void> setup = starting == null ? CompletableFuture.completedFuture(null) : starting.handle((ignored, failure) -> null);
             Instant deadline = Instant.now().plus(CONTROLLER_DRAIN);
-            pending.add(step(drains, "setup", () -> setup));
             List<CompletableFuture<?>> remoteWork = new ArrayList<>();
             for (var entry : Map.copyOf(sshControllers).entrySet()) remoteWork.add(step(drains, "ssh:" + entry.getKey(), () -> entry.getValue().controller().drain()));
             pending.addAll(remoteWork);
-            CompletableFuture<Void> sources = all(remoteWork);
-            CompletableFuture<Void> admitted = all(List.of(setup, sources));
-            pending.add(step(drains, "controller", () -> admitted.thenCompose(ignored -> controller == null ? CompletableFuture.completedFuture(null) : controller.drain(deadline))));
+            CompletableFuture<Void> local = step(drains, "controller", () -> controller == null ? CompletableFuture.completedFuture(null) : controller.drain(deadline));
+            pending.add(local);
+            List<CompletableFuture<?>> owners = new ArrayList<>(remoteWork);
+            owners.add(local);
+            CompletableFuture<Void> admitted = step(drains, "setup", () -> all(owners));
+            pending.add(admitted);
             pending.add(step(drains, "backends", () -> admitted.thenCompose(ignored -> drainBackends(deadline))));
             pending.add(step(drains, "packs", () -> admitted.thenCompose(ignored -> instanceManager == null ? CompletableFuture.completedFuture(null) : instanceManager.quiescePacks(deadline))));
             pending.add(step(drains, "backups", () -> admitted.thenCompose(ignored -> backupManager == null ? CompletableFuture.completedFuture(null) : backupManager.quiesce(deadline))));
@@ -597,7 +597,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     private void init() {
-        BackendFactory.register("LOCAL", (cfg, inst) -> new LocalBackend(cfg != null ? cfg : new BackendConfig("LOCAL", new HashMap<>()), inst, controller.features(inst)));
+        BackendFactory.register("LOCAL", (cfg, inst) -> LocalBackend.forController(cfg != null ? cfg : new BackendConfig("LOCAL", new HashMap<>()), inst, controller.features(inst)));
         BackendFactory.register("SSH", (cfg, inst) -> new SshBackend(cfg, inst, sshFeatures(cfg, inst)));
         BackendFactory.register("PTERO", PteroBackend::new);
         BackendFactory.register("CALAGOPUS", CalagopusBackend::new);
