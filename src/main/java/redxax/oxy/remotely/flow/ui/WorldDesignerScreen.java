@@ -15,6 +15,7 @@ import redxax.oxy.remotely.flow.data.FlowWorkspaceDocument;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncCollaborativeView;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncContentBrowserWidget;
 import redxax.oxy.remotely.flow.ui.studio.StudioHeaderProvider;
+import redxax.oxy.remotely.flow.ui.studio.StudioSaveProvider;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
 import redxax.oxy.remotely.flow.ui.studio.StudioSelectorView;
 import redxax.oxy.remotely.flow.ui.studio.WorldResourceCreator;
@@ -24,14 +25,16 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.platform.input.ReTextInputEvent;
-import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
+import restudio.rescreen.ui.core.WidgetComposite;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
+import restudio.rescreen.ui.settings.Setting;
+import restudio.rescreen.ui.settings.SettingsForm;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
@@ -39,18 +42,19 @@ import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
-import restudio.rescreen.ui.widgets.RowWidget;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rescreen.util.Notification;
 import restudio.resync.flow.workspace.WorkspacePatch;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -63,7 +67,7 @@ import java.util.function.Function;
 
 import static restudio.rescreen.config.Config.desktopMode;
 
-public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, StudioHeaderProvider, StudioSelectorView, WorldStudioDocumentView, ReSyncCollaborativeView {
+public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, StudioHeaderProvider, StudioSaveProvider, StudioSelectorView, WorldStudioDocumentView, ReSyncCollaborativeView {
     private static final List<String> DIFFICULTY_OPTIONS = List.of("PEACEFUL", "EASY", "NORMAL", "HARD");
     private static final List<String> GAME_MODE_OPTIONS = List.of("SURVIVAL", "CREATIVE", "ADVENTURE", "SPECTATOR");
     private static final List<String> EDITABLE_WORLD_FIELDS = List.of(
@@ -81,10 +85,14 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     private final Object parent;
     protected final StudioScreen host;
     private final Container detailPane;
+    private final List<AnimatedWidget> groupWidgets = new ArrayList<>();
+    private boolean showingGroups;
+    private MountableButtonWidget worldSummary;
+    private Setting savedGroups;
+    private final Map<String, MountableButtonWidget> groupRows = new LinkedHashMap<>();
     private final VersionedEditorDraft<JsonObject> worldDraft;
     private final List<AnimatedWidget> detailWidgets = new ArrayList<>();
-    private final List<AnimatedWidget> headerActions = new ArrayList<>();
-    private IconButton actionsHeaderButton;
+    private SquareButtonWidget actionsButton;
     private ItemSelectorWidget activePlayerSelector;
     private WorldDetailForm detailForm;
     private final History<JsonObject> worldHistory = history(this::worldDocumentSnapshot, this::restoreWorldDocument);
@@ -100,6 +108,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     private int y;
     private int width;
     private int height;
+    private int viewportWidth;
+    private int viewportHeight;
+    private int fittedWidth = -1;
 
     @Override
     public JsonObject collaborationDocument() {
@@ -258,8 +269,8 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public boolean hasUnsavedChanges() {
-        return worldHistoryReady && worldHistory.isDirty((current, saved) ->
-            editableWorldDocument(current).equals(editableWorldDocument(saved)));
+        return worldHistoryReady && (detailForm != null && detailForm.hasInvalidNumbers()
+            || worldHistory.isDirty((current, saved) -> editableWorldDocument(current).equals(editableWorldDocument(saved))));
     }
 
     private JsonObject worldDocumentSnapshot() {
@@ -346,7 +357,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         try {
             manager.applyCollaborativeWorld(serverId, decodeWorldDocument(restored));
             invalidateEncodedWorld();
-            detailForm = null;
+            closeInputs(detailPane);
             refreshDetails();
         } finally {
             applyingWorldDocument = false;
@@ -380,14 +391,14 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         this.parent = parent;
         this.host = parent instanceof StudioScreen screen ? screen : null;
         this.detailPane = new Container("world-detail", 0, 0, 300, 100);
-        this.detailPane.layout(new ManagedLayout()).columns(1).padding(5).scrolling(true).backgroundDrawing(true);
+        this.detailPane.layout(new ManagedLayout()).columns(1).padding(5).verticalSpacing(4)
+            .scrolling(true).backgroundDrawing(true).reflowAnimation(false);
         this.worldDraft = new VersionedEditorDraft<>(new JsonObject(), JsonTreeParser::write,
             WorldDesignerScreen::parseWorldDocument, (previous, replacement) -> {}, failure -> {},
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
         this.historyRebase = new HistoryRebaseCoordinator<>(worldHistory,
             () -> serverId + ":" + worldName, () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
-        createHeaderActions();
     }
 
     @Override
@@ -401,18 +412,13 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public List<AnimatedWidget> getStudioHeaderButtons() {
-        return headerActions;
+        return List.of();
     }
 
     @Override
     public void resize(int width, int height) {
-        int panelWidth = host != null ? host.studioContentBrowserPanelWidth() : 0;
-        int gap = panelWidth > 0 ? ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_GAP : 18;
-        int rightPad = panelWidth > 0 ? ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_GAP : 18;
-        this.x = panelWidth > 0 ? panelWidth + gap : 18;
-        this.y = ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_TOP;
-        this.height = Math.max(80, height - this.y - ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_BOTTOM);
-        this.width = Math.max(120, width - this.x - rightPad);
+        viewportWidth = width;
+        viewportHeight = height;
         updateLayout();
     }
 
@@ -423,6 +429,17 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         init();
         updateLayout();
         detailPane.render(context, mouseX, mouseY, delta);
+    }
+
+    @Override
+    protected Iterable<Widget> screenOverlayContainers() {
+        if (!initialized) return super.screenOverlayContainers();
+        List<Widget> roots = new ArrayList<>();
+        roots.add(detailPane);
+        for (Widget widget : detailPane.getOverlayChildren()) {
+            if (widget.isVisible() && widget instanceof Setting card) roots.addAll(card.getOverlayChildren());
+        }
+        return roots;
     }
 
     @Override
@@ -490,6 +507,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public boolean keyPressed(ReKeyEvent event) {
+        if (handleStudioSaveShortcut(event)) {
+            return true;
+        }
         if (handleStudioHistoryShortcut(event)) {
             return true;
         }
@@ -511,8 +531,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     private boolean dispatchWorldInput(BooleanSupplier dispatch) {
         JsonObject before = editableWorldDocument(worldDocumentSnapshot());
+        long version = worldDraft.editVersion();
         boolean handled = dispatch.getAsBoolean();
-        if (!before.equals(editableWorldDocument(worldDocumentSnapshot()))) {
+        if (version == worldDraft.editVersion() && !before.equals(editableWorldDocument(worldDocumentSnapshot()))) {
             worldDraft.markMutation();
         }
         return handled;
@@ -523,13 +544,11 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         return activePlayerSelector != null && activePlayerSelector.visible;
     }
 
-    private void createHeaderActions() {
-        headerActions.add(studioHeaderButton("Save", "save.png", this::saveCurrentWorld, ThemeManager.getAccent("nice")));
-        headerActions.add(studioHeaderButton("Map", "map.png", () -> worldManager().openWorldMap(serverId, null, worldName), null));
-        actionsHeaderButton = studioHeaderButton("Actions", "ContextMenu.png", this::showCurrentWorldActionsMenu, null);
-        headerActions.add(actionsHeaderButton);
-        headerActions.add(studioHeaderButton("Groups", "resources.png", this::showInventoryGroupsPopup, null));
-        headerActions.add(studioHeaderButton("History", "history.png", () -> worldManager().requestWorldAuditSnapshot(serverId), null));
+    @Override
+    public boolean requestStudioSave() {
+        if (detailForm == null) return false;
+        saveCurrentWorld();
+        return true;
     }
 
     private void saveCurrentWorld() {
@@ -554,6 +573,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this)
             .addHeaderButton("steve.png", () -> showWorldTeleportPopup(worldName), "Teleport Player")
             .addHeaderButton("search.png", () -> manager.whoWorld(serverId, worldName), "View Players")
+            .addIconItem("World Map", "map.png", () -> manager.openWorldMap(serverId, null, worldName), "")
+            .addIconItem("Inventory Groups", "resources.png", this::showInventoryGroupsPopup, "")
+            .addIconItem("World History", "history.png", () -> manager.requestWorldAuditSnapshot(serverId), "")
             .addIconItem(loaded ? "Unload World" : "Load World", loaded ? "hide.png" : "add.png", () -> {
                 if (loaded) {
                     showWorldUnloadPopup(worldName);
@@ -564,26 +586,11 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .addIconItem("Clone World", "copy.png", () -> showCloneWorldPopup(worldName), "")
             .addIconItem("Purge Entities", "delete.png", () -> showWorldPurgePopup(worldName), "", ThemeManager.getAccent("calm"))
             .addIconItem("Delete World", "delete.png", () -> WorldResourceCreator.showDeletePopup(this, serverId, worldName, this::refreshDetails), "", ThemeManager.getAccent("danger"));
-        if (actionsHeaderButton != null) {
-            showContextMenu(actionsHeaderButton.getX(), actionsHeaderButton.getY() + actionsHeaderButton.getHeight() + 2, builder);
+        if (actionsButton != null) {
+            showContextMenu(actionsButton.getX(), actionsButton.getY() + actionsButton.getHeight() + 2, builder);
             return;
         }
         showContextMenu(x + 20, y + 20, builder);
-    }
-
-    private IconButton studioHeaderButton(String label, String icon, Runnable action, Accent accent) {
-        IconButton.Builder builder = new IconButton.Builder()
-            .label(label)
-            .imagePath(icon)
-            .size(0, 18)
-            .autoWidthOnTextChange(true)
-            .hint(label)
-            .entranceAnimation(false)
-            .onClick(action);
-        if (accent != null) {
-            builder.accentType(accent);
-        }
-        return builder.build();
     }
 
     private FlowManager worldManager() {
@@ -591,8 +598,27 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private void updateLayout() {
-        detailPane.setPosition(x, y);
-        detailPane.setSize(Math.max(120, width), height);
+        int panelWidth = host != null ? host.studioContentBrowserPanelWidth() : 0;
+        int padding = host != null ? ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_GAP : 18;
+        x = panelWidth + padding;
+        y = ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_TOP;
+        width = Math.max(120, viewportWidth - x - padding);
+        height = Math.max(80, viewportHeight - y - ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_BOTTOM);
+        detailPane.bounds(x, y, width, height);
+        fitCards();
+    }
+
+    private void fitCards() {
+        int currentWidth = detailPane.getEffectiveWidth();
+        if (fittedWidth == currentWidth) return;
+        fittedWidth = currentWidth;
+        for (AnimatedWidget widget : detailWidgets) {
+            if (widget.isVisible() && widget instanceof Setting card && !card.isCollapsed) card.fitContentHeight();
+        }
+        for (AnimatedWidget widget : groupWidgets) {
+            if (widget.isVisible() && widget instanceof Setting card && !card.isCollapsed) card.fitContentHeight();
+        }
+        detailPane.updateWidgetPositions();
     }
 
     @Override
@@ -605,9 +631,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         WorldRegistryEntry world = manager != null ? manager.getWorld(serverId, worldName) : null;
         if (world == null) {
             clearDetailWidgets();
-            addDetailWidget(emptyDetailButton());
-            detailPane.updateWidgetPositions();
+            addWorldWidget(emptyDetailButton());
             detailForm = null;
+            showWorld();
             return;
         }
         if (detailForm != null && worldName.equalsIgnoreCase(detailForm.worldName)) {
@@ -615,6 +641,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             boolean authoritativeChange = replaceDraft && !editableWorldDocument(worldDocumentSnapshot())
                 .equals(editableWorldDocument(encodedWorldDocument(world)));
             detailForm.update(world, replaceDraft);
+            refreshGroupRows();
             if (authoritativeChange && !applyingWorldDocument && worldHistoryReady) {
                 worldHistory.clear();
             }
@@ -622,7 +649,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         }
         clearDetailWidgets();
         WorldProfileSettings profile = world.getProfileSettings();
-        int rowWidth = Math.max(220, detailPane.getWidth() - 18);
+        int rowWidth = Math.max(120, detailPane.getWidth() - 18);
         int halfWidth = rowWidth / 2 - 5;
         int thirdWidth = rowWidth / 3 - 5;
         TextInputWidget alias = detailInput("Alias", profile.getAlias(), halfWidth);
@@ -667,30 +694,81 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         ToggleWidget weatherLock = detailToggle("Weather Lock", world.isWeatherLockEnabled(), 118);
         ToggleWidget storm = detailToggle("Storm", world.isLockedStorm(), 78);
         ToggleWidget thundering = detailToggle("Thunder", world.isLockedThundering(), 92);
-        IconButton statusMetric = metricButton("", "hide.png", 120);
-        IconButton playersMetric = metricButton("", "steve.png", 120);
-        IconButton environmentMetric = metricButton("", "earth.png", 145);
-        IconButton generatorMetric = metricButton("", "resources.png", 160);
+        MountableButtonWidget statusMetric = message("World Status", "", "hide.png");
+        MountableButtonWidget playersMetric = message("Players Unavailable", "Waiting for a world snapshot", "steve.png");
+        MountableButtonWidget environmentMetric = message("Environment", "", "earth.png");
+        MountableButtonWidget generatorMetric = message("Generator", "", "resources.png");
 
-        addDetailWidget(metricRow(rowWidth, statusMetric, playersMetric, environmentMetric, generatorMetric));
-        addDetailWidget(row("Identity", rowWidth, alias, difficulty.widget()));
-        addDetailWidget(row("Access", rowWidth, hidden, forceGameMode, gameMode.widget()));
-        addDetailWidget(row("Permissions", rowWidth, accessPermission, bypassPermission));
-        addDetailWidget(row("Messages", rowWidth, arrivalMessage, denyMessage));
-        addDetailWidget(row("Rules", rowWidth, pvp, autoSave, keepSpawn, animals, monsters));
-        addDetailWidget(row("Player State", rowWidth, hunger, autoHeal, bedRespawn, anchorRespawn, miscSpawns));
-        addDetailWidget(row("Travel", rowWidth, respawnWorld.widget(), inventoryGroup.widget()));
-        addDetailWidget(row("Spawn", rowWidth, customSpawn, spawnX, spawnY, spawnZ, spawnYaw, spawnPitch));
-        addDetailWidget(row("Links", rowWidth, netherWorld.widget(), endWorld.widget(), overworld.widget()));
-        addDetailWidget(row("Portal Scale", rowWidth, netherScale, endScale, autoNether, autoEnd));
-        addDetailWidget(row("Runtime", rowWidth, isolated, timeLock, lockedTime, weatherLock, storm, thundering));
+        worldSummary = message(worldName, "", "earth.png");
+        SquareButtonWidget saveButton = new SquareButtonWidget.Builder().imagePath("save.png").hint("Save")
+            .accentType(ThemeManager.getAccent("nice")).entranceAnimation(false).onClick(this::saveCurrentWorld).build();
+        actionsButton = new SquareButtonWidget.Builder().imagePath("ContextMenu.png").hint("World Actions")
+            .entranceAnimation(false).onClick(this::showCurrentWorldActionsMenu).build();
+        worldSummary.addMountedWidget(saveButton);
+        worldSummary.addMountedWidget(actionsButton);
+        addWorldWidget(worldSummary);
+        Setting overview = worldCard("Overview");
+        addCardRow(overview, "status", fields().minFieldWidth(190)
+            .addField("", statusMetric).addField("", playersMetric).build());
+        addCardRow(overview, "generation", fields().minFieldWidth(190)
+            .addField("", environmentMetric).addField("", generatorMetric).build());
+
+        Setting identity = worldCard("World Settings");
+        addField(identity, "alias", "Display Alias", "A friendly name for this world", alias);
+        addField(identity, "difficulty", "Difficulty", "The difficulty applied to this world", difficulty.widget());
+        addField(identity, "hidden", "Hidden World", "Hide this world from player world lists", hidden);
+        addField(identity, "saving", "Auto Save", "Allow automatic world saving", autoSave);
+        addField(identity, "spawn-loaded", "Keep Spawn Loaded", "Keep the world spawn area loaded", keepSpawn);
+        Setting access = worldCard("Access And Messages");
+        addField(access, "permission", "Access Permission", "Leave empty to allow entry without a permission", accessPermission);
+        addField(access, "bypass", "Bypass Permission", "Permission used to bypass access restrictions", bypassPermission);
+        addField(access, "arrival", "Arrival Message", "Message shown when a player arrives", arrivalMessage);
+        addField(access, "denial", "Denial Message", "Message shown when entry is denied", denyMessage);
+
+        Setting play = worldCard("Gameplay");
+        addField(play, "pvp", "Player Combat", "Allow players to damage one another", pvp);
+        addField(play, "mode-lock", "Force Game Mode", "Apply the selected game mode when players enter", forceGameMode);
+        addField(play, "game-mode", "Game Mode", "Used when Force Game Mode is enabled", gameMode.widget());
+        addField(play, "hunger", "Hunger", "Allow hunger to decrease in this world", hunger);
+        addField(play, "healing", "Natural Healing", "Allow players to heal naturally", autoHeal);
+        addField(play, "animals", "Animal Spawns", "Allow animals to spawn", animals);
+        addField(play, "monsters", "Monster Spawns", "Allow hostile mobs to spawn", monsters);
+        addField(play, "entities", "Other Entity Spawns", "Allow nonliving entities to spawn", miscSpawns);
+
+        Setting spawn = worldCard("Spawn And Respawn");
+        addField(spawn, "custom", "Custom Spawn", "Use the coordinates below as the world spawn", customSpawn);
+        addCardRow(spawn, "coordinates", fields().minFieldWidth(110).addField("X", spawnX).addField("Y", spawnY).addField("Z", spawnZ).build());
+        addCardRow(spawn, "rotation", fields().addField("Yaw", "Horizontal rotation in degrees", spawnYaw)
+            .addField("Pitch", "Vertical rotation in degrees", spawnPitch).build());
+        addField(spawn, "respawn", "Respawn World", "Destination used for respawning", respawnWorld.widget());
+        addField(spawn, "beds", "Bed Respawn", "Allow players to respawn at their bed", bedRespawn);
+        addField(spawn, "anchors", "Anchor Respawn", "Allow players to respawn at a respawn anchor", anchorRespawn);
+        Setting state = worldCard("Player State");
+        addField(state, "group", "Inventory Group", "Player state shared during world transfers", inventoryGroup.widget());
+        addField(state, "isolation", "Isolated Player State", "Keep player state separate for this world", isolated);
+
+        Setting links = worldCard("Portal Links");
+        addField(links, "overworld", "Overworld", "The linked overworld destination", overworld.widget());
+        addField(links, "nether", "Nether World", "The linked nether destination", netherWorld.widget());
+        addField(links, "nether-scale", "Nether Scale", "Scale applied when converting nether portal coordinates", netherScale);
+        addField(links, "nether-auto", "Auto Link Nether Portals", "Automatically link portals to the selected nether world", autoNether);
+        addField(links, "end", "End World", "The linked end destination", endWorld.widget());
+        addField(links, "end-scale", "End Scale", "Scale applied when converting end portal coordinates", endScale);
+        addField(links, "end-auto", "Auto Link End Portals", "Automatically link portals to the selected end world", autoEnd);
+
+        Setting weather = worldCard("Time And Weather");
+        addField(weather, "time-lock", "Lock Time", "Keep the world at a fixed time of day", timeLock);
+        addField(weather, "time", "Locked Time", "Time in ticks, such as 1000 for day or 13000 for night", lockedTime);
+        addField(weather, "weather-lock", "Lock Weather", "Keep the selected weather conditions active", weatherLock);
+        addField(weather, "storm", "Storm", "Use rainy weather while the weather lock is enabled", storm);
+        addField(weather, "thunder", "Thunder", "Use thunder while the weather lock is enabled", thundering);
         detailForm = new WorldDetailForm(world.getWorldName(), alias, difficulty, hidden, forceGameMode, gameMode, pvp, autoSave,
             keepSpawn, animals, monsters, hunger, autoHeal, bedRespawn, anchorRespawn, miscSpawns, accessPermission,
             bypassPermission, arrivalMessage, denyMessage, respawnWorld, inventoryGroup, customSpawn, spawnX, spawnY, spawnZ,
             spawnYaw, spawnPitch, netherWorld, endWorld, overworld, netherScale, endScale, autoNether, autoEnd, isolated,
             timeLock, lockedTime, weatherLock, storm, thundering, statusMetric, playersMetric, environmentMetric, generatorMetric);
         detailForm.update(world, true);
-        detailPane.updateWidgetPositions();
+        showWorld();
         if (!worldHistoryReady) {
             worldHistoryReady = true;
             worldHistory.clear();
@@ -698,10 +776,82 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private void clearDetailWidgets() {
-        for (AnimatedWidget widget : new ArrayList<>(detailWidgets)) {
-            detailPane.removeWidget(widget);
-        }
+        for (AnimatedWidget widget : detailWidgets) detailPane.removeWidget(widget);
         detailWidgets.clear();
+        clearGroupWidgets();
+    }
+
+    private void clearGroupWidgets() {
+        for (AnimatedWidget widget : groupWidgets) detailPane.removeWidget(widget);
+        groupWidgets.clear();
+        groupRows.clear();
+        savedGroups = null;
+    }
+
+    private void showWorld() {
+        showGroups(false);
+    }
+
+    private void showGroups(boolean visible) {
+        boolean changed = showingGroups != visible;
+        if (changed) closeInputs(detailPane);
+        showingGroups = visible;
+        detailWidgets.forEach(widget -> widget.setVisible(!visible));
+        groupWidgets.forEach(widget -> widget.setVisible(visible));
+        fittedWidth = -1;
+        detailPane.updateWidgetPositions();
+        fitCards();
+        if (changed) detailPane.resetScroll();
+    }
+
+    private void closeInputs(Widget widget) {
+        widget.setFocused(false);
+        widget.clearFocus();
+        if (widget instanceof WidgetComposite composite) {
+            for (Widget child : composite.getChildWidgets()) closeInputs(child);
+        }
+    }
+
+    private void addWorldWidget(AnimatedWidget widget) {
+        widget.entranceAnimationEnabled = false;
+        widget.setAnimateLayout(false);
+        fittedWidth = -1;
+        widget.setVisible(!showingGroups);
+        detailWidgets.add(widget);
+        detailPane.addWidget(widget);
+    }
+
+    private Setting worldCard(String title) {
+        Setting card = new Setting.Builder(title).build();
+        addWorldWidget(card);
+        return card;
+    }
+
+    private void addCardRow(Setting card, String id, AnimatedWidget widget) {
+        widget.entranceAnimationEnabled = false;
+        widget.setAnimateLayout(false);
+        card.addRow(new PopupWidget.PopupRow.Builder("", widget).id(id).build());
+        if (!card.isCollapsed) card.fitContentHeight();
+        fittedWidth = -1;
+    }
+
+    private void addField(Setting card, String id, String title, String description, AnimatedWidget control) {
+        addCardRow(card, id, SettingsForm.field(title, description, control));
+    }
+
+    private TitledRowWidget.Builder fields() {
+        return new TitledRowWidget.Builder().size(Math.max(120, detailPane.getWidth() - 28), 0)
+            .minFieldWidth(180).fieldSpacing(10).labelGap(5).wrapFields(true).autoHeight();
+    }
+
+    private MountableButtonWidget message(String title, String description, String icon) {
+        MountableButtonWidget widget = new MountableButtonWidget.Builder(title).description(description).entranceAnimation(false).build();
+        widget.setIcon(Identifier.icon(icon));
+        widget.setAnimateLayout(false);
+        widget.setAnimateElevation(false);
+        widget.setEnableHoverColors(false);
+        widget.setHint(description);
+        return widget;
     }
 
     private class WorldDetailForm {
@@ -746,10 +896,10 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         private final ToggleWidget weatherLock;
         private final ToggleWidget storm;
         private final ToggleWidget thundering;
-        private final IconButton statusMetric;
-        private final IconButton playersMetric;
-        private final IconButton environmentMetric;
-        private final IconButton generatorMetric;
+        private final MountableButtonWidget statusMetric;
+        private final MountableButtonWidget playersMetric;
+        private final MountableButtonWidget environmentMetric;
+        private final MountableButtonWidget generatorMetric;
 
         private WorldDetailForm(String worldName, TextInputWidget alias, DropdownField difficulty, ToggleWidget hidden,
                                 ToggleWidget forceGameMode, DropdownField gameMode, ToggleWidget pvp, ToggleWidget autoSave,
@@ -762,8 +912,8 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
                                 DropdownField endWorld, DropdownField overworld, TextInputWidget netherScale,
                                 TextInputWidget endScale, ToggleWidget autoNether, ToggleWidget autoEnd, ToggleWidget isolated,
                                 ToggleWidget timeLock, TextInputWidget lockedTime, ToggleWidget weatherLock, ToggleWidget storm,
-                                ToggleWidget thundering, IconButton statusMetric, IconButton playersMetric,
-                                IconButton environmentMetric, IconButton generatorMetric) {
+                                ToggleWidget thundering, MountableButtonWidget statusMetric, MountableButtonWidget playersMetric,
+                                MountableButtonWidget environmentMetric, MountableButtonWidget generatorMetric) {
             this.worldName = safeText(worldName);
             this.alias = alias;
             this.difficulty = difficulty;
@@ -869,13 +1019,29 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
         private void updateMetrics(WorldRegistryEntry world) {
             WorldDashboardEntry dashboard = findWorldDashboard(world.getWorldName());
-            String status = dashboard != null ? safeText(dashboard.getStatus()) : world.isLoaded() ? "Loaded" : "Unloaded";
-            int players = dashboard != null ? dashboard.getPlayerCount() : 0;
-            statusMetric.setMessage(status);
-            statusMetric.setIcon(world.isLoaded() ? "play.png" : "hide.png");
-            playersMetric.setMessage(players + " Players");
-            environmentMetric.setMessage(safeText(world.getEnvironment()).isBlank() ? "Unknown" : world.getEnvironment());
-            generatorMetric.setMessage(safeText(world.getGenerator()).isBlank() ? "Default" : world.getGenerator());
+            String status = dashboard != null && !safeText(dashboard.getStatus()).isBlank()
+                ? worldOptionLabel(dashboard.getStatus()) : world.isLoaded() ? "Loaded" : "Unloaded";
+            statusMetric.setName(status);
+            statusMetric.setDescription(world.isLoaded() ? "World is loaded on the server" : "World is not currently loaded");
+            statusMetric.setIcon(Identifier.icon(world.isLoaded() ? "starting.png" : "hide.png"));
+            statusMetric.setAccent(ThemeManager.getAccent(world.isLoaded() ? "nice" : "calm"));
+            playersMetric.setName(dashboard == null ? "Players Unavailable" : dashboard.getPlayerCount() + " Players");
+            playersMetric.setDescription(dashboard == null ? "Waiting for a world snapshot" : "Currently in this world");
+            environmentMetric.setName(safeText(world.getEnvironment()).isBlank() ? "Unknown" : worldOptionLabel(world.getEnvironment()));
+            environmentMetric.setDescription("World environment");
+            generatorMetric.setName(safeText(world.getGenerator()).isBlank() ? "Default" : world.getGenerator());
+            generatorMetric.setDescription("World generator");
+            String display = safeText(alias.getText());
+            worldSummary.setName(display.isBlank() ? worldName : display);
+            worldSummary.setDescription(worldName + " · " + environmentMetric.name + " · " + status);
+            worldSummary.setHint(worldSummary.description);
+        }
+
+        private boolean hasInvalidNumbers() {
+            return parseNullableDouble(spawnX.getText()) == null || parseNullableDouble(spawnY.getText()) == null
+                || parseNullableDouble(spawnZ.getText()) == null || parseNullableFloat(spawnYaw.getText()) == null
+                || parseNullableFloat(spawnPitch.getText()) == null || parseNullableDouble(netherScale.getText()) == null
+                || parseNullableDouble(endScale.getText()) == null || parseNullableLong(lockedTime.getText()) == null;
         }
 
         private void updateInput(TextInputWidget input, String value) {
@@ -886,59 +1052,27 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     }
 
-    private AnimatedWidget metricRow(int rowWidth, IconButton statusButton, IconButton playersButton, IconButton environmentButton, IconButton generatorButton) {
-        return new RowWidget.Builder().size(rowWidth, 20).addWidget(statusButton, playersButton, environmentButton, generatorButton).build();
-    }
-
-    private IconButton metricButton(String label, String icon, int width) {
-        IconButton button = new IconButton.Builder()
-            .label(label)
-            .imagePath(icon)
-            .size(width, 18)
-            .entranceAnimation(false)
-            .build();
-        button.active = false;
-        return button;
-    }
-
     private TitledRowWidget row(String title, int rowWidth, AnimatedWidget... widgets) {
         TitledRowWidget.Builder builder = new TitledRowWidget.Builder()
             .title(title)
-            .description(worldPanelDescription(title))
-            .size(rowWidth, 30)
-            .gap(4);
+            .description("Group changes use Save Group or Create Group. Back returns to the group list.")
+            .size(rowWidth, 0)
+            .minFieldWidth(110)
+            .fieldSpacing(6)
+            .wrapFields(true)
+            .autoHeight();
         for (AnimatedWidget widget : widgets) {
-            builder.addWidget(widget);
+            builder.addField("", widget);
         }
         return builder.build();
     }
 
-    private String worldPanelDescription(String title) {
-        return switch (title) {
-            case "Identity" -> "World identity fields.\nIncludes display alias, environment, seed, generator, and difficulty.";
-            case "Access" -> "Join and play-state controls.\nCovers visibility, forced game mode, and access behavior.";
-            case "Permissions" -> "Permission nodes for entering, bypassing, or managing this world.\nLeave empty when no permission check applies.";
-            case "Messages" -> "Player-facing messages.\nShown on join, denial, fallback, or world-specific transitions.";
-            case "Rules" -> "Core gameplay toggles.\nControls PvP, saving, spawn loading, and entity spawning.";
-            case "Player State" -> "World-specific player state rules.\nControls hunger, healing, respawn behavior, and related state resets.";
-            case "Travel" -> "World routing settings.\nControls fallback world and inventory-group selection during transfers.";
-            case "Spawn" -> "Custom spawn override.\nIncludes world, X, Y, Z, yaw, and pitch.";
-            case "Links" -> "Dimension-style links.\nConnects overworld, nether, and end destinations for travel logic.";
-            case "Portal Scale" -> "Portal coordinate scaling.\nUsed when linked dimensions convert travel positions.";
-            case "Runtime" -> "Live world locks and isolation.\nControls time, weather, storms, thunder, and runtime isolation.";
-            case "Groups" -> "Inventory group editor.\nGroups define which player state is shared across selected worlds.";
-            case "Saved Groups" -> "Saved inventory groups for this server.\nSelect one to edit its worlds and preserved state.";
-            case "Inventory" -> "Inventory state preserved by this group.\nIncludes main inventory, armor, offhand, and ender chest.";
-            case "Location" -> "Location state preserved by this group.\nIncludes effects, last location, and bed spawn.";
-            case "Actions" -> "Editor actions for the current world or group.\nSave applies changes; cancel discards the draft.";
-            case "Worlds" -> "Worlds included by this selector or inventory group.\nEmpty selections depend on the surrounding field behavior.";
-            default -> "";
-        };
-    }
-
     private void addDetailWidget(AnimatedWidget widget) {
+        widget.entranceAnimationEnabled = false;
+        widget.setAnimateLayout(false);
+        groupWidgets.add(widget);
+        fittedWidth = -1;
         detailPane.addWidget(widget);
-        detailWidgets.add(widget);
     }
 
     private TextInputWidget detailInput(String placeholder, String value, int width) {
@@ -967,7 +1101,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
         private DropdownField(List<String> options, String selected, int width, Function<String, String> labeler) {
             this.labeler = labeler == null ? WorldDesignerScreen.this::worldOptionLabel : labeler;
-            this.options = normalizeOptions(options);
+            this.options = optionsWithSelection(options, selected);
             String resolved = resolveOptionValue(this.options, selected);
             dropdown = new DropDownWidget.Builder<>(new ArrayList<>(this.options))
                 .displayFunction(value -> this.labeler.apply(safeText(value)))
@@ -976,6 +1110,10 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
                 .maxVisibleItems(10)
                 .entranceAnimation(false)
                 .build();
+            dropdown.setOverlayOnly(true);
+            dropdown.setOnSelectionChanged(value -> {
+                if (!applyingWorldDocument) worldDraft.markMutation();
+            });
         }
 
         private DropDownWidget<String> widget() {
@@ -988,9 +1126,20 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         }
 
         private void refreshOptions(List<String> nextOptions, String preferredValue) {
-            String keep = dropdown.isFocused() || dropdown.isHovered() ? value() : preferredValue;
-            options = normalizeOptions(nextOptions);
-            dropdown.setItems(new ArrayList<>(options), resolveOptionValue(options, keep));
+            String keep = !applyingWorldDocument && (dropdown.isFocused() || dropdown.isHovered()) ? value() : preferredValue;
+            List<String> next = optionsWithSelection(nextOptions, keep);
+            String resolved = resolveOptionValue(next, keep);
+            if (!options.equals(next) || !Objects.equals(dropdown.getSelectedItem(), resolved)) {
+                options = next;
+                dropdown.setItems(new ArrayList<>(options), resolved);
+            }
+        }
+
+        private List<String> optionsWithSelection(List<String> values, String selected) {
+            List<String> result = new ArrayList<>(normalizeOptions(values));
+            String keep = safeText(selected);
+            if (result.stream().noneMatch(value -> value.equalsIgnoreCase(keep))) result.addFirst(keep);
+            return result;
         }
 
         private List<String> normalizeOptions(List<String> values) {
@@ -1457,56 +1606,64 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private void showInventoryGroupsPopup() {
-        FlowManager manager = worldManager();
-        if (manager == null) {
+        if (worldManager() == null) return;
+        if (savedGroups != null) {
+            refreshGroupRows();
+            showGroups(true);
             return;
         }
-        clearDetailWidgets();
-        detailForm = null;
-        List<WorldInventoryGroup> groups = new ArrayList<>(manager.getWorldInventoryGroupsForServer(serverId));
-        groups.sort(Comparator.comparing(group -> safeText(group == null ? "" : group.getGroupId()), String.CASE_INSENSITIVE_ORDER));
-        int rowWidth = Math.max(220, detailPane.getWidth() - 18);
+        clearGroupWidgets();
+        showGroups(true);
+        int rowWidth = Math.max(120, detailPane.getWidth() - 18);
         IconButton createButton = new IconButton.Builder()
-            .label("Create")
-            .imagePath("create.png")
-            .accentType(ThemeManager.getAccent("nice"))
-            .size(96, 18)
-            .entranceAnimation(false)
-            .onClick(() -> showInventoryGroupPopup(null))
-            .build();
+            .label("Create Group").imagePath("create.png").accentType(ThemeManager.getAccent("nice"))
+            .size(112, 20).entranceAnimation(false).onClick(() -> showInventoryGroupPopup(null)).build();
         IconButton closeButton = new IconButton.Builder()
-            .label("Close")
-            .imagePath("close.png")
-            .size(86, 18)
-            .entranceAnimation(false)
-            .onClick(this::refreshDetails)
-            .build();
-        addDetailWidget(row("Groups", rowWidth, createButton, closeButton));
-        if (groups.isEmpty()) {
-            addDetailWidget(row("Saved Groups", rowWidth, readOnlyButton("No Groups")));
-        } else {
-            for (WorldInventoryGroup group : groups) {
-                if (group == null || safeText(group.getGroupId()).isBlank()) {
-                    continue;
-                }
-                IconButton label = readOnlyButton(inventoryGroupSummary(group));
-                SquareButtonWidget edit = new SquareButtonWidget.Builder()
-                    .imagePath("edit.png")
-                    .hint("Edit Group")
-                    .onClick(() -> showInventoryGroupPopup(group))
-                    .build();
-                SquareButtonWidget delete = new SquareButtonWidget.Builder()
-                    .imagePath("delete.png")
-                    .hint("Delete Group")
-                    .accentType(ThemeManager.getAccent("danger"))
-                    .onClick(() -> {
-                        manager.deleteInventoryGroup(serverId, group.getGroupId());
-                        showInventoryGroupsPopup();
-                    })
-                    .build();
-                addDetailWidget(row(group.getGroupId(), rowWidth, label, edit, delete));
+            .label("Back To World").imagePath("goback.png").size(120, 20).entranceAnimation(false)
+            .onClick(this::showWorld).build();
+        addDetailWidget(message("Inventory Groups", "Choose worlds and the player state they share", "resources.png"));
+        addDetailWidget(row("Group Actions", rowWidth, createButton, closeButton));
+        savedGroups = groupCard("Saved Groups");
+        addCardRow(savedGroups, "empty", message("No Inventory Groups", "Create a group to share player state between worlds", "resources.png"));
+        refreshGroupRows();
+    }
+
+    private void refreshGroupRows() {
+        FlowManager manager = worldManager();
+        if (savedGroups == null || manager == null) return;
+        List<WorldInventoryGroup> groups = new ArrayList<>(manager.getWorldInventoryGroupsForServer(serverId));
+        groups.removeIf(group -> group == null || safeText(group.getGroupId()).isBlank());
+        groups.sort(Comparator.comparing(WorldInventoryGroup::getGroupId, String.CASE_INSENSITIVE_ORDER));
+        Set<String> retained = new LinkedHashSet<>();
+        for (WorldInventoryGroup group : groups) {
+            String id = group.getGroupId();
+            retained.add(id);
+            MountableButtonWidget entry = groupRows.get(id);
+            if (entry == null) {
+                Runnable edit = () -> {
+                    WorldInventoryGroup current = manager.getWorldInventoryGroup(serverId, id);
+                    if (current != null) showInventoryGroupPopup(current);
+                };
+                SquareButtonWidget editButton = new SquareButtonWidget.Builder().imagePath("edit.png").hint("Edit Group").onClick(edit).build();
+                SquareButtonWidget deleteButton = new SquareButtonWidget.Builder().imagePath("delete.png").hint("Delete Group")
+                    .accentType(ThemeManager.getAccent("danger")).onClick(() -> manager.deleteInventoryGroup(serverId, id)).build();
+                entry = new MountableButtonWidget.Builder(id).addWidget(editButton).addWidget(deleteButton)
+                    .onClick(edit).entranceAnimation(false).build();
+                groupRows.put(id, entry);
+                addCardRow(savedGroups, "group:" + id, entry);
+            }
+            String summary = inventoryGroupSummary(group);
+            entry.setDescription(summary);
+            entry.setHint(summary);
+        }
+        for (String id : new ArrayList<>(groupRows.keySet())) {
+            if (!retained.contains(id)) {
+                savedGroups.removeRow("group:" + id);
+                groupRows.remove(id);
             }
         }
+        savedGroups.setRowVisibility("empty", groups.isEmpty());
+        if (!savedGroups.isCollapsed) savedGroups.fitContentHeight();
         detailPane.updateWidgetPositions();
     }
 
@@ -1538,9 +1695,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             return;
         }
         boolean editing = existingGroup != null;
-        clearDetailWidgets();
-        detailForm = null;
-        int rowWidth = Math.max(220, detailPane.getWidth() - 18);
+        clearGroupWidgets();
+        showGroups(true);
+        int rowWidth = Math.max(120, detailPane.getWidth() - 18);
         TextInputWidget displayName = new TextInputWidget.Builder()
             .text(editing ? safeText(existingGroup.getDisplayName()) : "")
             .placeholder("Group Name")
@@ -1560,13 +1717,26 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         ToggleWidget potions = detailToggle("Potions", !editing || existingGroup.isSharePotionEffects(), 90);
         ToggleWidget lastLocation = detailToggle("Last Location", !editing || existingGroup.isShareLastLocation(), 115);
         ToggleWidget bedSpawn = detailToggle("Bed Spawn", !editing || existingGroup.isShareBedSpawn(), 100);
-        addDetailWidget(row(editing ? "Edit Group" : "Create Group", rowWidth, displayName));
-        addInventoryGroupWorldRow(rowWidth, selectedWorlds);
-        addDetailWidget(row("Inventory", rowWidth, inventory, armor, offhand, enderChest));
-        addDetailWidget(row("Player State", rowWidth, health, hunger, experience, gameMode));
-        addDetailWidget(row("Location", rowWidth, potions, lastLocation, bedSpawn));
+        addDetailWidget(message(editing ? "Edit Inventory Group" : "Create Inventory Group", "Choose the worlds and player state this group shares", "resources.png"));
+        Setting identity = groupCard("Group Details");
+        addCardRow(identity, "name", fields().addField("Display Name", displayName).build());
+        addInventoryGroupWorldRow(selectedWorlds);
+        Setting items = groupCard("Inventory");
+        addField(items, "inventory", "Inventory", "Share the main inventory", inventory);
+        addField(items, "armor", "Armor", "Share equipped armor", armor);
+        addField(items, "offhand", "Offhand", "Share the offhand item", offhand);
+        addField(items, "ender", "Ender Chest", "Share ender chest contents", enderChest);
+        Setting player = groupCard("Player State");
+        addField(player, "health", "Health", "Share player health", health);
+        addField(player, "hunger", "Hunger", "Share food and hunger state", hunger);
+        addField(player, "experience", "Experience", "Share experience levels and progress", experience);
+        addField(player, "mode", "Game Mode", "Share the player game mode", gameMode);
+        Setting location = groupCard("Effects And Location");
+        addField(location, "effects", "Potion Effects", "Share active potion effects", potions);
+        addField(location, "last", "Last Location", "Share the last recorded player location", lastLocation);
+        addField(location, "bed", "Bed Spawn", "Share the player bed spawn", bedSpawn);
         IconButton save = new IconButton.Builder()
-            .label(editing ? "Save" : "Create")
+            .label(editing ? "Save Group" : "Create Group")
             .imagePath("save.png")
             .accentType(ThemeManager.getAccent("nice"))
             .size(90, 18)
@@ -1619,41 +1789,41 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .entranceAnimation(false)
             .onClick(this::showInventoryGroupsPopup)
             .build();
-        addDetailWidget(row("Actions", rowWidth, save, cancel));
+        addDetailWidget(row("Group Actions", rowWidth, save, cancel));
         detailPane.updateWidgetPositions();
     }
 
-    private void addInventoryGroupWorldRow(int rowWidth, Set<String> selectedWorlds) {
+    private Setting groupCard(String title) {
+        Setting card = new Setting.Builder(title).build();
+        addDetailWidget(card);
+        return card;
+    }
+
+    private void addInventoryGroupWorldRow(Set<String> selectedWorlds) {
         List<String> worlds = worldNameOptions();
+        Setting membership = groupCard("Worlds");
         if (worlds.isEmpty()) {
-            addDetailWidget(row("Worlds", rowWidth, readOnlyButton("No Worlds")));
+            addCardRow(membership, "empty", message("No Worlds", "No worlds are available for this group", "earth.png"));
             return;
         }
-        int buttonWidth = Math.max(110, (rowWidth - 24) / 3);
-        List<ToggleWidget> rowToggles = new ArrayList<>();
+        TitledRowWidget.Builder row = fields();
+        int index = 0;
         for (String world : worlds) {
-            ToggleWidget toggle = new ToggleWidget.Builder()
-                .label(world)
-                .toggled(containsIgnoreCase(selectedWorlds, world))
-                .size(buttonWidth, 20)
-                .entranceAnimation(false)
+            ToggleWidget toggle = new ToggleWidget.Builder().toggled(containsIgnoreCase(selectedWorlds, world)).entranceAnimation(false)
                 .onChange(value -> {
                     if (value) {
                         selectedWorlds.add(world);
                     } else {
                         selectedWorlds.removeIf(selected -> selected.equalsIgnoreCase(world));
                     }
-                })
-                .build();
-            rowToggles.add(toggle);
-            if (rowToggles.size() == 3) {
-                addDetailWidget(row("Worlds", rowWidth, rowToggles.toArray(new AnimatedWidget[0])));
-                rowToggles.clear();
+                }).build();
+            row.addField("", SettingsForm.field(world, "Include this world in the group", toggle));
+            if (++index % 2 == 0) {
+                addCardRow(membership, "worlds:" + index, row.build());
+                row = fields();
             }
         }
-        if (!rowToggles.isEmpty()) {
-            addDetailWidget(row("Worlds", rowWidth, rowToggles.toArray(new AnimatedWidget[0])));
-        }
+        if (index % 2 != 0) addCardRow(membership, "worlds:" + index, row.build());
     }
 
     private String inventoryGroupIdFromName(String name) {
