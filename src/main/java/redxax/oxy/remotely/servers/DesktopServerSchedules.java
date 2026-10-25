@@ -116,7 +116,7 @@ public final class DesktopServerSchedules implements AutoCloseable {
     private static boolean supported(Instance instance) {
         if (instance == null || instance.isTemporary() || !instance.isServer()) return false;
         BackendConfig backend = instance.getBackendConfig();
-        return backend != null && ("LOCAL".equalsIgnoreCase(backend.type) || "SSH".equalsIgnoreCase(backend.type));
+        return backend != null && "SSH".equalsIgnoreCase(backend.type);
     }
 
     public CompletableFuture<Void> drain(Instant deadline) {
