@@ -85,6 +85,7 @@ final class AgentConnectionPanel {
     private final MountableButtonWidget sendModeCard = new MountableButtonWidget.Builder("Default Send Mode")
             .description("Enter Uses This Mode. Ctrl+Enter Uses The Other Mode. Shift+Enter Adds A Line").addWidget(sendMode).build();
     private final PopupRow sendModeRow = row("send-mode", sendModeCard);
+    private final PopupRow instructionsRow;
     private Config fastConfig;
     private String fastOn = "";
     private String fastOff = "";
@@ -92,11 +93,12 @@ final class AgentConnectionPanel {
 
     private final Consumer<AgentForm> present;
 
-    AgentConnectionPanel(Supplier<AgentService> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present) {
+    AgentConnectionPanel(Supplier<AgentService> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present, Runnable instructions) {
         this.present = present;
         this.services = services;
         this.refresh = refresh;
         this.compose = compose;
+        instructionsRow = row("instructions", action("Instructions", instructions));
         loginPanel.setRows(List.of());
         sendModeCard.entranceAnimationEnabled = false;
         sendModeCard.setEnableHoverColors(false);
@@ -277,6 +279,7 @@ final class AgentConnectionPanel {
         List<PopupRow> rows = new ArrayList<>();
         rows.add(sendModeRow);
         rows.add(accessRow);
+        rows.add(instructionsRow);
         String status = !failure.isEmpty() ? failure : controls.connected() ? "Connected" : controls.authentication() == AgentControls.Authentication.IN_PROGRESS ? "Signing In"
                 : controls.authentication() == AgentControls.Authentication.REQUIRED ? "Sign In To Continue" : owner == null ? "Choose An Agent" : switch (owner.snapshot().state()) {
                     case NEW -> "Not Connected";

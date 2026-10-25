@@ -76,6 +76,7 @@ final class AgentDirectoryPanel {
     private Map<String, String> indexedSources = Map.of();
     private Map<CandidateKey, String> searchIndex = Map.of();
     private AgentProfile editing;
+    private AgentDirectory editOwner;
     private String editRevision;
     private long editStamp;
     private long saveSequence;
@@ -646,6 +647,24 @@ final class AgentDirectoryPanel {
         operate(() -> { requireProfile(profile); editing = profile; loadEditor(); });
     }
 
+    void instructions() {
+        operate(() -> {
+            requireDirectory();
+            AgentSession session = requireService().session();
+            AgentProfile profile = session == null ? snapshot.selectedProfile() : snapshot.profiles().get(session.snapshot().profile().id());
+            if (profile == null) throw new IllegalStateException("Choose A Saved Agent Profile To Edit Instructions");
+            if (editOwner == directoryOwner && editing != null && editing.id().equals(profile.id())
+                    && editing.revision().equals(profile.revision()) && Objects.equals(editRevision, snapshot.saved().revision())) {
+                closePopup();
+                selectTab.accept("Profiles");
+                refresh.run();
+                return;
+            }
+            editing = profile;
+            loadEditor();
+        });
+    }
+
     void manual() {
         operate(() -> {
             requireDirectory();
@@ -658,6 +677,7 @@ final class AgentDirectoryPanel {
     private void loadEditor() {
         edited();
         closePopup();
+        editOwner = directoryOwner;
         editRevision = snapshot.saved().revision();
         name.setText(editing.title());
         directory.setText(editing.launch().directory());
@@ -668,9 +688,9 @@ final class AgentDirectoryPanel {
         profileStatus.setDescription("Save Your Changes Before Connecting");
         profileStatus.setHint("Profile Revision: " + editing.revision() + " · Policy Changes Apply To Connected Conversations. Launch And Integration Changes Need A New Conversation");
         editor.setRows(List.of(fixed("editor-status", () -> row("editor-status", profileStatus)),
-                fixed("editor-name", () -> field("editor-name", "Name", name)), fixed("editor-directory", () -> field("editor-directory", "Working Directory", directory)),
                 message("editor-instructions-label", "Instructions", "Markdown Instructions Guide This Agent's Behavior Across Conversations. Up To 16,384 Characters"),
                 fixed("editor-instructions", () -> row("editor-instructions", instructions)),
+                fixed("editor-name", () -> field("editor-name", "Name", name)), fixed("editor-directory", () -> field("editor-directory", "Working Directory", directory)),
                 message("editor-auth", "Provider And Model", "Connect To See The Agent's Authentication And Model Choices"),
                 fixed("editor-advanced", () -> row("editor-advanced", action("Command", this::advanced), action("Integrations", () -> selectTab.accept("Integrations")))),
                 fixed("editor-save", () -> row("editor-save", action("Save", () -> save(false)), action("Save And Select", () -> save(true))))));

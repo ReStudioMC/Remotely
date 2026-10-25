@@ -173,6 +173,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         navigation.setFixedWidth(back, () -> 18);
         navigation.setVisible(false);
         ContextMenuWidget.Builder settings = new ContextMenuWidget.Builder(screen);
+        settings.addItem("Instructions", this::instructions, "Edit Instructions For This Agent");
         for (String name : List.of("Connection", "Tools And Access", "Integrations", "Tasks", "Activity")) settings.addItem(name, () -> show(name), "Open " + name);
         settingsMenu = settings.build();
         agentsMenu = new ContextMenuWidget.Builder(screen)
@@ -182,7 +183,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         directory = new AgentDirectoryPanel(assistant::service, this::setup, () -> { setupDirty = true; refreshDetails(); }, this::displaySetup);
         directory.compact();
         controls = new AgentSettingsController(assistant::service, assistant.config(), this::display);
-        connection = new AgentConnectionPanel(assistant::service, this::refreshDetails, this::compose, this::display);
+        connection = new AgentConnectionPanel(assistant::service, this::refreshDetails, this::compose, this::display, this::instructions);
         sections = new LinkedHashMap<>(controls.sections());
         sections.remove("Approvals");
         Map<String, List<AgentForm>> additional = new LinkedHashMap<>(connection.sections());
@@ -874,6 +875,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void directoryManual() { directory.manual(); }
     private void directoryRefresh() { directory.refreshSources(); }
+    private void instructions() { directory.instructions(); }
 
     private void setup(String id) {
         if (id.equals("Conversation")) {
