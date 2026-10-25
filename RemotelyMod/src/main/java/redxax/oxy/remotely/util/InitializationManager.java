@@ -86,7 +86,7 @@ public final class InitializationManager {
             startup = new Startup(State.PREPARING, null, null);
             UiTasks.setUiThreadChecker(Minecraft.getInstance()::isSameThread);
             try {
-                Thread.ofPlatform().daemon().name("Remotely Mod Startup").priority(Thread.MIN_PRIORITY).start(InitializationManager::prepare);
+                startWorker("Remotely Mod Startup", InitializationManager::prepare);
             } catch (RuntimeException | Error failure) {
                 fail(null, null, failure);
                 preparation.complete(null);
@@ -179,9 +179,16 @@ public final class InitializationManager {
         return closing;
     }
 
+    private static void startWorker(String name, Runnable action) {
+        Thread worker = new Thread(action, name);
+        worker.setDaemon(true);
+        worker.setPriority(Thread.MIN_PRIORITY);
+        worker.start();
+    }
+
     private static Async<Void> background(Runnable action) {
         Async<Void> result = Async.pending();
-        Thread.ofPlatform().daemon().name("Remotely Mod Cleanup").priority(Thread.MIN_PRIORITY).start(() -> {
+        startWorker("Remotely Mod Cleanup", () -> {
             try {
                 action.run();
                 result.complete(null);
