@@ -85,8 +85,8 @@ final class ReSyncToolSchemas {
             JsonArray activations = new JsonArray(); activations.add("active"); activations.add("inactive");
             activation.add("enum", activations);
             properties.add("activationState", activation);
-            properties.add("displayName", text(0, 256));
-            properties.add("path", text(0, 1024));
+            properties.add("displayName", described(text(0, 256), "For create, a nonempty display name. For save, an empty string. Apply must match the validated plan exactly."));
+            properties.add("path", described(text(0, 1024), "For create, a nonempty canonical relative asset path ending with the exact resource ID and .json. Use createPath from graph.template, or a path beneath its defaultFolder. For save, an empty string. Apply must match the validated plan exactly."));
             if (tool.equals("PLAN")) {
                 properties.add("document", text(2, 32768));
                 properties.add("expectedRevision", revision());

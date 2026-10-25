@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.Gson;
+import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncAccess;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.data.flow.CoreGraphDocumentAuthoringAdapter;
@@ -367,6 +368,10 @@ public final class ReSyncAgentTools implements AutoCloseable {
                 if (!accepted.accepted()) throw new Rejected(AgentResult.Status.INVALID, accepted.reason());
                 JsonObject value = stamp(before);
                 value.addProperty("resourceKey", resource.key().canonicalText());
+                ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+                if (type == null || !type.isGraph()) throw new Rejected(AgentResult.Status.INVALID, "A Flow, Function Or Command Key Is Required");
+                value.addProperty("defaultFolder", type.defaultFolder());
+                value.addProperty("createPath", FlowManager.canonicalResourcePath(type, resource.id(), type.defaultFolder()));
                 value.addProperty("authoringChecksum", accepted.authoringPublicationChecksum().canonicalText());
                 value.addProperty("document", accepted.editorSession().canonicalPayloadJson());
                 value.addProperty("format", accepted.draft().functionSourceDocument() == null ? "graph-document" : "function-source");
