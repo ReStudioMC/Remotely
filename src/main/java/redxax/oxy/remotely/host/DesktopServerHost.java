@@ -4409,7 +4409,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null || isLocalInstance(instance)) return () -> { };
         Instance selected = instance;
         int[] sequence = {0};
-        Consumer<String> listener = line -> publish.accept(() -> selected.onLogOutput(++sequence[0], line));
+        TerminalWidget.OutputListener listener = line -> publish.accept(() -> selected.onLogOutput(++sequence[0], line));
         terminal.addOutputListener(listener);
         return () -> terminal.removeOutputListener(listener);
     }
