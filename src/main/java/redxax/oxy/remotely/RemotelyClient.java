@@ -76,6 +76,7 @@ public class RemotelyClient {
     private record Prepared(RemotelyConfigStore config, String platform, ThemeManager.Prepared appearance, NodeRegistry nodes) { }
     private boolean closeRunning;
     private Async<Void> closeAttempt;
+    private final Set<String> closedResources = new HashSet<>();
 
     public StorageBreakdownIndex storageBreakdownIndex() {
         return storageBreakdownIndex;
@@ -347,14 +348,14 @@ public class RemotelyClient {
         CollaborationComposition current = collaboration;
         if (current == null) return;
         current.drainedClose().whenComplete((ignored, failure) -> {
-            if (failure != null) notifyCloseFailure(this::closeCollaboration);
+            if (failure != null) notifyCloseFailure(failure, this::closeCollaboration);
             else synchronized (this) { if (collaboration == current) collaboration = null; }
         });
     }
 
     public void shutdownAllTerminals() {
         drainedClose().whenComplete((ignored, failure) -> {
-            if (failure != null) notifyCloseFailure(this::shutdownAllTerminals);
+            if (failure != null) notifyCloseFailure(failure, this::shutdownAllTerminals);
         });
     }
 
@@ -363,7 +364,7 @@ public class RemotelyClient {
         Async<Void> work;
         synchronized (this) {
             if (resourcesClosed) return Async.completed(null);
-            if (closeRunning) return closeAttempt;
+            if (closeRunning) return observeClose(closeAttempt);
             attempt = Async.pending();
             closeAttempt = attempt;
             closeRunning = true;
@@ -376,7 +377,16 @@ public class RemotelyClient {
             invalidateAppearance();
             drainCollaboration(attempt);
         });
-        return attempt;
+        return observeClose(attempt);
+    }
+
+    static Async<Void> observeClose(Async<Void> operation) {
+        Async<Void> result = Async.pending();
+        operation.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
     }
 
     private void invalidateAppearance() {
@@ -393,7 +403,6 @@ public class RemotelyClient {
             failClose(attempt, failure);
             return;
         }
-        attempt.onCancel(drain::cancel);
         drain.whenComplete((ignored, failure) -> {
             if (failure != null) {
                 failClose(attempt, failure);
@@ -415,8 +424,7 @@ public class RemotelyClient {
                             failClose(attempt, error);
                         }
                     };
-                    if (composition.scheduler() != null) composition.scheduler().execute(release);
-                    else Async.supplyAsync(() -> {
+                    Async.supplyAsync(() -> {
                         release.run();
                         return null;
                     }).whenComplete((unused, error) -> {
@@ -456,43 +464,60 @@ public class RemotelyClient {
         detached = true;
     }
 
-    private void notifyCloseFailure(Runnable retry) {
-        host.execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
-                .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
+    void notifyCloseFailure(Throwable failure, Runnable retry) {
+        ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyClient.class)
+                .operation("Close Client").error("Could Not Close Client Resources", failure);
+        host.execute(() -> new Notification.Builder().message("Could Not Close")
+                .description("Client Cleanup Is Incomplete. Retry Close")
                 .type(Notification.Type.WARN).action(retry).build());
     }
 
     private void closeResources() {
-        if (rewindEditor != null) {
-            rewindEditor.close();
-            rewindEditor = null;
-        }
-        composition.cleanupPlatform(this);
-        composition.closeAgents();
-        if (installed) ServerTerminal.shutdownAll();
-        if (composition.capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)) {
-            host.shutdownDesktopIntegrations();
-        }
-        if (flowManager != null) {
-            flowManager.shutdown();
-        }
-        if (nodeRegistry != null) nodeRegistry.uninstall();
-        if (networkManager != null) {
-            networkManager.close();
-        }
-        if (composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)
-                || composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
-            if (sessionManager != null) sessionManager.shutdownAll();
-        }
-        if (installed && composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
-            host.shutdownLocalTerminals();
-        }
-        if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) {
-            saveSnippets();
-        }
-        composition.closeResources();
+        Throwable failure = closeResource(null, "Rewind", () -> {
+            if (rewindEditor != null) {
+                rewindEditor.close();
+                rewindEditor = null;
+            }
+        });
+        failure = closeResource(failure, "Platform", () -> composition.cleanupPlatform(this));
+        failure = closeResource(failure, "Agents", composition::closeAgents);
+        failure = closeResource(failure, "Server Terminals", () -> { if (installed) ServerTerminal.shutdownAll(); });
+        failure = closeResource(failure, "Desktop Integrations", () -> {
+            if (composition.capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)) host.shutdownDesktopIntegrations();
+        });
+        failure = closeResource(failure, "ReSync", () -> { if (flowManager != null) flowManager.shutdown(); });
+        failure = closeResource(failure, "Nodes", () -> { if (nodeRegistry != null) nodeRegistry.uninstall(); });
+        failure = closeResource(failure, "Networks", () -> { if (networkManager != null) networkManager.close(); });
+        failure = closeResource(failure, "Terminal Sessions", () -> {
+            if (composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)
+                    || composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) {
+                if (sessionManager != null) sessionManager.shutdownAll();
+            }
+        });
+        failure = closeResource(failure, "Local Terminals", () -> {
+            if (installed && composition.capabilities().has(RemotelyComposition.Capability.LOCAL_PROCESSES)) host.shutdownLocalTerminals();
+        });
+        failure = closeResource(failure, "Snippets", () -> {
+            if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) saveSnippets();
+        });
+        if (failure != null) throw new IllegalStateException("Could Not Close Client Resources", failure);
+        failure = closeResource(null, "Composition", composition::closeResources);
+        if (failure != null) throw new IllegalStateException("Could Not Close Client Composition", failure);
         invalidateAppearance();
         appearance = null;
+    }
+
+    private Throwable closeResource(Throwable failure, String name, Runnable action) {
+        if (closedResources.contains(name)) return failure;
+        try {
+            action.run();
+            closedResources.add(name);
+        } catch (Throwable error) {
+            IllegalStateException detail = new IllegalStateException("Could Not Close " + name, error);
+            if (failure == null) return detail;
+            failure.addSuppressed(detail);
+        }
+        return failure;
     }
 
     public void saveTabIndex(int activeTabIndex) {

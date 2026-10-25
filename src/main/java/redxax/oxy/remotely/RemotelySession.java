@@ -2,7 +2,6 @@ package redxax.oxy.remotely;
 
 import redxax.oxy.remotely.servers.ReProxyManager;
 import restudio.rescreen.platform.Async;
-import restudio.rescreen.util.Notification;
 
 import java.util.Objects;
 
@@ -60,9 +59,7 @@ public final class RemotelySession implements AutoCloseable {
     @Override
     public void close() {
         drainedClose().whenComplete((ignored, failure) -> {
-            if (failure != null) client.getHost().execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
-                    .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
-                    .type(Notification.Type.WARN).action(this::close).build());
+            if (failure != null) client.notifyCloseFailure(failure, this::close);
         });
     }
 
@@ -70,7 +67,7 @@ public final class RemotelySession implements AutoCloseable {
         Async<Void> attempt;
         synchronized (this) {
             if (closed) return Async.completed(null);
-            if (closeRunning) return closeAttempt;
+            if (closeRunning) return RemotelyClient.observeClose(closeAttempt);
             closing = true;
             closeRunning = true;
             attempt = Async.pending();
@@ -81,9 +78,8 @@ public final class RemotelySession implements AutoCloseable {
         catch (Throwable failure) {
             synchronized (this) { closeRunning = false; }
             attempt.fail(failure);
-            return attempt;
+            return RemotelyClient.observeClose(attempt);
         }
-        attempt.onCancel(drain::cancel);
         drain.whenComplete((ignored, failure) -> {
             if (failure != null) {
                 synchronized (this) { closeRunning = false; }
@@ -104,6 +100,6 @@ public final class RemotelySession implements AutoCloseable {
                 attempt.fail(error);
             }
         });
-        return attempt;
+        return RemotelyClient.observeClose(attempt);
     }
 }
