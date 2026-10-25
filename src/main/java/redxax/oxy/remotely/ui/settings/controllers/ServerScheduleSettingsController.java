@@ -11,6 +11,7 @@ import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
@@ -494,29 +495,25 @@ public final class ServerScheduleSettingsController {
 
     private void confirmDelete(ServerScheduleModels.Schedule schedule) {
         Screen screen = ScreenManager.getInstance().getCurrentScreen();
-        if (screen == null || action) return;
-        PopupWidget.Builder popup = new PopupWidget.Builder("Delete Schedule").size(360, 150);
-        popup.addRow("confirm", "Delete " + schedule.name() + "?");
-        popup.addTitleAction("Delete", () -> {
-            popup.getWidget().setVisible(false);
-            action = true;
-            feature.deleteSchedule(schedule.id(), schedule.revision(), operationKey()).whenComplete((ignored, failure) ->
-                    ScreenManager.getInstance().execute(() -> {
-                        if (closed) return;
-                        action = false;
-                        if (failure == null) {
-                            schedules.removeIf(value -> value.id().equals(schedule.id()));
-                            new Notification("Schedule Deleted", schedule.name(), Notification.Type.INFO);
-                        } else {
-                            new Notification("Delete Failed", error(failure), Notification.Type.ERROR);
-                        }
-                        refresh();
-                    }));
-        }, PopupWidget.TitleActionRole.DESTRUCTIVE);
-        PopupWidget widget = ScheduleDatePicker.quiet(popup.build());
-        widget.centerOnOwner();
-        screen.addDrawableChild(widget);
-        widget.show();
+        if (screen == null || closed || action) return;
+        DeletionPopup.show(screen, List.of(DeletionPopup.entry(schedule.name(), "calendar.png")),
+                DeletionPopup.Action.permanent(popup -> {
+                    popup.hide();
+                    if (closed || action) return;
+                    action = true;
+                    feature.deleteSchedule(schedule.id(), schedule.revision(), operationKey()).whenComplete((ignored, failure) ->
+                            ScreenManager.getInstance().execute(() -> {
+                                if (closed) return;
+                                action = false;
+                                if (failure == null) {
+                                    schedules.removeIf(value -> value.id().equals(schedule.id()));
+                                    new Notification("Schedule Deleted", schedule.name(), Notification.Type.INFO);
+                                } else {
+                                    new Notification("Delete Failed", error(failure), Notification.Type.ERROR);
+                                }
+                                refresh();
+                            }));
+                }));
     }
 
     private void upsert(ServerScheduleModels.Schedule schedule) {
