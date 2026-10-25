@@ -22,6 +22,8 @@ import restudio.rebase.agent.server.ServerAgentTools;
 import restudio.rebase.agent.server.AgentControllerTools;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 
 import java.util.List;
 import java.util.Locale;
@@ -529,16 +531,7 @@ public final class AgentService implements AutoCloseable {
             flushing = true;
         }
         try { threadStore.execute(this::flushJournal); }
-        catch (RuntimeException failure) {
-            List<Async<Void>> failed;
-            synchronized (this) {
-                flushing = false;
-                historyFailure = saveFailure(failure);
-                failed = List.copyOf(journalAcks.values());
-                journalAcks.clear();
-            }
-            failed.forEach(ack -> ack.fail(failure));
-        }
+        catch (RuntimeException failure) { saveFailed(failure); }
     }
 
     private void flushJournal() {
@@ -548,14 +541,7 @@ public final class AgentService implements AutoCloseable {
             synchronized (this) { captured = List.copyOf(journals.values()); revision = journalRevision; }
             try { threadStore.save(captured); }
             catch (RuntimeException failure) {
-                List<Async<Void>> failed;
-                synchronized (this) {
-                    flushing = false;
-                    historyFailure = saveFailure(failure);
-                    failed = List.copyOf(journalAcks.values());
-                    journalAcks.clear();
-                }
-                failed.forEach(ack -> ack.fail(failure));
+                saveFailed(failure);
                 return;
             }
             List<Async<Void>> completed = new ArrayList<>();
@@ -574,6 +560,21 @@ public final class AgentService implements AutoCloseable {
             completed.forEach(ack -> ack.complete(null));
             if (done) return;
         }
+    }
+
+    private void saveFailed(RuntimeException failure) {
+        List<Async<Void>> failed;
+        boolean changed;
+        String detail = saveFailure(failure);
+        synchronized (this) {
+            flushing = false;
+            changed = !historyFailure.equals(detail);
+            historyFailure = detail;
+            failed = List.copyOf(journalAcks.values());
+            journalAcks.clear();
+        }
+        if (changed) ReLog.logger(LogTypes.CONFIGURATION).component(AgentService.class).error("Agent Conversations Could Not Be Saved", failure);
+        failed.forEach(ack -> ack.fail(failure));
     }
 
     private static String saveFailure(RuntimeException failure) {

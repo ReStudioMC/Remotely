@@ -20,7 +20,7 @@ import java.util.function.Consumer;
 
 public final class AgentThreadStore {
     private static final String KEY = "remotely.agent.threads.v1";
-    private static final int MAX_BODY = 1572864;
+    private static final int MAX_BODY = 16 * 1024 * 1024;
     private static final Set<String> THREAD_FIELDS = Set.of("user", "realm", "id", "profile", "title", "agent", "packs", "application", "product", "session", "targets", "targetPacks", "updates", "started", "conversation");
     private static final Set<String> CONVERSATION_FIELDS = Set.of("sessionId", "scope");
     private static final Set<String> UPDATE_FIELDS = Set.of("sequence", "generation", "turnId", "elapsedMillis", "type", "text", "toolCallId", "status", "truncated", "payload");
@@ -31,11 +31,13 @@ public final class AgentThreadStore {
     private final Consumer<Runnable> worker;
     private String encoded;
     private List<Thread> resident;
+    private Map<Key, Stored> serialized = Map.of();
     private Set<Key> initial = Set.of();
     private boolean pruning;
-    private JsonObject extensions = new JsonObject();
+    private String documentStart = "{\"version\":2,\"threads\":[";
+    private String documentEnd = "]}";
     private record Key(Owner owner, String id) {}
-    private final List<JsonElement> rejected = new ArrayList<>();
+    private record Stored(Thread thread, String body) {}
 
     public record Owner(String userId, String realm) {
         public Owner {
@@ -78,7 +80,7 @@ public final class AgentThreadStore {
         if (resident != null) return resident;
         encoded = config.get(KEY, null);
         if (encoded == null || encoded.isBlank()) return resident = List.of();
-        if (!AgentUpdate.jsonShape(encoded, MAX_BODY, 32, 524288)) throw new IllegalStateException("Saved Conversations Exceed Their Structure Limits");
+        if (!AgentUpdate.jsonShape(encoded, MAX_BODY, 32, MAX_BODY)) throw new IllegalStateException("Saved Conversations Exceed Their Structure Limits");
         JsonObject document = JsonParser.parseString(encoded).getAsJsonObject();
         JsonElement format = document.get("version");
         if (format == null || !format.isJsonPrimitive() || !format.getAsJsonPrimitive().isNumber()
@@ -115,12 +117,17 @@ public final class AgentThreadStore {
         if (document.has("rejected") && document.get("rejected").isJsonArray()) {
             for (JsonElement entry : document.getAsJsonArray("rejected")) recovery.add(entry.deepCopy());
         }
-        rejected.clear();
-        rejected.addAll(recovery);
-        extensions = document.deepCopy();
+        JsonObject extensions = document.deepCopy();
         extensions.remove("version");
         extensions.remove("threads");
         extensions.remove("rejected");
+        String extra = extensions.toString();
+        documentStart = extra.substring(0, extra.length() - 1) + (extensions.size() == 0 ? "" : ",") + "\"version\":2,\"threads\":[";
+        if (!recovery.isEmpty()) {
+            JsonArray rejected = new JsonArray();
+            recovery.forEach(rejected::add);
+            documentEnd = "],\"rejected\":" + rejected + "}";
+        }
         pruning = pruned;
         resident = List.copyOf(next);
         Set<Key> identitiesAtLoad = new HashSet<>();
@@ -224,21 +231,27 @@ public final class AgentThreadStore {
         List<Thread> next = List.copyOf(threads);
         if (resident.equals(next) && !pruning) return;
         if (next.size() > 256) throw new IllegalStateException("Too Many Saved Conversations. Delete A Conversation First");
-        JsonObject document = extensions.deepCopy();
-        document.addProperty("version", 2);
-        JsonArray entries = new JsonArray();
-        for (Thread thread : next) entries.add(write(thread));
-        document.add("threads", entries);
-        if (!rejected.isEmpty()) {
-            JsonArray recovery = new JsonArray();
-            rejected.forEach(entry -> recovery.add(entry.deepCopy()));
-            document.add("rejected", recovery);
+        Map<Key, Stored> prepared = new LinkedHashMap<>();
+        StringBuilder document = new StringBuilder(documentStart);
+        for (Thread thread : next) {
+            Key key = new Key(thread.owner(), thread.id());
+            Stored entry = serialized.get(key);
+            if (entry == null || entry.thread() != thread) {
+                String body = write(thread).toString();
+                if (!AgentUpdate.jsonShape(body, MAX_BODY, 31, MAX_BODY)) throw new IllegalStateException("Conversation Exceeds Its Structure Limits");
+                entry = new Stored(thread, body);
+            }
+            if (prepared.putIfAbsent(key, entry) != null) throw new IllegalArgumentException("Conversation Identity Is Duplicated");
+            if (prepared.size() > 1) document.append(',');
+            document.append(entry.body());
+            if (document.length() + documentEnd.length() > MAX_BODY) throw new IllegalStateException("Saved Conversations Exceed Their Limit. Delete A Conversation First");
         }
-        String body = document.toString();
+        String body = document.append(documentEnd).toString();
         if (body.length() > MAX_BODY) throw new IllegalStateException("Saved Conversations Exceed Their Limit. Delete A Conversation First");
         config.commit(KEY, encoded, body);
         encoded = body;
         resident = next;
+        serialized = Map.copyOf(prepared);
         pruning = false;
     }
 

@@ -565,7 +565,10 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             }
         }
 
-        void invalidate() { stale = true; }
+        void invalidate() {
+            stale = true;
+            invalidatePaint();
+        }
 
         boolean shown() {
             return getY() + getHeight() > AgentTranscript.this.getY() && getY() < AgentTranscript.this.getY() + AgentTranscript.this.getHeight();
@@ -830,7 +833,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         @Override public boolean mouseClicked(ReMouseEvent event) {
             if (!isMouseOver(event.x(), event.y()) || !authorized.getAsBoolean()) return false;
             for (AnimatedWidget part : sequence) {
-                if (event.button() == ReMouseButton.RIGHT && !(part instanceof AgentEmbeds.Slot)) continue;
+                if (event.button() == ReMouseButton.RIGHT) continue;
                 if (part.isVisible() && part.isMouseOver(event.x(), event.y()) && Widget.dispatchMouseClicked(part, event)) return true;
             }
             if (event.button() == ReMouseButton.RIGHT) {
@@ -886,6 +889,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 follow = false;
                 pendingSnap = false;
                 expanded = !expanded;
+                invalidate();
             }
         });
         private final Map<String, ToolRow> tools = new LinkedHashMap<>();
@@ -988,6 +992,10 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             if (Math.abs(target - revealed) < 0.5f) revealed = target;
         }
 
+        @Override public boolean needsSettlement() {
+            return super.needsSettlement() || Math.abs((expanded ? detailHeight : 0) - revealed) > 0;
+        }
+
         @Override void clip(int left, int top, int right, int bottom) {
             super.clip(left, top, right, bottom);
             int visibleBottom = revealed < detailHeight ? Math.min(bottom, getY() + getHeight()) : bottom;
@@ -995,6 +1003,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         }
 
         @Override public Collection<? extends Widget> getChildWidgets() { return expanded ? widgets : collapsed; }
+        @Override public Collection<? extends Widget> getPaintChildren() { return expanded || revealed > 0 ? widgets : collapsed; }
 
         @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
             toggle.renderPrepared(context, mouseX, mouseY, Config.deltaTime);
@@ -1037,6 +1046,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 follow = false;
                 pendingSnap = false;
                 expanded = !expanded;
+                invalidate();
             }
         });
         private Tool value;
@@ -1122,6 +1132,10 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             if (Math.abs(target - revealed) < 0.5f) revealed = target;
         }
 
+        @Override public boolean needsSettlement() {
+            return super.needsSettlement() || Math.abs((expanded ? detailHeight : 0) - revealed) > 0;
+        }
+
         @Override void clip(int left, int top, int right, int bottom) {
             super.clip(left, top, right, bottom);
             int bodyTop = Math.max(top, getY() + 20);
@@ -1129,6 +1143,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             body.setScissorRegion(left, bodyTop, right, bodyBottom);
         }
         @Override public Collection<? extends Widget> getChildWidgets() { return expanded ? widgets : collapsed; }
+        @Override public Collection<? extends Widget> getPaintChildren() { return expanded || revealed > 0 ? widgets : collapsed; }
 
         @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
             toggle.renderPrepared(context, mouseX, mouseY, Config.deltaTime);
@@ -1145,17 +1160,22 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         @Override public boolean mouseClicked(ReMouseEvent event) {
             if (!isMouseOver(event.x(), event.y()) || !authorized.getAsBoolean()) return false;
             if (Widget.dispatchMouseClicked(toggle, event)) return true;
-            if (!expanded || event.y() < getY() + 20) return false;
-            if (!body.isMouseOver(event.x(), event.y())) return false;
             if (event.button() == ReMouseButton.RIGHT) {
                 Tool stamp = value;
                 String owner = conversation;
+                String output = display.text();
+                boolean selection = expanded && body.isMouseOver(event.x(), event.y());
                 ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(screen)
-                        .addItem("Copy", () -> { if (current(owner, stamp)) copySelection(); }, "Copy Selection Or Output")
-                        .addItem("Copy Code", () -> { if (current(owner, stamp)) ClipboardUtils.setClipboard(body.getText()); }, "Copy Output");
+                        .addItem("Copy", () -> {
+                            if (!available(owner, stamp)) return;
+                            if (selection && expanded) copySelection();
+                            else ClipboardUtils.setClipboard(output);
+                        }, "Copy Selection Or Output")
+                        .addItem("Copy Code", () -> { if (available(owner, stamp)) ClipboardUtils.setClipboard(output); }, "Copy Output");
                 screen.showContextMenu(event.x(), event.y(), menu);
                 return true;
             }
+            if (!expanded || event.y() < getY() + 20 || !body.isMouseOver(event.x(), event.y())) return false;
             boolean handled = Widget.dispatchMouseClicked(body, event);
             if (handled && event.button() == ReMouseButton.LEFT) screen.setFocusedWidget(body);
             return handled;
@@ -1168,7 +1188,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         }
 
         private boolean current(String owner, Tool stamp) {
-            return authorized.getAsBoolean() && conversation.equals(owner) && value == stamp && rendered == stamp && expanded
+            return expanded && available(owner, stamp);
+        }
+
+        private boolean available(String owner, Tool stamp) {
+            return authorized.getAsBoolean() && conversation.equals(owner) && value == stamp && rendered == stamp
                     && AgentTranscript.this.visible.stream().anyMatch(item -> item instanceof Activity activity && activity.expanded && activity.tools.containsValue(this));
         }
 
@@ -1200,6 +1224,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             setAnimateLayout(false);
             setAnimateElevation(false);
             setEnableHoverColors(false);
+            entranceAnimationEnabled = false;
             transparent = true;
         }
 
@@ -1247,11 +1272,9 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         }
 
         @Override public boolean mouseClicked(ReMouseEvent event) {
-            if (!isMouseOver(event.x(), event.y()) || !authorized.getAsBoolean()) return false;
-            if (Widget.dispatchMouseClicked(label, event)) return true;
-            if (event.button() != ReMouseButton.LEFT) return false;
+            if (event.button() != ReMouseButton.LEFT || !isMouseOver(event.x(), event.y()) || !authorized.getAsBoolean()) return false;
             callback.run();
-            return true;
+            return event.finish(true);
         }
     }
 
