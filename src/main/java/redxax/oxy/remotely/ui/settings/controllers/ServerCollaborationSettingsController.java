@@ -9,6 +9,7 @@ import restudio.rebase.collaboration.ServerCollaborationModels.Scope;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Session;
 import restudio.rebase.collaboration.ServerCollaborationOwner;
+import restudio.rebase.collaboration.ServerCollaborationOwner.Connection;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Allowance;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Approval;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.ApprovalDecision;
@@ -134,7 +135,9 @@ public final class ServerCollaborationSettingsController {
         ServerView serverView = binding == null ? null : new ServerView(server == null ? "" : server.id(),
                 server == null ? "" : server.ownerId(), server == null ? "" : server.revision(), server == null ? "" : server.name(),
                 server != null && server.enabled(), server == null ? Policy.DEFAULT : server.policy(), server != null && server.hostingAllowed(), binding.bound(), binding.busy(), binding.error());
-        SessionView sessionView = session == null ? null : new SessionView(session.id(), session.generation(), session.participants());
+        Map<String, Connection> connections = new LinkedHashMap<>();
+        if (session != null) for (Participant participant : session.participants()) connections.put(participant.id(), runtime.participantConnection(session.id(), participant.id()));
+        SessionView sessionView = session == null ? null : new SessionView(session.id(), session.generation(), session.participants(), Map.copyOf(connections));
         boolean preparation = runtime.preparationRequired();
         View next = new View(serverView, sessionView, approvals, allowances, error, busy, reviewRequired, preparation);
         if (next.equals(rendered)) return;
@@ -187,11 +190,21 @@ public final class ServerCollaborationSettingsController {
                             null, !busy, "Review Join", () -> showJoin(server, session, participant), null));
                 } else if ("ACCEPTED".equals(participant.state())) {
                     active++;
-                    rows.add(entry("participant-" + participant.id(), name(participant),
-                            participant.reviewRequired() ? "Review Actions Is On" : "Using Granted Permissions",
-                            participant.reviewRequired(), !busy, runtime.canDisconnect() ? "Disconnect" : "", runtime.canDisconnect() ? () -> {
+                    boolean owner = participant.userId().equals(session.ownerId());
+                    Connection connection = connections.getOrDefault(participant.id(), Connection.UNKNOWN);
+                    String state = switch (connection) {
+                        case CONNECTED -> "Connected";
+                        case CONNECTING -> "Connecting";
+                        case DISCONNECTED -> "Disconnected";
+                        case UNKNOWN -> "Connection Unavailable";
+                    };
+                    boolean disconnect = runtime.canDisconnect();
+                    rows.add(entry("participant-" + participant.id() + "-" + connection, name(participant),
+                            state + " · " + (owner ? "Owner Session · Full Owner Access" : participant.reviewRequired() ? "Review Actions Is On" : "Using Granted Permissions"),
+                            owner ? null : participant.reviewRequired(), !busy && disconnect,
+                            disconnect ? connection == Connection.CONNECTING ? "Cancel Connection" : "Disconnect" : "", disconnect ? () -> {
                                 if (currentParticipant(session, participant)) run("Disconnect", () -> runtime.disconnect(session.id(), participant.id()));
-                            } : null, required -> {
+                            } : null, owner ? null : required -> {
                                 if (currentParticipant(session, participant)) run("Update Review", () -> runtime.review(session.id(), participant.id(), required));
                             }));
                 }
@@ -500,7 +513,7 @@ public final class ServerCollaborationSettingsController {
     private record ServerView(String id, String ownerId, String revision, String name, boolean enabled, Policy policy, boolean hostingAllowed, boolean bound, boolean busy, String error) {
     }
 
-    private record SessionView(String id, String generation, List<Participant> participants) {
+    private record SessionView(String id, String generation, List<Participant> participants, Map<String, Connection> connections) {
     }
 
     private record View(ServerView server, SessionView session, List<Approval> approvals, List<Allowance> allowances,
