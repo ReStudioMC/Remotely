@@ -2045,7 +2045,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         selectorRef[0] = selector;
         createSelector = selector;
         overlay.addDrawableChild(selector);
-        selector.show(mouseX, mouseY);
+        var position = overlay.pointFrom(screen, mouseX, mouseY);
+        selector.show(position.x(), position.y());
     }
 
     private ItemSelectorWidget.Builder addCreateSelectorItems(ItemSelectorWidget.Builder builder, String targetFolder,
@@ -2305,8 +2306,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         selector.setSelectedItem(OptionCatalogSelector.label(screen.studioServerId(), source, context, selected));
         createContentSelector = selector;
         overlay.addDrawableChild(createContentSelector);
-        int selectorX = Math.clamp(x, 8, Math.max(8, screen.screenWidth() - selector.getWidth() - 8));
-        int selectorY = Math.clamp(y, 32, Math.max(32, screen.screenHeight() - selector.getHeight() - 20));
+        int selectorX = Math.clamp(x, 8, Math.max(8, overlay.getWidth() - selector.getWidth() - 8));
+        int selectorY = Math.clamp(y, 32, Math.max(32, overlay.getHeight() - selector.getHeight() - 20));
         createContentSelector.show(selectorX, selectorY);
     }
 

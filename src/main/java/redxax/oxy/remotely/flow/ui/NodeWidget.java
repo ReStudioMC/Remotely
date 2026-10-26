@@ -1818,8 +1818,9 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         }
         int currentMouseX = ScreenManager.getInstance().getMouseX();
         int currentMouseY = ScreenManager.getInstance().getMouseY();
-        int selectorX = currentMouseX > 0 ? currentMouseX : hasLastScreenMouse ? lastScreenX : anchor.getX();
-        int selectorY = currentMouseY > 0 ? currentMouseY : hasLastScreenMouse ? lastScreenY : anchor.getY() + anchor.getHeight();
+        var position = screen.pointFrom(ScreenManager.getInstance().getPopupOverlay(), currentMouseX, currentMouseY);
+        int selectorX = currentMouseX > 0 ? position.x() : hasLastScreenMouse ? lastScreenX : anchor.getX();
+        int selectorY = currentMouseY > 0 ? position.y() : hasLastScreenMouse ? lastScreenY : anchor.getY() + anchor.getHeight();
         if (screen instanceof FlowGraphDesignerScreen flowEditorScreen) {
             flowEditorScreen.showNodeInputSelectorAtScreen(options, selected, onSelected, selectorX, selectorY);
             return;

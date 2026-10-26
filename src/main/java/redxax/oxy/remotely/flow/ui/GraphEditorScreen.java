@@ -11366,12 +11366,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     public void showNodeInputSelectorAtScreen(List<String> options, String selected, Consumer<String> onSelected, int screenX, int screenY) {
+        showNodeInputSelectorAtScreen(options, selected, onSelected, screenX, screenY, this);
+    }
+
+    private ItemSelectorWidget showNodeInputSelectorAtScreen(List<String> options, String selected, Consumer<String> onSelected, int screenX, int screenY, Screen host) {
         closeNodeItemSelector();
         if (options == null || options.isEmpty() || onSelected == null) {
-            return;
+            return null;
         }
         ItemSelectorWidget[] selectorRef = new ItemSelectorWidget[1];
-        ItemSelectorWidget selector = new ItemSelectorWidget.Builder(this)
+        ItemSelectorWidget selector = new ItemSelectorWidget.Builder(host)
                 .size(180, 220)
                 .dismissOnSelect(true)
                 .onClose(() -> removeNodeItemSelector(selectorRef[0]))
@@ -11381,9 +11385,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             selector.addItem(option, () -> onSelected.accept(option));
         }
         selector.setSelectedItem(selected);
+        if (host != this) {
+            selector.setLayer(900);
+            selector.setPriority(30);
+        }
         nodeItemSelector = selector;
-        addDrawableChild(nodeItemSelector);
+        host.addDrawableChild(nodeItemSelector);
         nodeItemSelector.show(screenX, screenY);
+        return selector;
     }
 
     public void showAsyncNodeInputSelectorAtScreen(Runnable refreshAction, ItemSelectorWidget.AsyncItemSource itemSource,
@@ -11538,7 +11547,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (serverId != null) {
             CLOSING_LIVE_SCREENS.remove(serverId);
         }
-        runCleanup(this::closeStartupStatus, this::closeCoreLiveWorkspace, lifecycleTasks::close, () -> leaveWorkspace(null),
+        runCleanup(this::closeNodeItemSelector, this::closeStartupStatus, this::closeCoreLiveWorkspace, lifecycleTasks::close, () -> leaveWorkspace(null),
             this::clearWorkspaceState, this::clearWorkspaceUpdates);
     }
 
@@ -18623,7 +18632,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             coreOperationUnavailable("Function Signature");
             return;
         }
-        PopupWidget.Builder builder = new PopupWidget.Builder(input ? "Add Input" : "Add Output").setResizable(false);
+        ItemSelectorWidget[] typeSelector = new ItemSelectorWidget[1];
+        PopupWidget.Builder builder = new PopupWidget.Builder(input ? "Add Input" : "Add Output")
+            .setResizable(false)
+            .onClose(() -> removeNodeItemSelector(typeSelector[0]));
         TextInputWidget nameInput = new TextInputWidget.Builder()
             .placeholder(input ? "inputName" : "outputName")
             .size(200, 20)
@@ -18635,10 +18647,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowTypeRef[] selectedType = new FlowTypeRef[]{FlowTypeRef.simple("any")};
         AnimatedButton typeButton = new AnimatedButton.Builder().label(selectedType[0].toString()).size(200, 16)
             .entranceAnimation(false).build();
-        typeButton.setAction(() -> showNodeInputSelectorAtScreen(typeOptions, typeButton.getMessage(), value -> {
-            selectedType[0] = FlowTypeRef.parse(value);
-            typeButton.setMessage(value);
-        }, typeButton.getX(), typeButton.getY() + typeButton.getHeight()));
+        typeButton.setAction(() -> {
+            var overlay = ScreenManager.getInstance().getPopupOverlay();
+            var position = overlay.pointFrom(typeButton);
+            typeSelector[0] = showNodeInputSelectorAtScreen(typeOptions, typeButton.getMessage(), value -> {
+                selectedType[0] = FlowTypeRef.parse(value);
+                typeButton.setMessage(value);
+            }, position.x(), position.y() + typeButton.getHeight(), overlay);
+        });
         TextInputWidget defaultInput = new TextInputWidget.Builder().placeholder("default").size(200, 20).build();
         builder.addRow("Name", nameInput);
         builder.addRow("Type", typeButton);
@@ -19481,7 +19497,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void removeNodeItemSelector(ItemSelectorWidget selector) {
         if (selector != null) {
-            remove(selector);
+            selector.onClose = null;
+            selector.hide();
+            if (widgets.contains(selector)) {
+                remove(selector);
+            } else {
+                ScreenManager.getInstance().getPopupOverlay().remove(selector);
+            }
         }
         if (selector == nodeItemSelector) {
             nodeItemSelector = null;

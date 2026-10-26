@@ -8164,8 +8164,9 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
         ScreenManager manager = ScreenManager.getInstance();
         int currentMouseX = manager.getMouseX();
         int currentMouseY = manager.getMouseY();
-        int selectorX = currentMouseX > 0 ? currentMouseX : x;
-        int selectorY = currentMouseY > 0 ? currentMouseY : y;
+        var position = pointFrom(manager.getPopupOverlay(), currentMouseX, currentMouseY);
+        int selectorX = currentMouseX > 0 ? position.x() : x;
+        int selectorY = currentMouseY > 0 ? position.y() : y;
         showStudioSelector(options, selected, selectorX, selectorY, selector -> {
             for (String option : options.stream().distinct().sorted(String.CASE_INSENSITIVE_ORDER).toList()) {
                 selector.addItem(option, () -> onSelected.accept(option));
@@ -8189,8 +8190,9 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
         ScreenManager manager = ScreenManager.getInstance();
         int currentMouseX = manager.getMouseX();
         int currentMouseY = manager.getMouseY();
-        int selectorX = currentMouseX > 0 ? currentMouseX : x;
-        int selectorY = currentMouseY > 0 ? currentMouseY : y;
+        var position = pointFrom(manager.getPopupOverlay(), currentMouseX, currentMouseY);
+        int selectorX = currentMouseX > 0 ? position.x() : x;
+        int selectorY = currentMouseY > 0 ? position.y() : y;
         ItemSelectorWidget selector = new ItemSelectorWidget.Builder(this)
             .size(220, 240)
             .dismissOnSelect(true)
