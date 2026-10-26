@@ -82,7 +82,7 @@ final class StudioCoreOpenLifecycleTest {
     }
 
     @Test
-    void knownGraphPublicationCanLoadPastTheConnectionDeadline() {
+    void stalledGraphPublicationStopsAtTheOpenDeadline() {
         manager.activationReason = "Core graph authoring publication is loading.";
         manager.activationRevision = 7L;
         TestStudioScreen screen = new TestStudioScreen(SERVER.canonicalText(), 20_000L);
@@ -93,9 +93,9 @@ final class StudioCoreOpenLifecycleTest {
         screen.advanceTo(60_000L);
         screen.drain();
 
-        assertEquals(3, screen.requests.get());
-        assertEquals(0, screen.failures.get());
-        assertTrue(screen.hasPendingCoreOpenIntent("flow", RESOURCE.id()));
+        assertEquals(1, screen.requests.get());
+        assertEquals(1, screen.failures.get());
+        assertFalse(screen.hasPendingCoreOpenIntent("flow", RESOURCE.id()));
     }
 
     @Test
@@ -192,7 +192,7 @@ final class StudioCoreOpenLifecycleTest {
     }
 
     @Test
-    void catalogBindingRolloverHydratesSilentlyWithoutReplacingVisibleDocument() {
+    void catalogBindingRolloverReportsFailureWithoutReplacingVisibleDocument() {
         manager.activationState = ReSyncFlowClient.CoreGraphActivationState.INCOMPATIBLE;
         manager.activationReason = "The graph catalog binding does not match the active authoring publication.";
         TestStudioScreen screen = new TestStudioScreen(SERVER.canonicalText(), 38_000L);
@@ -209,7 +209,7 @@ final class StudioCoreOpenLifecycleTest {
         screen.advanceTo(53_000L);
         screen.drain();
 
-        assertEquals(0, screen.failures.get());
+        assertEquals(1, screen.failures.get());
         assertEquals(manager.activationReason, screen.coreOpenTerminalReason("flow", RESOURCE.id()));
         assertFalse(screen.hasPendingCoreOpenIntent("flow", RESOURCE.id()));
         assertEquals(ReSyncProjectMetadata.resourceKey("world", "retained"), screen.activeStudioDocumentKey());

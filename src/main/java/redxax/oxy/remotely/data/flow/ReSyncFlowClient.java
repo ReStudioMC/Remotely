@@ -256,6 +256,15 @@ public class ReSyncFlowClient {
         UNAVAILABLE
     }
 
+    public enum CatalogLoadState {
+        DISCONNECTED,
+        CONNECTING,
+        LOADING,
+        RECOVERING,
+        READY,
+        FAILED
+    }
+
     public record TriggerUpdateOutcome(boolean accepted, boolean stale, boolean durable, boolean runtimeReady,
                                        long bindingEpoch, String bindingHash, List<TriggerBinding> bindings,
                                        String diagnostic) {
@@ -492,6 +501,7 @@ public class ReSyncFlowClient {
     private static final String CATALOG_AUTHORING_CAPABILITY = "restudio.resync/catalog_authoring";
     private static final String OPTION_QUERY_CAPABILITY = ReSyncProtocolContract.OPTION_QUERIES_CAPABILITY.id().value();
     private static final String CATALOG_PUBLICATION_STALE = "CATALOG_PUBLICATION.RECEIPT_STALE";
+    private static final String CATALOG_CACHE_RESUME_REQUIRED = "CATALOG_PUBLICATION.CACHE_RESUME_REQUIRED";
     private static final String CATALOG_PUBLICATION_QUEUE_FULL = "CATALOG_PUBLICATION.CLIENT_QUEUE_FULL";
     private static final int MAX_CATALOG_PUBLICATION_WORK = CatalogPublicationChunkPacket.MAX_CHUNKS + 4;
     private static final long MAX_CATALOG_PUBLICATION_WORK_BYTES = 64L * 1024L * 1024L;
@@ -2251,6 +2261,24 @@ public class ReSyncFlowClient {
         }
     }
 
+    public CatalogLoadState catalogLoadState() {
+        int generation = activeTransportGeneration;
+        if (!isConnectedState()) {
+            return connecting.get() ? CatalogLoadState.CONNECTING : CatalogLoadState.DISCONNECTED;
+        }
+        boolean ready = isCatalogReady();
+        synchronized (catalogLifecycleLock) {
+            if (currentCatalogAcquisitionLocked(catalogAcquisition) && catalogAcquisition.failed) {
+                return CatalogLoadState.FAILED;
+            }
+            if (ready && activeTransportGeneration == generation) {
+                return CatalogLoadState.READY;
+            }
+            return currentCatalogAcquisitionLocked(catalogAcquisition) && catalogAcquisition.resumeCache
+                ? CatalogLoadState.RECOVERING : CatalogLoadState.LOADING;
+        }
+    }
+
     public Optional<String> catalogAuthorityDiagnostic() {
         return Optional.ofNullable(catalogAuthorityDiagnostic);
     }
@@ -2276,6 +2304,8 @@ public class ReSyncFlowClient {
             + ",authoringAdvertised=" + catalogAuthoringAdvertised
             + ",publicationConfirmed=" + catalogPublicationConfirmed
             + ",activeKey=" + (active == null ? "none" : active.publication().key().canonicalText())
+            + ",activeRevision=" + (active == null ? -1L : active.publication().revision())
+            + ",activeKind=" + (active == null ? "none" : active.publication().kind())
             + ",acknowledgedKey=" + (acknowledged == null ? "none" : acknowledged.canonicalText())
             + ",authoringKey=" + (authoring == null ? "none" : authoring.key().canonicalText())
             + ",authoringRevision=" + (authoring == null ? -1L : authoring.revision())
@@ -9634,6 +9664,9 @@ public class ReSyncFlowClient {
 
     private void completeCatalogPublication(CatalogPublicationAdmission admission,
                                             PreparedCatalogPublication prepared) {
+        if (resumeOlderCatalogPublication(admission, prepared)) {
+            return;
+        }
         ReSyncCatalogPublicationReceiptOutbox.Reservation reservation = null;
         List<PendingCoreOptionRequest> retiredOptionRequests = List.of();
         Async<ReSyncCatalogPublicationReceiptHandler.CachePersistence> durableCacheCompletion = null;
@@ -9752,6 +9785,28 @@ public class ReSyncFlowClient {
                 }
             }
         }
+    }
+
+    private boolean resumeOlderCatalogPublication(CatalogPublicationAdmission admission,
+                                                  PreparedCatalogPublication prepared) {
+        synchronized (catalogLifecycleLock) {
+            ReSyncCatalogPublicationProjection.Snapshot previous = admission.previousNode();
+            if (!currentCatalogPublicationAdmissionLocked(admission)
+                || !CATALOG_PUBLICATION_STALE.equals(prepared.application().diagnostic())
+                || previous == null || !previous.publication().key().equals(prepared.publication().key())
+                || prepared.publication().revision() >= previous.publication().revision()) {
+                return false;
+            }
+            if (catalogAcquisition.failed) {
+                return true;
+            }
+            markCatalogReconciliationLocked(CATALOG_CACHE_RESUME_REQUIRED);
+        }
+        logger().operation("Catalog Publication").info("Requesting catalog resume above the verified cache: received="
+            + prepared.publication().revision() + ",cached=" + admission.previousNode().publication().revision());
+        retryCurrentCatalogAcquisition(admission, CATALOG_CACHE_RESUME_REQUIRED);
+        notifyCatalogAuthorityUpdated();
+        return true;
     }
 
     private boolean currentCatalogTransport(CatalogPublicationAdmission admission) {
@@ -13588,7 +13643,8 @@ public class ReSyncFlowClient {
         if (DesignerSaveNotifications.consumeRecentError(serverId, finalMessage)) {
             return;
         }
-        String finalTitle = editorError != null ? ReSyncEditorDiagnostics.title(editorError) : "Flow Save Failed";
+        String finalTitle = editorError != null ? ReSyncEditorDiagnostics.title(editorError)
+            : diagnostic.startsWith("CATALOG_PUBLICATION") ? "Catalog Sync Failed" : "Flow Save Failed";
         executeCurrentServerUi(manager, token, () ->
             new Notification(finalTitle, finalMessage, Notification.Type.ERROR));
     }
@@ -14842,6 +14898,9 @@ public class ReSyncFlowClient {
     }
 
     boolean ensureCatalogPublication(boolean fullSnapshot) {
+        if (!fullSnapshot && isCatalogReady()) {
+            return true;
+        }
         return requestCatalogAcquisition(fullSnapshot, false);
     }
 
@@ -14976,6 +15035,7 @@ public class ReSyncFlowClient {
 
     private boolean dispatchCatalogAcquisition(CatalogAcquisition acquisition) {
         byte[] expectedKey;
+        String resumeData;
         long startedAt;
         long progressAt;
         String phase;
@@ -15005,6 +15065,7 @@ public class ReSyncFlowClient {
                 .map(CatalogCacheKey::canonicalText).map(value -> value.getBytes(StandardCharsets.UTF_8))
                 .orElseGet(() -> new byte[0]);
             acquisition.full |= expectedKey.length == 0;
+            resumeData = acquisition.resumeCache ? catalogSubscriptionData() : "";
             armCatalogAcquisitionTimeoutLocked(acquisition);
             if (acquisition.failed) {
                 acquisition.sendQueued = false;
@@ -15014,8 +15075,9 @@ public class ReSyncFlowClient {
         ByteBuffer buffer = ByteBuffer.allocate(1 + expectedKey.length);
         buffer.put(ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST);
         buffer.put(expectedKey);
-        boolean sent = sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID), false,
-            acquisition.generation);
+        boolean sent = resumeData.isEmpty()
+            ? sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID), false, acquisition.generation)
+            : sendSubscribe("flow", resumeData, acquisition.generation);
         synchronized (catalogLifecycleLock) {
             if (!sent && catalogAcquisition == acquisition && currentCatalogAcquisitionLocked(acquisition)
                 && !acquisition.failed && !acquisition.settled && "waiting".equals(acquisition.phase)
@@ -15111,11 +15173,15 @@ public class ReSyncFlowClient {
     }
 
     private void failCatalogAcquisitionLocked(CatalogAcquisition acquisition, String reason) {
+        if (acquisition.failed) return;
         acquisition.failed = true;
         acquisition.pending = false;
         acquisition.phase = reason;
         cancelCatalogAcquisitionTimeoutLocked();
         markCatalogReconciliationLocked(reason);
+        logger().operation("Catalog Publication").with("reason", reason).with("attempts", acquisition.attempts)
+            .with("state", catalogAuthorityDebugState())
+            .warn("Node catalog loading stopped. Retry loading nodes in Studio.");
         if (acquisition.followUpSequence > 0L) queueCatalogAcquisitionDrain();
     }
 
@@ -15125,6 +15191,7 @@ public class ReSyncFlowClient {
                 || acquisition.failed || acquisition.settled) return;
             acquisition.pending = true;
             acquisition.full = true;
+            acquisition.resumeCache = CATALOG_CACHE_RESUME_REQUIRED.equals(reason);
             acquisition.phase = reason;
             acquisition.progressAt = catalogAcquisitionNanos();
             if (acquisition.attempts >= MAX_CORE_AUTHORING_REDISCOVERY_ATTEMPTS) {
@@ -15201,6 +15268,7 @@ public class ReSyncFlowClient {
         private final long authorityEpoch;
         private long demandSequence;
         private boolean full;
+        private boolean resumeCache;
         private int attempts;
         private boolean sendQueued;
         private boolean pending = true;

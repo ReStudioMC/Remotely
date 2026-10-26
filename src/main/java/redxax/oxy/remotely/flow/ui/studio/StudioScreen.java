@@ -226,6 +226,9 @@ public class StudioScreen extends StudioInfiniteScreen {
     protected final Map<String, TextInputWidget> studioResourcePanelInputs = new HashMap<>();
     protected final Map<String, ToggleWidget> studioResourcePanelToggles = new HashMap<>();
     protected IconMessage studioEmptyMessage;
+    private AnimatedButton studioCatalogStatus;
+    private ReSyncFlowClient studioCatalogClient;
+    private ReSyncFlowClient.CatalogLoadState studioCatalogState;
     protected final List<StudioDocument> studioDocuments = new ArrayList<>();
     protected static final long STUDIO_TAB_STATE_REFRESH_NANOS = 50_000_000L;
     private static final String AUTOMATION_DOCUMENT_TYPE = "automation_definition_workspace";
@@ -515,6 +518,11 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void notifyCoreGraphOpenFailed(String reason) {
+        String normalized = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
+        if (normalized.contains("catalog") || normalized.contains("authoring publication")) {
+            new Notification("Open Resource", "The Node Catalog Is Not Ready. Check The Node Status And Retry.", Notification.Type.ERROR);
+            return;
+        }
         String message = switch (reason == null ? "" : reason) {
             case "resource_read_only" -> "Resource Read Only";
             case "incompatible_capabilities" -> "Unsupported Capabilities";
@@ -675,7 +683,7 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     private boolean userVisibleCoreOpenFailure(String reason) {
         String normalized = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
-        return !normalized.contains("catalog binding") && !normalized.equals("session_not_current");
+        return !normalized.equals("session_not_current");
     }
 
     private String coreActivationReason(ReSyncFlowClient.CoreGraphActivationOutcome outcome) {
@@ -774,7 +782,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                 failCoreOpenIntent(intent, coreActivationReason(outcome));
                 continue;
             }
-            if (coreOpenExpired(intent, now) && !coreActivationPublicationLoading(outcome)) {
+            if (coreOpenExpired(intent, now)) {
                 failCoreOpenIntent(intent, coreActivationReason(outcome));
                 continue;
             }
@@ -840,11 +848,6 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     private boolean coreOpenExpired(CoreOpenIntent intent, long now) {
         return intent != null && now - intent.acceptedAt() >= CORE_STUDIO_REBIND_TIMEOUT_MILLIS;
-    }
-
-    private boolean coreActivationPublicationLoading(ReSyncFlowClient.CoreGraphActivationOutcome outcome) {
-        return outcome != null && outcome.state() == ReSyncFlowClient.CoreGraphActivationState.PENDING
-            && outcome.revision() > 0L;
     }
 
     private boolean failCoreOpenIntent(CoreOpenIntent intent, String reason) {
@@ -4610,8 +4613,48 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (!studioMode) {
             return;
         }
+        updateStudioCatalogStatus();
         reconcileFullEditorHeaderButtons();
         header().build();
+    }
+
+    private void updateStudioCatalogStatus() {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient client = manager == null ? null : manager.existingFlowClient(studioServerId());
+        ReSyncFlowClient.CatalogLoadState state = client == null
+            ? ReSyncFlowClient.CatalogLoadState.DISCONNECTED : client.catalogLoadState();
+        if (studioCatalogClient == client && studioCatalogState == state) {
+            return;
+        }
+        studioCatalogClient = client;
+        studioCatalogState = state;
+        studioCatalogStatus = null;
+        if (state != ReSyncFlowClient.CatalogLoadState.READY) {
+            String label = switch (state) {
+                case DISCONNECTED -> "Server Disconnected";
+                case CONNECTING -> "Connecting";
+                case LOADING -> "Loading Nodes";
+                case RECOVERING -> "Recovering Nodes";
+                case FAILED -> "Retry Nodes";
+                case READY -> "Nodes Ready";
+            };
+            String hint = switch (state) {
+                case DISCONNECTED -> "Reconnect To The Server To Load Nodes And Open Graphs.";
+                case CONNECTING -> "Waiting For The Server Connection.";
+                case LOADING, RECOVERING -> "Loading The Server Node Catalog. Graphs Will Be Available When It Is Ready.";
+                case FAILED -> "Node Loading Stopped. Click To Retry Loading The Server Node Catalog.";
+                case READY -> "";
+            };
+            studioCatalogStatus = new AnimatedButton.Builder().label(label).hint(hint).fitContent()
+                .entranceAnimation(false).onClick(() -> {
+                    ReSyncFlowClient current = studioCatalogClient;
+                    if (current != null && current.catalogLoadState() == ReSyncFlowClient.CatalogLoadState.FAILED) {
+                        current.requestCatalogPublication(true);
+                    }
+                }).build();
+            studioCatalogStatus.active = state == ReSyncFlowClient.CatalogLoadState.FAILED;
+        }
+        rebuildStudioHeaderButtons();
     }
 
     protected void reconcileFullEditorHeaderButtons() {
@@ -4658,6 +4701,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         header().reset();
         if (assistantPanel != null) header().addRight(assistantPanel.toggleButton());
+        if (studioCatalogStatus != null) header().addRight(studioCatalogStatus);
         for (AnimatedWidget button : headerButtons) {
             if (button != null) {
                 button.visible = false;

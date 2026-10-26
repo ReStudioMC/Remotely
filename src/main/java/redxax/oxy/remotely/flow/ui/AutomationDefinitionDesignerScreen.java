@@ -1676,7 +1676,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             ReSyncFlowClient flowClient = manager.existingFlowClient(serverId);
             if ((demandedCatalogManager != manager || demandedCatalogGeneration != generation) && flowClient != null
                 && flowClient.catalogAuthoringAdvertised() && ReSyncValueTypeCatalog.active(flowClient) == null) {
-                if (flowClient.requestCatalogPublication(true)) {
+                if (flowClient.requestCatalogPublication()) {
                     demandedCatalogManager = manager;
                     demandedCatalogGeneration = generation;
                 }

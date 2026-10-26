@@ -4506,7 +4506,7 @@ public class WorldGenManager {
             case LEGACY_COMPATIBILITY -> client.requestWorldGenRegistry();
             case TYPED_PUBLICATION -> handleRegistryUpdated(normalizedServerId);
             case TYPED_RECONCILIATION, UNAVAILABLE -> {
-                client.requestCatalogPublication(true);
+                client.requestCatalogPublication();
                 handleRegistryUpdated(normalizedServerId);
             }
         }

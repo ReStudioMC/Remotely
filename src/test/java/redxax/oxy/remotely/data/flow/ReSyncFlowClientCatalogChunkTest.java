@@ -436,6 +436,48 @@ class ReSyncFlowClientCatalogChunkTest {
     }
 
     @Test
+    void olderFullPublicationResumesAboveTheVerifiedCache(@TempDir Path directory) {
+        CatalogCachePublication older = publication(server("85555555-5555-4555-8555-555555555556"), 64);
+        CatalogCachePublication retained = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,
+            older.key(), 28, older.entries());
+        CatalogCachePublication resumed = new CatalogCachePublication(CatalogCachePublication.Kind.DELTA,
+            older.key(), 29, List.of());
+        CapturingTransport transport = new CapturingTransport();
+        ControlledClient client = new ControlledClient(retained, transport, directory);
+        try {
+            authenticate(client, transport, retained.key());
+            awaitRequests(transport, 1);
+            chunks(retained).forEach(transport::receiveFlow);
+            assertPublicationEventually(client, retained);
+            assertTrue(client.requestCatalogPublication(true));
+            awaitRequests(transport, 2);
+            chunks(older).forEach(transport::receiveFlow);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            ReSyncDecodedFrame offer = null;
+            while (offer == null && System.nanoTime() < deadline) {
+                offer = transport.sentFrames.stream()
+                    .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_SUBSCRIBE
+                        && new String(frame.payload(), StandardCharsets.UTF_8).contains("\"catalogCache\""))
+                    .findFirst().orElse(null);
+                if (offer == null) LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertTrue(offer != null, client::catalogAuthorityDebugState);
+            String data = new String(offer.payload(), StandardCharsets.UTF_8);
+            assertTrue(data.contains(retained.key().canonicalText()));
+            assertTrue(data.contains("\"revision\":28"));
+            chunks(resumed).forEach(transport::receiveFlow);
+            assertPublicationEventually(client, resumed);
+            assertEquals(retained.entries().getFirst(), client.catalogPublicationProjection().active().orElseThrow()
+                .entry(retained.entries().getFirst().definitionKey()).orElseThrow());
+            assertFalse(transport.sentFrames.stream().anyMatch(frame -> frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
+                && frame.payload().length > 0 && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_REJECTED));
+        } finally {
+            client.release();
+            client.shutdown();
+        }
+    }
+
+    @Test
     void newerPublicationStillRejectsTheOlderBlockedCandidate(@TempDir Path directory) throws Exception {
         CatalogCachePublication first = publication(server("86666666-6666-4666-8666-666666666666"), 300_000);
         CatalogCachePublication next = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,

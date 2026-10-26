@@ -1015,7 +1015,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (client != null) {
             if (WorldGenManager.isWorldGenServerId(serverId)
                 && client.catalogAuthority() != ReSyncFlowClient.CatalogAuthority.LEGACY_COMPATIBILITY) {
-                client.requestCatalogPublication(true);
+                client.requestCatalogPublication();
                 return;
             }
             client.requestNodeRegistry();
