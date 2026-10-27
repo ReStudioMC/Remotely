@@ -10,6 +10,7 @@ import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskIdentities;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.flow.registry.NodeRegistry;
@@ -87,6 +88,8 @@ public class ReSyncConnectionManager {
     private volatile boolean connectionLifecycleClosed;
     private volatile boolean connectionLifecycleAbort;
     private volatile boolean shutdownTerminal;
+    private final Object shutdownLock = new Object();
+    private Async<Void> shutdownWork;
     private final BrowserSafeState.LongValue nextConnectionGeneration = new BrowserSafeState.LongValue();
     private final ThreadLocal<Integer> ownerLeaseDepth = ThreadLocal.withInitial(() -> 0);
 
@@ -120,17 +123,6 @@ public class ReSyncConnectionManager {
             this.generation = generation;
             this.errorMode = errorMode;
             this.callbackTransport = callbackTransport;
-        }
-    }
-
-    private static final class ShutdownContext {
-        private final long deadlineNanos;
-        private boolean interrupted;
-        private boolean forced;
-        private boolean timedOut;
-
-        private ShutdownContext(long deadlineNanos) {
-            this.deadlineNanos = deadlineNanos;
         }
     }
 
@@ -1174,27 +1166,36 @@ public class ReSyncConnectionManager {
         connectionLifecycleExecutor.shutdown();
     }
 
-    private void awaitConnectionLifecycleTermination(ShutdownContext context) {
-        if (connectionLifecycleExecutor.isTerminated()) {
-            return;
-        }
+    private Async<Void> awaitConnectionLifecycleTermination(long deadlineNanos) {
+        if (connectionLifecycleExecutor.isTerminated()) return Async.completed(null);
         if (TaskIdentities.access.name().startsWith("ReSync-Connection-Lifecycle-")) {
-            context.forced = true;
             connectionLifecycleAbort = true;
             connectionLifecycleExecutor.shutdownNow();
-            return;
+            return Async.completed(null);
         }
-        while (!connectionLifecycleExecutor.isTerminated()) {
-            long remaining = context.deadlineNanos - System.nanoTime();
-            if (remaining <= 0L) {
-                context.forced = true;
-                context.timedOut = true;
-                connectionLifecycleAbort = true;
-                connectionLifecycleExecutor.shutdownNow();
-                return;
+        Async<Void> result = Async.pending();
+        TaskScheduler scheduler = TaskSchedulers.current();
+        Runnable check = new Runnable() {
+            @Override
+            public void run() {
+                if (result.isDone()) return;
+                if (connectionLifecycleExecutor.isTerminated() || shutdownTerminal) {
+                    result.complete(null);
+                } else if (System.nanoTime() >= deadlineNanos) {
+                    connectionLifecycleAbort = true;
+                    connectionLifecycleExecutor.shutdownNow();
+                    result.fail(new IllegalStateException("ReSync connection shutdown exceeded its deadline."));
+                } else {
+                    try {
+                        scheduler.schedule(this, Duration.ofMillis(10));
+                    } catch (Throwable failure) {
+                        result.fail(failure);
+                    }
+                }
             }
-            connectionLifecycleExecutor.awaitTermination(Math.min(Math.max(1L, remaining / 1_000_000L), 100L));
-        }
+        };
+        check.run();
+        return result;
     }
 
     private ConnectClaim claimConnect(OwnedFlowClient owner) {
@@ -1502,7 +1503,7 @@ public class ReSyncConnectionManager {
         ownership.lock.unlock();
         try {
             synchronized (owner.leaseMonitor) {
-                while (owner.activeLeases > 0) {
+                while (owner.activeLeases > 0 && !(stopOnInterrupt && shutdownTerminal)) {
                     long remaining = deadlineNanos - System.nanoTime();
                     if (remaining <= 0L) {
                         break;
@@ -1870,63 +1871,37 @@ public class ReSyncConnectionManager {
             || flowProfiles.containsKey(serverId);
     }
 
-    private RuntimeException drainShutdownRetirements(ShutdownContext context) {
-        LinkedHashSet<String> serverIds = shutdownServerIds();
-        if (serverIds.isEmpty()) {
-            return null;
-        }
-        Map<String, RuntimeException> failures = BrowserSafeState.map();
-        BrowserSafeState.Latch finished = new BrowserSafeState.Latch(serverIds.size());
-        for (String serverId : serverIds) {
-            BrowserWork.execute(() -> {
-                RuntimeException failure = null;
-                try {
-                    for (int attempt = 0; attempt < SHUTDOWN_DRAIN_ATTEMPTS && hasShutdownState(serverId); attempt++) {
-                        if (System.nanoTime() >= context.deadlineNanos) {
-                            break;
-                        }
-                        RetirementProgress progress = pendingRetirements.get(serverId);
-                        RetirementKind kind = progress == null ? RetirementKind.SERVER : progress.kind;
-                        try {
-                            closeRetirement(serverId, kind, null, null, context.deadlineNanos, true);
-                        } catch (Throwable error) {
-                            failure = mergeFailure(failure, error);
-                        }
-                    }
-                } catch (Throwable error) {
-                    failure = mergeFailure(failure, error);
-                } finally {
-                    if (failure != null) {
-                        failures.put(serverId, failure);
-                    }
-                    finished.countDown();
-                }
-            });
-        }
-        while (finished.getCount() > 0L) {
-            long remaining = context.deadlineNanos - System.nanoTime();
-            if (remaining <= 0L) {
-                context.forced = true;
-                context.timedOut = true;
-                break;
-            }
+    private Async<Void> drainShutdownRetirements() {
+        List<Async<RuntimeException>> work = new ArrayList<>();
+        for (String serverId : shutdownServerIds()) {
             try {
-                if (finished.await(remaining)) {
-                    break;
-                }
-            } catch (InterruptedException error) {
-                context.interrupted = true;
+                Async<RuntimeException> retirement = Async.supplyAsync(() -> {
+                    RuntimeException failure = null;
+                    try {
+                        for (int attempt = 0; attempt < SHUTDOWN_DRAIN_ATTEMPTS && hasShutdownState(serverId); attempt++) {
+                            RetirementProgress progress = pendingRetirements.get(serverId);
+                            RetirementKind kind = progress == null ? RetirementKind.SERVER : progress.kind;
+                            try {
+                                closeRetirement(serverId, kind, null, null, Long.MAX_VALUE, true);
+                            } catch (Throwable error) {
+                                failure = mergeFailure(failure, error);
+                            }
+                        }
+                    } catch (Throwable error) {
+                        failure = mergeFailure(failure, error);
+                    }
+                    return failure;
+                });
+                work.add(retirement.handle((failure, error) -> error == null ? failure : asFailure(error)));
+            } catch (Throwable error) {
+                work.add(Async.completed(asFailure(error)));
             }
         }
-        RuntimeException failure = null;
-        for (String serverId : serverIds) {
-            failure = mergeFailure(failure, failures.get(serverId));
-        }
-        if (context.timedOut) {
-            failure = mergeFailure(failure,
-                new IllegalStateException("ReSync connection cleanup exceeded its deadline."));
-        }
-        return failure;
+        return Async.allOf(work.toArray(Async<?>[]::new)).thenRun(() -> {
+            RuntimeException failure = null;
+            for (Async<RuntimeException> retirement : work) failure = mergeFailure(failure, retirement.value());
+            if (failure != null) throw failure;
+        });
     }
 
     private void forceShutdownState() {
@@ -1938,6 +1913,7 @@ public class ReSyncConnectionManager {
             if (owner != null) {
                 owner.callbacksSuppressed = true;
                 owner.connectClaimed = false;
+                synchronized (owner.leaseMonitor) { owner.leaseMonitor.notifyAll(); }
             }
             pendingRetirements.remove(serverId);
             flowProfiles.remove(serverId);
@@ -1960,34 +1936,82 @@ public class ReSyncConnectionManager {
         connectionOwnershipLocks.clear();
     }
 
-    public synchronized void shutdownAll() {
-        if (shutdownTerminal) {
-            return;
+    public Async<Void> drainedShutdown() {
+        Async<Void> work;
+        synchronized (shutdownLock) {
+            if (shutdownWork != null) return observeShutdown(shutdownWork);
+            if (shutdownTerminal) return Async.completed(null);
+            work = Async.pending();
+            shutdownWork = work;
+            connectionLifecycleClosed = true;
         }
-        ShutdownContext lifecycleContext = new ShutdownContext(System.nanoTime()
-            + ((CONNECTION_LIFECYCLE_SHUTDOWN_TIMEOUT_MILLIS) * 1_000_000L));
-        ShutdownContext cleanupContext = new ShutdownContext(Long.MAX_VALUE);
-        RuntimeException shutdownFailure = null;
         try {
-            shutdownConnectionLifecycle();
-            shutdownProfileResolution();
-            awaitConnectionLifecycleTermination(lifecycleContext);
-            if (lifecycleContext.timedOut) {
-                shutdownFailure = mergeFailure(shutdownFailure,
-                    new IllegalStateException("ReSync connection shutdown exceeded its deadline."));
-            }
-            cleanupContext = new ShutdownContext(System.nanoTime()
-                + ((CONNECTION_RETIREMENT_SHUTDOWN_TIMEOUT_MILLIS) * 1_000_000L));
-            shutdownFailure = mergeFailure(shutdownFailure, drainShutdownRetirements(cleanupContext));
-            if (shutdownFailure != null) {
-                throw shutdownFailure;
-            }
-        } finally {
+            Async.supplyAsync(() -> {
+                long deadline = System.nanoTime() + CONNECTION_LIFECYCLE_SHUTDOWN_TIMEOUT_MILLIS * 1_000_000L;
+                shutdownConnectionLifecycle();
+                shutdownProfileResolution();
+                return deadline;
+            }).thenCompose(deadline -> awaitConnectionLifecycleTermination(deadline)
+                .handle((ignored, error) -> error == null ? null : asFailure(error)))
+                .thenCompose(failure -> drainShutdownRetirements().handle((ignored, error) -> mergeFailure(failure, error)))
+                .whenComplete((failure, error) -> finishShutdown(work, error == null ? failure : error));
+        } catch (Throwable failure) {
+            finishShutdown(work, failure);
+        }
+        return observeShutdown(work);
+    }
+
+    private static Async<Void> observeShutdown(Async<Void> work) {
+        Async<Void> result = Async.pending();
+        work.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
+    }
+
+    private void finishShutdown(Async<Void> work, Throwable failure) {
+        synchronized (shutdownLock) {
+            if (shutdownTerminal) return;
             shutdownTerminal = true;
-            forceShutdownState();
-            if (lifecycleContext.interrupted || cleanupContext.interrupted) {
-                TaskIdentities.access.interrupt();
+            try {
+                forceShutdownState();
+            } catch (Throwable error) {
+                failure = mergeFailure(failure == null ? null : asFailure(failure), error);
             }
+        }
+        if (failure == null) work.complete(null);
+        else work.fail(failure);
+    }
+
+    public void shutdownAll() {
+        if (shutdownTerminal) return;
+        Async<Void> work = drainedShutdown();
+        work.whenComplete((ignored, failure) -> {
+            synchronized (shutdownLock) { shutdownLock.notifyAll(); }
+        });
+        long deadline = System.nanoTime()
+            + (CONNECTION_LIFECYCLE_SHUTDOWN_TIMEOUT_MILLIS + CONNECTION_RETIREMENT_SHUTDOWN_TIMEOUT_MILLIS) * 1_000_000L;
+        boolean interrupted = false;
+        synchronized (shutdownLock) {
+            while (!work.isDone()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) break;
+                try {
+                    shutdownLock.wait(Math.max(1L, remaining / 1_000_000L));
+                } catch (InterruptedException error) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (!work.isDone()) finishShutdown(shutdownWork,
+            new IllegalStateException("ReSync connection cleanup exceeded its deadline."));
+        try {
+            work.join();
+        } catch (IllegalStateException failure) {
+            throw asFailure(failure.getCause() == null ? failure : failure.getCause());
+        } finally {
+            if (interrupted) TaskIdentities.access.interrupt();
         }
     }
 

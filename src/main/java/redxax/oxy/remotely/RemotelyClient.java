@@ -398,7 +398,8 @@ public class RemotelyClient {
         CollaborationComposition current = collaboration;
         Async<Void> drain;
         try {
-            drain = current == null ? Async.completed(null) : current.drainedClose();
+            drain = (current == null ? Async.<Void>completed(null) : current.drainedClose())
+                .thenCompose(ignored -> flowManager == null ? Async.completed(null) : flowManager.drainedShutdown());
         } catch (Throwable failure) {
             failClose(attempt, failure);
             return;

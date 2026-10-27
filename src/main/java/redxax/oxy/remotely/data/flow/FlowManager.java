@@ -800,7 +800,7 @@ public class FlowManager {
     private boolean cacheCleanupPending = true;
     private boolean instanceCleanupPending = true;
     private final Set<String> pendingShutdownServerIds = new TreeSet<>();
-    private RuntimeException lastShutdownFailure;
+    private Async<Void> shutdownWork;
     private int activeCoreUiEffects;
     private final SyncedResourceCache<GuiDefinition> guiStore = new SyncedResourceCache<>(GuiDefinition::getId, g -> g.getTitle() != null ? g.getTitle() : g.getId());
     private final SyncedResourceCache<ScoreboardDefinition> scoreboardStore = new SyncedResourceCache<>(ScoreboardDefinition::getId, s -> s.getTitle() != null ? s.getTitle() : s.getId());
@@ -1336,47 +1336,70 @@ public class FlowManager {
     }
 
     public void shutdown() {
-        requireExternalShutdown(coreUiEffectDepth.get());
-        studioOpenGeneration.incrementAndGet();
-        List<Map.Entry<String, CoreGraphListenerSubscription>> subscriptions = List.of();
+        Async<Void> work = drainedShutdown();
+        work.whenComplete((ignored, failure) -> {
+            synchronized (coreLifecycleLock) { coreLifecycleLock.notifyAll(); }
+        });
         boolean interrupted = false;
-        RuntimeException concurrentFailure = null;
-        boolean performShutdown = true;
         synchronized (coreLifecycleLock) {
-            if (shutdownComplete) {
-                return;
-            }
-            boolean waitedForShutdown = false;
-            while (shutdownInProgress) {
-                waitedForShutdown = true;
+            while (!work.isDone()) {
                 try {
                     coreLifecycleLock.wait();
-                } catch (InterruptedException exception) {
+                } catch (InterruptedException error) {
                     interrupted = true;
                 }
             }
-            if (shutdownComplete) {
-                if (interrupted) {
-                    TaskIdentities.access.interrupt();
-                }
-                return;
-            }
-            if (waitedForShutdown && lastShutdownFailure != null) {
-                concurrentFailure = lastShutdownFailure;
-                performShutdown = false;
-            }
-            if (!performShutdown) {
-                if (interrupted) {
-                    TaskIdentities.access.interrupt();
-                }
-                throw concurrentFailure;
-            }
+        }
+        if (interrupted) TaskIdentities.access.interrupt();
+        Throwable failure = work.failure();
+        if (failure instanceof RuntimeException error) throw error;
+        if (failure != null) throw new IllegalStateException("FlowManager shutdown failed.", failure);
+    }
+
+    public Async<Void> drainedShutdown() {
+        requireExternalShutdown(coreUiEffectDepth.get());
+        Async<Void> work;
+        synchronized (coreLifecycleLock) {
+            if (shutdownComplete) return Async.completed(null);
+            if (shutdownInProgress) return observeShutdown(shutdownWork);
+            work = Async.pending();
+            shutdownWork = work;
             shutdownInProgress = true;
             closed = true;
+            studioOpenGeneration.incrementAndGet();
+        }
+        try {
+            Async.supplyAsync(this::prepareShutdown).thenCompose(failure -> {
+                if (!connectionCleanupPending) return Async.completed(failure);
+                return connectionManager.drainedShutdown().handle((ignored, error) -> {
+                    connectionCleanupPending = connectionManager.hasFlowClients();
+                    return appendShutdownFailure(failure, error);
+                });
+            }).thenApplyAsync(this::clearShutdownResources).whenComplete((failure, error) ->
+                finishShutdown(work, error == null ? failure : appendShutdownFailure(failure, error)));
+        } catch (Throwable failure) {
+            finishShutdown(work, appendShutdownFailure(null, failure));
+        }
+        return observeShutdown(work);
+    }
+
+    private static Async<Void> observeShutdown(Async<Void> work) {
+        Async<Void> result = Async.pending();
+        work.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
+    }
+
+    private RuntimeException prepareShutdown() {
+        List<Map.Entry<String, CoreGraphListenerSubscription>> subscriptions;
+        boolean interrupted = false;
+        synchronized (coreLifecycleLock) {
             while (activeCoreUiEffects > 0) {
                 try {
                     coreLifecycleLock.wait();
-                } catch (InterruptedException exception) {
+                } catch (InterruptedException error) {
                     interrupted = true;
                 }
             }
@@ -1413,15 +1436,11 @@ public class FlowManager {
                 shutdownFailure = appendShutdownFailure(shutdownFailure, error);
             }
         }
-        if (connectionCleanupPending) {
-            try {
-                connectionManager.shutdownAll();
-            } catch (Throwable error) {
-                shutdownFailure = appendShutdownFailure(shutdownFailure, error);
-            } finally {
-                connectionCleanupPending = connectionManager.hasFlowClients();
-            }
-        }
+        if (interrupted) TaskIdentities.access.interrupt();
+        return shutdownFailure;
+    }
+
+    private RuntimeException clearShutdownResources(RuntimeException shutdownFailure) {
         if (cacheCleanupPending) {
             try {
                 RuntimeException cacheFailure = clearShutdownCaches();
@@ -1444,24 +1463,21 @@ public class FlowManager {
                 shutdownFailure = appendShutdownFailure(shutdownFailure, error);
             }
         }
-        boolean cleanupRemaining;
+        return shutdownFailure;
+    }
+
+    private void finishShutdown(Async<Void> work, RuntimeException failure) {
         synchronized (coreLifecycleLock) {
-            cleanupRemaining = !coreGraphListenerSubscriptions.isEmpty()
+            boolean cleanupRemaining = !coreGraphListenerSubscriptions.isEmpty()
                 || handoffCleanupPending
                 || connectionCleanupPending
                 || cacheCleanupPending
                 || instanceCleanupPending;
-            shutdownComplete = !cleanupRemaining;
+            shutdownComplete = !cleanupRemaining && failure == null;
             shutdownInProgress = false;
-            lastShutdownFailure = shutdownFailure;
-            coreLifecycleLock.notifyAll();
         }
-        if (interrupted) {
-            TaskIdentities.access.interrupt();
-        }
-        if (shutdownFailure != null) {
-            throw shutdownFailure;
-        }
+        if (failure == null) work.complete(null);
+        else work.fail(failure);
     }
 
     private void shutdownCreationJournalScheduler() {

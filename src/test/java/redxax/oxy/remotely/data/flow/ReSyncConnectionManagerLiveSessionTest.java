@@ -503,6 +503,30 @@ class ReSyncConnectionManagerLiveSessionTest {
     }
 
     @Test
+    void drainedShutdownWaitsForSlowCleanupWithoutFailingOtherCallers() throws Exception {
+        ReSyncConnectionManager manager = new ReSyncConnectionManager(null, null);
+        BlockingCloseTransport transport = new BlockingCloseTransport();
+        manager.activateLiveSession(new ReSyncLiveServerSession("shutdown:slow", "Server", transport));
+        CountDownLatch finished = new CountDownLatch(2);
+        Async<Void> first = manager.drainedShutdown();
+        first.whenComplete((ignored, failure) -> finished.countDown());
+        try {
+            assertTrue(transport.closeEntered.await(2, TimeUnit.SECONDS));
+            Async<Void> second = manager.drainedShutdown();
+            second.whenComplete((ignored, failure) -> finished.countDown());
+            assertFalse(finished.await(1200, TimeUnit.MILLISECONDS));
+            assertFalse(second.isDone());
+            transport.allowClose.countDown();
+            assertTrue(finished.await(2, TimeUnit.SECONDS));
+            assertNull(first.failure());
+            assertNull(second.failure());
+        } finally {
+            transport.allowClose.countDown();
+            manager.shutdownAll();
+        }
+    }
+
+    @Test
     void ownershipLocksAreReclaimedAfterShutdown() throws Exception {
         ReSyncConnectionManager manager = new ReSyncConnectionManager(null, null);
         manager.activateLiveSession(new ReSyncLiveServerSession("shutdown:first", "First", new TestTransport()));
