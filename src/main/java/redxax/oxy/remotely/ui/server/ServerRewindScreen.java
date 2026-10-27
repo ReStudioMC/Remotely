@@ -67,7 +67,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
     private final MountableButtonWidget changeMessage = row("History Notice", "", "info.png");
     private final CodeEditorWidget editor = new CodeEditorWidget(0, 0, 400, 300);
     private final DiffSyntaxHighlighter syntax = new DiffSyntaxHighlighter();
-    private final TimelineWidget timeline = new TimelineWidget(0, 0, 400, 24);
+    private final TimelineWidget timeline = new TimelineWidget(0, 0, 400, 32);
     private SidePanel files;
     private Container history;
     private Container changes;
@@ -416,8 +416,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
         timeline.setSelectedId(view.selectedId());
         timeline.setActive(view.browseable() && admittedFileEvents.size() > 1);
         fileHistorySection.setVisible(!view.inspectedPath().isBlank() && admittedFileEvents.size() > 1);
-        String date = admittedFileEvents.stream().filter(event -> event.id().equals(view.selectedId())).map(RewindView.Event::label).findFirst().orElse(view.selectedDescription());
-        fileHistorySection.setTitleBadge(date + " • " + admittedFileEvents.size() + " Versions");
+        fileHistorySection.setTitleBadge(admittedFileEvents.size() + " Versions");
     }
 
     private void updateDocument(RewindDiffDocument next, String path) {
