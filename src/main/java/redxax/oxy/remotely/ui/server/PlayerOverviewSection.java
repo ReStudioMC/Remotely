@@ -65,7 +65,7 @@ final class PlayerOverviewSection implements AutoCloseable {
         nearby.setRows(List.of(new PopupWidget.PopupRow.Builder("", map).minHeight(MIN_MAP_HEIGHT).build()));
         nearby.fitContentHeight();
         mapChrome = nearby.getHeight() - map.getHeight();
-        identity = new MountableButtonWidget.Builder(PlayerDetails.name(screen.player)).iconPath("steve.png").build();
+        identity = new MountableButtonWidget.Builder(PlayerDetails.name(screen.player)).iconPath("steve.png").iconInset(0).build();
         identity.setHeight(34);
         controls = PlayerActionMenu.mount(identity, screen, () -> screen.player, screen.controller);
         identity.setOnClick(screen::copyUuid);

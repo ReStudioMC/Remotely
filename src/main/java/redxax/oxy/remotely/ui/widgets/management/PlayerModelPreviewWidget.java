@@ -324,6 +324,10 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             chat.accept(event.component(), event.message());
             return;
         }
+        if ("command".equals(event.action())) {
+            chat.acceptCommand(event.message());
+            return;
+        }
         if ("breakStop".equals(event.action())) {
             pendingSwing = null;
             return;

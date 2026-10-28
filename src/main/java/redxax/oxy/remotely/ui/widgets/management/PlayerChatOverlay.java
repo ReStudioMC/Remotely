@@ -50,6 +50,18 @@ public final class PlayerChatOverlay {
         if ((component == null || component.isBlank()) && plain.isBlank()) return;
         MinecraftTextComponent text = component == null || component.isBlank() ? MinecraftTextComponents.literal(plain) : MinecraftTextComponents.fromJson(component);
         if (!text.hasText() && text.raw().isEmpty()) text = MinecraftTextComponents.literal(plain);
+        add(text, plain);
+    }
+
+    public void acceptCommand(String command) {
+        if (command == null || command.isBlank()) return;
+        String value = command.startsWith("/") ? command : "/" + command;
+        MinecraftTextComponent text = MinecraftTextComponents.fromMap(Map.of("text", "[Command] ", "color", "yellow",
+                "extra", List.of(Map.of("text", value, "color", "white"))));
+        add(text, "[Command] " + value);
+    }
+
+    private void add(MinecraftTextComponent text, String plain) {
         messages.addFirst(new Message(text, plain, System.nanoTime()));
         while (messages.size() > MAX_LINES) messages.removeLast();
         version++;
