@@ -19,6 +19,7 @@ public record ReSyncResourceDragPayload(String type, String id, String displayNa
     public static final String DIALOG = "dialog";
     public static final String TRADE_PROFILE = "trade_profile";
     public static final String NPC_DEFINITION = "npc_definition";
+    public static final String HISTORY_TYPE_DEFINITION = "history_type_definition";
     public static final String LOOT_TABLE = "loot_table";
     public static final String VARIABLE_DEFINITION = "variable_definition";
     public static final String TIMER_DEFINITION = "timer_definition";
@@ -43,7 +44,7 @@ public record ReSyncResourceDragPayload(String type, String id, String displayNa
             || COMPONENT_BUILDER.equals(type)
             || MOTD_PROFILE.equals(type) || MESSAGE_RULE.equals(type)
             || RECIPE_DEFINITION.equals(type) || TEXT_TEMPLATE.equals(type) || ADVANCEMENT_TREE.equals(type) || DIALOG.equals(type)
-            || TRADE_PROFILE.equals(type) || NPC_DEFINITION.equals(type) || LOOT_TABLE.equals(type)
+            || TRADE_PROFILE.equals(type) || NPC_DEFINITION.equals(type) || LOOT_TABLE.equals(type) || HISTORY_TYPE_DEFINITION.equals(type)
             || VARIABLE_DEFINITION.equals(type) || TIMER_DEFINITION.equals(type) || SCHEDULE_DEFINITION.equals(type)
             || WORLDGEN.equals(type) || WORLD.equals(type);
     }

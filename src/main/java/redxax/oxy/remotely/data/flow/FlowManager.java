@@ -8130,6 +8130,7 @@ public class FlowManager {
         } else if (type == ReSyncResourceType.DIALOG && item instanceof JsonObject dialog) {
             handleDialogDataReceived(serverId, dialog);
         } else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION
+            || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION
             || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) {
             handleFocusedJsonResourceDataReceived(serverId, type, resource);
         }
@@ -10930,7 +10931,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
                  ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.LOOT_TABLE -> {
+                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
                 if (resourceType != null) {
                     deleteJsonResource(serverId, resourceType, id);
@@ -10999,7 +11000,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
                  ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.LOOT_TABLE -> {
+                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
                 JsonObject resource = payload != null && payload.isJsonObject() ? payload.getAsJsonObject() : null;
                 if (resourceType != null && resource != null) {
@@ -11077,6 +11078,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.DIALOG -> "Dialogs";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trades";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPCs";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Types";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Tables";
             default -> "Flows";
         };
@@ -11110,6 +11112,7 @@ public class FlowManager {
             || type == ReSyncResourceType.DIALOG
             || type == ReSyncResourceType.TRADE_PROFILE
             || type == ReSyncResourceType.NPC_DEFINITION
+            || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION
             || type == ReSyncResourceType.LOOT_TABLE
             || type == ReSyncResourceType.VARIABLE_DEFINITION
             || type == ReSyncResourceType.TIMER_DEFINITION
@@ -11279,6 +11282,10 @@ public class FlowManager {
                 offers.add(offer);
                 resource.add("offers", offers);
                 resource.add("hooks", new JsonObject());
+            }
+            case HISTORY_TYPE_DEFINITION -> {
+                resource.addProperty("displayName", "History Type");
+                resource.addProperty("description", "");
             }
             case NPC_DEFINITION -> {
                 resource.addProperty("entityType", "villager");
@@ -14321,7 +14328,7 @@ public class FlowManager {
             case SCOREBOARD -> createDefaultScoreboard(id);
             case TAB -> createDefaultTab(id);
             case CUSTOM_CONTENT -> buildCustomContentForCreation(id, templateName);
-            case VARIABLE_DEFINITION, TIMER_DEFINITION, SCHEDULE_DEFINITION, COMPONENT_BUILDER ->
+            case VARIABLE_DEFINITION, TIMER_DEFINITION, SCHEDULE_DEFINITION, COMPONENT_BUILDER, HISTORY_TYPE_DEFINITION ->
                 buildAutomationResourceForCreation(type, id, templateName);
             default -> defaultJsonResource(type, id, folder);
         };
@@ -14946,6 +14953,7 @@ public class FlowManager {
     }
 
     public boolean renameJsonResource(String serverId, ReSyncResourceType type, String oldId, String newId) {
+        if (type == ReSyncResourceType.HISTORY_TYPE_DEFINITION) return false;
         SyncedResourceCache<JsonObject> store = jsonResourceStores.get(type);
         return store != null && renameResource(store, serverId, oldId, newId, type);
     }

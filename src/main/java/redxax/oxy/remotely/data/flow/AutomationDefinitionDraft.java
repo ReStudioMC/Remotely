@@ -12,6 +12,7 @@ import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.player.HistoryTypeDefinition;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -27,9 +28,10 @@ public final class AutomationDefinitionDraft {
     public static final String TIMER = "timer_definition";
     public static final String SCHEDULE = "schedule_definition";
     public static final String COMPONENT_BUILDER = "component_builder";
+    public static final String HISTORY_TYPE = "history_type_definition";
     public static final String CORE_OWNER = "restudio.resync";
 
-    private static final Set<String> TYPES = Set.of(VARIABLE, TIMER, SCHEDULE, COMPONENT_BUILDER);
+    private static final Set<String> TYPES = Set.of(VARIABLE, TIMER, SCHEDULE, COMPONENT_BUILDER, HISTORY_TYPE);
     private static final Set<String> TARGET_TYPES = Set.of("flow", "function", "command");
     private static final List<String> COMMON_FIELDS = List.of("name", "description", "scope", "persistent");
 
@@ -85,6 +87,7 @@ public final class AutomationDefinitionDraft {
                 "initialDelay", "dateTime", "timeZone", "cron", "overlapPolicy", "existingTaskPolicy",
                 "failurePolicy", "offlinePolicy", "missedRunPolicy"));
             case COMPONENT_BUILDER -> List.of("name", "description", "scopeKind", "scopeValue");
+            case HISTORY_TYPE -> List.of("name", "description");
             default -> throw new IllegalArgumentException("Unsupported automation type: " + type);
         };
     }
@@ -134,7 +137,7 @@ public final class AutomationDefinitionDraft {
         if (folder != null && !folder.isBlank()) {
             value.addProperty("folder", folder.trim());
         }
-        value.addProperty("name", exactId);
+        value.addProperty(HISTORY_TYPE.equals(type) ? "displayName" : "name", exactId);
         value.addProperty("description", "");
         switch (type) {
             case VARIABLE -> {
@@ -178,6 +181,8 @@ public final class AutomationDefinitionDraft {
                 value.add("scope", scope);
                 value.add("components", new JsonObject());
             }
+            case HISTORY_TYPE -> {
+            }
             default -> throw new IllegalArgumentException("Unsupported automation type: " + type);
         }
         return prepare(type, exactId, value).document();
@@ -213,7 +218,7 @@ public final class AutomationDefinitionDraft {
         requireType(type);
         JsonObject value = Objects.requireNonNull(document, "Automation document is required");
         return switch (field) {
-            case "name" -> name(value);
+            case "name" -> HISTORY_TYPE.equals(type) ? text(value, "displayName", text(value, "id", "")) : name(value);
             case "scope" -> text(value, field, VARIABLE.equals(type) ? "flow" : "server");
             case "persistent" -> text(value, field, "false");
             case "valueType" -> text(value, field, text(value, "type", "any"));
@@ -242,7 +247,10 @@ public final class AutomationDefinitionDraft {
         Objects.requireNonNull(document, "Automation document is required");
         String value = newValue != null ? newValue.trim() : "";
         switch (field) {
-            case "name" -> putName(document, value);
+            case "name" -> {
+                if (HISTORY_TYPE.equals(type)) putText(document, "displayName", value);
+                else putName(document, value);
+            }
             case "persistent" -> document.addProperty(field, Boolean.parseBoolean(value));
             case "defaultDuration", "tickInterval", "duration", "initialDelay" -> putNumber(document, field, value);
             case "defaultValue" -> putDefaultValue(document, value);
@@ -280,6 +288,10 @@ public final class AutomationDefinitionDraft {
     }
 
     private static void validate(String type, JsonObject value, Set<String> catalogTypes) {
+        if (HISTORY_TYPE.equals(type)) {
+            HistoryTypeDefinition.from(value);
+            return;
+        }
         if (SCHEDULE.equals(type)) {
             validateTimingRepresentations(value);
         }

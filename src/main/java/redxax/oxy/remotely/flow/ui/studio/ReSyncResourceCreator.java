@@ -441,6 +441,7 @@ public final class ReSyncResourceCreator {
                  ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE,
                  ReSyncResourceDragPayload.ADVANCEMENT_TREE, ReSyncResourceDragPayload.DIALOG,
                  ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
+                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION,
                  ReSyncResourceDragPayload.LOOT_TABLE, ReSyncResourceDragPayload.VARIABLE_DEFINITION,
                  ReSyncResourceDragPayload.TIMER_DEFINITION, ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
@@ -494,6 +495,7 @@ public final class ReSyncResourceCreator {
             case ReSyncResourceDragPayload.DIALOG -> "newDialog";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "newTradeProfile";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "newNpc";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "newHistoryType";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "newLootTable";
             case ReSyncResourceDragPayload.WORLDGEN -> "newWorldGen";
             case ReSyncResourceDragPayload.WORLD -> "newWorld";
@@ -537,6 +539,7 @@ public final class ReSyncResourceCreator {
             case ReSyncResourceDragPayload.DIALOG -> "Dialog";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table";
             case ReSyncResourceDragPayload.WORLDGEN -> "WorldGen";
             case ReSyncResourceDragPayload.WORLD -> "World";

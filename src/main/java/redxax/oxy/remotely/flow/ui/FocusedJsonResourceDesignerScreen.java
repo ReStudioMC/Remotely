@@ -3247,6 +3247,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "Chat Designer";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade Designer";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC Designer";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type Designer";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table Designer";
             default -> "Resource Designer";
         };
@@ -3261,6 +3262,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "chat.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "resources.png";
             default -> "edit.png";
         };

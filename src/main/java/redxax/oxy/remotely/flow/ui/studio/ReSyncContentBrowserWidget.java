@@ -2070,6 +2070,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             .addItem("New Dialog", "VanillaButton.png", "Create Dialog", "dialog dialogue", () -> showCreateResourcePopup(ReSyncResourceDragPayload.DIALOG, targetFolder))
             .addItem("New Trade", "trade.png", "Create Trade", "trade profile merchant", () -> showCreateResourcePopup(ReSyncResourceDragPayload.TRADE_PROFILE, targetFolder))
             .addItem("New NPC", "steve.png", "Create NPC", "npc entity", () -> showCreateResourcePopup(ReSyncResourceDragPayload.NPC_DEFINITION, targetFolder))
+            .addItem("New History Type", "history.png", "Create History Type", "history player event activity type", () -> showCreateResourcePopup(ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, targetFolder))
             .addItem("New Loot Table", "resources.png", "Create Loot Table", "loot table drops", () -> showCreateResourcePopup(ReSyncResourceDragPayload.LOOT_TABLE, targetFolder))
             .addItem("New Text", "text.png", "Create Text", "text template", () -> showCreateResourcePopup(ReSyncResourceDragPayload.TEXT_TEMPLATE, targetFolder))
             .addItem("New Variable", "snippets.png", "Create Variable", "variable reusable value", () -> showCreateResourcePopup(ReSyncResourceDragPayload.VARIABLE_DEFINITION, targetFolder))
@@ -2438,7 +2439,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.COMMAND -> screen.openWorkspaceResource(type, id);
             case ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD, ReSyncResourceDragPayload.TAB, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.LOOT_TABLE -> screen.openStudioDesigner(type, id);
+                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> screen.openStudioDesigner(type, id);
             case ReSyncResourceDragPayload.CUSTOM_CONTENT -> {
                 if (resource instanceof CustomContentDefinition definition && definition.getGraph() != null) {
                     FlowGraph graph = definition.getGraph();
@@ -2600,7 +2601,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         if (selection.selectedCount() != 1 || selection.size() != 1) return false;
         if (!selection.folders().isEmpty()) return true;
         ReSyncProjectMetadata.ResourceEntry resource = selection.resources().getFirst();
-        if (coreRenameBlocked(resource)) return false;
+        if (coreRenameBlocked(resource) || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(resource.getType())) return false;
         return switch (resource.getType()) {
             case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION, ReSyncResourceDragPayload.COMMAND,
                  ReSyncResourceDragPayload.CUSTOM_CONTENT, ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD,
@@ -2608,7 +2609,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.MESSAGE_RULE, ReSyncResourceDragPayload.RECIPE_DEFINITION,
                  ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE,
-                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
+                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
                  ReSyncResourceDragPayload.VARIABLE_DEFINITION, ReSyncResourceDragPayload.TIMER_DEFINITION,
                  ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> true;
             default -> false;
@@ -2632,7 +2633,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.MESSAGE_RULE, ReSyncResourceDragPayload.RECIPE_DEFINITION,
                  ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE,
-                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
+                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
                  ReSyncResourceDragPayload.WORLDGEN, ReSyncResourceDragPayload.WORLD,
                  ReSyncResourceDragPayload.VARIABLE_DEFINITION, ReSyncResourceDragPayload.TIMER_DEFINITION,
                  ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> true;
@@ -3060,6 +3061,10 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         if (manager == null) {
             return false;
         }
+        if (selectedResource != null && ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(selectedResource.getType())) {
+            new Notification("History Type", "Edit The Name In The History Type Designer", Notification.Type.INFO);
+            return false;
+        }
         if (selectedFolder != null) {
             return renameSelectedFolder(manager, newId);
         }
@@ -3098,7 +3103,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
                  ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.LOOT_TABLE, ReSyncResourceDragPayload.VARIABLE_DEFINITION,
+                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE, ReSyncResourceDragPayload.VARIABLE_DEFINITION,
                  ReSyncResourceDragPayload.TIMER_DEFINITION, ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(selectedResource.getType());
                 yield resourceType != null && manager.renameJsonResource(screen.studioServerId(), resourceType, oldId, newId);

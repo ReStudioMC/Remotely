@@ -13387,7 +13387,7 @@ public class ReSyncFlowClient {
                             }
                             fm.openStudioDocument(serverId, ReSyncProjectMetadata.resourceKey(type.typeId(), itemId),
                                 screen -> screen.openWorkspaceDesigner(type.typeId(), itemId, false));
-                        } else if (type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.LOOT_TABLE
+                        } else if (type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE
                             || type == ReSyncResourceType.VARIABLE_DEFINITION || type == ReSyncResourceType.TIMER_DEFINITION || type == ReSyncResourceType.SCHEDULE_DEFINITION
                             || item instanceof JsonObject) {
                             fm.openStudioDocument(serverId, ReSyncProjectMetadata.resourceKey(type.typeId(), itemId),
@@ -13465,7 +13465,7 @@ public class ReSyncFlowClient {
         else if (type == ReSyncResourceType.TAB) fm.handleTabDataReceived(serverId, (TabDefinition) item);
         else if (type == ReSyncResourceType.ADVANCEMENT_TREE && item instanceof JsonObject tree) fm.handleAdvancementTreeDataReceived(serverId, tree);
         else if (type == ReSyncResourceType.DIALOG && item instanceof JsonObject dialog) fm.handleDialogDataReceived(serverId, dialog);
-        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) fm.handleFocusedJsonResourceDataReceived(serverId, type, resource);
+        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) fm.handleFocusedJsonResourceDataReceived(serverId, type, resource);
     }
 
     private void markResourceSaved(FlowManager fm, ReSyncResourceType type, String id) {

@@ -60,7 +60,8 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private static final long REFRESH_INTERVAL = 2000L;
     private static final Set<String> TARGET_TYPES = Set.of("flow", "function", "command");
     private static final List<String> SUBRESOURCE_TYPES = List.of(AutomationDefinitionDraft.VARIABLE,
-        AutomationDefinitionDraft.TIMER, AutomationDefinitionDraft.SCHEDULE, AutomationDefinitionDraft.COMPONENT_BUILDER);
+        AutomationDefinitionDraft.TIMER, AutomationDefinitionDraft.SCHEDULE, AutomationDefinitionDraft.COMPONENT_BUILDER,
+        AutomationDefinitionDraft.HISTORY_TYPE);
     private static final int HEADER_HEIGHT = 36;
     private static final int NAVIGATION_WIDTH = 258;
     private static final int CONTROL_WIDTH = 150;
@@ -210,6 +211,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             case AutomationDefinitionDraft.TIMER -> "history.png";
             case AutomationDefinitionDraft.SCHEDULE -> "calendar.png";
             case AutomationDefinitionDraft.COMPONENT_BUILDER -> "item.png";
+            case AutomationDefinitionDraft.HISTORY_TYPE -> "history.png";
             default -> "resources.png";
         };
     }
@@ -1355,7 +1357,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             ? new AutomationDefinitionDraft.Target("function", "select_target") : null;
         JsonObject seed = AutomationDefinitionDraft.create(type, "newAutomation", targetFolder, target);
         seed.addProperty("id", "");
-        seed.addProperty("name", "");
+        seed.addProperty(AutomationDefinitionDraft.HISTORY_TYPE.equals(type) ? "displayName" : "name", "");
         replaceDraft(seed);
         creating = true;
         activeId = "";
@@ -2161,6 +2163,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             case AutomationDefinitionDraft.TIMER -> "Timer";
             case AutomationDefinitionDraft.SCHEDULE -> "Schedule";
             case AutomationDefinitionDraft.COMPONENT_BUILDER -> "Component Builder";
+            case AutomationDefinitionDraft.HISTORY_TYPE -> "History Type";
             default -> "Automation";
         };
     }
@@ -2175,6 +2178,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             case AutomationDefinitionDraft.TIMER -> "Named countdowns you start, pause, and check. Use these for minigames, cooldowns, and timed states.";
             case AutomationDefinitionDraft.SCHEDULE -> "Reusable timed jobs that run a Function, Flow, or Command after a delay, at a time, on a repeat, or on a cron pattern.";
             case AutomationDefinitionDraft.COMPONENT_BUILDER -> "Reusable item component templates for dynamic, category, tag, or item targets.";
+            case AutomationDefinitionDraft.HISTORY_TYPE -> "Named player events that flows record with Log Player History. Changing the name keeps existing history grouped together.";
             default -> "Sub Resources";
         };
     }

@@ -5257,6 +5257,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             case ReSyncResourceDragPayload.DIALOG -> "VanillaButton.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
+            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             case ReSyncResourceDragPayload.WORLDGEN -> "map.png";
             case ReSyncResourceDragPayload.WORLD -> "earth.png";
             case ReSyncResourceDragPayload.VARIABLE_DEFINITION -> "snippets.png";
