@@ -7,6 +7,7 @@ import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
 import redxax.oxy.remotely.data.player.ControllerPlayerHistory;
+import redxax.oxy.remotely.data.player.ReSyncPlayerHistory;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 
@@ -107,6 +108,7 @@ public class PlayerManagerController {
     private int uiToken = 0;
     private volatile int playerActionsLoadToken = 0;
     private final Set<PlayerWatch> reSyncWatches = new HashSet<>();
+    private final Set<HistoryWatch> historyWatches = new HashSet<>();
     private ReSyncFlowClient reSyncWatchClient;
     private final Map<UUID, UnifiedPlayer> operationPlayers = BrowserSafeState.map();
     private final PlayerOperationRouter operationRouter = new PlayerOperationRouter();
@@ -343,7 +345,9 @@ public class PlayerManagerController {
             .map(UnifiedPlayer::getUuid)
             .findFirst().orElse(null)).orElse(null);
         IPlayerHistoryProvider standardHistory = playerHistory == null ? null : playerHistory.provider();
-        this.historyProvider = new ControllerPlayerHistory(query -> capabilities.playerHistory(instance, query), () -> backendPlayers, standardHistory);
+        ReSyncPlayerHistory archive = new ReSyncPlayerHistory(path -> capabilities.listFiles(instance, path), path -> capabilities.readFile(instance, path));
+        this.historyProvider = new ControllerPlayerHistory(query -> capabilities.playerHistory(instance, query), () -> backendPlayers, standardHistory, archive);
+        playerService.registerSource(archive);
 
         List<IPlayerSource> standardSources = capabilities.standardPlayerSources(instance, api, null, playerHistory == null ? null : playerHistory.collector());
         for (IPlayerSource source : standardSources) {
@@ -376,6 +380,7 @@ public class PlayerManagerController {
 
     private synchronized void clearReSyncWatches() {
         for (PlayerWatch watch : List.copyOf(reSyncWatches)) watch.close();
+        for (HistoryWatch watch : List.copyOf(historyWatches)) watch.close();
         reSyncWatchClient = null;
     }
 
@@ -1067,6 +1072,14 @@ public class PlayerManagerController {
         return watch;
     }
 
+    public synchronized AutoCloseable watchHistory(UUID player, Set<String> categories) {
+        HistoryWatch watch = new HistoryWatch(player, Set.copyOf(categories));
+        historyWatches.add(watch);
+        syncReSyncWatches();
+        watch.bind(reSyncWatchClient);
+        return watch;
+    }
+
     ReSyncFlowClient playerVisualClient() {
         FlowManager manager = RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();
         ReSyncFlowClient client = manager == null || !isReSyncPlayerManagementAvailable() ? null : manager.ensureFlowClient(getReSyncServerId());
@@ -1076,9 +1089,66 @@ public class PlayerManagerController {
     private synchronized void syncReSyncWatches() {
         FlowManager manager = RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();
         ReSyncFlowClient next = manager == null || !isReSyncPlayerManagementAvailable() ? null : manager.ensureFlowClient(getReSyncServerId());
+        if (historyProvider != null) historyProvider.streaming(!historyWatches.isEmpty() && next != null && next.supportsPlayerHistory()
+                && historyWatches.stream().allMatch(watch -> watch.ready && watch.source == next));
         if (next == reSyncWatchClient) return;
         reSyncWatchClient = next;
         for (PlayerWatch watch : reSyncWatches) watch.bind(next);
+        for (HistoryWatch watch : historyWatches) watch.bind(next);
+    }
+
+    private final class HistoryWatch implements AutoCloseable {
+        private final UUID player;
+        private final Set<String> categories;
+        private volatile ReSyncFlowClient source;
+        private AutoCloseable lease;
+        private volatile long binding;
+        private volatile boolean closed;
+        private volatile boolean ready;
+
+        private HistoryWatch(UUID player, Set<String> categories) {
+            this.player = player;
+            this.categories = categories;
+        }
+
+        private void bind(ReSyncFlowClient next) {
+            if (closed || source == next) return;
+            long ticket = ++binding;
+            ready = false;
+            if (lease != null) {
+                try { lease.close(); } catch (Exception ignored) { }
+            }
+            source = next;
+            lease = next == null ? null : next.watchPlayerHistory(player, categories, update -> ScreenManager.getInstance().execute(() -> {
+                if (closed || ticket != binding || source != next || next != reSyncWatchClient || playerAnalytics == null) return;
+                if ("historyReset".equals(update.getType())) {
+                    ready = "subscription".equals(update.getReason());
+                    syncReSyncWatches();
+                    playerAnalytics.backfillChanged(playerService.getRegistry().getAll());
+                    return;
+                }
+                if (update.getPlayerId() == null) return;
+                UUID id;
+                try { id = UUID.fromString(update.getPlayerId()); } catch (IllegalArgumentException ignored) { return; }
+                PlayerDossier dossier = getPlayerDossier(id);
+                if (dossier != null && playerService.getRegistry().get(id) == null) {
+                    PlayerUpdateBatch discovered = new PlayerUpdateBatch("history", 0);
+                    discovered.add(new PlayerUpdateBatch.PlayerUpdate(id, dossier.getPlayerName()));
+                    playerService.submitUpdate(discovered);
+                }
+                playerAnalytics.activityChanged(id);
+            }));
+        }
+
+        @Override public void close() {
+            synchronized (PlayerManagerController.this) {
+                if (closed) return;
+                bind(null);
+                closed = true;
+                historyWatches.remove(this);
+                syncReSyncWatches();
+            }
+        }
     }
 
     private final class PlayerWatch implements AutoCloseable {

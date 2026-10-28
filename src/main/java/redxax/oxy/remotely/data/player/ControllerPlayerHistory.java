@@ -2,7 +2,6 @@ package redxax.oxy.remotely.data.player;
 
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.managed.SessionEvent;
-import redxax.oxy.remotely.data.managed.SessionEventType;
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerSnapshot;
 import restudio.rescreen.platform.Async;
@@ -12,6 +11,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -20,15 +20,25 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
     private final Function<PlayerHistory.Query, Async<PlayerHistory>> read;
     private final Supplier<PlayerSnapshot> snapshot;
     private final IPlayerHistoryProvider legacy;
+    private final IPlayerHistoryProvider archive;
     private final Map<UUID, Entry> resident = BrowserSafeState.map();
     private final Map<UUID, Async<List<PlayerSession>>> pending = BrowserSafeState.map();
-    private long generation;
+    private final Set<UUID> archiveFailures = BrowserSafeState.set();
+    private final Map<UUID, Merged> merged = BrowserSafeState.map();
+    private volatile long generation;
     private record Entry(PlayerSnapshot.Stamp stamp, List<PlayerSession> sessions, PlayerHistory.Coverage coverage) {}
+    private record Merged(PlayerSnapshot.Stamp captured, Object archived, List<PlayerSession> sessions) {}
 
     public ControllerPlayerHistory(Function<PlayerHistory.Query, Async<PlayerHistory>> read, Supplier<PlayerSnapshot> snapshot, IPlayerHistoryProvider legacy) {
+        this(read, snapshot, legacy, null);
+    }
+
+    public ControllerPlayerHistory(Function<PlayerHistory.Query, Async<PlayerHistory>> read, Supplier<PlayerSnapshot> snapshot,
+                                   IPlayerHistoryProvider legacy, IPlayerHistoryProvider archive) {
         this.read = read;
         this.snapshot = snapshot;
         this.legacy = legacy;
+        this.archive = archive;
     }
 
     @Override public void initialize() {}
@@ -36,19 +46,77 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
         generation++;
         resident.clear();
         pending.clear();
+        archiveFailures.clear();
+        merged.clear();
         if (legacy != null) legacy.shutdown();
+        if (archive != null) archive.shutdown();
     }
+
+    @Override public void refresh() {
+        resident.clear();
+        merged.clear();
+        if (archive != null) archive.refresh();
+    }
+
+    @Override public Async<Storage> storage() { return archive == null ? IPlayerHistoryProvider.super.storage() : archive.storage(); }
+    @Override public void streaming(boolean value) { if (archive != null) archive.streaming(value); }
 
     public boolean fresh() { PlayerSnapshot current = snapshot.get(); return current != null && current.fresh(System.currentTimeMillis()); }
 
     public boolean authoritative(UUID playerId) { return resident.containsKey(playerId); }
 
     public PlayerHistory.Coverage coverage(UUID playerId) {
+        if (archiveFailures.contains(playerId)) return PlayerHistory.Coverage.unknown();
         Entry entry = resident.get(playerId);
         return entry == null ? PlayerHistory.Coverage.unknown() : entry.coverage();
     }
 
     @Override public Async<List<PlayerSession>> getSessions(UUID playerId) {
+        long ticket = generation;
+        PlayerSnapshot requested = snapshot.get();
+        PlayerSnapshot.Stamp requestedStamp = requested == null ? null : requested.stamp();
+        Async<List<PlayerSession>> captured;
+        try { captured = capturedSessions(playerId); }
+        catch (RuntimeException failure) { captured = Async.failed(failure); }
+        if (archive == null) return captured;
+        Async<List<PlayerSession>> source = captured;
+        Async<Snapshot> archivedRead;
+        try { archivedRead = archive.snapshot(playerId); }
+        catch (RuntimeException failure) { archivedRead = Async.failed(failure); }
+        Async<Snapshot> archiveSource = archivedRead;
+        return Async.allOf(source.handle((sessions, failure) -> null), archiveSource.handle((sessions, failure) -> null)).thenApply(ignored -> {
+            if (ticket != generation) throw new IllegalStateException("Player History Source Changed");
+            List<PlayerSession> sessions = source.failure() == null ? source.join() : null;
+            Throwable failure = archiveSource.failure();
+            if (failure != null) {
+                archiveFailures.add(playerId);
+                if (sessions != null) return isolate(sessions);
+                throw new IllegalStateException("Player History Is Unavailable", failure);
+            }
+            archiveFailures.remove(playerId);
+            Snapshot archivedView = archiveSource.join();
+            List<PlayerSession> archived = archivedView.sessions();
+            if (sessions == null && archived.isEmpty()) {
+                throw new IllegalStateException("Player History Is Unavailable", source.failure());
+            }
+            Entry nativeEntry = resident.get(playerId);
+            PlayerSnapshot current = snapshot.get();
+            Object archiveStamp = archivedView.stamp();
+            boolean cacheable = sessions != null && nativeEntry != null && current != null && current.stamp().equals(requestedStamp)
+                    && nativeEntry.stamp().equals(requestedStamp) && archiveStamp != null;
+            Merged previous = merged.get(playerId);
+            if (cacheable && previous != null && previous.captured().equals(nativeEntry.stamp()) && previous.archived().equals(archiveStamp)) {
+                return isolate(previous.sessions(), 50000);
+            }
+            List<PlayerSession> result = new ArrayList<>(sessions == null ? List.of() : sessions);
+            result.addAll(archived);
+            if (cacheable) merged.put(playerId, new Merged(nativeEntry.stamp(), archiveStamp, List.copyOf(result)));
+            else merged.remove(playerId);
+            return isolate(result, 50000);
+        });
+    }
+
+    private Async<List<PlayerSession>> capturedSessions(UUID playerId) {
         PlayerSnapshot current = snapshot.get();
         Entry entry = resident.get(playerId);
         if (current != null && entry != null && entry.stamp().equals(current.stamp())) return Async.completed(entry.sessions()).thenApply(ControllerPlayerHistory::isolate);
@@ -58,7 +126,10 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
         long until = current == null ? System.currentTimeMillis() : Math.max(current.capturedAt(), current.coverage().until());
         Async<List<PlayerSession>> result = Async.pending();
         pending.put(playerId, result);
-        read.apply(new PlayerHistory.Query(playerId, 0, until, 500, "")).thenCompose(page -> {
+        Async<PlayerHistory> historyRead;
+        try { historyRead = read.apply(new PlayerHistory.Query(playerId, 0, until, 500, "")); }
+        catch (RuntimeException failure) { historyRead = Async.failed(failure); }
+        historyRead.thenCompose(page -> {
             if (!page.availability().available()) return legacy(playerId);
             return pages(playerId, page, new LinkedHashMap<>(), new LinkedHashMap<>(), 0, until, ticket);
         }).whenComplete((sessions, failure) -> {
@@ -70,12 +141,16 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
         return result.thenApply(ControllerPlayerHistory::isolate);
     }
 
-    private static List<PlayerSession> isolate(List<PlayerSession> sessions) {
+    static List<PlayerSession> isolate(List<PlayerSession> sessions) {
+        return isolate(sessions, 20000);
+    }
+
+    private static List<PlayerSession> isolate(List<PlayerSession> sessions, int limit) {
         int items = sessions.size();
-        if (items > 20000) throw new IllegalStateException("Player History Exceeds The Current View Limit");
+        if (items > limit) throw new IllegalStateException("Player History Exceeds The Current View Limit");
         for (PlayerSession session : sessions) {
             int events = session.events == null ? 0 : session.events.size();
-            if (events > 20000 - items) throw new IllegalStateException("Player History Exceeds The Current View Limit");
+            if (events > limit - items) throw new IllegalStateException("Player History Exceeds The Current View Limit");
             items += events;
         }
         List<PlayerSession> result = new ArrayList<>(sessions.size());
@@ -94,6 +169,8 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
                 SessionEvent eventCopy = new SessionEvent(event.timestamp, event.type, event.details);
                 eventCopy.id = event.id;
                 eventCopy.source = event.source;
+                eventCopy.title = event.title;
+                eventCopy.category = event.category;
                 copy.events.add(eventCopy);
             }
             result.add(copy);
@@ -165,9 +242,7 @@ public final class ControllerPlayerHistory implements IPlayerHistoryProvider {
                 target.endReason = "GAP";
                 sessions.put(target.id, target);
             }
-            SessionEventType type;
-            try { type = SessionEventType.valueOf(event.type()); } catch (IllegalArgumentException failure) { type = SessionEventType.OTHER; }
-            SessionEvent projected = new SessionEvent(event.time(), type, event.detail());
+            SessionEvent projected = new SessionEvent(event.time(), event.type(), event.detail());
             projected.id = item.getKey();
             projected.source = target.source;
             target.events.add(projected);

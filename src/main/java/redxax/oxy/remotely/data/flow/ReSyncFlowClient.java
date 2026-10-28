@@ -57,6 +57,7 @@ import redxax.oxy.remotely.flow.ui.TabDesignerScreen;
 import redxax.oxy.remotely.flow.ui.TradeDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ReSyncResourceDropCapabilities;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
+import restudio.resync.player.PlayerHistoryFeed;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
@@ -661,6 +662,8 @@ public class ReSyncFlowClient {
     }
     private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
     private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
+    private final Map<String, HistoryWatch> playerHistoryWatches = BrowserSafeState.map();
+    private record HistoryWatch(String id, UUID player, Set<String> categories, Consumer<PlayerTrackingUpdate> listener) {}
     private volatile AutoCloseable studioDataWatch;
     private boolean protocolWatchesHeld;
     private final Map<ReSyncResourceType, Set<String>> pendingOpenResources = BrowserSafeState.map();
@@ -10870,6 +10873,7 @@ public class ReSyncFlowClient {
             PlayerControlSnapshot capabilities = PlayerControlSnapshot.read(source, envelope);
             callbacks.add(() -> {
                 boolean supported = supportsPlayerVisuals();
+                boolean historySupported = supportsPlayerHistory();
                 synchronized (outboundLock) {
                     if (shutdownRequested || source == null || connectionSource != source
                         || !source.accepts(activeTransportGeneration)) return;
@@ -10881,6 +10885,54 @@ public class ReSyncFlowClient {
                     List<UUID> visualPlayers;
                     synchronized (this) { visualPlayers = List.copyOf(playerVisualListeners.keySet()); }
                     for (UUID id : visualPlayers) subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.PLAYER_VISUALS, id.toString()));
+                }
+                if (!historySupported && supportsPlayerHistory()) {
+                    List<String> watches;
+                    synchronized (ReSyncFlowClient.this) { watches = List.copyOf(playerHistoryWatches.keySet()); }
+                    for (String id : watches) subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.PLAYER_HISTORY, id));
+                }
+            });
+            return;
+        }
+        if ("player_history".equals(type) || "player_history_reset".equals(type)) {
+            ConnectionSource source = inboundSource.get();
+            if (source == null || FlowJson.integer(envelope, "version", 0) != PlayerHistoryFeed.VERSION) return;
+            String id = FlowJson.string(envelope, "watchId", "");
+            HistoryWatch watch;
+            synchronized (this) { watch = playerHistoryWatches.get(id); }
+            if (watch == null) return;
+            if (!PlayerHistoryFeed.scope(watch.player()).equals(FlowJson.string(envelope, "scope", ""))) return;
+            if ("player_history_reset".equals(type)) {
+                PlayerTrackingUpdate reset = new PlayerTrackingUpdate("historyReset", FlowJson.bool(envelope, "ready", false) ? "subscription" : "archivePending",
+                        watch.player() == null ? null : watch.player().toString(), null, List.of());
+                callbacks.add(() -> {
+                    synchronized (ReSyncFlowClient.this) {
+                        if (playerHistoryWatches.get(id) != watch || connectionSource(source.generation()) != source || shutdownRequested) return;
+                    }
+                    watch.listener().accept(reset);
+                });
+                return;
+            }
+            PlayerTrackingUpdate update = PlayerTrackingJson.read(envelope);
+            UUID player = UUID.fromString(update.getPlayerId());
+            boolean sessions = FlowJson.bool(envelope, "sessionChanged", false);
+            PlayerDossier dossier = update.getDossier();
+            if (watch.player() != null && !watch.player().equals(player) || dossier == null || !player.toString().equals(dossier.getPlayerId())
+                    || !PlayerHistoryFeed.scope(watch.player()).equals(FlowJson.string(envelope, "scope", ""))
+                    || !dossier.getFacets().isEmpty() || dossier.getRecentEvents().size() > 250 || dossier.getSessions().size() > 1
+                    || sessions && !PlayerHistoryFeed.includes(watch.categories(), "sessions")
+                    || !sessions && (!dossier.getSessions().isEmpty() || dossier.getActiveSession() != null)
+                    || dossier.getRecentEvents().stream().anyMatch(event -> !PlayerHistoryFeed.includes(watch.categories(), event.getCategory()))) return;
+            callbacks.add(() -> {
+                synchronized (ReSyncFlowClient.this) {
+                    if (playerHistoryWatches.get(id) != watch || connectionSource(source.generation()) != source || shutdownRequested) return;
+                }
+                if (client != null && client.getFlowManager() != null
+                        && client.getFlowManager().applyPlayerHistoryUpdate(serverId, this, source.generation(), update, sessions)) {
+                    synchronized (ReSyncFlowClient.this) {
+                        if (playerHistoryWatches.get(id) != watch || connectionSource(source.generation()) != source) return;
+                    }
+                    watch.listener().accept(update);
                 }
             });
             return;
@@ -17757,6 +17809,52 @@ public class ReSyncFlowClient {
 
     public boolean supportsPlayerVisuals() { return FlowJson.bool(getPlayerControlCapabilities(), "playerVisuals", false); }
 
+    public boolean supportsPlayerHistory() { return FlowJson.integer(getPlayerControlCapabilities(), "playerHistoryVersion", 0) == PlayerHistoryFeed.VERSION; }
+
+    public synchronized AutoCloseable watchPlayerHistory(UUID player, Set<String> categories, Consumer<PlayerTrackingUpdate> listener) {
+        if (shutdownRequested || listener == null) return () -> {};
+        Set<String> selected = PlayerHistoryFeed.categories(categories);
+        if (playerHistoryWatches.size() >= PlayerHistoryFeed.MAX_WATCHES) throw new IllegalStateException("Too Many History Subscriptions");
+        String id = UUID.randomUUID().toString();
+        HistoryWatch watch = new HistoryWatch(id, player, selected, listener);
+        playerHistoryWatches.put(id, watch);
+        AutoCloseable lease;
+        try {
+            lease = watchPlayerResource(ReSyncSubscriptions.Resource.PLAYER_HISTORY, id,
+                    () -> sendHistoryWatch(watch, true), () -> sendHistoryWatch(watch, false));
+        } catch (RuntimeException | Error failure) {
+            playerHistoryWatches.remove(id, watch);
+            throw failure;
+        }
+        return new AutoCloseable() {
+            private boolean released;
+            @Override public void close() throws Exception {
+                synchronized (ReSyncFlowClient.this) {
+                    if (released) return;
+                    released = true;
+                    playerHistoryWatches.remove(id, watch);
+                    lease.close();
+                }
+            }
+        };
+    }
+
+    private void sendHistoryWatch(HistoryWatch watch, boolean active) {
+        if (!supportsPlayerHistory() || !isPlayerTrackingConnected()) return;
+        JsonObject request = new JsonObject();
+        request.addProperty("action", active ? "watchHistory" : "unwatchHistory");
+        request.addProperty("watchId", watch.id());
+        request.addProperty("historyVersion", PlayerHistoryFeed.VERSION);
+        request.addProperty("scope", PlayerHistoryFeed.scope(watch.player()));
+        if (watch.player() != null) request.addProperty("playerId", watch.player().toString());
+        JsonArray categories = new JsonArray();
+        watch.categories().stream().sorted().forEach(categories::add);
+        request.add("categories", categories);
+        int generation = subscriptions.generation();
+        if (generation >= 0) sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
+                JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
+    }
+
     public synchronized AutoCloseable watchPlayerVisuals(UUID playerId, Consumer<PlayerVisualEvent> listener) {
         if (shutdownRequested || playerId == null || listener == null || !supportsPlayerVisuals()) return () -> {};
         List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.computeIfAbsent(playerId, ignored -> BrowserSafeState.list());
@@ -22521,6 +22619,7 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, subscriptions::close);
         failure = runShutdownStep(failure, watchedPlayers::clear);
         failure = runShutdownStep(failure, playerVisualListeners::clear);
+        failure = runShutdownStep(failure, playerHistoryWatches::clear);
         failure = runShutdownStep(failure, pluginChannelSubscriptions::clear);
         studioDataWatch = null;
         synchronized (outboundLock) {

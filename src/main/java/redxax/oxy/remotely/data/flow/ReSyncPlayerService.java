@@ -3,10 +3,13 @@ package redxax.oxy.remotely.data.flow;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.player.PlayerEventRecord;
+import redxax.oxy.remotely.data.flow.player.PlayerSessionRecord;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingUpdate;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -111,6 +114,64 @@ public class ReSyncPlayerService {
 
     public boolean applyPlayerTrackingUpdate(String serverId, ReSyncFlowClient source, int generation, BooleanSupplier current, PlayerTrackingUpdate update) {
         return admitPlayerTrackingUpdate(serverId, source, generation, current, update, null, null);
+    }
+
+    public synchronized boolean applyHistoryUpdate(String serverId, ReSyncFlowClient source, int generation, BooleanSupplier current,
+                                                    PlayerTrackingUpdate update, boolean sessionsChanged) {
+        serverId = serverKey.apply(serverId);
+        PlayerDossier next = update == null ? null : update.getDossier();
+        if (serverId == null || next == null || !current.getAsBoolean() || !next.getFacets().isEmpty()
+                || !Objects.equals(update.getPlayerId(), next.getPlayerId())) return false;
+        try { UUID.fromString(next.getPlayerId()); }
+        catch (IllegalArgumentException failure) { return false; }
+        source(serverId, source, generation, null);
+        String key = serverId + ":" + next.getPlayerId();
+        PlayerDossier previous = playerDossierCache.get(key);
+        for (PlayerEventRecord event : next.getRecentEvents()) {
+            if (event.getEventId() == null || event.getEventId().isBlank() || event.getEventId().length() > 256 || event.getTimestamp() <= 0) return false;
+        }
+        if (sessionsChanged) for (PlayerSessionRecord session : next.getSessions()) {
+            if (session.getSessionId() == null || session.getSessionId().isBlank() || session.getStartedAt() <= 0 || session.getEndedAt() < session.getStartedAt()) return false;
+        }
+        PlayerSessionRecord incoming = sessionsChanged ? next.getActiveSession() : null;
+        if (incoming != null && (incoming.getSessionId() == null || incoming.getSessionId().isBlank() || incoming.getStartedAt() <= 0 || incoming.getEndedAt() != 0)) return false;
+        PlayerDossier projection = new PlayerDossier(next.getPlayerId(), previous == null ? next.getPlayerName() : previous.getPlayerName(),
+                previous != null && previous.isOnline(), next.getFirstSeenAt(), next.getLastSeenAt(), next.getTotalPlayTimeMs(),
+                incoming, next.getSessions(), next.getRecentEvents(), previous == null ? Map.of() : previous.getFacets());
+        PlayerDossier merged = mergeHistory(previous, projection, sessionsChanged);
+        if (!current.getAsBoolean()) return false;
+        playerDossierCache.put(key, merged);
+        playerRevisions.merge(serverId, 1L, Long::sum);
+        return true;
+    }
+
+    private static PlayerDossier mergeHistory(PlayerDossier previous, PlayerDossier next, boolean sessionsChanged) {
+        if (previous != null && previous.getRecentEvents() == next.getRecentEvents() && previous.getSessions() == next.getSessions()
+                && previous.getActiveSession() == next.getActiveSession()) return next;
+        Map<String, PlayerEventRecord> events = new LinkedHashMap<>();
+        Map<String, PlayerSessionRecord> sessions = new LinkedHashMap<>();
+        if (previous != null) {
+            for (PlayerEventRecord event : previous.getRecentEvents()) events.put(event.getEventId(), event);
+            for (PlayerSessionRecord session : previous.getSessions()) sessions.put(session.getSessionId(), session);
+        }
+        for (PlayerEventRecord event : next.getRecentEvents()) events.putIfAbsent(event.getEventId(), event);
+        if (sessionsChanged) for (PlayerSessionRecord session : next.getSessions()) {
+            sessions.merge(session.getSessionId(), session, (old, incoming) -> old.getEndedAt() > incoming.getEndedAt() ? old : incoming);
+        }
+        PlayerSessionRecord active = previous == null ? null : previous.getActiveSession();
+        PlayerSessionRecord incoming = sessionsChanged ? next.getActiveSession() : null;
+        if (incoming != null && (active == null || incoming.getStartedAt() >= active.getStartedAt())) active = incoming;
+        if (active != null && sessions.containsKey(active.getSessionId()) && sessions.get(active.getSessionId()).getEndedAt() > 0) active = null;
+        List<PlayerEventRecord> recent = events.values().stream().sorted(Comparator.comparingLong(PlayerEventRecord::getTimestamp).reversed())
+                .limit(250).toList();
+        List<PlayerSessionRecord> visits = sessions.values().stream().sorted(Comparator.comparingLong(PlayerSessionRecord::getStartedAt).reversed())
+                .limit(100).toList();
+        if (active != null && !visits.isEmpty() && visits.getFirst().getStartedAt() > active.getStartedAt()) active = null;
+        long first = previous == null || previous.getFirstSeenAt() <= 0 ? next.getFirstSeenAt()
+                : next.getFirstSeenAt() <= 0 ? previous.getFirstSeenAt() : Math.min(previous.getFirstSeenAt(), next.getFirstSeenAt());
+        return new PlayerDossier(next.getPlayerId(), next.getPlayerName(), next.isOnline(), first, Math.max(next.getLastSeenAt(), previous == null ? 0 : previous.getLastSeenAt()),
+                Math.max(next.getTotalPlayTimeMs(), previous == null ? 0 : previous.getTotalPlayTimeMs()), active, visits, recent,
+                next.getFacets());
     }
 
     public boolean applyLivePlayerTrackingUpdate(String serverId, ReSyncFlowClient source, int generation, BooleanSupplier current, String streamId, PlayerTrackingUpdate update) {
@@ -434,6 +495,7 @@ public class ReSyncPlayerService {
             }
             dossier = new PlayerDossier(dossier.getPlayerId(), dossier.getPlayerName(), dossier.isOnline(), dossier.getFirstSeenAt(), dossier.getLastSeenAt(),
                     dossier.getTotalPlayTimeMs(), dossier.getActiveSession(), dossier.getSessions(), dossier.getRecentEvents(), Map.copyOf(facets));
+            dossier = mergeHistory(previous, dossier, true);
         }
         playerDossierCache.put(key, dossier);
     }

@@ -15775,6 +15775,13 @@ public class FlowManager {
                 () -> isCurrentPlayerConnection(token) && source.isPlayerStreamCurrent(physicalGeneration), update);
     }
 
+    public boolean applyPlayerHistoryUpdate(String serverId, ReSyncFlowClient source, int physicalGeneration, PlayerTrackingUpdate update, boolean sessionsChanged) {
+        ServerConnectionToken token = currentServerConnectionToken(serverId);
+        if (token.source() != source) return false;
+        return playerService.applyHistoryUpdate(serverId, source, physicalGeneration,
+                () -> isCurrentPlayerConnection(token) && source.isPlayerStreamCurrent(physicalGeneration), update, sessionsChanged);
+    }
+
     public boolean applyLivePlayerTrackingUpdate(String serverId, ReSyncFlowClient source, int physicalGeneration, String streamId, PlayerTrackingUpdate update) {
         ServerConnectionToken token = currentServerConnectionToken(serverId);
         if (token.source() != source) return false;

@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 
 public final class ReSyncSubscriptions implements AutoCloseable {
-    public enum Resource { CONTROL_CHANNEL, CHANNEL, PLAYER_ROSTER, PLAYER_DETAIL, PLAYER_VISUALS, MAP_LOCATIONS, MAP_TERRAIN, SERVER_SETTINGS }
+    public enum Resource { CONTROL_CHANNEL, CHANNEL, PLAYER_ROSTER, PLAYER_DETAIL, PLAYER_VISUALS, PLAYER_HISTORY, MAP_LOCATIONS, MAP_TERRAIN, SERVER_SETTINGS }
 
     public record Key(Resource resource, String id) {
         public Key {

@@ -7,7 +7,9 @@ import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.managed.SessionEvent;
 import redxax.oxy.remotely.data.player.IPlayerHistoryProvider;
 import redxax.oxy.remotely.data.player.ControllerPlayerHistory;
+import redxax.oxy.remotely.data.player.PlayerEvents;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerStatistic;
 import redxax.oxy.remotely.util.AsyncTools;
@@ -23,10 +25,12 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -42,7 +46,14 @@ public final class PlayerAnalytics implements AutoCloseable {
         public Session(UUID player, String name, long start, long end, String source, String id) { this(player, name, start, end, source, id, false); }
         public Session(UUID player, String name, long start, long end, String source) { this(player, name, start, end, source, source + ":" + player + ":" + start, false); }
     }
-    public record Event(String id, UUID player, String name, long time, String type, String detail, String source) {}
+    public record Event(String id, UUID player, String name, long time, String type, String detail, String source, String title, String category) {
+        public Event(String id, UUID player, String name, long time, String type, String detail, String source, String title) {
+            this(id, player, name, time, type, detail, source, title, "");
+        }
+        public Event(String id, UUID player, String name, long time, String type, String detail, String source) {
+            this(id, player, name, time, type, detail, source, "", "");
+        }
+    }
     public record Snapshot(List<Person> players, List<Session> sessions, List<Event> events, int loaded, int failed, long revision, long capturedAt, Statistics statistics, boolean partial) {
         public Snapshot(List<Person> players, List<Session> sessions, List<Event> events, int loaded, int failed, long revision, long capturedAt, Statistics statistics) {
             this(players, sessions, events, loaded, failed, revision, capturedAt, statistics, false);
@@ -83,6 +94,17 @@ public final class PlayerAnalytics implements AutoCloseable {
     private final Map<UUID, Long> remoteAttempts = BrowserSafeState.map();
     private Snapshot snapshot = new Snapshot(List.of(), List.of(), List.of(), 0, 0, 0, 0);
     private final Map<UUID, History> loaded = new LinkedHashMap<>();
+    private final Map<UUID, History> live = new LinkedHashMap<>();
+    private final Map<UUID, Combined> combined = BrowserSafeState.map();
+    private final Set<UUID> activityQueue = new HashSet<>();
+    private final List<Consumer<Snapshot>> observers = BrowserSafeState.list();
+    private boolean activityWorking;
+    private boolean projectionRunning;
+    private boolean projectionAgain;
+    private final List<Runnable> projectionWaiters = new ArrayList<>();
+    private Statistics activityStatistics = Statistics.empty(0);
+    private boolean backfillPending;
+    private List<UnifiedPlayer> backfillPlayers = List.of();
     private List<Person> roster = List.of();
     private final Set<UUID> failed = new HashSet<>();
     private volatile long generation;
@@ -95,6 +117,7 @@ public final class PlayerAnalytics implements AutoCloseable {
     private final Map<ReportKey, Async<Report>> reports = new LinkedHashMap<>();
     private record ReportKey(long revision, UUID player, int days) {}
     private record History(Person person, List<Session> sessions, List<Event> events, boolean available) {}
+    private record Combined(History stored, History live, History history) {}
     private record StatisticEntry(UUID player, String name, Map<String, Object> source, List<PlayerStatistic> flattened, long updatedAt, Map<String, Long> values) {}
     private record StatisticRead(StatisticEntry entry, boolean failed) {}
 
@@ -114,21 +137,166 @@ public final class PlayerAnalytics implements AutoCloseable {
     public Snapshot snapshot() { return snapshot; }
     public boolean busy() { return busy; }
 
+    public AutoCloseable observe(Consumer<Snapshot> observer) {
+        observers.add(observer);
+        return () -> observers.remove(observer);
+    }
+
+    public void activityChanged(UUID player) {
+        ScreenManager.getInstance().execute(() -> {
+            if (closed || player == null) return;
+            activityQueue.add(player);
+            readActivity();
+        });
+    }
+
+    public void backfillChanged(List<UnifiedPlayer> players) {
+        ScreenManager.getInstance().execute(() -> {
+            if (closed) return;
+            backfillPlayers = List.copyOf(players);
+            if (backfillPending) return;
+            backfillPending = true;
+            if (history != null) history.refresh();
+            if (busy) refresh.whenComplete((value, failure) -> ScreenManager.getInstance().execute(this::readBackfill));
+            else readBackfill();
+        });
+    }
+
+    private void readBackfill() {
+        if (closed) return;
+        backfillPending = false;
+        lastRefresh = 0;
+        refresh(backfillPlayers, false);
+    }
+
+    private void readActivity() {
+        if (closed || activityWorking || activityQueue.isEmpty()) return;
+        activityWorking = true;
+        long ticket = generation;
+        Set<UUID> batch = new HashSet<>(activityQueue.stream().limit(64).toList());
+        activityQueue.removeAll(batch);
+        Map<UUID, Person> people = new LinkedHashMap<>();
+        Map<UUID, History> previous = new LinkedHashMap<>();
+        for (Person person : roster) if (batch.contains(person.id())) people.put(person.id(), person);
+        for (UUID player : batch) if (live.containsKey(player)) previous.put(player, live.get(player));
+        AsyncTools.supply(TaskSchedulers.current(), () -> {
+            Map<UUID, History> values = new LinkedHashMap<>();
+            for (UUID player : batch) {
+                PlayerDossier dossier = dossiers.apply(player);
+                if (dossier == null) continue;
+                Person person = people.getOrDefault(player, new Person(player, dossier.getPlayerName(), dossier.isOnline(), dossier.getFirstSeenAt(), dossier.getLastSeenAt()));
+                values.put(player, retainLive(previous.get(player), capture(person, List.of(), System.currentTimeMillis())));
+            }
+            return values;
+        }).whenComplete((values, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed) return;
+            if (ticket != generation) {
+                activityWorking = false;
+                activityQueue.addAll(batch);
+                readActivity();
+                return;
+            }
+            if (failure != null) {
+                activityWorking = false;
+                readActivity();
+                return;
+            }
+            live.putAll(values);
+            publishActivity(() -> {
+                activityWorking = false;
+                readActivity();
+            });
+        }));
+    }
+
+    private static History retainLive(History previous, History value) {
+        if (previous == null) return value;
+        Map<String, Session> visits = new LinkedHashMap<>();
+        previous.sessions().forEach(session -> visits.put(session.id(), session));
+        value.sessions().forEach(session -> visits.merge(session.id(), session, (first, next) ->
+                !first.partial() && next.partial() || first.partial() == next.partial() && first.end() > next.end() ? first : next));
+        Map<String, Event> records = new LinkedHashMap<>();
+        previous.events().forEach(event -> records.put(event.id(), event));
+        value.events().forEach(event -> records.merge(event.id(), event, (first, next) -> hidden(next.detail()) && !hidden(first.detail()) ? first : next));
+        List<Session> sessions = new ArrayList<>(visits.values());
+        List<Event> events = new ArrayList<>(records.values());
+        sessions.sort(Comparator.comparingLong(Session::start).reversed());
+        events.sort(Comparator.comparingLong(Event::time).reversed());
+        while (sessions.size() + events.size() > 10000) {
+            if (!sessions.isEmpty() && (events.isEmpty() || sessions.getLast().start() <= events.getLast().time())) sessions.removeLast();
+            else events.removeLast();
+        }
+        return new History(value.person(), List.copyOf(sessions), List.copyOf(events), value.available());
+    }
+
+    private void publishActivity(Runnable finished) {
+        if (finished != null) projectionWaiters.add(finished);
+        if (projectionRunning) { projectionAgain = true; return; }
+        projectionRunning = true;
+        projectActivity();
+    }
+
+    private void projectActivity() {
+        List<Runnable> finished = List.copyOf(projectionWaiters);
+        projectionWaiters.clear();
+        long ticket = generation;
+        long stamp = ++revision;
+        long now = System.currentTimeMillis();
+        Map<UUID, History> stored = Map.copyOf(loaded);
+        Map<UUID, History> changes = Map.copyOf(live);
+        Map<UUID, Person> people = new LinkedHashMap<>();
+        roster.forEach(person -> people.put(person.id(), person));
+        changes.forEach((id, value) -> people.putIfAbsent(id, value.person()));
+        Statistics statistics = activityStatistics;
+        int failures = failed.size();
+        boolean partial = incomplete(List.copyOf(people.values()));
+        AsyncTools.supply(TaskSchedulers.current(), () -> collect(List.copyOf(people.values()), stored, changes, now, stamp, statistics, failures, partial))
+                .whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (!closed && ticket != generation) {
+                        projectionWaiters.addAll(finished);
+                        projectionAgain = false;
+                        projectActivity();
+                        return;
+                    }
+                    try {
+                        if (!closed && failure == null) admit(value);
+                    } finally {
+                        projectionRunning = false;
+                        finished.forEach(Runnable::run);
+                        if (!closed && projectionAgain && !projectionRunning) {
+                            projectionAgain = false;
+                            projectionRunning = true;
+                            projectActivity();
+                        }
+                    }
+                }));
+    }
+
+    private void admit(Snapshot value) {
+        if (value.revision() < snapshot.revision()) return;
+        snapshot = value;
+        reports.clear();
+        for (Consumer<Snapshot> observer : List.copyOf(observers)) observer.accept(value);
+    }
+
     public Async<Snapshot> refresh(List<UnifiedPlayer> players, boolean force) {
         if (closed) return Async.completed(snapshot);
         if (busy) return refresh;
         List<Person> people = players.stream().map(player -> new Person(player.getUuid(), player.getName() == null || player.getName().isBlank() ? player.getUuid().toString() : player.getName(), player.isOnline(), 0, player.getLastSeenValue())).toList();
         long now = System.currentTimeMillis();
-        if (!force && now - lastRefresh < 10000 && people.equals(roster)) return Async.completed(snapshot);
+        if (!force && now - lastRefresh < 2000 && people.equals(roster)) return Async.completed(snapshot);
         lastRefresh = now;
         roster = people;
         forceRemote = force;
+        if (force && history != null) history.refresh();
         busy = true;
         refresh = Async.pending();
         long ticket = ++generation;
         Set<UUID> retained = new HashSet<>();
         people.forEach(person -> retained.add(person.id()));
         loaded.keySet().retainAll(retained);
+        live.keySet().retainAll(retained);
+        combined.keySet().retainAll(retained);
         failed.retainAll(retained);
         statisticEntries.keySet().retainAll(retained);
         statisticFresh.clear();
@@ -137,17 +305,26 @@ public final class PlayerAnalytics implements AutoCloseable {
         for (int index = 0; index < Math.min(4, people.size()); index++) lanes.add(new ArrayList<>());
         List<Person> queue = people.stream().sorted(Comparator.comparing(person -> failed.contains(person.id()))).toList();
         for (int index = 0; index < queue.size(); index++) lanes.get(index % lanes.size()).add(queue.get(index));
-        List<Async<Void>> work = lanes.stream().map(lane -> load(lane, 0, ticket)).toList();
+        List<Async<Void>> work = new ArrayList<>();
+        for (List<Person> lane : lanes) {
+            work.add(load(lane, 0, ticket));
+            work.add(loadStatistics(lane, 0, ticket));
+        }
         Async.allOf(work.toArray(Async[]::new)).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             if (closed || ticket != generation) return;
             if (failure != null) { busy = false; refresh.fail(failure); return; }
             long stamp = ++revision;
-            AsyncTools.supply(TaskSchedulers.current(), () -> collect(people, now, stamp)).whenComplete((admitted, error) -> ScreenManager.getInstance().execute(() -> {
+            Map<UUID, History> stored = Map.copyOf(loaded);
+            Map<UUID, History> changes = Map.copyOf(live);
+            int failures = failed.size();
+            boolean partial = incomplete(people);
+            AsyncTools.supply(TaskSchedulers.current(), () -> collect(people, stored, changes, now, stamp, aggregateStatistics(people, now), failures, partial)).whenComplete((admitted, error) -> ScreenManager.getInstance().execute(() -> {
                 if (closed || ticket != generation) return;
                 busy = false;
                 if (error != null) { refresh.fail(error); return; }
-                snapshot = admitted;
-                reports.clear();
+                activityStatistics = admitted.statistics();
+                if (admitted.revision() < snapshot.revision()) publishActivity(null);
+                else admit(admitted);
                 refresh.complete(snapshot);
             }));
         }));
@@ -164,29 +341,44 @@ public final class PlayerAnalytics implements AutoCloseable {
             source = Async.failed(failure);
         }
         Async<Void> result = Async.pending();
-        Async<History> visitWork = source.thenCompose(sessions -> remote(person.id()).thenCompose(ignored ->
-                AsyncTools.supply(TaskSchedulers.current(), () -> capture(person, sessions == null ? List.of() : sessions, System.currentTimeMillis()))));
-        StatisticEntry previous = statisticEntries.get(person.id());
-        Async<StatisticRead> statisticWork = readStatistics(person, previous);
-        Async.allOf(visitWork.handle((value, error) -> null), statisticWork).whenComplete((ignored, error) -> ScreenManager.getInstance().execute(() -> {
+        Async<PlayerDossier> remote = remote(person.id());
+        Async<List<PlayerSession>> stored = source;
+        Async<History> visitWork = Async.allOf(stored.handle((value, failure) -> null), remote).thenCompose(ignored ->
+                AsyncTools.supply(TaskSchedulers.current(), () -> {
+                    if (stored.failure() != null && remote.join() == null) throw new IllegalStateException("Player History Is Unavailable", stored.failure());
+                    return capture(person, stored.failure() == null && stored.join() != null ? stored.join() : List.of(), System.currentTimeMillis());
+                }));
+        visitWork.whenComplete((admitted, error) -> ScreenManager.getInstance().execute(() -> {
             if (closed || ticket != generation) { result.complete(null); return; }
-            if (visitWork.failure() != null) failed.add(person.id());
+            if (error != null) failed.add(person.id());
             else {
-                History admitted = visitWork.join();
                 if (admitted != null) {
                     loaded.put(person.id(), admitted);
                     failed.remove(person.id());
+                    publishActivity(null);
                 }
             }
-            StatisticRead statistics = statisticWork.join();
-            if (statistics.failed()) statisticFailures.add(person.id());
+            TaskSchedulers.current().schedule(() -> load(people, index + 1, ticket).whenComplete((value, failure) -> {
+                if (failure == null) result.complete(null); else result.fail(failure);
+            }), Duration.ofMillis(1));
+        }));
+        return result;
+    }
+
+    private Async<Void> loadStatistics(List<Person> people, int index, long ticket) {
+        if (closed || ticket != generation || index >= people.size() || System.currentTimeMillis() - lastRefresh > 45000) return Async.completed(null);
+        Person person = people.get(index);
+        Async<Void> result = Async.pending();
+        readStatistics(person, statisticEntries.get(person.id())).whenComplete((statistics, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || ticket != generation) { result.complete(null); return; }
+            if (failure != null || statistics.failed()) statisticFailures.add(person.id());
             else {
                 statisticFresh.add(person.id());
                 if (statistics.entry() == null) statisticEntries.remove(person.id());
                 else statisticEntries.put(person.id(), statistics.entry());
             }
-            TaskSchedulers.current().schedule(() -> load(people, index + 1, ticket).whenComplete((value, failure) -> {
-                if (failure == null) result.complete(null); else result.fail(failure);
+            TaskSchedulers.current().schedule(() -> loadStatistics(people, index + 1, ticket).whenComplete((value, error) -> {
+                if (error == null) result.complete(null); else result.fail(error);
             }), Duration.ofMillis(1));
         }));
         return result;
@@ -244,13 +436,18 @@ public final class PlayerAnalytics implements AutoCloseable {
         TaskSchedulers.current().schedule(() -> awaitDossier(player, deadline, result), Duration.ofMillis(50));
     }
 
-    private Snapshot collect(List<Person> people, long now, long stamp) {
+    private boolean incomplete(List<Person> people) {
+        return history instanceof ControllerPlayerHistory controller && people.stream().anyMatch(person -> !controller.coverage(person.id()).complete());
+    }
+
+    private Snapshot collect(List<Person> people, Map<UUID, History> stored, Map<UUID, History> changes, long now, long stamp,
+                             Statistics statistics, int failures, boolean partial) {
         List<Session> sessions = new ArrayList<>();
         List<Event> events = new ArrayList<>();
         List<Person> admitted = new ArrayList<>();
         int local = 0;
         for (Person person : people) {
-            History entry = loaded.get(person.id());
+            History entry = combine(person.id(), stored.get(person.id()), changes.get(person.id()));
             if (entry == null) { admitted.add(person); continue; }
             sessions.addAll(entry.sessions());
             events.addAll(entry.events());
@@ -259,10 +456,30 @@ public final class PlayerAnalytics implements AutoCloseable {
         }
         sessions.sort(Comparator.comparingLong(Session::start).reversed());
         events.sort(Comparator.comparingLong(Event::time).reversed());
-        Statistics statistics = aggregateStatistics(people, now);
-        boolean partial = sessions.stream().anyMatch(Session::partial) || history instanceof ControllerPlayerHistory controller
-                && people.stream().anyMatch(person -> !controller.coverage(person.id()).complete());
-        return new Snapshot(List.copyOf(admitted), List.copyOf(sessions), List.copyOf(events), local, failed.size(), stamp, now, statistics, partial);
+        return new Snapshot(List.copyOf(admitted), List.copyOf(sessions), List.copyOf(events), local, failures, stamp, now, statistics,
+                partial || sessions.stream().anyMatch(Session::partial));
+    }
+
+    private History combine(UUID player, History stored, History change) {
+        if (stored == null) return change;
+        if (change == null) return stored;
+        Combined resident = combined.get(player);
+        if (resident != null && resident.stored() == stored && resident.live() == change) return resident.history();
+        Map<String, Session> sessions = new LinkedHashMap<>();
+        stored.sessions().forEach(session -> sessions.put(session.id(), session));
+        for (Session session : change.sessions()) sessions.merge(session.id(), session, (first, next) ->
+                !first.partial() && next.partial() || first.partial() == next.partial() && first.end() > next.end() ? first : next);
+        Map<String, Event> events = new LinkedHashMap<>();
+        stored.events().forEach(event -> events.put(event.id(), event));
+        for (Event event : change.events()) events.merge(event.id(), event, (first, next) -> hidden(next.detail()) && !hidden(first.detail()) ? first : next);
+        List<Session> visits = reconcileSessions(sessions.values());
+        Person old = stored.person();
+        Person current = change.person();
+        long first = old.firstSeen() <= 0 ? current.firstSeen() : current.firstSeen() <= 0 ? old.firstSeen() : Math.min(old.firstSeen(), current.firstSeen());
+        Person person = new Person(player, current.name(), current.online(), first, Math.max(old.lastSeen(), current.lastSeen()));
+        History result = new History(person, visits, reconcileEvents(events.values(), visits), stored.available() || change.available());
+        combined.put(player, new Combined(stored, change, result));
+        return result;
     }
 
     private Statistics aggregateStatistics(List<Person> people, long now) {
@@ -330,9 +547,19 @@ public final class PlayerAnalytics implements AutoCloseable {
     private static long add(long first, long second) { return second > Long.MAX_VALUE - first ? Long.MAX_VALUE : first + second; }
 
     private History capture(Person person, List<PlayerSession> local, long now) {
+        if (person.name().equals(person.id().toString())) {
+            for (PlayerSession session : local) {
+                if (session != null && session.name != null && !session.name.isBlank()) {
+                    person = new Person(person.id(), session.name, person.online(), person.firstSeen(), person.lastSeen());
+                    break;
+                }
+            }
+        }
         List<Session> sessions = new ArrayList<>();
         Map<String, Event> events = new LinkedHashMap<>();
         Map<String, Session> visits = new LinkedHashMap<>();
+        long first = 0;
+        long last = person.lastSeen();
         for (PlayerSession session : local) {
             if (session == null) continue;
             String source = session.source == null || session.source.isBlank() ? "Legacy Import" : session.source;
@@ -343,53 +570,169 @@ public final class PlayerAnalytics implements AutoCloseable {
             if (start > 0 && end > start) visits.put(id, new Session(person.id(), person.name(), start, end, source, id, partial));
             if (session.events != null) for (SessionEvent event : new ArrayList<>(session.events)) {
                 if (event == null || event.timestamp <= 0) continue;
-                String type = event.type == null ? "Event" : event.type.name();
+                String type = event.type == null || event.type.isBlank() ? "EVENT" : event.type;
                 String eventSource = event.source == null || event.source.isBlank() ? source : event.source;
-                String key = event.id == null || event.id.isBlank() ? eventSource + ":" + person.id() + "|" + event.timestamp + "|" + type + "|" + event.details : event.id;
-                events.put(key, new Event(key, person.id(), person.name(), event.timestamp, type, event.details == null ? "" : event.details, eventSource));
+                String detail = event.details == null ? "" : event.details;
+                if (type.equalsIgnoreCase("COMMAND")) detail = PlayerHistory.commandDetail(detail, true);
+                String key = event.id == null || event.id.isBlank() ? eventSource + ":" + person.id() + "|" + event.timestamp + "|" + type + "|" + detail : event.id;
+                events.put(key, new Event(key, person.id(), person.name(), event.timestamp, type, detail, eventSource,
+                        event.title == null ? "" : event.title, event.category == null ? "" : event.category));
+                if (first == 0 || event.timestamp < first) first = event.timestamp;
+                last = Math.max(last, event.timestamp);
             }
         }
         PlayerDossier dossier = dossiers.apply(person.id());
-        long first = 0;
-        long last = person.lastSeen();
         if (dossier != null) {
             List<PlayerSessionRecord> remote = new ArrayList<>(dossier.getSessions());
             if (dossier.getActiveSession() != null) remote.add(dossier.getActiveSession());
-            boolean canonical = history instanceof ControllerPlayerHistory controller && controller.authoritative(person.id());
-            if (!canonical && !remote.isEmpty()) visits.clear();
-            if (!canonical) for (PlayerSessionRecord session : remote) {
+            for (PlayerSessionRecord session : remote) {
                 if (session == null || session.getStartedAt() <= 0 || session.getSessionId() == null || session.getSessionId().isBlank()) continue;
                 long end = session.getEndedAt();
                 boolean open = end <= 0;
                 if (open) end = Math.min(now, dossier.getLastSeenAt());
                 if (end <= session.getStartedAt()) continue;
                 String id = "resync:" + person.id() + ":" + session.getSessionId();
-                visits.put(id, new Session(person.id(), person.name(), session.getStartedAt(), end, "ReSync", id, open));
+                visits.put(id, new Session(person.id(), person.name(), session.getStartedAt(), end, "ReSync", id,
+                        open || Set.of("startupRecovery", "shutdown").contains(session.getSource())));
             }
             for (PlayerEventRecord event : dossier.getRecentEvents()) {
                 if (event == null || event.getTimestamp() <= 0) continue;
                 String key = "resync:" + person.id() + "|" + event.getEventId();
-                events.put(key, new Event(key, person.id(), person.name(), event.getTimestamp(), event.getType() == null ? "Event" : event.getType(), detail(event.getData()), "ReSync"));
+                String type = PlayerEvents.type(event);
+                events.put(key, new Event(key, person.id(), person.name(), event.getTimestamp(), type, PlayerEvents.detail(event), "ReSync", PlayerEvents.title(event), event.getCategory()));
             }
-            first = dossier.getFirstSeenAt();
+            if (dossier.getFirstSeenAt() > 0 && (first == 0 || dossier.getFirstSeenAt() < first)) first = dossier.getFirstSeenAt();
             last = Math.max(last, dossier.getLastSeenAt());
         }
-        for (Session session : visits.values()) {
+        for (Session session : reconcileSessions(visits.values())) {
             sessions.add(session);
             if (first <= 0 || session.start() < first) first = session.start();
             last = Math.max(last, session.end() > 0 ? session.end() : now);
         }
         Person admitted = new Person(person.id(), person.name(), person.online(), first, last);
-        return new History(admitted, List.copyOf(sessions), List.copyOf(events.values()), history != null || dossier != null);
+        return new History(admitted, List.copyOf(sessions), reconcileEvents(events.values(), sessions), history != null || dossier != null);
     }
 
-    private static String detail(Map<String, Object> data) {
-        for (String key : List.of("message", "details", "command", "reason")) {
-            Object value = data.get(key);
-            if (value != null) return String.valueOf(value);
+    private static String family(String source) {
+        String value = source == null ? "" : source.toLowerCase(Locale.ROOT);
+        return value.contains("resync") ? "resync" : value.contains("legacy") ? "legacy" : "controller";
+    }
+
+    private static int sourceOrder(String source) {
+        return switch (family(source)) { case "resync" -> 0; case "controller" -> 1; default -> 2; };
+    }
+
+    private static List<Session> reconcileSessions(Collection<Session> values) {
+        List<Session> ordered = values.stream().sorted(Comparator.comparing(Session::partial)
+                .thenComparingInt(value -> sourceOrder(value.source())).thenComparingLong(Session::start).thenComparing(Session::id)).toList();
+        TreeMap<Long, List<Session>> accepted = new TreeMap<>();
+        for (Session session : ordered) {
+            List<Session> candidates = new ArrayList<>();
+            Map.Entry<Long, List<Session>> before = accepted.lowerEntry(session.start() - 2000);
+            if (before != null) candidates.addAll(before.getValue());
+            accepted.subMap(session.start() - 2000, true, session.end() + 2000, true).values().forEach(candidates::addAll);
+            Session matched = candidates.stream().filter(existing -> !family(existing.source()).equals(family(session.source()))
+                            && Math.abs(existing.start() - session.start()) <= 2000 && existing.end() > session.start() && session.end() > existing.start())
+                    .min(Comparator.comparingLong(existing -> Math.abs(existing.start() - session.start()))).orElse(null);
+            if (matched != null) {
+                String id = sourceOrder(session.source()) < sourceOrder(matched.source()) ? session.id() : matched.id();
+                long end = matched.partial() && session.partial() ? Math.max(matched.end(), session.end()) : matched.end();
+                Session combined = new Session(matched.player(), matched.name(), matched.start(), end, matched.source(), id, matched.partial());
+                List<Session> bucket = accepted.get(matched.start());
+                bucket.set(bucket.indexOf(matched), combined);
+                continue;
+            }
+            List<long[]> parts = new ArrayList<>();
+            parts.add(new long[]{session.start(), session.end()});
+            boolean clipped = false;
+            for (Session existing : candidates) {
+                if (family(existing.source()).equals(family(session.source()))) continue;
+                List<long[]> remaining = new ArrayList<>();
+                for (long[] part : parts) {
+                    boolean near = session.partial() && family(session.source()).equals("controller") && family(existing.source()).equals("resync") && part[1] - part[0] <= 2000
+                            && (Math.abs(part[0] - existing.start()) <= 2000 || Math.abs(part[1] - existing.end()) <= 2000);
+                    if (near) { clipped = true; continue; }
+                    if (part[1] <= existing.start() || part[0] >= existing.end()) { remaining.add(part); continue; }
+                    clipped = true;
+                    if (existing.start() - part[0] > 2000) remaining.add(new long[]{part[0], existing.start()});
+                    if (part[1] - existing.end() > 2000) remaining.add(new long[]{existing.end(), part[1]});
+                }
+                parts = remaining;
+                if (parts.isEmpty()) break;
+            }
+            for (long[] part : parts) {
+                Session retained = clipped ? new Session(session.player(), session.name(), part[0], part[1], session.source(),
+                        session.id() + ":segment:" + part[0], true) : session;
+                accepted.computeIfAbsent(retained.start(), ignored -> new ArrayList<>()).add(retained);
+            }
         }
-        return data.entrySet().stream().filter(entry -> entry.getValue() != null).limit(4)
-                .map(entry -> entry.getKey().replace('_', ' ') + ": " + entry.getValue()).reduce((left, right) -> left + " · " + right).orElse("Tracked Player Event");
+        return accepted.values().stream().flatMap(List::stream).toList();
+    }
+
+    private record EventKey(String type, String detail) {}
+    private record EventMatch(int index, Set<String> sources) {}
+
+    private static List<Event> reconcileEvents(Collection<Event> values, List<Session> sessions) {
+        TreeMap<Long, Boolean> joins = new TreeMap<>();
+        TreeMap<Long, Boolean> leaves = new TreeMap<>();
+        for (Session session : sessions) {
+            if (!session.partial() || family(session.source()).equals("resync")) joins.put(session.start(), true);
+            if (!session.partial()) leaves.put(session.end(), true);
+        }
+        Map<EventKey, TreeMap<Long, List<EventMatch>>> groups = new HashMap<>();
+        List<Event> result = new ArrayList<>();
+        List<Event> ordered = values.stream().sorted(Comparator.comparingInt((Event value) -> sourceOrder(value.source()))
+                .thenComparingLong(Event::time).thenComparing(Event::id)).toList();
+        for (Event event : ordered) {
+            String type = switch (event.type()) { case "JOIN_OBSERVED" -> "JOIN"; case "LEAVE_OBSERVED", "QUIT" -> "LEAVE"; default -> event.type(); };
+            TreeMap<Long, Boolean> boundary = type.equals("JOIN") ? joins : type.equals("LEAVE") ? leaves : null;
+            if (boundary != null && !boundary.subMap(event.time() - 2000, true, event.time() + 2000, true).isEmpty()) continue;
+            String detail = type.equals("JOIN") || type.equals("LEAVE") ? "" : event.detail().strip();
+            String matchDetail = type.equals("COMMAND") ? detail.split("\\s+", 2)[0] : type.equals("CHAT") ? "" : detail;
+            EventKey key = new EventKey(type, matchDetail);
+            TreeMap<Long, List<EventMatch>> matches = groups.computeIfAbsent(key, ignored -> new TreeMap<>());
+            EventMatch matched = null;
+            long distance = Long.MAX_VALUE;
+            for (List<EventMatch> bucket : matches.subMap(event.time() - 2000, true, event.time() + 2000, true).values()) {
+                for (EventMatch candidate : bucket) {
+                    if (candidate.sources().contains(family(event.source()))) continue;
+                    Event existing = result.get(candidate.index());
+                    if (!sameDetail(type, detail, existing.detail().strip())) continue;
+                    long delta = Math.abs(existing.time() - event.time());
+                    if (delta < distance) { distance = delta; matched = candidate; }
+                }
+            }
+            if (matched != null) {
+                matched.sources().add(family(event.source()));
+                Event winner = result.get(matched.index());
+                if (hidden(winner.detail()) && !hidden(detail) || type.equals("CHAT") && detail.length() > winner.detail().length() && detail.startsWith(winner.detail())) {
+                    result.set(matched.index(), new Event(winner.id(), winner.player(), winner.name(), winner.time(), winner.type(), detail,
+                            winner.source() + " · " + event.source(), winner.title(), winner.category()));
+                }
+                continue;
+            }
+            Event normalized = type.equals(event.type()) ? event : new Event(event.id(), event.player(), event.name(), event.time(), type, event.detail(), event.source(), event.title(), event.category());
+            result.add(normalized);
+            matches.computeIfAbsent(event.time(), ignored -> new ArrayList<>()).add(new EventMatch(result.size() - 1, new HashSet<>(Set.of(family(event.source())))));
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean hidden(String detail) {
+        return detail.contains("[Arguments Hidden]") || detail.contains("[redacted]") || detail.startsWith("Chat Text Was Not Captured");
+    }
+
+    private static boolean sameDetail(String type, String first, String second) {
+        if (type.equals("JOIN") || type.equals("LEAVE") || first.equals(second)) return true;
+        if (type.equals("COMMAND")) return hidden(first) || hidden(second);
+        if (!type.equals("CHAT")) return false;
+        if (first.length() == 512 && second.startsWith(first) || second.length() == 512 && first.startsWith(second)) return true;
+        String missing = hidden(first) ? first : hidden(second) ? second : "";
+        String text = hidden(first) ? second : first;
+        String prefix = "Chat Text Was Not Captured · ";
+        if (!missing.startsWith(prefix) || !missing.endsWith(" Characters")) return false;
+        try { return Integer.parseInt(missing.substring(prefix.length(), missing.length() - " Characters".length())) == text.length(); }
+        catch (NumberFormatException ignored) { return false; }
     }
 
     public Async<Report> report(UUID player, int days) {
@@ -402,7 +745,9 @@ public final class PlayerAnalytics implements AutoCloseable {
         long now = snapshot.capturedAt() > 0 ? snapshot.capturedAt() : System.currentTimeMillis();
         ZoneId zone = ZoneId.systemDefault();
         long today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli();
-        long firstRecord = snapshot.sessions().stream().filter(session -> player == null || player.equals(session.player())).mapToLong(Session::start).min().orElse(today);
+        long firstSession = snapshot.sessions().stream().filter(session -> player == null || player.equals(session.player())).mapToLong(Session::start).min().orElse(today);
+        long firstEvent = snapshot.events().stream().filter(event -> player == null || player.equals(event.player())).mapToLong(Event::time).min().orElse(today);
+        long firstRecord = Math.min(firstSession, firstEvent);
         long since = days == 0 ? Math.min(firstRecord, today) : Instant.ofEpochMilli(today).atZone(zone).minusDays(days - 1L).toInstant().toEpochMilli();
         List<Session> selected = snapshot.sessions().stream().filter(session -> player == null || player.equals(session.player()))
                 .filter(session -> session.start() <= now && end(session, now) > since).toList();
@@ -505,6 +850,7 @@ public final class PlayerAnalytics implements AutoCloseable {
             statisticFailures.clear();
             statisticStamp = List.of();
             residentStatistics = Statistics.empty(snapshot.players().size());
+            activityStatistics = residentStatistics;
             snapshot = new Snapshot(snapshot.players(), snapshot.sessions(), snapshot.events(), snapshot.loaded(), snapshot.failed(), ++revision, snapshot.capturedAt(), residentStatistics, snapshot.partial());
             reports.clear();
             lastRefresh = 0L;
@@ -518,5 +864,10 @@ public final class PlayerAnalytics implements AutoCloseable {
         generation++;
         if (refresh != null && busy) refresh.complete(snapshot);
         busy = false;
+        observers.clear();
+        activityQueue.clear();
+        projectionWaiters.clear();
+        live.clear();
+        combined.clear();
     }
 }
