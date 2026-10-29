@@ -32,6 +32,7 @@ public final class DesktopServerConfigurationTarget implements ServerConfigurati
     @Override public Object modLoader() { return instance == null ? null : instance.getModLoader(); }
     @Override public void modLoader(Object value) { if (instance != null && value instanceof ModLoader loader) instance.setModLoader(loader); }
     @Override public String version() { return instance == null ? "" : value(instance.getVersionId()); }
+    @Override public String modLoaderVersion() { return instance == null ? "" : value(instance.getModLoaderVersion()); }
     @Override public String software() { return instance == null ? "" : value(instance.getServerSoftwareType()); }
     @Override public String build() { return instance == null ? "" : value(instance.getServerBuildNumber()); }
     @Override public boolean linkedModpack() { return instance != null && instance.hasLinkedModpack(); }

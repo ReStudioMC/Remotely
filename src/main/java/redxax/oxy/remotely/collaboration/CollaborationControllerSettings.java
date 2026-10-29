@@ -2,6 +2,7 @@ package redxax.oxy.remotely.collaboration;
 
 import com.google.gson.JsonObject;
 import restudio.rebase.controller.ControllerOperation;
+import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.settings.ControllerSettingsWire;
 import restudio.rebase.settings.ControllerSettingsModels;
 import restudio.rescreen.platform.Async;
@@ -33,9 +34,12 @@ final class CollaborationControllerSettings {
     }
 
     private Async<JsonObject> committed(ControllerOperation operation) {
-        if (operation.state() != ControllerOperation.State.SUCCEEDED) return Async.failed(new IllegalStateException(operation.detail()));
-        guest.invalidateController();
-        return guest.controller().ready().thenCompose(ignored -> guest.settings().snapshot()).thenApply(this::snapshot);
+        ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), operation.id());
+        return guest.operations().await(operation.scope(), operation, request, ignored -> {}).thenCompose(value -> {
+            if (value.state() != ControllerOperation.State.SUCCEEDED) return Async.failed(new IllegalStateException(value.detail()));
+            guest.invalidateController();
+            return guest.controller().ready().thenCompose(ignored -> guest.settings().snapshot()).thenApply(this::snapshot);
+        });
     }
 
     private JsonObject snapshot(ControllerSettingsModels.Snapshot value) {

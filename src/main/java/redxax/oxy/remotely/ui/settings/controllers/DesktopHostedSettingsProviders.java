@@ -10,8 +10,6 @@ import restudio.rescreen.platform.Async;
 import restudio.rebase.restudio.api.models.ServerModels;
 
 import java.util.List;
-import java.util.Map;
-import java.util.LinkedHashMap;
 
 public final class DesktopHostedSettingsProviders {
     private DesktopHostedSettingsProviders() { }
@@ -31,7 +29,8 @@ public final class DesktopHostedSettingsProviders {
     public static SubuserSettingsProvider subusers(Object target) {
         if (!(target instanceof Instance instance)) return SubuserSettingsProvider.unavailable("Subuser Feature Is Unavailable");
         SubuserFeature feature = instance.currentBackend() == null ? null : instance.currentBackend().getFeature(SubuserFeature.class).orElse(null);
-        if (feature == null) return sharedSubusers(instance);
+        if (feature == null) return instance.getBackendConfig() != null && "RESTUDIO".equalsIgnoreCase(instance.getBackendConfig().type)
+                ? SubuserSettingsProvider.unavailable("Subuser Feature Is Unavailable") : sharedSubusers(instance);
         return new SubuserSettingsProvider() {
             public String collaborationResourceId() { return instance.currentBackend() instanceof ReStudioBackend backend ? backend.getServerId() : ""; }
             public Async<List<ServerModels.Subuser>> getSubusers() { return DesktopAsyncTools.adapt(feature.getSubusers()); }
@@ -43,20 +42,12 @@ public final class DesktopHostedSettingsProviders {
         };
     }
     private static SubuserSettingsProvider sharedSubusers(Instance instance) {
-        ServerModels.SystemPermissions schema = new ServerModels.SystemPermissions();
-        Map<String, ServerModels.PermissionCategory> categories = new LinkedHashMap<>();
-        categories.put("activity", category("Server Activity", Map.of("read", "View Server State")));
-        categories.put("control", category("Server Control", Map.of("read-console", "View Console", "console", "Send Commands",
-                "start", "Start Server", "stop", "Stop Server", "restart", "Restart Server")));
-        categories.put("files", category("Server Files", Map.of("read", "List Files", "read-content", "Read Files",
-                "update", "Edit Files", "create", "Create Files", "delete", "Delete Files")));
-        schema.permissions = Map.copyOf(categories);
         return new SubuserSettingsProvider() {
             public String collaborationResourceId() {
                 RemotelyClient client = RemotelyClient.INSTANCE;
                 return client == null ? "" : client.getHost().serverScreenHost(client).collaborationResourceId(instance);
             }
-            public Async<ServerModels.SystemPermissions> getSystemPermissions() { return Async.completed(schema); }
+            public Async<ServerModels.SystemPermissions> getSystemPermissions() { return Async.completed(SubuserSettingsProvider.sharedPermissions()); }
             public Async<List<ServerModels.Subuser>> getSubusers() { return unavailable(); }
             public Async<ServerModels.Subuser> createSubuser(String email, List<String> permissions) { return unavailable(); }
             public Async<ServerModels.Subuser> updateSubuser(String id, List<String> permissions) { return unavailable(); }
@@ -68,13 +59,6 @@ public final class DesktopHostedSettingsProviders {
                 return Async.failed(new UnsupportedOperationException("Manage Shared Access Through Friends And Teams"));
             }
         };
-    }
-
-    private static ServerModels.PermissionCategory category(String description, Map<String, String> keys) {
-        ServerModels.PermissionCategory category = new ServerModels.PermissionCategory();
-        category.description = description;
-        category.keys = Map.copyOf(keys);
-        return category;
     }
 
 }

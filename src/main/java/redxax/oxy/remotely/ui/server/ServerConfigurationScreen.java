@@ -75,6 +75,7 @@ public class ServerConfigurationScreen extends ReScreen {
     private final Screen parent;
     private final boolean isEditMode;
     private final ServerConfigurationTarget originalInstance;
+    private final Object routeTarget;
     private final ServerConfigurationTarget tempInstance;
     private final ServerScreenHost.HostView remoteHostContext;
     private final RemotelyClient remotelyClient;
@@ -123,6 +124,8 @@ public class ServerConfigurationScreen extends ReScreen {
     private SettingsStamp pendingSettingsStamp;
     private Runnable settingsCleanup = () -> {};
     private boolean settingsHandoff;
+    private BooleanSupplier routeCurrent = () -> true;
+    private Async<Void> routeOpened;
     private boolean settingsControllerRetained;
     private boolean settingsControllerClosePending;
     private volatile boolean screenClosed;
@@ -209,6 +212,24 @@ public class ServerConfigurationScreen extends ReScreen {
         return screen;
     }
 
+    public Async<Void> routeAdmission(BooleanSupplier current) {
+        routeCurrent = Objects.requireNonNull(current);
+        routeOpened = Async.pending();
+        return routeOpened;
+    }
+
+    private boolean routeCurrent() {
+        if (routeOpened == null) return true;
+        if (routeOpened.isCancelled() || routeOpened.isDone() && routeOpened.failure() != null) return false;
+        return routeOpened.isDone() || routeCurrent.getAsBoolean();
+    }
+
+    private void finishRoute() {
+        if (routeOpened == null || routeOpened.isDone() || settingsScreen == null) return;
+        if (!routeCurrent()) routeOpened.cancel();
+        else if (settingsScreen.navigateRoute(initialTab == null ? "" : initialTab)) routeOpened.complete(null);
+    }
+
     private <T> ServerConfigurationScreen(Screen parent, T instance, Object remoteHostContext, RemotelyClient remotelyClient,
                                           boolean isReStudioCreation, String preselectedPlanName, Object preset,
                                           Consumer<T> creationInitializer, Consumer<T> creationCallback,
@@ -221,6 +242,7 @@ public class ServerConfigurationScreen extends ReScreen {
         this.remotelyClient = remotelyClient;
         ServerScreenHost host = screenHost();
         this.originalInstance = instance == null ? null : host.configurationTarget(instance);
+        this.routeTarget = instance == null ? null : host.collaborationRouteTarget(instance);
         this.remoteHostContext = host.hostView(remoteHostContext);
         this.isReStudioCreation = isReStudioCreation;
         this.preselectedPlanName = preselectedPlanName;
@@ -290,6 +312,7 @@ public class ServerConfigurationScreen extends ReScreen {
             ServerSettingsDataController controller = screenHost().createServerSettingsController(tempInstance.raw(),
                     settingsStamp.snapshot());
             setupSettingsUI(extraFiles, controller);
+            if (routeOpened != null && routeOpened.isDone() && routeOpened.failure() != null) return;
             startInitialConfigLoad();
             return;
         }
@@ -501,6 +524,7 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private boolean acceptConfigurationLoad(long revision, String operation, Throwable failure) {
+        if (!routeCurrent()) { if (routeOpened != null) routeOpened.cancel(); return false; }
         if (screenClosed || revision != configurationLoadRevision.get()) return false;
         if (failure == null) return true;
         ReLog.logger(LogTypes.CONFIGURATION).source(LogSource.instance(tempInstance.id(), tempInstance.name()))
@@ -523,6 +547,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 if (!accepted) pendingPublishedTabs.add(category);
             }
         }
+        finishRoute();
     }
 
     public Screen settingsOwner() { return settingsScreen == null ? this : settingsScreen; }
@@ -536,6 +561,7 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private void setupSettingsUI(List<String> extraFiles, ServerSettingsDataController settingsController) {
+        if (!routeCurrent()) { if (routeOpened != null) routeOpened.cancel(); settingsController.close(); return; }
         this.settingsController = settingsController;
         ServerScreenHost.ConfigurationState state = new ServerScreenHost.ConfigurationState(
                 originalInstance == null ? null : originalInstance.raw(), tempInstance.raw(), remoteHostContext,
@@ -599,15 +625,17 @@ public class ServerConfigurationScreen extends ReScreen {
 
         settingsScreen = new SettingsScreen(parent, configurationUi.title(), settingsByTab, this::saveConfiguration,
                 combinedCleanup, initialTab) {
-            @Override public Map<String, Widget> collaborationContainers() {
-                Map<String, Widget> result = new LinkedHashMap<>(super.collaborationContainers());
-                if (tabs().getActiveTab() != null) result.put("main", tabs().getActiveTab().getContainer());
-                return result;
+            @Override
+            public boolean navigateRoute(String state) {
+                if (screenClosed || isEditMode && screenHost().configurationAccess(routeTarget) == ServerSettingsFeature.Access.NONE) return false;
+                return super.navigateRoute(state);
             }
+
             @Override
             public void init() {
                 super.init();
                 updatePoolConfiguration();
+                finishRoute();
             }
 
             @Override
@@ -623,11 +651,7 @@ public class ServerConfigurationScreen extends ReScreen {
             }
         };
         if (isEditMode && remotelyClient != null && remotelyClient.collaboration() != null) {
-            remotelyClient.collaboration().cursorScreen(settingsScreen, () -> {
-                String resource = remotelyClient.collaboration().cursorResource(originalInstance.raw());
-                String tab = settingsScreen.tabs().getActiveTab() == null ? "" : settingsScreen.tabs().getActiveTab().getName();
-                return resource.isBlank() ? null : new CollaborationCursors.View(resource, "screen", "/", "settings:" + tab);
-            });
+            settingsScreen.screenRoute(new ScreenRoute(routeTarget, "settings", initialTab == null ? "" : initialTab));
         }
         settingsScreen.focusSetting(initialSetting);
         if (poolCreation != null || parent instanceof ResourcePoolScreen) {
@@ -681,12 +705,13 @@ public class ServerConfigurationScreen extends ReScreen {
 
     private void openRewind() {
         if (screenClosed) return;
-        var feature = RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id());
+        var feature = screenHost().rewindFeature(originalInstance.raw());
         if (!feature.capability().available()) return;
         Screen owner = settingsOwner();
         if (!owner.isNavigationEnabled()) owner.enableNavigation(parent);
-        ScreenManager.getInstance().navigate(owner, new ServerRewindScreen(owner, remotelyClient, originalInstance.id(),
-                feature));
+        ServerRewindScreen rewind = new ServerRewindScreen(owner, remotelyClient, originalInstance.id(), feature);
+        rewind.screenRoute(new ScreenRoute(screenHost().collaborationRouteTarget(originalInstance.raw()), "rewind", ""));
+        ScreenManager.getInstance().navigate(owner, rewind);
     }
 
     private List<Setting> storageSettings() {
@@ -860,6 +885,7 @@ public class ServerConfigurationScreen extends ReScreen {
             }
         }
         previous.close();
+        finishRoute();
     }
 
     private void applyPendingDataDrivenReload() {
@@ -1453,6 +1479,7 @@ public class ServerConfigurationScreen extends ReScreen {
     @Override
     public void removed() {
         if (!settingsHandoff) {
+            if (routeOpened != null) routeOpened.cancel();
             screenClosed = true;
             settingsCleanup.run();
         }

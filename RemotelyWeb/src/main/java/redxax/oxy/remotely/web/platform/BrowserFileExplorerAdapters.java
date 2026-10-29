@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 public final class BrowserFileExplorerAdapters {
     private static final long PENDING_EXTERNAL_OPEN_TTL_MILLIS = 120_000L;
@@ -458,26 +459,48 @@ public final class BrowserFileExplorerAdapters {
             @Override
             public boolean open(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
                                 RemotePath initialFile, RemotePath configDir) {
-                ScreenManager.getInstance().setScreen(createEditor(parent, context, provider, workspaceRoot, initialFile, configDir));
-                return true;
+                return openEditor(parent, context, provider, workspaceRoot, initialFile, configDir, 0, () -> true);
+            }
+
+            @Override
+            public boolean open(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
+                                RemotePath initialFile, RemotePath configDir, BooleanSupplier current) {
+                return openEditor(parent, context, provider, workspaceRoot, initialFile, configDir, 0, current);
             }
 
             @Override
             public boolean open(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
                                 RemotePath initialFile, RemotePath configDir, int line) {
                 if (initialFile == null) return false;
-                FileEditorScreen editor = createEditor(parent, context, provider, workspaceRoot, initialFile, configDir);
-                editor.requestOpenFileAtLine(initialFile, provider, line);
-                ScreenManager.getInstance().setScreen(editor);
-                return true;
+                return openEditor(parent, context, provider, workspaceRoot, initialFile, configDir, line, () -> true);
             }
 
             @Override
             public boolean openWorkspace(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
                                          RemotePath configDir) {
                 if (workspaceRoot == null) return false;
-                ScreenManager.getInstance().setScreen(createEditor(parent, context, provider, workspaceRoot, null, configDir));
-                return true;
+                return openEditor(parent, context, provider, workspaceRoot, null, configDir, 0, () -> true);
+            }
+
+            @Override
+            public FileExplorerProviders.EditorOpen openTracked(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
+                                                              RemotePath initialFile, RemotePath configDir, BooleanSupplier current) {
+                return openTrackedEditor(parent, context, provider, workspaceRoot, initialFile, configDir, 0, current, true);
+            }
+
+            private boolean openEditor(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
+                                       RemotePath initialFile, RemotePath configDir, int line, BooleanSupplier current) {
+                return openTrackedEditor(parent, context, provider, workspaceRoot, initialFile, configDir, line, current, false).opened();
+            }
+
+            private FileExplorerProviders.EditorOpen openTrackedEditor(Screen parent, Object context, RemoteFileSystemProvider provider, RemotePath workspaceRoot,
+                                                                      RemotePath initialFile, RemotePath configDir, int line, BooleanSupplier current, boolean quiet) {
+                if (current == null || !current.getAsBoolean()) return FileExplorerProviders.EditorOpen.REJECTED;
+                FileEditorScreen editor = createEditor(parent, context, provider, workspaceRoot, initialFile, configDir);
+                Async<Void> completion = editor.collaborationInitialFile(current, quiet);
+                if (line > 0) editor.requestOpenFileAtLine(initialFile, provider, line);
+                ScreenManager.getInstance().setScreen(editor);
+                return new FileExplorerProviders.EditorOpen(true, null, completion);
             }
 
             @Override

@@ -14,6 +14,7 @@ import restudio.rebase.controller.ControllerOperation;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.settings.controllers.BackupSettingsProvider;
+import restudio.rebase.settings.controllers.SettingsActionCapability;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.HostActionHandler;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -51,6 +52,12 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
     }
 
     @Override public boolean available() { return guest.capabilities().action("backup.list").available(); }
+    @Override public String unavailableReason() { return guest.capabilities().action("backup.list").detail(); }
+    @Override public SettingsActionCapability capability(String action) {
+        var capability = guest.capabilities().action(action);
+        if ("backup.policy".equals(action) && capability.available()) capability = guest.capabilities().action("settings.save");
+        return capability.available() ? SettingsActionCapability.supported(action) : SettingsActionCapability.unavailable(action, capability.detail());
+    }
     @Override public String instanceState() { return guest.state().name(); }
     @Override public List<BackupInfo> backups() { return backups; }
     @Override public List<String> options() { return options; }
@@ -63,18 +70,25 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
                 .map(path -> RemotePath.of("custom:" + CollaborationWire.normalizePath(path.startsWith("/") ? path : "/" + path))).toList();
     }
     @Override public boolean autoBackups() { return Boolean.parseBoolean(target.setting("backup.auto.enabled", "true")); }
-    @Override public void autoBackups(boolean value) { target.setSetting("backup.auto.enabled", Boolean.toString(value)); }
+    @Override public void autoBackups(boolean value) { policy("backup.auto.enabled", Boolean.toString(value)); }
     @Override public boolean runningBackups() { return Boolean.parseBoolean(target.setting("backup.auto.allowRunning", "false")); }
-    @Override public void runningBackups(boolean value) { target.setSetting("backup.auto.allowRunning", Boolean.toString(value)); }
+    @Override public void runningBackups(boolean value) { policy("backup.auto.allowRunning", Boolean.toString(value)); }
     @Override public int intervalMinutes() { return Integer.parseInt(target.setting("backup.auto.intervalMinutes", "1440")); }
-    @Override public void intervalMinutes(int value) { target.setSetting("backup.auto.intervalMinutes", Integer.toString(value)); }
+    @Override public void intervalMinutes(int value) { policy("backup.auto.intervalMinutes", Integer.toString(value)); }
     @Override public int retentionDays() { return Integer.parseInt(target.setting("backup.auto.retentionDays", "3")); }
-    @Override public void retentionDays(int value) { target.setSetting("backup.auto.retentionDays", Integer.toString(value)); }
+    @Override public void retentionDays(int value) { policy("backup.auto.retentionDays", Integer.toString(value)); }
+
+    private void policy(String key, String value) {
+        SettingsActionCapability capability = capability("backup.policy");
+        if (!capability.available()) throw new SecurityException(capability.reason());
+        target.setSetting(key, value);
+    }
     @Override public boolean autoBackupActive() { return active; }
     @Override public long autoBackupStartedAt() { return started; }
     @Override public long nextAutoBackupRunAt() { return nextRun; }
 
     private void refresh() {
+        if (!available()) return;
         synchronized (this) { if (closed || loading) return; loading = true; }
         load(0, new ArrayList<>()).whenComplete((values, failure) -> ScreenManager.getInstance().execute(() -> {
             List<Runnable> changed;
@@ -230,7 +244,8 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
         return guest.operations().await(operation, request, value -> {
             if (status != null) status.accept(value.detail());
             if (progress != null) progress.accept((long) value.progress(), 1000L);
-        }).thenApply(value -> null);
+        }).thenCompose(value -> value.state() == ControllerOperation.State.SUCCEEDED ? Async.completed(null)
+                : Async.failed(new IllegalStateException(value.detail().isBlank() ? "Backup Operation " + value.state() : value.detail())));
     }
 
     private static BackupInfo backup(ControllerBackupModels.Backup value) {

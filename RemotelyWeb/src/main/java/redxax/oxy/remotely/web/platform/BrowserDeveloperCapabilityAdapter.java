@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.web.platform;
 
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
@@ -78,9 +79,7 @@ public final class BrowserDeveloperCapabilityAdapter implements DeveloperCapabil
     }
 
     private static boolean shared(Object context) {
-        return context instanceof CollaborationGuestTarget || context instanceof ServerModels.ClientServerView server
-                && ("COLLABORATION".equalsIgnoreCase(server.backendType)
-                || server.environment != null && server.environment.containsKey("collaboration.session"));
+        return CollaborationComposition.isGuest(context);
     }
 
     private static String serverId(Object context) {

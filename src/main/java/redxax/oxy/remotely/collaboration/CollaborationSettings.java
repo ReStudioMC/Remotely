@@ -14,9 +14,11 @@ import redxax.oxy.remotely.ui.server.ServerConfigurationTarget;
 import redxax.oxy.remotely.ui.server.ServerConfigurationUiComposition;
 import redxax.oxy.remotely.ui.server.ServerConfigurationUiPlatform;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
+import redxax.oxy.remotely.ui.settings.controllers.ControllerProxySettings;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsFileProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PortManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerGeneralSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerJvmSettingsProvider;
@@ -28,18 +30,27 @@ import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentDataController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
+import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.settings.ControllerSettingsModels;
+import restudio.rebase.controller.ControllerOperation;
+import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.settings.controllers.BackupSettingsProvider;
 import restudio.rebase.settings.controllers.ModpackSettingsProvider;
 import restudio.rebase.settings.controllers.ModpackSettingsTarget;
 import restudio.rebase.settings.controllers.VersionSettingsCatalog;
 import restudio.rebase.settings.controllers.VersionSettingsTarget;
+import restudio.rebase.settings.controllers.SettingsActionCapability;
+import restudio.rebase.schedule.ServerScheduleModels;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.util.Notification;
 
 import java.io.StringReader;
@@ -49,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -80,27 +92,55 @@ public final class CollaborationSettings implements ServerScreenHost {
     }
 
     public static void open(Screen parent, RemotelyClient client, ServerScreenHost host, CollaborationGuestTarget guest, String tab, String setting) {
-        (guest.controllerAvailable() ? guest.controller().ready().thenApply(ignored -> (Void) null) : Async.<Void>completed(null))
-                .thenCompose(ignored -> guest.request("settings.read", "/", new JsonObject())).thenApply(snapshot -> {
-                    if (host.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace) guest.refreshPackMetadata(marketplace);
-                    return snapshot;
-                }).whenComplete((snapshot, failure) -> host.application().execute(() -> {
-            if (!guest.active()) return;
+        prepare(parent, client, host, guest, tab, setting, () -> true).whenComplete((screen, failure) -> host.application().execute(() -> {
+            if (!guest.active() || host.collaborationGuest(guest.view()) != guest || !guest.capabilities().action("settings.read").available()) return;
             if (failure != null) {
                 new Notification.Builder().message("Server Configuration Failed").description(failure.getMessage()).type(Notification.Type.ERROR).build();
                 return;
             }
-            CollaborationSettings settings = new CollaborationSettings(client, host, guest, snapshot);
-            host.application().setScreen(ServerConfigurationScreen.shared(parent, settings.original, client, settings, tab).focusSetting(setting));
+            host.application().setScreen(screen);
         }));
     }
 
+    public static Async<ServerConfigurationScreen> prepare(Screen parent, RemotelyClient client, ServerScreenHost host, CollaborationGuestTarget guest,
+                                                            String tab, String setting, BooleanSupplier current) {
+        Async<ServerConfigurationScreen> result = Async.pending();
+        BooleanSupplier admitted = () -> !result.isDone() && current.getAsBoolean() && guest.active() && host.collaborationGuest(guest.view()) == guest
+                && guest.capabilities().action("settings.read").available();
+        if (!admitted.getAsBoolean()) return Async.failed(new IllegalStateException("Server Configuration Is Unavailable In This Session"));
+        (guest.controllerAvailable() ? guest.controller().ready().thenApply(ignored -> (Void) null) : Async.<Void>completed(null))
+                .thenCompose(ignored -> admitted.getAsBoolean() ? guest.request("settings.read", "/", new JsonObject())
+                        : Async.failed(new IllegalStateException("The Shared Session Changed"))).thenCompose(snapshot -> {
+                    if (!admitted.getAsBoolean()) return Async.failed(new IllegalStateException("The Shared Session Changed"));
+                    if (host.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace) {
+                        return guest.refreshPackMetadata(marketplace).thenApply(ignored -> snapshot);
+                    }
+                    return Async.completed(snapshot);
+                }).whenComplete((snapshot, failure) -> host.application().execute(() -> {
+                    if (result.isDone()) return;
+                    try {
+                        if (!admitted.getAsBoolean()) { result.cancel(); return; }
+                        if (failure != null) { result.fail(failure); return; }
+                        CollaborationSettings settings = new CollaborationSettings(client, host, guest, snapshot);
+                        result.complete(ServerConfigurationScreen.shared(parent, settings.original, client, settings, tab).focusSetting(setting));
+                    } catch (RuntimeException error) { result.fail(error); }
+                }));
+        return result;
+    }
+
     @Override public ApplicationHost application() { return delegate.application(); }
+    @Override public CollaborationComposition collaboration() { return delegate.collaboration(); }
+    @Override public StorageFiles storageFiles(Object target) { return new StorageFiles(guest.files(), guest.files().initialPath()); }
+    @Override public RewindFeature rewindFeature(Object target) { return guest.rewindFeature(); }
     @Override public String authenticationSession() { return delegate.authenticationSession(); }
     @Override public AccountIdentity accountIdentity() { return delegate.accountIdentity(); }
     @Override public boolean authenticated() { return delegate.authenticated() && guest.active(); }
     @Override public String collaborationResourceId(Object target) { return guest.id(); }
-    @Override public ServerSettingsFeature.Access configurationAccess(Object target) { return guest.active() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE; }
+    @Override public Object collaborationRouteTarget(Object target) { return guest.view(); }
+    @Override public ServerSettingsFeature.Access configurationAccess(Object target) {
+        return guest.active() && delegate.collaborationGuest(guest.view()) == guest && guest.capabilities().action("settings.read").available()
+                ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
+    }
     @Override public ServerConfigurationTarget configurationTarget(Object target) { return target instanceof RemoteServerConfigurationTarget value ? value : original; }
     @Override public ServerConfigurationTarget copyConfigurationTarget(Object target, String name) { return ((RemoteServerConfigurationTarget) configurationTarget(target)).copy(name); }
     @Override public Async<List<String>> listInstanceFiles(Object target) { return guest.files().ls(RemotePath.root()).thenApply(values -> values.stream().filter(value -> !value.isDirectory()).map(value -> value.path().fileName()).toList()); }
@@ -161,17 +201,94 @@ public final class CollaborationSettings implements ServerScreenHost {
         JsonObject arguments = new JsonObject();
         arguments.add("expected", expected.deepCopy());
         if (!expectedRevision.isBlank()) arguments.addProperty("expectedRevision", expectedRevision);
-        arguments.add("values", CollaborationSettingsData.values(target));
-        arguments.addProperty("repair", repair);
+        JsonObject values = CollaborationSettingsData.values(target);
+        arguments.add("values", values);
+        arguments.addProperty("repair", repair && (reinstall || CollaborationSettingsData.launchChanged(expected, values)));
         arguments.addProperty("reinstall", reinstall);
         return guest.request("settings.save", "/", arguments).thenCompose(result -> {
             expected = result.getAsJsonObject("values").deepCopy();
             if (result.has("revision")) expectedRevision = result.get("revision").getAsString();
             snapshot.add("values", expected.deepCopy());
             if (result.has("revision")) snapshot.add("revision", result.get("revision"));
+            for (String key : List.of("runtimes", "memory", "minimumJava", "maximumJava")) {
+                if (result.has(key)) snapshot.add(key, result.get(key).deepCopy());
+            }
             CollaborationSettingsData.apply(original, expected);
+            rebase(target, values, expected);
             return documents.save(target);
         });
+    }
+
+    private static void rebase(RemoteServerConfigurationTarget target, JsonObject submitted, JsonObject accepted) {
+        JsonObject current = CollaborationSettingsData.values(target);
+        for (var entry : submitted.entrySet()) {
+            String key = entry.getKey();
+            if ("settings".equals(key)) {
+                JsonObject settings = current.getAsJsonObject(key);
+                JsonObject returned = accepted.getAsJsonObject(key);
+                for (var setting : entry.getValue().getAsJsonObject().entrySet()) {
+                    String name = setting.getKey();
+                    if (Objects.equals(settings.get(name), setting.getValue()) && returned.has(name)) settings.add(name, returned.get(name).deepCopy());
+                    else if ("jvmArgs".equals(name) && settings.has(name) && returned.has(name)) {
+                        settings.addProperty(name, rebaseArguments(settings.get(name).getAsString(), setting.getValue().getAsString(), returned.get(name).getAsString()));
+                    }
+                }
+            } else if (Objects.equals(current.get(key), entry.getValue()) && accepted.has(key)) {
+                current.add(key, accepted.get(key).deepCopy());
+            }
+        }
+        CollaborationSettingsData.apply(target, current);
+    }
+
+    private static String rebaseArguments(String current, String submitted, String accepted) {
+        List<String> before = arguments(submitted);
+        List<String> after = arguments(accepted);
+        if (before.size() != after.size()) return current;
+        Map<String, String> replacements = new LinkedHashMap<>();
+        for (int index = 0; index < before.size(); index++) {
+            if (!before.get(index).equals(after.get(index))) replacements.put(before.get(index), after.get(index));
+        }
+        StringBuilder result = new StringBuilder(current.length());
+        for (int offset = 0; offset < current.length();) {
+            if (Character.isWhitespace(current.charAt(offset))) {
+                result.append(current.charAt(offset++));
+            } else {
+                int end = argumentEnd(current, offset);
+                String argument = current.substring(offset, end);
+                result.append(replacements.getOrDefault(argument, argument));
+                offset = end;
+            }
+        }
+        return result.toString();
+    }
+
+    private static List<String> arguments(String value) {
+        List<String> result = new ArrayList<>();
+        for (int offset = 0; offset < value.length();) {
+            if (Character.isWhitespace(value.charAt(offset))) offset++;
+            else {
+                int end = argumentEnd(value, offset);
+                result.add(value.substring(offset, end));
+                offset = end;
+            }
+        }
+        return result;
+    }
+
+    private static int argumentEnd(String value, int start) {
+        char quote = 0;
+        boolean escaped = false;
+        int end = start;
+        while (end < value.length()) {
+            char character = value.charAt(end);
+            if (escaped) escaped = false;
+            else if (character == '\\') escaped = true;
+            else if (quote != 0) { if (character == quote) quote = 0; }
+            else if (character == '\'' || character == '"') quote = character;
+            else if (Character.isWhitespace(character)) break;
+            end++;
+        }
+        return end;
     }
 
     @Override public ConfigurationUi createConfigurationUi(Screen owner, ConfigurationState state, ServerSettingsDataController data,
@@ -202,7 +319,7 @@ public final class CollaborationSettings implements ServerScreenHost {
             public String jvmArgs() { return target.setting("jvmArgs", "-Xmx2G"); }
             public void jvmArgs(String value) { target.setSetting("jvmArgs", value); }
             public String version() { return target.version(); }
-            public boolean remote() { return true; }
+            public boolean remote() { return !snapshot.get("local").getAsBoolean(); }
             public int maximumMemoryMb() { return snapshot.has("memory") ? snapshot.get("memory").getAsInt() : 512; }
             public List<RuntimeOption> runtimes() { return remoteRuntimes(); }
             public List<RuntimeOption> remoteRuntimes() {
@@ -219,6 +336,9 @@ public final class CollaborationSettings implements ServerScreenHost {
                 return guest.request("settings.read", "/", arguments).thenAccept(result -> {
                     for (String key : List.of("runtimes", "memory", "minimumJava", "maximumJava")) if (result.has(key)) snapshot.add(key, result.get(key));
                 });
+            }
+            public SettingsActionCapability manualRuntimePath() {
+                return SettingsActionCapability.unavailable("settings.java-path", "Choose A Runtime Supplied By The Host. Shared Sessions Cannot Enter Host Filesystem Paths");
             }
             public int minimumJavaVersion(String version) { return currentVersion(version) && snapshot.has("minimumJava") ? snapshot.get("minimumJava").getAsInt() : 0; }
             public int maximumJavaVersion(String version) { return currentVersion(version) && snapshot.has("maximumJava") ? snapshot.get("maximumJava").getAsInt() : 0; }
@@ -242,9 +362,16 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ModpackSettingsTarget modpackTarget() { return target; }
             public ModpackSettingsTarget managedModpackTarget() { return original; }
             public ModpackSettingsProvider modpackProvider() {
-                if (!guest.controllerAvailable() || !(delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace)) return null;
+                if (!modpackCapability().available() || !(delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace)) return null;
                 var resources = guest.resources(marketplace);
                 return resources.modpacks(resources::unlockPack);
+            }
+            public SettingsActionCapability modpackCapability() {
+                CapabilityDescriptor capability = guest.capabilities().action("content.inventory");
+                if (!guest.controllerAvailable() || !capability.available()) return SettingsActionCapability.unavailable("settings.modpack", capability.detail());
+                return delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter
+                        ? SettingsActionCapability.supported("settings.modpack")
+                        : SettingsActionCapability.unavailable("settings.modpack", "A Resource Marketplace Is Required To Manage Modpacks");
             }
             public DiscordRpcSettingsController.InstanceSettings discordSettings() {
                 return new DiscordRpcSettingsController.InstanceSettings() {
@@ -257,15 +384,28 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ServerFeatureSettingsProvider featureSettingsProvider() { return features; }
             public ServerGeneralSettingsProvider generalSettingsProvider() { return general; }
             public ServerPlanSettingsProvider planSettingsProvider() { return null; }
-            public AsyncServerScheduleFeature scheduleProvider() { return guest.controllerAvailable() && guest.capabilities().action("schedules.snapshot").available() ? guest.schedules() : null; }
+            public AsyncServerScheduleFeature scheduleProvider() { return schedules(); }
             public BackupSettingsProvider backupProvider() { return new CollaborationBackups(guest, target, snapshot); }
-            public PortManagementSettingsProvider portProvider() { return PortManagementSettingsProvider.unavailable("Use The Host Network Settings"); }
-            public SubuserSettingsProvider subuserProvider() { return new CollaborationSubusers(guest.id()); }
+            public PortManagementSettingsProvider portProvider() { return PortManagementSettingsProvider.unavailable("The Host Does Not Expose Port Allocation Management To Shared Sessions. Edit The Server Port In Server Properties"); }
+            public SubuserSettingsProvider subuserProvider() { return new CollaborationSubusers(); }
+            public ServerCollaborationSettingsProvider collaborationSettingsProvider() {
+                return ServerCollaborationSettingsProvider.unavailable("The Owner Manages Host Sharing And Runtime Approvals. Manage Server Access With Friends And Teams Below");
+            }
             public PlayerActionsFileProvider playerActionsFileProvider() {
                 return new PlayerActionsFileProvider() {
-                    public Async<String> read() { return guest.files().exists(RemotePath.of("/Remotely")).thenCompose(exists -> exists ? Async.completed(null) : guest.files().createDirectory(RemotePath.of("/Remotely")))
-                            .thenCompose(ignored -> documents().read("Remotely/player-actions.json")).thenApply(ServerSettingsDocumentStore.Document::content); }
-                    public Async<Void> write(String content) { return documents().write("Remotely/player-actions.json", content); }
+                    public boolean available() { return playerActionsCapability().available(); }
+                    public String reason() { return playerActionsCapability().detail(); }
+                    public Async<String> read() {
+                        return documents().read("Remotely/player-actions.json").thenApply(ServerSettingsDocumentStore.Document::content)
+                                .whenComplete((content, failure) -> {
+                                    if (failure != null) application().execute(() -> new Notification.Builder().message("Player Actions Could Not Load")
+                                            .description(failure.getMessage()).type(Notification.Type.ERROR).build());
+                                });
+                    }
+                    public Async<Void> write(String content) {
+                        return guest.files().exists(RemotePath.of("/Remotely")).thenCompose(exists -> exists ? Async.completed(null) : guest.files().createDirectory(RemotePath.of("/Remotely")))
+                                .thenCompose(ignored -> documents().write("Remotely/player-actions.json", content));
+                    }
                 };
             }
             public ServerLiveSettingsProvider liveSettingsProvider() { return new ReSyncServerLiveSettingsProvider(client.getFlowManager(), guest::reSyncServerId,
@@ -279,24 +419,117 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ServerExtraSettingsController.DocumentAccess documentAccess() { return access; }
         };
         ConfigurationUi ui = ServerConfigurationUiComposition.create(owner, state, data, variables, extra, reload, allow, "", platform);
-        if (!guest.controllerAvailable() || !guest.capabilities().action("proxy.status").available()) return ui;
         Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
-        settings.put("ReProxy", guest.proxySettings()::settings);
-        return new ConfigurationUi(settings, () -> { guest.proxySettings().pause(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
+        if (!guest.controllerAvailable() || !guest.capabilities().action("proxy.status").available()) {
+            List<Setting> unavailable = List.of(new Setting.Builder("ReProxy").addRow("", new MountableButtonWidget.Builder("ReProxy Unavailable")
+                    .description(guest.capabilities().action("proxy.status").detail()).build()).build());
+            settings.put("ReProxy", () -> unavailable);
+            return new ConfigurationUi(settings, ui.cleanup(), ui.title(), ui.planName(), ui.subdomain(),
+                    ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
+        }
+        ControllerProxySettings proxy = guest.proxySettings();
+        settings.put("ReProxy", proxy::settings);
+        return new ConfigurationUi(settings, () -> { proxy.pause(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
                 ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
     }
 
-    private static final class CollaborationSubusers implements SubuserSettingsProvider {
-        private final String resource;
-        private CollaborationSubusers(String resource) { this.resource = resource; }
-        public String collaborationResourceId() { return resource; }
-        public boolean available() { return false; }
-        public String unavailableReason() { return "Manage Shared Server Access With Friends And Teams"; }
-        public Async<List<ServerModels.Subuser>> getSubusers() { return Async.completed(List.of()); }
-        public Async<ServerModels.SystemPermissions> getSystemPermissions() { return Async.failed(new UnsupportedOperationException()); }
-        public Async<ServerModels.Subuser> createSubuser(String email, List<String> permissions) { return Async.failed(new UnsupportedOperationException()); }
-        public Async<ServerModels.Subuser> updateSubuser(String id, List<String> permissions) { return Async.failed(new UnsupportedOperationException()); }
-        public Async<Void> deleteSubuser(String id) { return Async.failed(new UnsupportedOperationException()); }
-        public Async<List<ServerModels.ReStudioUserInfo>> searchUsers(String query) { return Async.completed(List.of()); }
+    private CapabilityDescriptor playerActionsCapability() {
+        RemotePath path = RemotePath.of("/Remotely/player-actions.json");
+        CapabilityDescriptor read = guest.files().operationCapability(CapabilityIds.DOWNLOAD, List.of(path), null);
+        return read.available() ? guest.files().operationCapability(CapabilityIds.WRITE, List.of(path), null) : read;
+    }
+
+    private AsyncServerScheduleFeature schedules() {
+        return new AsyncServerScheduleFeature() {
+            public ServerScheduleModels.Capabilities scheduleCapabilities() {
+                CapabilityDescriptor capability = guest.capabilities().action("schedules.snapshot");
+                if (!guest.controllerAvailable() || !capability.available()) return ServerScheduleModels.Capabilities.unavailable(capability.detail());
+                ServerScheduleModels.Capabilities source = guest.schedules().scheduleCapabilities();
+                return new ServerScheduleModels.Capabilities(source.available(), source.reason(), source.durability(), source.oneTime(), source.cron(),
+                        source.timeZone(), source.backup() && guest.capabilities().action("backup.create").available(),
+                        source.runNow() && guest.capabilities().action("schedules.run").available(), source.seconds(), source.retention());
+            }
+            public Async<List<ServerScheduleModels.Schedule>> listSchedules() { return call("schedules.snapshot", () -> guest.schedules().listSchedules()); }
+            public Async<ServerScheduleModels.Schedule> createSchedule(ServerScheduleModels.Mutation value, String key) { return call("schedules.create", () -> guest.schedules().createSchedule(value, key)); }
+            public Async<ServerScheduleModels.Schedule> updateSchedule(String id, ServerScheduleModels.Mutation value, String expected, String key) { return call("schedules.update", () -> guest.schedules().updateSchedule(id, value, expected, key)); }
+            public Async<Void> deleteSchedule(String id, String expected, String key) { return call("schedules.delete", () -> guest.schedules().deleteSchedule(id, expected, key)); }
+            public Async<ServerScheduleModels.Run> runSchedule(String id, String key) { return call("schedules.run", () -> guest.schedules().runSchedule(id, key)); }
+            private <T> Async<T> call(String action, Supplier<Async<T>> request) {
+                CapabilityDescriptor capability = guest.capabilities().action(action);
+                if (!guest.controllerAvailable() || !capability.available()) return Async.failed(new SecurityException(capability.detail()));
+                return guest.controller().ready().thenCompose(ignored -> request.get());
+            }
+        };
+    }
+
+    private final class CollaborationSubusers implements SubuserSettingsProvider {
+        public String collaborationResourceId() { return guest.id(); }
+        public boolean available() { return guest.controllerAvailable() && "PROVIDER".equals(snapshot.has("subuserKind") ? snapshot.get("subuserKind").getAsString() : "")
+                && guest.capabilities().action("subuser.list").available(); }
+        public String unavailableReason() { return snapshot.has("subuserReason") && !snapshot.get("subuserReason").getAsString().isBlank()
+                ? snapshot.get("subuserReason").getAsString() : guest.capabilities().action("subuser.list").detail(); }
+        public Async<List<ServerModels.Subuser>> getSubusers() { return call("subuser.list", () -> guest.settings().subusers()).thenApply(value -> value.values().stream().map(CollaborationSettings::subuser).toList()); }
+        public Async<ServerModels.SystemPermissions> getSystemPermissions() {
+            if (snapshot.has("subuserKind") && "SHARED".equals(snapshot.get("subuserKind").getAsString())) return Async.completed(SubuserSettingsProvider.sharedPermissions());
+            return call("subuser.permissions", () -> guest.settings().permissions()).thenApply(value -> {
+                ServerModels.SystemPermissions result = new ServerModels.SystemPermissions();
+                Map<String, ServerModels.PermissionCategory> categories = new LinkedHashMap<>();
+                value.categories().forEach((key, category) -> {
+                    ServerModels.PermissionCategory item = new ServerModels.PermissionCategory();
+                    item.description = category.description();
+                    item.keys = category.keys();
+                    categories.put(key, item);
+                });
+                result.permissions = Map.copyOf(categories);
+                return result;
+            });
+        }
+        public Async<ServerModels.Subuser> createSubuser(String email, List<String> permissions) {
+            return call("subuser.create", () -> guest.settings().createSubuser(UUID.randomUUID().toString(), new ControllerSettingsModels.CreateSubuser(email, permissions)))
+                    .thenCompose(value -> committed(value.operation()).thenApply(ignored -> subuser(value.value())));
+        }
+        public Async<ServerModels.Subuser> updateSubuser(String id, List<String> permissions) {
+            return call("subuser.update", () -> guest.settings().updateSubuser(UUID.randomUUID().toString(), new ControllerSettingsModels.UpdateSubuser(id, permissions)))
+                    .thenCompose(value -> committed(value.operation()).thenApply(ignored -> subuser(value.value())));
+        }
+        public Async<Void> deleteSubuser(String id) { return call("subuser.delete", () -> guest.settings().deleteSubuser(UUID.randomUUID().toString(), id)).thenCompose(this::committed); }
+        public Async<List<ServerModels.ReStudioUserInfo>> searchUsers(String query) {
+            return call("subuser.search", () -> guest.settings().searchUsers(query)).thenApply(value -> value.values().stream().map(CollaborationSettings::user).toList());
+        }
+        private <T> Async<T> call(String action, Supplier<Async<T>> request) {
+            if (!guest.controllerAvailable() || !"PROVIDER".equals(snapshot.has("subuserKind") ? snapshot.get("subuserKind").getAsString() : "")
+                    || !guest.capabilities().action(action).available()) return Async.failed(new SecurityException(guest.capabilities().action(action).detail()));
+            return guest.controller().ready().thenCompose(ignored -> request.get());
+        }
+        private Async<Void> committed(ControllerOperation operation) {
+            return guest.operations().await(operation.scope(), operation, new ControllerRequest(operation.scope().requestNamespace(), operation.id()), ignored -> {}).thenApply(value -> {
+                if (value.state() != ControllerOperation.State.SUCCEEDED) throw new IllegalStateException(value.detail());
+                return null;
+            });
+        }
+    }
+
+    private static ServerModels.ReStudioUserInfo user(ControllerSettingsModels.User value) {
+        if (value == null) return null;
+        ServerModels.ReStudioUserInfo result = new ServerModels.ReStudioUserInfo();
+        result.id = value.id();
+        result.username = value.username();
+        result.displayName = value.displayName();
+        result.avatarUrl = value.avatarUrl();
+        return result;
+    }
+
+    private static ServerModels.Subuser subuser(ControllerSettingsModels.Subuser value) {
+        if (value == null) return null;
+        ServerModels.Subuser result = new ServerModels.Subuser();
+        result.uuid = value.id();
+        result.username = value.username();
+        result.email = value.email();
+        result.image = value.image();
+        result.twoFactorEnabled = value.twoFactorEnabled();
+        result.permissions = value.permissions();
+        result.createdAt = value.createdAt();
+        result.restudioUser = user(value.user());
+        return result;
     }
 }

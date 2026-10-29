@@ -21,6 +21,7 @@ import restudio.rebase.resource.WorldArchiveInstaller;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
+import restudio.rebase.resource.marketplace.ResourceOverviewProvider;
 import restudio.rebase.resource.provider.AsyncResourceProvider;
 import restudio.rebase.resource.provider.OnlineResourceVersion;
 import restudio.rebase.resource.provider.ResourceCompatibilityTokens;
@@ -56,6 +57,8 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 final class HostedResourceContext implements ResourceBrowserContext {
+    @Override public Object resourceTarget() { return server; }
+
     private static final int RESOURCE_SEARCH_SCAN_PAGES = 2;
     private static final int HASH_BATCH_SIZE = 64;
     private final ResourceMarketplaceProviderAdapter marketplace;
@@ -2690,6 +2693,28 @@ final class HostedResourceContext implements ResourceBrowserContext {
         openResource(parent, source, resource, type, server, remoteHost, reStudioContext, replacement, changeCallback, () -> true);
     }
 
+    @Override
+    public Async<ResourceOverviewScreen> prepareOverview(ReScreen parent, ResourceMarketplaceProvider source,
+                                                        ResourceMarketplaceProvider.Card resource, ResourceOverviewProvider.Mode mode,
+                                                        BooleanSupplier current) {
+        Async<ResourceOverviewScreen> result = Async.pending();
+        try {
+            if (!hasInstance() || !current.getAsBoolean() || source != marketplace || resource == null
+                    || mode == ResourceOverviewProvider.Mode.INSTALL) return Async.failed(new IllegalStateException("Resource Target Is Unavailable"));
+            OperationFence fence = captureFence();
+            installedResources().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (result.isDone()) return;
+                try {
+                    if (!isCurrent(fence) || !current.getAsBoolean()) result.cancel();
+                    else if (failure != null) result.fail(failure);
+                    else result.complete(new ResourceOverviewScreen(parent, new HostedResourceOverviewProvider(this, source,
+                            installedCard(resource), ResourceType.getTypeFromString(resource.type()), mode, null)));
+                } catch (RuntimeException error) { result.fail(error); }
+            }));
+        } catch (RuntimeException failure) { result.fail(failure); }
+        return result;
+    }
+
     public void openResource(Screen parent, ResourceMarketplaceProvider source, ResourceMarketplaceProvider.Card resource,
                              ResourceType type, boolean server, Object remoteHost, boolean reStudioContext,
                              boolean replacement, Runnable changeCallback, BooleanSupplier current) {
@@ -2737,6 +2762,14 @@ final class HostedResourceContext implements ResourceBrowserContext {
         return operation instanceof OperationFence fence && isCurrent(fence)
                 && (screen == null || ScreenManager.getInstance().isScreenActive(screen));
     }
+
+    boolean overviewCurrent(Object operation) {
+        return operation instanceof OperationFence fence && isDataCurrent(fence) && isHostCurrent(fence)
+                && fence.lifecycleGeneration() == lifecycleGeneration;
+    }
+
+    @Override
+    public boolean isRouteCurrent(Object operation) { return overviewCurrent(operation); }
 
     private record OperationFence(long lifecycleGeneration, BrowserServerScreenHost host, long hostGeneration,
                                   long authGeneration, boolean authenticated, String subjectId, String ticket, Screen screen,

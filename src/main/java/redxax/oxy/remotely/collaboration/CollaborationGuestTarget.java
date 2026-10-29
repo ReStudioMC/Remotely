@@ -57,6 +57,11 @@ import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.rewind.ControllerRewindClient;
+import restudio.rebase.rewind.RewindFeatures;
+import restudio.rebase.rewind.RewindOperations;
+import redxax.oxy.remotely.RemotelyClient;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
@@ -99,7 +104,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     private final CollaborationGuestAccess access;
     private final BooleanSupplier admission;
     private final int maxMessageBytes;
-    private final ServerModels.ClientServerView view = new ServerModels.ClientServerView();
+    private final ServerModels.ClientServerView view = new SharedView();
     private final CollaborationGuestCapabilities capabilities;
     private final CollaborationFileSystem files;
     private final CollaborationTerminalProvider terminal;
@@ -113,6 +118,22 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     private ControllerOperations resourceOperations;
     private CollaborationBackups backupUi;
     private ControllerProxySettings proxyUi;
+    private ControllerRewindClient rewind;
+
+    private final class SharedView extends ServerModels.ClientServerView implements RewindFeatures.Target {
+        @Override public RewindFeature rewindFeature() { return CollaborationGuestTarget.this.rewindFeature(); }
+    }
+
+    public synchronized RewindFeature rewindFeature() {
+        if (!active() || !controllerAvailable() || !capabilities.action("rewind.read").available()) return RewindFeatures.unavailable();
+        if (rewind == null) {
+            RemotelyClient client = RemotelyClient.INSTANCE;
+            if (client == null || !(client.getComposition().configManager() instanceof RewindOperations.Scope storage)) return RewindFeatures.unavailable();
+            rewind = new ControllerRewindClient(controllerTransport, controller::workspace, operations(), binding -> storage.rewindOperations(
+                    RewindOperations.storageKey("recollab:" + accountId, access.participant().userId(), server.id() + ":" + binding.scope().serviceId() + ":" + binding.scope().workspaceId())));
+        }
+        return rewind;
+    }
 
     public CollaborationGuestTarget(String accountId, Server server, Authorization authorization,
                                     Map<String, CapabilityDescriptor> hostActions, CollaborationGuestAccess access,
@@ -133,8 +154,6 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         backups = new ControllerBackupClient(controllerTransport, controller::binding, () -> controller.revision("backups"));
         schedules = new ControllerScheduleClient(controllerTransport, controller::binding, () -> controller.revision("schedules"));
         proxy = new ControllerProxyClient(controllerTransport, () -> new ControllerProxyClient.Lease(controller.binding(), controller.revision("proxy")));
-        settings = new ControllerSettingsClient(controllerTransport, controller::binding, () -> controller.revision("settings"));
-        settingsBridge = new CollaborationControllerSettings(this);
         if (maxMessageBytes < 1024 || maxMessageBytes > CollaborationWire.MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("Collaboration Message Limit Is Invalid");
         this.maxMessageBytes = maxMessageBytes;
         view.identifier = server.id();
@@ -147,6 +166,17 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         capabilities = new CollaborationGuestCapabilities(this, hostActions);
         files = new CollaborationFileSystem(this);
         terminal = new CollaborationTerminalProvider(this);
+        ControllerClient eventClient = ControllerClients.create(controllerTransport, TaskSchedulers.current(), this::active);
+        ControllerClients.Events events = ControllerClients.events(eventClient);
+        settings = new ControllerSettingsClient(controllerTransport, controller::binding, () -> controller.revision("settings"), (scope, features, changed, failed) -> {
+            CapabilityDescriptor capability = capabilities.action("settings.changes");
+            if (!capability.available()) {
+                if ("Owner Backend Does Not Support This Action".equals(capability.detail())) throw new UnsupportedOperationException("Update The Host Controller To Enable Live Settings Changes");
+                throw new SecurityException("Live Settings Changes Are Unavailable. " + capability.detail());
+            }
+            return events.observe(scope, features, changed, failed);
+        });
+        settingsBridge = new CollaborationControllerSettings(this);
     }
 
     public CollaborationControllerSession controller() { return controller; }
@@ -175,7 +205,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         });
     }
 
-    public void invalidateController() { controller.invalidate(); controllerTransport.invalidateCatalogue(); recovery.invalidate(); }
+    public void invalidateController() { settings.invalidate(); controller.invalidate(); controllerTransport.invalidateCatalogue(); recovery.invalidate(); }
 
     public synchronized Async<Void> refreshMetadata() {
         if (!active() || !controllerAvailable()) return Async.completed(null);
@@ -243,6 +273,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
 
     public synchronized void applySettings(ControllerSettingsModels.Snapshot snapshot) {
         if (!active()) return;
+        if (!snapshot.binding().equals(controller.binding())) throw new IllegalStateException("Shared Server Settings Ownership Changed");
         CollaborationSettingsData.apply(configuration, ControllerSettingsWire.values(snapshot.values()));
         view.environment.putAll(snapshot.values().settings());
         capabilities.changed();
@@ -490,7 +521,12 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     Async<JsonObject> request(String action, String path, JsonObject arguments) {
         try {
             if (!active()) throw new IllegalStateException("Collaboration Session Has Ended");
-            CapabilityDescriptor capability = capabilities.action(action);
+            String capabilityAction = action;
+            if (controllerAvailable() && "settings.read".equals(action)) {
+                if (arguments.has("catalog")) capabilityAction = "settings.catalog";
+                else if (arguments.has("refreshJava")) capabilityAction = "settings.java.refresh";
+            }
+            CapabilityDescriptor capability = capabilities.action(capabilityAction);
             if (!capability.available()) throw new UnsupportedOperationException(capability.detail());
             String normalized = CollaborationWire.normalizePath(path);
             if (action.startsWith("file.") && authorization.scopes().stream().noneMatch(scope -> CollaborationWire.contains(scope, action, normalized))) {
@@ -615,6 +651,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         files.close();
         terminal.close();
         recovery.invalidate();
+        settings.close();
         controller.close();
         capabilities.closed();
     }

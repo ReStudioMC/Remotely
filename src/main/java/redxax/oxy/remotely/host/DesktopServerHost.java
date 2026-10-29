@@ -16,6 +16,7 @@ import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.RemotelyManager;
 import restudio.rebase.collaboration.CollaborationServices;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.collaboration.CollaborationSettings;
 import restudio.rebase.collaboration.CollaborationReSyncHost;
 import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
@@ -278,10 +279,21 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
     private ResourceMarketplaceProviderAdapter controllerMarketplace;
-    private record OwnerView(ControllerBinding binding, String account, ServerCollaborationOwner control) { }
+    private record OwnerView(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition, ControllerBinding binding,
+                             String account, LoadingCollaborationOwner control) { }
+    private record OwnerObservation(ControllerUiAccess access, AutoCloseable subscription) { }
     private record ApprovalView(ControllerUiAccess access, String account, ControllerApproval value) { }
     private final Map<Instance, ApprovalView> controllerApprovals = new IdentityHashMap<>();
     private final Map<String, OwnerView> controllerOwners = new HashMap<>();
+    private final Map<Instance, Runnable> controllerOwnerChanges = new IdentityHashMap<>();
+    private final Map<Instance, OwnerObservation> controllerOwnerObservations = new IdentityHashMap<>();
+    private final Set<Instance> controllerOwnerRefreshes = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean controllerInventoryQueued;
+    private InstanceManager.Catalog controllerOwnerCatalog;
+    private Set<Instance> controllerOwnerTargets = Set.of();
+    private final Object collaborationTargetsLock = new Object();
+    private InstanceManager.Catalog collaborationCatalog;
+    private Map<String, List<Instance.Binding>> collaborationTargets = Map.of();
     private final Map<Instance, ControllerProxySettings> controllerProxies = new IdentityHashMap<>();
     private final Map<Instance, String> controllerProxyAccounts = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerProxyAccess = new IdentityHashMap<>();
@@ -393,6 +405,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         installed = true;
         ReStudio.getInstance().configureLiveSessions(client.getComposition().scheduler());
         addAuthStateListener(restudioInventoryAuth);
+        addAuthStateListener(this::refreshControllerOwners);
+        addInstanceChangeListener(this::refreshControllerOwners);
         watchRestudioInventory();
         if (Rebase.get() instanceof RemotelyManager manager) manager.restoreConsent(restoreConsent);
         CollaborationComposition composition = client.collaboration();
@@ -401,6 +415,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             composition.onReady(() -> application().execute(() -> installCollaboration(composition)));
             composition.onClose(() -> {
                 unwatchCollaboration(composition);
+                closeControllerOwners();
                 closeLocalSharing();
                 List<SharedOwner> owners;
                 synchronized (collaborationOwners) {
@@ -456,6 +471,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             });
         };
         runtime.addListener(collaborationChanges);
+        refreshControllerOwners();
     }
 
     private synchronized void unwatchCollaboration(CollaborationComposition expected) {
@@ -478,6 +494,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void detachUi() {
         closed = true;
+        closeControllerOwners();
         closeRestudioInventory();
         clearRestudioBridge();
         unwatchCollaboration(null);
@@ -498,11 +515,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (Rebase.get() instanceof RemotelyManager manager) manager.clearRestoreConsent(restoreConsent);
         unwatchCollaboration(null);
         closeLocalSharing();
-        synchronized (controllerOwners) {
-            CollaborationComposition composition = collaboration();
-            controllerOwners.forEach((source, view) -> { if (composition != null) composition.retireOwner(source, view.control()); else view.control().close(); });
-            controllerOwners.clear();
-        }
+        closeControllerOwners();
         controllerResources.values().forEach(ContentResourceUi::close);
         controllerResources.clear();
         controllerResourceAccess.clear();
@@ -513,6 +526,128 @@ public final class DesktopServerHost implements ServerScreenHost {
         closePluginForwarding();
     }
 
+    private void closeControllerOwners() {
+        synchronized (controllerOwnerChanges) {
+            controllerOwnerChanges.forEach(Instance::removeBackendListener);
+            controllerOwnerChanges.clear();
+            controllerOwnerRefreshes.clear();
+            controllerOwnerCatalog = null;
+            controllerOwnerTargets = Set.of();
+        }
+        controllerOwnerObservations.values().forEach(value -> closeOwnerObservation(value.subscription()));
+        controllerOwnerObservations.clear();
+        Map<String, OwnerView> retired;
+        synchronized (controllerOwners) {
+            retired = Map.copyOf(controllerOwners);
+            controllerOwners.clear();
+        }
+        retired.forEach(this::retireOwnerView);
+    }
+
+    private void retireOwnerView(String source, OwnerView view) {
+        view.composition().retireOwner(source, view.control());
+        view.control().close();
+        ServerCollaborationRuntime runtime = view.composition().runtime();
+        if (runtime != null) runtime.presentationChanged();
+    }
+
+    private static void closeOwnerObservation(AutoCloseable observation) {
+        try { observation.close(); }
+        catch (Exception failure) { ReLog.logger(LogTypes.APPLICATION).component(DesktopServerHost.class).warn("Collaboration Observation Close Failed", failure); }
+    }
+
+    private void refreshControllerOwners() {
+        synchronized (controllerOwnerChanges) { if (closed || controllerInventoryQueued) return; controllerInventoryQueued = true; }
+        application().execute(() -> {
+            synchronized (controllerOwnerChanges) { controllerInventoryQueued = false; }
+            if (closed || watchedCollaboration == null || watchedCollaboration != collaboration() || watchedCollaboration.runtime() == null) return;
+            InstanceManager.Catalog catalog = Rebase.get().getInstanceManager().catalog();
+            if (catalog != controllerOwnerCatalog) {
+                controllerOwnerTargets = Set.copyOf(catalog.bindings().stream().filter(binding -> binding.metadata().server()).map(Instance.Binding::owner).toList());
+                controllerOwnerCatalog = catalog;
+            }
+            Set<Instance> targets = controllerOwnerTargets;
+            List<Instance> removed;
+            synchronized (controllerOwnerChanges) { removed = controllerOwnerChanges.keySet().stream().filter(instance -> !targets.contains(instance)).toList(); }
+            for (Instance instance : removed) {
+                Runnable changed;
+                synchronized (controllerOwnerChanges) { changed = controllerOwnerChanges.remove(instance); }
+                if (changed != null) instance.removeBackendListener(changed);
+                OwnerObservation observation = controllerOwnerObservations.remove(instance);
+                if (observation != null) closeOwnerObservation(observation.subscription());
+                retireControllerOwner(instance);
+            }
+            targets.forEach(this::reconcileControllerOwner);
+        });
+    }
+
+    private void watchControllerOwner(Instance instance, ControllerUiAccess access) {
+        Runnable changed;
+        synchronized (controllerOwnerChanges) {
+            changed = controllerOwnerChanges.get(instance);
+            if (changed == null) {
+                changed = () -> {
+                    synchronized (controllerOwnerChanges) { if (closed || !controllerOwnerRefreshes.add(instance)) return; }
+                    application().execute(() -> {
+                        synchronized (controllerOwnerChanges) { controllerOwnerRefreshes.remove(instance); }
+                        if (!closed) {
+                            synchronized (controllerOwnerChanges) { if (!controllerOwnerChanges.containsKey(instance)) return; }
+                            reconcileControllerOwner(instance);
+                        }
+                    });
+                };
+                controllerOwnerChanges.put(instance, changed);
+                instance.addBackendListener(changed);
+            }
+        }
+        OwnerObservation previous = controllerOwnerObservations.get(instance);
+        if (previous != null && previous.access() == access) return;
+        if (previous != null) { controllerOwnerObservations.remove(instance); closeOwnerObservation(previous.subscription()); }
+        if (access != null) controllerOwnerObservations.put(instance, new OwnerObservation(access, access.observe(changed)));
+    }
+
+    private boolean ownerCurrent(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition, ControllerBinding binding, String account) {
+        try {
+            return !closed && watchedCollaboration == composition && collaboration() == composition && account.equals(composition.accountAuthority().get())
+                    && target != null && target.current() && target.owner() == instance
+                    && (binding.association().state() != ControllerAssociation.State.LINKED || binding.association().ownerId().equals(composition.accountSubject().get()))
+                    && binding.equals(access.binding()) && instance.currentBackend() != null
+                    && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access;
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
+    private void reconcileControllerOwner(Instance instance) {
+        Map<String, OwnerView> retired = new LinkedHashMap<>();
+        synchronized (controllerOwners) {
+            controllerOwners.forEach((source, view) -> {
+                if (view.instance() == instance && (!ownerCurrent(instance, view.target(), view.access(), view.composition(), view.binding(), view.account()) || !view.control().current())) retired.put(source, view);
+            });
+            retired.forEach((source, view) -> controllerOwners.remove(source, view));
+        }
+        retired.forEach(this::retireOwnerView);
+        CollaborationComposition composition = collaboration();
+        ServerBackend backend = instance.currentBackend();
+        ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        try {
+            watchControllerOwner(instance, access);
+            if (composition != null && access != null && instance.isServer() && access.owner("collaboration") != ControllerOwner.CLIENT) {
+                ControllerAssociation association = access.binding().association();
+                if (association.state() == ControllerAssociation.State.LINKED && association.ownerId().equals(composition.accountSubject().get())) controllerOwner(instance, access, composition);
+            }
+        } catch (RuntimeException failure) {
+            ReLog.logger(LogTypes.APPLICATION).component(DesktopServerHost.class).warn("Collaboration View Refresh Failed", failure);
+        }
+    }
+
+    private void retireControllerOwner(Instance instance) {
+        Map<String, OwnerView> retired = new LinkedHashMap<>();
+        synchronized (controllerOwners) {
+            controllerOwners.forEach((source, view) -> { if (view.instance() == instance) retired.put(source, view); });
+            retired.forEach((source, view) -> controllerOwners.remove(source, view));
+        }
+        retired.forEach(this::retireOwnerView);
+    }
+
     @Override
     public CollaborationComposition collaboration() { return client.collaboration(); }
 
@@ -521,6 +656,10 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public ServerCollaborationSettingsProvider collaborationSettings(Object target) {
         if (closed) return ServerCollaborationSettingsProvider.unavailable("The Server View Is Closed");
+        if (target instanceof Server registered && "HOSTED".equals(registered.kind())
+                || target instanceof ServerModels.ClientServerView view && isReStudioTarget(view)) {
+            return ServerCollaborationSettingsProvider.unavailable("Manage Reactor Access In Server Access");
+        }
         Instance instance = instance(target);
         if (instance == null && target instanceof Server server) {
             CollaborationComposition composition = collaboration();
@@ -536,6 +675,9 @@ public final class DesktopServerHost implements ServerScreenHost {
             instance = selected.owner();
         }
         if (instance == null && target instanceof ServerModels.ClientServerView view) instance = resolve(view);
+        if (instance != null && instance.getBackendConfig() != null && "RESTUDIO".equalsIgnoreCase(instance.getBackendConfig().type)) {
+            return ServerCollaborationSettingsProvider.unavailable("Manage Reactor Access In Server Access");
+        }
         CollaborationComposition composition = collaboration();
         if (composition == null || instance == null || !instance.isServer()) return ServerCollaborationSettingsProvider.unavailable();
         String source = collaborationSource(instance);
@@ -560,6 +702,93 @@ public final class DesktopServerHost implements ServerScreenHost {
                     failure.getMessage() == null ? "Open This Server And Try Sharing Again" : failure.getMessage(), ReSyncNotificationLevel.WARN));
         });
         return new ServerCollaborationSettingsProvider(composition.runtime(), source);
+    }
+
+    @Override
+    public Object collaborationTarget(Server server) {
+        CollaborationComposition composition = collaboration();
+        if (closed || server == null || composition == null) return null;
+        if ("HOSTED".equals(server.kind())) {
+            synchronized (restudioLoadLock) {
+                ReStudio studio = ReStudio.getInstance();
+                ReStudio.Authority authority = studio == null ? null : studio.authority();
+                if (authority == null || !studio.isAuthenticated() || !authority.userId().equals(composition.accountSubject().get())) return null;
+                ServerModels.ClientServerView selected = null;
+                for (ServerModels.ClientServerView candidate : restudioBridgeViews.values()) {
+                    if ((!server.id().equals(candidate.identifier) && !server.id().equals(candidate.uuid))
+                            || (!server.sourceId().equals(candidate.identifier) && !server.sourceId().equals(candidate.uuid))) continue;
+                    if (selected != null) return null;
+                    selected = candidate;
+                }
+                if (selected == null || selected.identifier == null || selected.identifier.isBlank() || selected.uuid == null || selected.uuid.isBlank()
+                        || !"RESTUDIO".equalsIgnoreCase(selected.backendType) || CollaborationComposition.isGuest(selected)) return null;
+                ServerModels.ClientServerView target = selected;
+                boolean current = restudioScopes.stream().map(scope -> scope.snapshot).filter(Objects::nonNull)
+                        .filter(snapshot -> snapshot.current(studio, authority)).anyMatch(snapshot -> snapshot.inventory().servers().stream()
+                                .anyMatch(candidate -> target.identifier.equals(candidate.identifier) && target.uuid.equals(candidate.uuid)
+                                        && "RESTUDIO".equalsIgnoreCase(candidate.backendType)));
+                return current && restudioBridgeViews.get(target.identifier) == target && composition == collaboration()
+                        && ReStudio.getInstance() == studio && studio.isAuthenticated() && authority.equals(studio.authority())
+                        && authority.userId().equals(composition.accountSubject().get()) ? target : null;
+            }
+        }
+        if (!server.ownerId().equals(composition.accountSubject().get())) return null;
+        List<Instance.Binding> matches;
+        synchronized (collaborationTargetsLock) {
+            InstanceManager.Catalog catalog = Rebase.get().getInstanceManager().catalog();
+            if (catalog != collaborationCatalog) {
+                Map<String, List<Instance.Binding>> indexed = new LinkedHashMap<>();
+                for (Instance.Binding binding : catalog.bindings()) {
+                    if (!binding.current() || !binding.metadata().server()) continue;
+                    String source = collaborationSource(binding.owner());
+                    if (!source.isBlank()) indexed.computeIfAbsent(source, ignored -> new ArrayList<>()).add(binding);
+                }
+                indexed.replaceAll((source, bindings) -> List.copyOf(bindings));
+                collaborationTargets = Map.copyOf(indexed);
+                collaborationCatalog = catalog;
+            }
+            matches = collaborationTargets.getOrDefault(server.sourceId(), List.of());
+        }
+        return matches.size() == 1 && matches.getFirst().current() ? matches.getFirst().owner() : null;
+    }
+
+    @Override
+    public boolean collaborationTargetCurrent(Server server, Object target) {
+        Object current = collaborationTarget(server);
+        return current != null && current == target;
+    }
+
+    @Override
+    public boolean collaborationHostedLocally(Server server) {
+        Object target = collaborationTarget(server);
+        return target instanceof Instance instance && isLocalInstance(instance);
+    }
+
+    @Override
+    public void prepareCollaboration(Object target) {
+        Instance selected = instance(target);
+        if (selected == null && target instanceof ServerModels.ClientServerView view) selected = resolve(view);
+        CollaborationComposition composition = collaboration();
+        if (closed || selected == null || !selected.isServer() || composition == null) return;
+        String source = collaborationSource(selected);
+        if (source.isBlank()) return;
+        ServerBackend backend = selected.currentBackend();
+        if (backend == null) return;
+        ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
+        if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
+            ControllerAssociation association = access.binding().association();
+            if (association.state() != ControllerAssociation.State.LINKED || !association.ownerId().equals(composition.accountSubject().get())) return;
+            String account = composition.accountAuthority().get();
+            synchronized (controllerOwners) {
+                OwnerView current = controllerOwners.get(source);
+                if (current != null && current.access() == access && current.composition() == composition && current.control().current() && current.target().current() && current.binding().equals(access.binding()) && current.account().equals(account)) return;
+            }
+            controllerOwner(selected, access, composition);
+            return;
+        }
+        if (composition.resourceId(source).isBlank()) return;
+        composition.owner(source, selected);
+        if (composition.runtime() == null || composition.runtime().collaboration(composition.resourceId(source)) == null) waitingCollaboration(composition, selected, source);
     }
 
     private ServerCollaborationSettingsProvider waitingCollaboration(CollaborationComposition composition, Instance instance, String source) {
@@ -642,6 +871,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private ServerCollaborationSettingsProvider controllerOwner(Instance instance, ControllerUiAccess access, CollaborationComposition composition) {
         ControllerBinding binding = access.binding();
+        Instance.Binding target = instance.catalogBinding();
         ControllerAssociation association = binding.association();
         String account = composition.accountAuthority().get();
         String subject = composition.accountSubject().get();
@@ -649,34 +879,89 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (account == null || account.isBlank() || subject == null || subject.isBlank()) return ServerCollaborationSettingsProvider.unavailable("Sign In To Share This Server");
         if (association.state() == ControllerAssociation.State.LINKED && !association.ownerId().equals(subject)) return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
         String source = association.sourceId();
-        synchronized (controllerOwners) {
-            OwnerView current = controllerOwners.get(source);
-            if (current != null && current.binding().equals(binding) && current.account().equals(account)) return controllerSettings(instance, access, composition, current.control(), source, account);
-            if (current != null) composition.retireOwner(source, current.control());
-            ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
-                @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
-                @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
-            });
-            Instance selected = instance;
-            ControllerApproval approval = controllerApproval(instance, access, composition, cloud);
-            Function<Server, ServerCollaborationOwner> admitted = server -> {
-                if (server == null) return null;
-                ControllerBinding committed = access.binding();
-                ControllerAssociation linked = committed.association();
-                if (closed || !account.equals(composition.accountAuthority().get()) || !subject.equals(composition.accountSubject().get())
-                        || linked.state() != ControllerAssociation.State.LINKED
-                        || !linked.resourceId().equals(server.id()) || !linked.ownerId().equals(server.ownerId()) || !linked.sourceId().equals(server.sourceId())
-                        || !linked.source().name().equals(server.kind())) throw new SecurityException("The Registered Server Association Changed");
-                return new ControllerCollaborationOwner(cloud, server, client.getComposition().scheduler(), client.getComposition().clock(),
-                        () -> !closed && committed.equals(access.binding()) && account.equals(composition.accountAuthority().get()),
-                        ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.owner." + approval.environment().scope() + "." + subject + "." + server.id()));
-            };
-            ServerCollaborationOwner control = new LoadingCollaborationOwner(JvmAsyncBridge.fromFuture(approval.restore()).thenApply(admitted),
-                    () -> JvmAsyncBridge.fromFuture(approval.host(selected.getName())).thenApply(admitted));
-            controllerOwners.put(source, new OwnerView(binding, account, control));
-            composition.owner(source, selected, control);
-            return controllerSettings(instance, access, composition, control, source, account);
+        watchControllerOwner(instance, access);
+        synchronized (composition) {
+            synchronized (controllerOwners) {
+                if (!ownerCurrent(instance, target, access, composition, binding, account)) return ServerCollaborationSettingsProvider.unavailable("The Server Connection Changed. Open Its Settings Again");
+                OwnerView current = controllerOwners.get(source);
+                if (current != null && current.access() == access && current.composition() == composition && current.control().current() && current.target().current() && current.binding().equals(binding) && current.account().equals(account)) {
+                    current.control().refresh();
+                    return controllerSettings(instance, access, composition, current.control(), source, account);
+                }
+                if (current != null) retireOwnerView(source, current);
+                ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+                    @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
+                    @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
+                });
+                Instance selected = instance;
+                ControllerApproval approval = controllerApproval(instance, access, composition, cloud);
+                Function<Server, ServerCollaborationOwner> admitted = server -> {
+                    if (server == null) return null;
+                    ControllerBinding committed = access.binding();
+                    ControllerAssociation linked = committed.association();
+                    if (closed || !account.equals(composition.accountAuthority().get()) || !subject.equals(composition.accountSubject().get())
+                            || linked.state() != ControllerAssociation.State.LINKED
+                            || !linked.resourceId().equals(server.id()) || !linked.ownerId().equals(server.ownerId()) || !linked.sourceId().equals(server.sourceId())
+                            || !linked.source().name().equals(server.kind())) throw new SecurityException("The Registered Server Association Changed");
+                    return new ControllerCollaborationOwner(cloud, server, client.getComposition().scheduler(), client.getComposition().clock(),
+                            () -> ownerCurrent(selected, target, access, composition, committed, account),
+                            ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.owner." + approval.environment().scope() + "." + subject + "." + server.id()));
+                };
+                Function<CompletableFuture<Server>, Async<ServerCollaborationOwner>> admission = future -> {
+                    Async<Server> request = JvmAsyncBridge.fromFuture(future);
+                    Async<ServerCollaborationOwner> result = Async.pending();
+                    result.onCancel(request::cancel);
+                    request.whenComplete((server, failure) -> {
+                        if (result.isDone()) return;
+                        if (failure != null) { result.fail(failure); return; }
+                        try {
+                            ServerCollaborationOwner owner = admitted.apply(server);
+                            if (!result.complete(owner) && owner != null) owner.close();
+                        } catch (Throwable problem) { result.fail(problem); }
+                    });
+                    return result;
+                };
+                LoadingCollaborationOwner control = new LoadingCollaborationOwner(() -> admission.apply(approval.restore()),
+                        null, association.state() == ControllerAssociation.State.LINKED ? access : null,
+                        client.getComposition().scheduler(), () -> ownerCurrent(selected, target, access, composition, binding, account),
+                        () -> prepareControllerOwner(selected, target, access, composition, binding, account, subject, approval));
+                controllerOwners.put(source, new OwnerView(instance, target, access, composition, binding, account, control));
+                composition.owner(source, selected, control);
+                return controllerSettings(instance, access, composition, control, source, account);
+            }
         }
+    }
+
+    private Async<ServerCollaborationOwner> prepareControllerOwner(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition,
+                                               ControllerBinding original, String account, String subject, ControllerApproval approval) {
+        if (!ownerCurrent(instance, target, access, composition, original, account)) return Async.failed(new SecurityException("The Original Server Sharing Source Changed"));
+        Async<ControllerApproval.Hosting> request = JvmAsyncBridge.fromFuture(approval.prepare(instance.getName()));
+        Async<ServerCollaborationOwner> result = Async.pending();
+        result.onCancel(request::cancel);
+        request.whenComplete((receipt, failure) -> {
+            if (failure != null) { result.fail(failure); return; }
+            try {
+                application().execute(() -> {
+                    try {
+                        if (receipt == null || !original.equals(receipt.original()) || !subject.equals(receipt.server().ownerId())
+                                || !receipt.committed().association().resourceId().equals(receipt.server().id())
+                                || !receipt.committed().association().sourceId().equals(receipt.server().sourceId())
+                                || !ownerCurrent(instance, target, access, composition, receipt.committed(), account)) {
+                            throw new SecurityException("The Prepared Server Sharing Source Changed");
+                        }
+                        reconcileControllerOwner(instance);
+                        OwnerView current;
+                        synchronized (controllerOwners) { current = controllerOwners.get(receipt.committed().association().sourceId()); }
+                        if (current == null || current.instance() != instance || current.access() != access || current.composition() != composition
+                                || !current.account().equals(account) || !current.binding().equals(receipt.committed()) || !current.control().current()) {
+                            throw new IllegalStateException("The Prepared Server Projection Is Unavailable");
+                        }
+                        result.complete(current.control());
+                    } catch (Throwable problem) { result.fail(problem); }
+                });
+            } catch (Throwable problem) { result.fail(problem); }
+        });
+        return result;
     }
 
     private ServerCollaborationSettingsProvider controllerSettings(Instance instance, ControllerUiAccess access, CollaborationComposition composition,
@@ -690,7 +975,17 @@ public final class DesktopServerHost implements ServerScreenHost {
             ServerRecovery recovery = new ServerRecovery(owner, target, () -> !closed && account.equals(composition.accountAuthority().get())
                     && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access);
             return recovery::close;
-        });
+        }, () -> {
+            if (!(control instanceof LoadingCollaborationOwner loading)) return null;
+            ServerCollaborationOwner successor = loading.prepared();
+            if (successor == null || successor == control) return null;
+            OwnerView current;
+            synchronized (controllerOwners) { current = controllerOwners.get(source); }
+            if (current == null || current.control() != successor || current.instance() != instance || current.access() != access
+                    || current.composition() != composition || !current.account().equals(account) || !current.control().current()) return null;
+            return controllerSettings(instance, access, composition, successor, source, account);
+        }, () -> !closed && watchedCollaboration == composition && collaboration() == composition && account.equals(composition.accountAuthority().get())
+                && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access);
     }
 
     private ControllerApproval controllerApproval(Instance instance, ControllerUiAccess access, CollaborationComposition composition, ServerCollaborationClient cloud) {
@@ -715,6 +1010,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent) {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         application().execute(() -> {
+            if (result.isDone()) return;
             Screen current = ScreenManager.getInstance().getCurrentScreen();
             if (closed || current == null) { result.complete(false); return; }
             PopupWidget[] popup = new PopupWidget[1];
@@ -729,6 +1025,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             builder.addTitleAction("Approve", () -> { result.complete(true); popup[0].hide(); }, PopupWidget.TitleActionRole.PRIMARY);
             builder.addTitleAction("Cancel", () -> { result.complete(false); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
             popup[0] = builder.build();
+            result.whenComplete((accepted, failure) -> { if (result.isCancelled()) application().execute(popup[0]::hide); });
             current.addDrawableChild(popup[0]);
             popup[0].show();
         });
@@ -875,13 +1172,41 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public String collaborationResourceId(Object target) {
+        if (target instanceof ServerDetailsTarget details) target = details.value();
         if (CollaborationComposition.isGuest(target)) return "";
         Instance instance = instance(target);
+        if (instance == null && target instanceof ServerModels.ClientServerView server) instance = resolve(server);
         if (instance == null) return "";
         String source = collaborationSource(instance);
         CollaborationComposition composition = collaboration();
         String resource = composition == null ? "" : composition.resourceId(source);
+        if (!resource.isBlank()) prepareCollaboration(instance);
         return resource.isBlank() ? restudioIdentifier(instance) : resource;
+    }
+
+    @Override
+    public String collaborationServiceId(Object target) {
+        if (closed || CollaborationComposition.isGuest(target)) return "";
+        if (target instanceof ServerDetailsTarget details) target = details.value();
+        if (CollaborationComposition.isGuest(target)) return "";
+        Instance selected = instance(target);
+        if (selected == null && target instanceof ServerModels.ClientServerView view) selected = resolve(view);
+        if (selected == null || restudioIdentifier(selected).isBlank()) return "";
+        ServerModels.ClientServerView server = restudioBridgeViews.get(restudioIdentifier(selected));
+        return server == null ? "" : Objects.toString(server.uuid, "");
+    }
+
+    @Override
+    public CollaborationService collaborationService(Object target) {
+        if (target instanceof ServerDetailsTarget details) target = details.value();
+        String id = collaborationServiceId(target);
+        if (id.isBlank()) return null;
+        ReStudio studio = ReStudio.getInstance();
+        if (studio.authority() == null) return null;
+        ServerModels.ClientServerView server = target instanceof ServerModels.ClientServerView view ? view : restudioBridgeViews.get(restudioIdentifier(instance(target)));
+        if (server == null || server.identifier == null || server.identifier.isBlank()) return null;
+        try { return studio.reactorSessions().collaboration(server.identifier, id); }
+        catch (IllegalStateException unavailable) { return null; }
     }
 
     @Override
@@ -1083,7 +1408,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 instance.setState(InstanceState.STARTING);
             }
             case "RUNNING" -> {
-                instance.setState(InstanceState.RUNNING);
+                instance.setState(status.ready() ? InstanceState.RUNNING : InstanceState.STARTING);
             }
             case "STOPPING" -> {
                 if ("RUNNING".equalsIgnoreCase(status.desiredState())) LifecycleManager.requestStart(instance);
@@ -1590,7 +1915,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Object developmentSource(Object candidate) {
-        if (CollaborationComposition.isGuest(candidate)) return guest(candidate) == null ? null : serverView(candidate);
+        if (CollaborationComposition.isGuest(candidate)) {
+            CollaborationGuestTarget guest = guest(candidate);
+            CollaborationComposition composition = collaboration();
+            ServerModels.ClientServerView view = guest == null ? serverView(candidate) : guest.view();
+            if (composition == null || view == null) return null;
+            Object owner = composition.cursorTarget(view.identifier);
+            return owner == null ? composition.views().stream().filter(listed -> Objects.equals(listed.identifier, view.identifier)).findFirst().orElse(null) : owner;
+        }
         return developmentSource(candidate instanceof ServerModels.ClientServerView server ? resolve(server) : instance(candidate));
     }
 

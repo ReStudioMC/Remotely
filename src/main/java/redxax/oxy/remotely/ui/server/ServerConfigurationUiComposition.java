@@ -173,23 +173,29 @@ public final class ServerConfigurationUiComposition {
         }
         if (state.editMode()) {
             Supplier<Screen> settingsOwner = screen instanceof ServerConfigurationScreen configuration ? configuration::settingsOwner : () -> screen;
-            ServerCollaborationSettingsController collaboration = new ServerCollaborationSettingsController(settingsOwner,
-                    platform.collaborationSettingsProvider(), () -> {});
             SubuserSettingsProvider subuserProvider = platform.subuserProvider();
             if (subuserProvider == null) subuserProvider = SubuserSettingsProvider.unavailable("Subuser Feature Is Unavailable");
             SubuserSettingsProvider residentSubusers = subuserProvider;
-            ServerSubuserSettingsController subusers = new ServerSubuserSettingsController(screen, residentSubusers, settingsOwner,
-                    () -> collaboration.resourceId().isBlank() ? residentSubusers.collaborationResourceId() : collaboration.resourceId());
-            settings.put("ReCollab", () -> {
-                List<Setting> result = new ArrayList<>();
-                result.addAll(collaboration.getSettings());
-                if (!collaboration.available() || !collaboration.resourceId().isBlank() || residentSubusers.available()) {
-                    result.addAll(subusers.getSettings());
-                }
-                return result;
-            });
-            cleanup.add(subusers::cleanup);
-            cleanup.add(collaboration::cleanup);
+            if (state.restudioBackend()) {
+                ServerSubuserSettingsController subusers = new ServerSubuserSettingsController(screen, residentSubusers, settingsOwner);
+                settings.put("ReCollab", subusers::getSettings);
+                cleanup.add(subusers::cleanup);
+            } else {
+                ServerCollaborationSettingsController collaboration = new ServerCollaborationSettingsController(settingsOwner,
+                        platform.collaborationSettingsProvider(), () -> {});
+                ServerSubuserSettingsController subusers = new ServerSubuserSettingsController(screen, residentSubusers, settingsOwner,
+                        () -> collaboration.resourceId().isBlank() ? residentSubusers.collaborationResourceId() : collaboration.resourceId());
+                settings.put("ReCollab", () -> {
+                    List<Setting> result = new ArrayList<>();
+                    result.addAll(collaboration.getSettings());
+                    if (!collaboration.available() || !collaboration.resourceId().isBlank() || residentSubusers.available()) {
+                        result.addAll(subusers.getSettings());
+                    }
+                    return result;
+                });
+                cleanup.add(subusers::cleanup);
+                cleanup.add(collaboration::cleanup);
+            }
         }
         if (state.editMode()) {
             PlayerActionsSettingsController actions = new PlayerActionsSettingsController(platform.playerActionsFileProvider());

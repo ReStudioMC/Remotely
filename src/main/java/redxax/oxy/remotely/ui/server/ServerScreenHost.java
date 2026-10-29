@@ -1,6 +1,10 @@
 package redxax.oxy.remotely.ui.server;
 
+import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.platform.ExternalOpenResult;
+import restudio.rebase.collaboration.ServerCollaborationModels;
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.developer.search.BackupStartSearch;
 
 import redxax.oxy.remotely.servers.ReProxyTarget;
@@ -96,6 +100,16 @@ public interface ServerScreenHost {
         CollaborationGuestTarget guest = collaborationGuest(target);
         if (guest != null) return new StorageFiles(guest.files(), guest.files().initialPath());
         return new StorageFiles(RemoteFileSystemProvider.unavailable(), RemotePath.root());
+    }
+
+    default RewindFeature rewindFeature(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        return guest == null ? RewindFeatures.forTarget(target, identity(target).id()) : guest.rewindFeature();
+    }
+
+    default Object collaborationRouteTarget(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        return guest == null ? target : guest.view();
     }
 
     default Object fileSourceOwner(Object target) { return application(); }
@@ -657,6 +671,18 @@ public interface ServerScreenHost {
     }
 
     default String collaborationResourceId(Object target) { return ""; }
+
+    default String collaborationServiceId(Object target) { return ""; }
+
+    default CollaborationService collaborationService(Object target) { return null; }
+
+    default Object collaborationTarget(ServerCollaborationModels.Server server) { return null; }
+
+    default boolean collaborationTargetCurrent(ServerCollaborationModels.Server server, Object target) { return target != null; }
+
+    default boolean collaborationHostedLocally(ServerCollaborationModels.Server server) { return false; }
+
+    default void prepareCollaboration(Object target) { }
 
     default ServerModels.ClientServerView serverView(Object target) {
         if (target instanceof CollaborationGuestTarget guest) return guest.view();

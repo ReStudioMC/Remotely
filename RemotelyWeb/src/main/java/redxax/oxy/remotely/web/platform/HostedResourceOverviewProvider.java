@@ -41,6 +41,7 @@ final class HostedResourceOverviewProvider implements ResourceOverviewProvider {
     private final OnlineResource resource;
     private final ResourceType type;
     private final Mode mode;
+    private final Object routeOperation;
     private Snapshot snapshot;
     private Runnable changed;
     private Runnable capabilityChanged;
@@ -68,17 +69,29 @@ final class HostedResourceOverviewProvider implements ResourceOverviewProvider {
 
     HostedResourceOverviewProvider(HostedResourceContext context, ResourceMarketplaceProvider marketplace,
                                     ResourceMarketplaceProvider.Card card, ResourceType type, boolean replacement, Runnable actionChanged) {
+        this(context, marketplace, card, type, replacement ? Mode.REPLACEMENT : null, actionChanged);
+    }
+
+    HostedResourceOverviewProvider(HostedResourceContext context, ResourceMarketplaceProvider marketplace,
+                                    ResourceMarketplaceProvider.Card card, ResourceType type, Mode mode, Runnable actionChanged) {
         this.context = Objects.requireNonNull(context, "context");
+        this.routeOperation = context.captureOperation();
         this.card = Objects.requireNonNull(card, "card");
         this.source = ((ResourceMarketplaceProviderAdapter) marketplace).source(card.provider());
         this.type = type == null ? ResourceType.getTypeFromString(card.type()) : type;
         this.resource = resource(card);
         this.actionChanged = actionChanged;
-        this.mode = replacement ? Mode.REPLACEMENT
+        this.mode = mode != null ? mode
                 : this.type == ResourceType.MODPACK && context.hasLinkedModpack() ? Mode.LINKED
                 : context.hasInstance() ? Mode.STANDARD : Mode.INSTALL;
-        this.snapshot = snapshot(new State(mode, "", ""));
+        this.snapshot = snapshot(new State(this.mode, "", ""));
     }
+
+    @Override
+    public Object resourceTarget() { return context.resourceTarget(); }
+
+    @Override
+    public boolean routeCurrent() { return context.overviewCurrent(routeOperation); }
 
     @Override
     public String name() {

@@ -10,6 +10,7 @@ import restudio.rebase.backup.BackupInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 public final class CollaborationSettingsData {
@@ -18,6 +19,13 @@ public final class CollaborationSettingsData {
             "backup.auto.intervalMinutes", "backup.auto.retentionDays", "discordRpc.enabledMode", "discordRpc.detailsOverride", "discordRpc.stateOverride", "playerdata.refresh.intervalMs", "reproxy.autoStart");
 
     private CollaborationSettingsData() { }
+
+    public static boolean launchChanged(JsonObject before, JsonObject after) {
+        for (String key : List.of("version", "software", "build", "loader", "loaderVersion")) if (!Objects.equals(before.get(key), after.get(key))) return true;
+        JsonObject previous = before.getAsJsonObject("settings");
+        JsonObject current = after.getAsJsonObject("settings");
+        return !Objects.equals(previous.get("jvmArgs"), current.get("jvmArgs")) || !Objects.equals(previous.get("javaPath"), current.get("javaPath"));
+    }
 
     public static JsonObject values(RemoteServerConfigurationTarget target) {
         JsonObject result = new JsonObject();

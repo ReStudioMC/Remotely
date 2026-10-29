@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.settings.controllers;
 
 import restudio.rebase.collaboration.CollaborationWire;
+import restudio.rebase.collaboration.CollaborationAccess;
 import restudio.rebase.collaboration.ServerCollaborationModels.Participant;
 import restudio.rebase.collaboration.ServerCollaborationModels.Policy;
 import restudio.rebase.collaboration.ServerCollaborationModels.PolicyRequest;
@@ -15,6 +16,7 @@ import restudio.rebase.collaboration.ServerCollaborationRuntime.Approval;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.ApprovalDecision;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Binding;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
+import restudio.rebase.ui.screens.collaboration.PermissionEditor;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.platform.Async;
@@ -25,6 +27,7 @@ import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
+import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
@@ -43,11 +46,11 @@ import java.util.function.Supplier;
 
 public final class ServerCollaborationSettingsController {
     private final Supplier<Screen> popupOwner;
-    private final ServerCollaborationSettingsProvider provider;
-    private final ServerCollaborationOwner runtime;
+    private ServerCollaborationSettingsProvider provider;
+    private ServerCollaborationOwner runtime;
     private final Setting setting = new Setting.Builder("ReCollab").build();
     private final List<Setting> settings = List.of(setting);
-    private final Consumer<Snapshot> listener = this::receive;
+    private Consumer<Snapshot> listener;
     private final Runnable changed;
     private Snapshot snapshot;
     private Binding sourceBinding;
@@ -56,6 +59,7 @@ public final class ServerCollaborationSettingsController {
     private boolean closed;
     private boolean busy;
     private long operation;
+    private long projection;
     private long form;
     private PopupWidget popup;
     private Runnable recoveryClose;
@@ -71,8 +75,10 @@ public final class ServerCollaborationSettingsController {
         this.runtime = this.provider.runtime();
         this.changed = changed == null ? () -> {} : changed;
         if (this.provider.available()) {
+            long stamp = projection;
+            listener = value -> receive(stamp, value);
             runtime.addListener(listener);
-            receive(runtime.snapshot());
+            receive(stamp, runtime.snapshot());
         } else {
             setting.addRow("", message("Collaboration Unavailable", this.provider.reason().isBlank() ? "This Server Cannot Host Collaboration" : this.provider.reason()));
         }
@@ -91,17 +97,17 @@ public final class ServerCollaborationSettingsController {
         return provider.available();
     }
 
-    private synchronized void receive(Snapshot value) {
-        if (closed) return;
+    private synchronized void receive(long stamp, Snapshot value) {
+        if (closed || projection != stamp || !provider.active()) return;
         queued = value;
         if (scheduled) return;
         scheduled = true;
-        ScreenManager.getInstance().execute(this::publish);
+        ScreenManager.getInstance().execute(() -> publish(stamp));
     }
 
-    private void publish() {
+    private void publish(long stamp) {
         synchronized (this) {
-            if (closed) return;
+            if (closed || projection != stamp || !provider.active()) return;
             snapshot = queued;
             sourceBinding = binding(snapshot);
             queued = null;
@@ -109,6 +115,23 @@ public final class ServerCollaborationSettingsController {
         }
         if (popupCurrent != null && !popupCurrent.get()) closePopup();
         refresh();
+    }
+
+    private void adopt(ServerCollaborationSettingsProvider next) {
+        if (closed || next == null || !next.active() || !next.available() || next.runtime() == runtime || !provider.sourceId().equals(next.sourceId())) return;
+        runtime.removeListener(listener);
+        closePopup();
+        if (recoveryClose != null) { recoveryClose.run(); recoveryClose = null; }
+        synchronized (this) {
+            if (closed) return;
+            provider = next;
+            runtime = next.runtime();
+            long stamp = ++projection;
+            queued = null;
+            scheduled = false;
+            listener = value -> receive(stamp, value);
+            runtime.addListener(listener);
+        }
     }
 
     private Binding binding(Snapshot value) {
@@ -158,6 +181,7 @@ public final class ServerCollaborationSettingsController {
                     policy.autoAccept(), active, "", null, value -> updatePolicy(server, new Policy(policy.alwaysOn(), value, policy.reviewRequired()))));
             rows.add(entry("default-review", "Review Actions By Default", "Require Action Approval For New Participants",
                     policy.reviewRequired(), active, "", null, value -> updatePolicy(server, new Policy(policy.alwaysOn(), policy.autoAccept(), value))));
+            rows.add(entry("access-limits", "Permissions And Scope", "Permissions Choose Features. Session Paths Limit Where They Can Act"));
         }
         if (preparation) {
             rows.add(entry("prepare", "Set Up Server Sharing", "Approve Sharing With Your ReStudio Account Before Inviting People",
@@ -207,17 +231,20 @@ public final class ServerCollaborationSettingsController {
                             } : null, owner ? null : required -> {
                                 if (currentParticipant(session, participant)) run("Update Review", () -> runtime.review(session.id(), participant.id(), required));
                             }));
+                    rows.add(entry("access-" + participant.id(), owner ? "Owner Access" : PermissionEditor.summary(participant.permissions()),
+                            owner ? "Full Owner Access" : participant.scopes().size() + " Path Scopes · Host Checks Every Action",
+                            null, !busy, "View Access", () -> showAccess(server, session, participant), null));
                 }
             }
             if (active == 0 && pending == 0) rows.add(entry("participants", "No Participants", "Every Join Needs Your Acceptance"));
             for (Approval approval : approvals) {
-                rows.add(entry("approval-" + approval.id(), approval.displayName(), approval.action() + " · " + approval.path(),
+                rows.add(entry("approval-" + approval.id(), approval.displayName(), actionName(approval.action()) + " · " + approval.path(),
                         null, !busy, "Review Action", () -> showApproval(server, session, approval), null));
             }
             for (Allowance allowance : allowances) {
                 String participant = session.participants().stream().filter(value -> value.id().equals(allowance.participantId()))
                         .map(ServerCollaborationSettingsController::name).findFirst().orElse("Participant");
-                rows.add(entry("allowance-" + allowance.id(), participant + " · " + allowance.action(), scope(allowance.scope()),
+                rows.add(entry("allowance-" + allowance.id(), participant + " · " + actionName(allowance.action()), scope(allowance.scope()),
                         null, !busy, "Revoke Allowance", () -> {
                             if (currentSession(session) && runtime.snapshot().allowances().contains(allowance)) {
                                 run("Revoke Allowance", () -> runtime.revokeAllowance(allowance.id()));
@@ -297,14 +324,23 @@ public final class ServerCollaborationSettingsController {
         show(builder);
     }
 
+    private void showAccess(Server server, Session session, Participant participant) {
+        if (busy || !currentParticipant(session, participant) || popupOwner.get() == null) return;
+        PopupWidget.Builder builder = form("Session Access", () -> currentParticipant(session, participant));
+        builder.addRow("", message(name(participant), server.name()));
+        builder.addRow("", message("Effective Access", participant.userId().equals(session.ownerId()) ? "Full Owner Access"
+                : participant.reviewRequired() ? "Granted Features And Paths Require Host Review" : "Granted Features Within The Paths Below"));
+        accessDetails(builder, participant);
+        show(builder);
+    }
+
     public static void joinPrompt(PopupWidget.Builder builder, Server server, Participant participant, Consumer<Boolean> accept, Runnable deny) {
         builder.addRow("", message(name(participant), participant.username().isBlank() ? participant.userId() : "@" + participant.username()));
         builder.addRow("", message("Server", server.name()));
-        builder.addRow("", message("Permissions", String.join(", ", participant.permissions())));
-        for (Scope scope : participant.scopes()) builder.addRow("", message(scope(scope), String.join(", ", scope.actions())));
+        accessDetails(builder, participant);
         ToggleWidget review = toggle(server.policy().reviewRequired() || participant.reviewRequired());
         builder.addRow("Review Actions", review);
-        builder.addRow("", message("Use Granted Permissions", "Leave Review Off To Allow The Permissions Listed Above Without Repeated Prompts"));
+        builder.addRow("", message("Host Approval", "Review Adds Approval To Granted Features And Paths. It Does Not Grant Extra Access"));
         builder.addTitleAction("Accept", () -> accept.accept(review.getValue()), PopupWidget.TitleActionRole.PRIMARY);
         builder.addTitleAction("Deny", deny, PopupWidget.TitleActionRole.SECONDARY);
     }
@@ -313,7 +349,8 @@ public final class ServerCollaborationSettingsController {
         if (busy || !currentApproval(session, approval) || popupOwner.get() == null) return;
         PopupWidget.Builder builder = form("Action Request", () -> currentApproval(session, approval));
         builder.addRow("", message(approval.displayName(), "Server: " + server.name()));
-        builder.addRow("", message("Action", approval.action()));
+        builder.addRow("", message(actionName(approval.action()), approval.action()));
+        actionPermissions(builder, approval.action());
         details(builder, "Path", approval.path());
         if (!approval.destination().isBlank()) details(builder, "Destination", approval.destination());
         builder.addRow("", message("Request", approval.requestId()));
@@ -321,12 +358,12 @@ public final class ServerCollaborationSettingsController {
         TextInputWidget root = new TextInputWidget.Builder().text(approval.path()).placeholder("Allowed Path").size(250, 20).build();
         root.setMaxLength(4096);
         ToggleWidget recursive = toggle(false);
-        builder.addRow("", message("Session Allowance", "Approve Always Applies Only To This Action And The Chosen Path In This Session"));
+        builder.addRow("", message("Session Allowance", "Approve For Session Skips Review For This Action And Path. Permissions Still Apply"));
         builder.addRow("Allowed Path", root);
         builder.addRow("Include Subfolders", recursive);
         long stamp = form;
         builder.addRow("", button("Approve Once", () -> decide(session, approval, stamp, ApprovalDecision.ONCE, null)));
-        builder.addRow("", button("Approve Always", () -> {
+        builder.addRow("", button("Approve For Session", () -> {
             if (!currentForm(stamp)) return;
             try {
                 Scope scope = new Scope(CollaborationWire.normalizePath(root.getText()), recursive.getValue(), List.of(approval.action()));
@@ -336,11 +373,66 @@ public final class ServerCollaborationSettingsController {
                 }
                 decide(session, approval, stamp, ApprovalDecision.ALWAYS, scope);
             } catch (RuntimeException error) {
-                failure("Approve Always", error);
+                failure("Approve For Session", error);
             }
         }));
         builder.addRow("", button("Deny", () -> decide(session, approval, stamp, ApprovalDecision.DENY, null)));
         show(builder);
+    }
+
+    private static void accessDetails(PopupWidget.Builder builder, Participant participant) {
+        PermissionEditor.preview(builder, participant.permissions());
+        builder.addRow("", message("Path Scopes", "A Feature Needs Both Its Permission And A Matching Path And Action"));
+        if (participant.scopes().isEmpty()) builder.addRow("", message("No Paths Granted", "This Session Cannot Use Scoped Actions"));
+        for (Scope scope : participant.scopes()) {
+            MountableButtonWidget row = message(scope(scope), scope.actions().size() + " Allowed Actions · Click To Expand");
+            row.setHint(scope(scope));
+            row.setOnClick(() -> {
+                if (row.hasEmbeddedBody()) row.setEmbeddedBody(null, !row.isEmbeddedBodyVisible());
+                else {
+                    List<AnimatedWidget> actions = new ArrayList<>();
+                    scope.actions().forEach(action -> actions.add(scopeAction(action, participant.permissions())));
+                    row.setEmbeddedBody(actions, true);
+                }
+            });
+            builder.addRow("", row);
+        }
+    }
+
+    private static MountableButtonWidget scopeAction(String action, List<String> effective) {
+        List<String> required = CollaborationAccess.permissions(action);
+        String state = required.isEmpty() ? "Scope Entry" : CollaborationAccess.permits(effective, required) ? "Permission Granted" : "Permission Missing";
+        MountableButtonWidget row = message(actionName(action), state + " · " + action);
+        row.setHint(required.isEmpty() ? "Uses Granted Features Within This Scope" : "Requires " + String.join(", ", required));
+        return row;
+    }
+
+    private static void actionPermissions(PopupWidget.Builder builder, String action) {
+        try {
+            List<String> required = CollaborationAccess.permissions(action);
+            builder.addRow("", message("Required Permissions", required.isEmpty() ? "Session And Scope Authorization" : String.join(", ", required)));
+        } catch (IllegalArgumentException error) {
+            builder.addRow("", message("Required Permissions", "Checked By The Host"));
+        }
+    }
+
+    private static String actionName(String action) {
+        return switch (action) {
+            case "file.list" -> "Browse Files";
+            case "file.read" -> "Read File Contents";
+            case "file.write" -> "Save File Changes";
+            case "file.create" -> "Create Files And Folders";
+            case "file.delete" -> "Delete Files And Folders";
+            case "file.move" -> "Move Or Rename Files";
+            case "settings.read" -> "View Server Settings";
+            case "settings.save" -> "Change Server Settings";
+            case "settings.catalog" -> "View Version Choices";
+            case "settings.java.refresh" -> "Refresh Java Choices";
+            case "controller.operation" -> "Use Granted Server Controls";
+            case "terminal.view" -> "Read Console";
+            case "terminal.sendCommand" -> "Send Console Commands";
+            default -> PermissionEditor.title(action.replace('.', ' '));
+        };
     }
 
     private void details(PopupWidget.Builder builder, String title, String value) {
@@ -421,8 +513,7 @@ public final class ServerCollaborationSettingsController {
     private boolean currentParticipant(Session session, Participant participant) {
         if (!currentSession(session)) return false;
         return runtime.snapshot().sessions().stream().filter(value -> value.id().equals(session.id()))
-                .flatMap(value -> value.participants().stream()).anyMatch(value -> value.id().equals(participant.id())
-                        && value.revision().equals(participant.revision()) && value.state().equals(participant.state()));
+                .flatMap(value -> value.participants().stream()).anyMatch(participant::equals);
     }
 
     private boolean currentApproval(Session session, Approval approval) {
@@ -438,15 +529,19 @@ public final class ServerCollaborationSettingsController {
         if (closed || busy) return;
         busy = true;
         long stamp = ++operation;
+        ServerCollaborationSettingsProvider selected = provider;
+        ServerCollaborationOwner original = runtime;
+        Screen owner = popupOwner.get();
         refresh();
         try {
             Async<?> pending = action.get();
             if (!approval) pending = AsyncTools.withTimeout(pending, TaskSchedulers.current(), Duration.ofSeconds(30));
             pending.whenComplete((ignored, error) ->
                     ScreenManager.getInstance().execute(() -> {
-                        if (closed || operation != stamp) return;
+                        if (closed || operation != stamp || provider != selected || runtime != original || popupOwner.get() != owner || !selected.active()) return;
                         busy = false;
                         if (error != null) failure(title, error);
+                        else if (approval && selected.prepared() != null) adopt(selected.prepared().get());
                         snapshot = runtime.snapshot();
                         sourceBinding = binding(snapshot);
                         refresh();
@@ -525,6 +620,7 @@ public final class ServerCollaborationSettingsController {
             if (closed) return;
             closed = true;
             operation++;
+            projection++;
             queued = null;
             sourceBinding = null;
         }

@@ -11,6 +11,7 @@ import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
 import redxax.oxy.remotely.collaboration.CollaborationSettings;
 import restudio.rebase.collaboration.CapabilityCollaborationExecution;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.collaboration.HostedCollaborationFiles;
 import redxax.oxy.remotely.collaboration.HostedCollaborationControls;
 import restudio.rebase.collaboration.ServerCollaborationModels.Registration;
@@ -344,6 +345,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public ServerCollaborationSettingsProvider collaborationSettings(Object value) {
         ServerModels.ClientServerView server = serverView(value);
+        if (value instanceof Server registered && "HOSTED".equals(registered.kind())
+                || server != null && "RESTUDIO".equalsIgnoreCase(browserBackendType(server))) {
+            return ServerCollaborationSettingsProvider.unavailable("Manage Reactor Access In Server Access");
+        }
         CollaborationComposition composition = collaboration();
         if (server == null && value instanceof Server registered) {
             BrowserRemotelyServerApi api = browserApi();
@@ -436,15 +441,57 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private record GuestInventory(ServerModels.ClientServerView view, ServerState state) { }
 
     private static boolean shared(Object value) {
-        if (value instanceof CollaborationGuestTarget) return true;
-        if (value instanceof ServerDetailsTarget target) value = target.value();
-        return value instanceof ServerModels.ClientServerView server && ("COLLABORATION".equalsIgnoreCase(server.backendType)
-                || server.environment != null && server.environment.containsKey("collaboration.session"));
+        return CollaborationComposition.isGuest(value);
     }
 
     @Override
     public CollaborationComposition collaboration() {
         return remotelyClient == null ? null : remotelyClient.collaboration();
+    }
+
+    @Override
+    public Object collaborationTarget(Server registered) {
+        CollaborationComposition composition = collaboration();
+        BrowserRemotelyServerApi api = browserApi();
+        HostContext context = new HostContext(hostGeneration, currentSubjectId());
+        String authority = BrowserLaunchSession.authorityKey();
+        if (registered == null || !"HOSTED".equals(registered.kind()) || composition == null || api == null || !isCurrent(context)
+                || context.subjectId().isBlank() || !context.subjectId().equals(composition.accountSubject().get())
+                || authority.isBlank() || !authority.equals(observedCollaborationAuthority)
+                || observationRegistration == null || !observationRegistration.current()) return null;
+        long generation = terminalInventoryGeneration;
+        List<ServerModels.ClientServerView> inventory = api.cachedServers();
+        ServerModels.ClientServerView selected = null;
+        for (ServerModels.ClientServerView candidate : inventory) {
+            if ((!registered.id().equals(candidate.identifier) && !registered.id().equals(candidate.uuid))
+                    || (!registered.sourceId().equals(candidate.identifier) && !registered.sourceId().equals(candidate.uuid))) continue;
+            if (selected != null) return null;
+            selected = candidate;
+        }
+        if (selected == null || selected.identifier == null || selected.identifier.isBlank() || selected.uuid == null || selected.uuid.isBlank()
+                || !"RESTUDIO".equalsIgnoreCase(selected.backendType) || !"RESTUDIO".equalsIgnoreCase(browserBackendType(selected)) || shared(selected)) return null;
+        TerminalOwner source = terminalSources.get(selected.identifier);
+        return source != null && source.source().equals(TerminalSource.selected(selected)) && currentTerminalSource(selected.identifier, source)
+                && generation == terminalInventoryGeneration && api.cachedServers() == inventory && isCurrent(context)
+                && authority.equals(BrowserLaunchSession.authorityKey()) && composition == collaboration()
+                && context.subjectId().equals(composition.accountSubject().get()) ? selected : null;
+    }
+
+    @Override
+    public String collaborationServiceId(Object target) {
+        if (closed || !authenticated() || shared(target)) return "";
+        ServerModels.ClientServerView server = serverView(target);
+        return server == null || !"RESTUDIO".equalsIgnoreCase(browserBackendType(server)) ? "" : Objects.toString(server.uuid, "");
+    }
+
+    @Override
+    public CollaborationService collaborationService(Object target) {
+        String id = collaborationServiceId(target);
+        if (id.isBlank() || serverApi == null || serverApi.reactorSessions() == null) return null;
+        ServerModels.ClientServerView server = serverView(target);
+        if (server == null) return null;
+        try { return serverApi.reactorSessions().collaboration(serverId(server), id); }
+        catch (IllegalStateException unavailable) { return null; }
     }
 
     @Override

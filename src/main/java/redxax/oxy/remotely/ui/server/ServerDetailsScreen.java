@@ -27,6 +27,8 @@ import restudio.rebase.reproxy.ReProxyModels.Suffix;
 import redxax.oxy.remotely.ui.server.containers.PlayersContainer;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.backend.FileExplorerProviders;
+import restudio.rebase.collaboration.CollaborationService.Identity;
+import restudio.rebase.collaboration.CollaborationService.Presence;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -34,6 +36,7 @@ import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.health.ServerHealth;
 import restudio.rebase.ui.widgets.LifecycleButtonWidget;
+import restudio.rebase.ui.widgets.CollaborationBadge;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rebase.ui.widgets.ViewSwitcherWidget;
 import restudio.rescreen.debug.IDebugInfoProvider;
@@ -45,6 +48,7 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
@@ -81,10 +85,19 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private ServerScreenHost cachedServerHost;
     private final Object parent;
     private final Object initialInstanceToOpen;
+    private String collaborationInitialView = "";
+    private Object collaborationInitialTarget;
+    private BooleanSupplier collaborationInitialCurrent = () -> true;
+    private Async<Void> collaborationInitialOpened;
     private final RemotelyViewStateStore.State browserRestoreState;
     private Object instance;
     private final Map<TabsManager.Tab, TabContext> tabContexts = new HashMap<>();
     private ViewSwitcherWidget viewSwitcher;
+    private ViewSwitcherWidget collaborationSwitcher;
+    private final List<CollaborationBadge> collaborationViewBadges = new ArrayList<>();
+    private BiFunction<Object, String, List<Presence>> collaborationLookup;
+    private Function<Identity, Identifier> collaborationAvatars;
+    private Consumer<Presence> collaborationFollow;
     private boolean resetAnimForView;
     private boolean initializing;
     private Map<String, Integer> pendingViewIndices = Map.of();
@@ -697,8 +710,23 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (!(existingScreen instanceof ServerDetailsScreen existing)) {
             return false;
         }
+        if (collaborationInitialOpened != null && (collaborationInitialOpened.isCancelled() || !collaborationInitialCurrent.getAsBoolean())) {
+            clearCollaborationInitialView();
+            return true;
+        }
         if (initialInstanceToOpen != null) {
+            if (!collaborationInitialView.isBlank() && collaborationInitialCurrent.getAsBoolean()) {
+                existing.clearCollaborationInitialView();
+                existing.collaborationInitialTarget = initialInstanceToOpen;
+                existing.collaborationInitialView = collaborationInitialView;
+                existing.collaborationInitialCurrent = collaborationInitialCurrent;
+                existing.collaborationInitialOpened = collaborationInitialOpened;
+                collaborationInitialOpened = null;
+                clearCollaborationInitialView();
+            }
             existing.addInstanceTab(initialInstanceToOpen);
+            if (!existing.collaborationInitialView.isBlank() && existing.collaborationInitialCurrent.getAsBoolean()
+                    && existing.collaborationNavigate(initialInstanceToOpen, existing.collaborationInitialView)) existing.finishCollaborationInitialView(existing.getActiveContext());
             if (openDevelopmentOnStart) {
                 existing.openDevelopment(initialInstanceToOpen);
             }
@@ -1125,9 +1153,63 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         } catch (RuntimeException failure) {
             releaseSession(info);
             terminalAdmissions.put(viewId, Async.failed(failure));
-            ctx.views.clear();
-            ctx.addView(new IconMessage(5, 60, width - 10, height - 66, message(failure), "terminal.png"), "terminal.png", "Terminal", null);
+            showTerminalMessage(ctx, viewId, message(failure));
             return null;
+        }
+    }
+
+    private void showTerminalMessage(TabContext context, ViewId viewId, String reason) {
+        TerminalPlaceholder placeholder = terminalMessages.computeIfAbsent(viewId,
+                ignored -> new TerminalPlaceholder(viewId, context.instance));
+        placeholder.message(reason);
+        if (context.views.size() == 1 && context.views.getFirst().widget() == placeholder.widget) return;
+        TerminalSession session = contextInfos.get(context);
+        if (session != null && session.getResourceContainer() != null) session.getResourceContainer().setSelectorsVisible(false);
+        for (ViewEntry view : context.views) view.loadedToolbarWidgets().forEach(widget -> widget.setVisible(false));
+        if (getActiveContext() == context && viewSwitcher != null) {
+            viewSwitcher.cleanup();
+            viewSwitcher = null;
+        }
+        context.views.clear();
+        context.addView(placeholder.widget, "terminal.png", "Terminal", null);
+    }
+
+    private boolean terminalMessageCurrent(ViewId viewId, TerminalPlaceholder expected) {
+        if (closed) return false;
+        TabContext context = getActiveContext();
+        TerminalPlaceholder placeholder = terminalMessages.get(viewId);
+        return context != null && placeholder == expected && viewId.equals(contextViewIds.get(context))
+                && context.selectedViewIndex >= 0 && context.selectedViewIndex < context.views.size()
+                && context.views.get(context.selectedViewIndex).widget() == placeholder.widget;
+    }
+
+    private final class TerminalPlaceholder {
+        private final AnimatedWidget widget;
+        private final ServerTerminalPlatform platform;
+        private ServerTerminalPlatform.Access failure;
+
+        private TerminalPlaceholder(ViewId viewId, Object target) {
+            ServerModels.ClientServerView server = screenHost().serverView(target);
+            if (CollaborationComposition.isGuest(server)) {
+                platform = screenHost().terminalPlatform(remotelyClient.getApiClient(), server);
+                widget = new ServerTerminal.AccessView(() -> {
+                    ServerTerminalPlatform.Access access = platform.access();
+                    return access == null ? failure : access;
+                }, () -> terminalMessageCurrent(viewId, this));
+            } else {
+                platform = null;
+                IconMessage message = new IconMessage(0, 0, 0, 0, "", "terminal.png");
+                message.setCentered(true);
+                widget = message;
+            }
+        }
+
+        private void message(String reason) {
+            if (widget instanceof IconMessage message) {
+                if (!Objects.equals(message.getMessage(), reason)) message.setMessage(reason);
+            } else if (failure == null || !Objects.equals(failure.message(), reason)) {
+                failure = new ServerTerminalPlatform.Access(reason, Identifier.icon("terminal.png"), "", null);
+            }
         }
     }
 
@@ -1194,14 +1276,37 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             String query = header().searchBox == null ? "" : header().searchBox.getText();
             terminal.setFocused(true);
             setFocusedWidget(terminal);
-            header().setSearchMode(headerSearchMode, true);
+            setHeaderSearch(headerSearchMode);
             headerSearchMode.search(query);
         } else if (info.getPlayersContainer() != null && info.getPlayersContainer() == activeView.widget()) {
-            header().setSearchMode(playersSearchMode, true);
+            setHeaderSearch(playersSearchMode);
             if (header().searchBox != null) info.getPlayersContainer().search(header().searchBox.getText());
         } else {
-            header().setSearchMode(null, false);
+            setHeaderSearch(null);
         }
+        header().requestLayoutUpdate();
+    }
+
+    private boolean serverActionAvailable(ServerModels.ClientServerView server, ServerScreenHost.Action action) {
+        if (server == null || !screenHost().supports(action)) return false;
+        if (CollaborationComposition.isGuest(server)) {
+            String capability = switch (action) {
+                case FILE_EXPLORER -> "files.list";
+                case SERVER_CONFIGURATION -> "settings.read";
+                case RESYNC_STUDIO -> "resync.open";
+                default -> "";
+            };
+            return !capability.isBlank() && screenHost().capabilities(server).availability(server, capability).available();
+        }
+        return screenHost().serverActionAvailability(server, action).available();
+    }
+
+    private void setHeaderSearch(SearchMode mode) {
+        header().setSearchMode(mode == null ? headerSearchMode : mode, mode != null);
+        if (header().searchBox == null) return;
+        header().searchBox.setVisible(mode != null);
+        header().searchBox.setActive(mode != null);
+        if (mode == null) header().searchBox.setFocused(false);
     }
 
     protected void onTabSelected(TabsManager.Tab tab){
@@ -1229,12 +1334,20 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         instance = context.instance;
+        screenRoute(instance == null ? null : new ScreenRoute(instance, "details", currentViewName(context)));
         setActiveContainer(context.mainContainer);
         ViewId viewId = contextViewIds.get(context);
         Async<TerminalObservation.Admission> failed = terminalAdmissions.get(viewId);
         if (failed != null && failed.isDone() && failed.failure() != null) terminalAdmissions.remove(viewId);
         if (context.instance != null) bindCapabilityListener(context, screenHost().serverView(context.instance));
         TerminalSession info = initializeTabContext(context);
+        if (!collaborationInitialCurrent.getAsBoolean() || collaborationInitialOpened != null && collaborationInitialOpened.isCancelled()) clearCollaborationInitialView();
+        if (!collaborationInitialView.isBlank() && sameInstance(context.instance, collaborationInitialTarget)) {
+            int initialView = viewIndex(context.views, collaborationInitialView);
+            if (initialView >= 0) {
+                context.selectedViewIndex = initialView;
+            }
+        }
         if (context.instance != null) {
             screenHost().addStateListener(context.instance, stateListener);
             screenHost().setViewContext(detailsTarget(context.instance).id());
@@ -1424,6 +1537,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void onTabClosed(TabsManager.Tab tab){
         TabContext context = tabContexts.remove(tab);
         if (context == null) return;
+        if (sameInstance(context.instance, collaborationInitialTarget)) clearCollaborationInitialView();
         if (context instanceof ServerTabStatusContext statusContext) statusContext.invalidateMetricsRequest();
         if (serverHealthPopupContext == context) hideServerHealthPopup();
         cleanupTarget(context.instance);
@@ -2102,7 +2216,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private Object canonicalTab(Object candidate) {
-        return candidate instanceof String || candidate instanceof NewTerminalTargetProvider.Shell ? candidate : developmentSource(candidate);
+        if (candidate instanceof String || candidate instanceof NewTerminalTargetProvider.Shell) return candidate;
+        Object canonical = developmentSource(candidate);
+        if (canonical != null || !CollaborationComposition.isGuest(candidate)) return canonical;
+        CollaborationGuestTarget guest = screenHost().collaborationGuest(candidate);
+        return guest != null && guest.active() ? guest.view() : null;
     }
 
     private void launchOrStopInstance() {
@@ -3493,6 +3611,112 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     public String collaborationView() { return getActiveTerminalWidget() != null ? "terminal" : currentViewName(getActiveContext()); }
 
+    public record CollaborationTab(TabsManager.Tab tab, Object target, String view) { }
+    private List<CollaborationTab> collaborationTabs = List.of();
+
+    public List<CollaborationTab> collaborationTabs() {
+        if (tabsManager == null) return List.of();
+        int count = 0;
+        boolean current = true;
+        for (TabsManager.Tab tab : tabs().getTabView()) {
+            TabContext context = tabContexts.get(tab);
+            if (context == null) continue;
+            if (count >= collaborationTabs.size()) current = false;
+            else {
+                CollaborationTab previous = collaborationTabs.get(count);
+                if (previous.tab() != tab || previous.target() != context.instance || !Objects.equals(previous.view(), currentViewName(context))) current = false;
+            }
+            count++;
+        }
+        if (current && count == collaborationTabs.size()) return collaborationTabs;
+        List<CollaborationTab> result = new ArrayList<>(count);
+        for (TabsManager.Tab tab : tabs().getTabView()) {
+            TabContext context = tabContexts.get(tab);
+            if (context != null) result.add(new CollaborationTab(tab, context.instance, currentViewName(context)));
+        }
+        collaborationTabs = List.copyOf(result);
+        return collaborationTabs;
+    }
+
+    public boolean activateCollaborationTab(String canonicalId) {
+        return tabsManager != null && tabs().activateTab(canonicalId);
+    }
+
+    public boolean collaborationNavigate(Object target, String view) {
+        if (tabsManager == null || target == null || view == null) return false;
+        String requestedView = view.startsWith("details:") ? view.substring(8) : view;
+        for (TabsManager.Tab tab : tabs().getTabs()) {
+            TabContext context = tabContexts.get(tab);
+            if (context == null || !sameInstance(context.instance, target)) continue;
+            int index = viewIndex(context.views, requestedView);
+            if (index < 0) return false;
+            if (tabs().getActiveTab() != tab) tabs().setActiveTab(tabs().getTabs().indexOf(tab));
+            if (context.selectedViewIndex != index) {
+                if (viewSwitcher != null) viewSwitcher.setActiveIndex(index);
+                else onViewSwitched(context, index);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean navigateRoute(String state) {
+        ScreenRoute route = screenRoute();
+        return route != null && collaborationNavigate(route.target(), state);
+    }
+
+    public void collaborationInitialView(String view) {
+        collaborationInitialView(view, () -> true);
+    }
+
+    public void collaborationInitialView(String view, BooleanSupplier current) {
+        clearCollaborationInitialView();
+        setCollaborationInitialView(view, current);
+    }
+
+    public Async<Void> collaborationInitialRoute(String view, BooleanSupplier current) {
+        clearCollaborationInitialView();
+        Async<Void> result = Async.pending();
+        collaborationInitialOpened = result;
+        setCollaborationInitialView(view, current);
+        return result;
+    }
+
+    private void setCollaborationInitialView(String view, BooleanSupplier current) {
+        collaborationInitialView = view == null ? "" : view.startsWith("details:") ? view.substring(8) : view;
+        collaborationInitialTarget = initialInstanceToOpen;
+        collaborationInitialCurrent = Objects.requireNonNull(current);
+        if (collaborationInitialView.isBlank()) { clearCollaborationInitialView(); return; }
+        if (!current.getAsBoolean()) clearCollaborationInitialView();
+        if (tabsManager != null && !collaborationInitialView.isBlank() && collaborationNavigate(collaborationInitialTarget, collaborationInitialView)) finishCollaborationInitialView(getActiveContext());
+    }
+
+    private void clearCollaborationInitialView() {
+        Async<Void> result = collaborationInitialOpened;
+        collaborationInitialOpened = null;
+        collaborationInitialView = "";
+        collaborationInitialTarget = null;
+        collaborationInitialCurrent = () -> true;
+        if (result != null) result.cancel();
+    }
+
+    private void finishCollaborationInitialView(TabContext context) {
+        if (collaborationInitialView.isBlank()) return;
+        if (!collaborationInitialCurrent.getAsBoolean() || collaborationInitialOpened != null && collaborationInitialOpened.isCancelled()) {
+            clearCollaborationInitialView();
+            return;
+        }
+        if (context == null || context != getActiveContext() || !sameInstance(context.instance, collaborationInitialTarget)) return;
+        int index = viewIndex(context.views, collaborationInitialView);
+        TerminalSession session = contextInfos.get(context);
+        if (index < 0 || context.selectedViewIndex != index || session == null || !session.current() || !context.views.get(index).isLoaded()) return;
+        Async<Void> result = collaborationInitialOpened;
+        collaborationInitialOpened = null;
+        clearCollaborationInitialView();
+        if (result != null) result.complete(null);
+    }
+
     @Override public Map<String, Widget> collaborationContainers() {
         Map<String, Widget> result = new LinkedHashMap<>(super.collaborationContainers());
         if (tabsManager != null && tabs().getActiveTab() != null) result.put("main", tabs().getActiveTab().getContainer());
@@ -3539,6 +3763,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (context == null || context.views.isEmpty()) return;
         context.selectedViewIndex = Math.clamp(index, 0, context.views.size() - 1);
         ViewEntry active = context.views.get(context.selectedViewIndex);
+        if (getActiveContext() == context && context.instance != null) screenRoute(new ScreenRoute(context.instance, "details", viewName(active)));
         active.ensureLoaded();
         context.mainContainer.detachWidgets();
         if (active.widget() != null) {

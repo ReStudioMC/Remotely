@@ -23,6 +23,8 @@ public interface ServerConfigurationTarget {
 
     String version();
 
+    default String modLoaderVersion() { return ""; }
+
     String software();
 
     String build();
