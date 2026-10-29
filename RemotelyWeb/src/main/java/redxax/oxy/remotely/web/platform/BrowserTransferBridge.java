@@ -203,7 +203,7 @@ public final class BrowserTransferBridge {
             })));
             return closing;
         }
-        private synchronized Async<Void> abort() {
+        @Override public synchronized Async<Void> abort() {
             terminated = true;
             return preparing.thenCompose(download -> {
                 if (closing != null && closing.isDone() && closing.failure() == null) return download.discard();

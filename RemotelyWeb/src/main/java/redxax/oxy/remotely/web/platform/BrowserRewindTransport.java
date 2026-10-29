@@ -75,11 +75,11 @@ public final class BrowserRewindTransport implements AutoCloseable {
         return operations.resolve(key, () -> new Store(config, key));
     }
 
-    private static final class Store implements RewindOperations.Store {
+    static final class Store implements RewindOperations.Store {
         private final BrowserRemotelyConfigStore config;
         private final String key;
 
-        private Store(BrowserRemotelyConfigStore config, String key) {
+        Store(BrowserRemotelyConfigStore config, String key) {
             this.config = config;
             this.key = key;
         }

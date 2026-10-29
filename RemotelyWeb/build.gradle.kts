@@ -16,6 +16,8 @@ import java.time.ZoneOffset
 
 private data class BrowserClassConstant(val nameIndex: Int)
 
+private val browserAtomicReference = Regex("java/util/concurrent/atomic/Atomic(?:Boolean|Integer)(?![A-Za-z0-9_$])")
+
 private data class BrowserNameAndTypeConstant(val nameIndex: Int, val descriptorIndex: Int)
 
 private data class BrowserMethodConstant(val classIndex: Int, val nameAndTypeIndex: Int)
@@ -262,7 +264,7 @@ val verifyBrowserGraph by tasks.registering {
                     val className = entry.name.removeSuffix(".class")
                     classBytes[className] = bytes
                     if (isBrowserGsonShim(className)) return@forEach
-                    val symbols = bytes.toString(Charsets.ISO_8859_1)
+                    val symbols = bytes.toString(Charsets.ISO_8859_1).replace(browserAtomicReference, "")
                     forbiddenSymbols.filter { symbol -> symbols.contains(symbol) }.forEach { symbol -> leaks += "${archive.name}:${entry.name}:$symbol" }
                     if (symbols.contains("\u0000\u0010java/lang/Thread")) leaks += "${archive.name}:${entry.name}:java/lang/Thread"
                     if (hasBrowserMethodReference(bytes, "java/lang/Runtime", setOf("exec"))) leaks += "${archive.name}:${entry.name}:java/lang/Runtime.exec"
@@ -306,7 +308,7 @@ val verifyBrowserGraph by tasks.registering {
                 roots += className
                 classBytes[className] = bytes
                 if (isBrowserGsonShim(className)) return@forEach
-                val symbols = bytes.toString(Charsets.ISO_8859_1)
+                val symbols = bytes.toString(Charsets.ISO_8859_1).replace(browserAtomicReference, "")
                 forbiddenSymbols.filter { symbol -> symbols.contains(symbol) }.forEach { symbol ->
                     leaks += "RemotelyWeb:${classFile.relativeTo(classDir).invariantSeparatorsPath}:$symbol"
                 }

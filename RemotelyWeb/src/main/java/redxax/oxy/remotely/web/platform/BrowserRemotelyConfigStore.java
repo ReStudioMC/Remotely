@@ -223,6 +223,11 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
         return rewindOperations;
     }
 
+    @Override
+    public RewindOperations rewindOperations(String key) {
+        return rewindOperations.resolve(key, () -> new BrowserRewindTransport.Store(this, key));
+    }
+
     String rewindStorageKey(String key) {
         if (key == null || !key.startsWith("rewind.pending.v1.")) throw new IllegalArgumentException("Rewind Storage Key Is Invalid");
         return PREFIX + key;
