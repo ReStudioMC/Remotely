@@ -30,6 +30,7 @@ public final class FlowDataType {
     public static final FlowDataType ADVANCEMENT_TREE_ID = new FlowDataType("advancement_tree_id", STRING, 0xFFD34E, "Advancement Tree");
     public static final FlowDataType DIALOG_ID = new FlowDataType("dialog_id", STRING, 0xC274FF, "Dialog");
     public static final FlowDataType TRADE_PROFILE_ID = new FlowDataType("trade_profile_id", STRING, 0xD6A84B, "Trade Profile");
+    public static final FlowDataType NAMETAG_ID = new FlowDataType("nametag_id", STRING, 0xE5A5FF, "Nametag");
     public static final FlowDataType NPC_ID = new FlowDataType("npc_id", STRING, 0xBF7A4A, "NPC");
     public static final FlowDataType LOOT_TABLE_ID = new FlowDataType("loot_table_id", STRING, 0xE87948, "Loot Table");
     public static final FlowDataType WORLDGEN_ID = new FlowDataType("worldgen_id", STRING, 0x1DBBB7, "Worldgen Project");
@@ -95,6 +96,7 @@ public final class FlowDataType {
     public static final FlowDataType LOOT_TABLE_DEFINITION = new FlowDataType("loot_table_definition", null, 0xE87948, "Loot Table Definition");
     public static final FlowDataType LOOT_POOL_DEFINITION = new FlowDataType("loot_pool_definition", null, 0xD9683C, "Loot Pool Definition");
     public static final FlowDataType LOOT_ENTRY_DEFINITION = new FlowDataType("loot_entry_definition", null, 0xC95A34, "Loot Entry Definition");
+    public static final FlowDataType NAMETAG_DEFINITION = new FlowDataType("nametag_definition", null, 0xE5A5FF, "Nametag");
     public static final FlowDataType NPC_DEFINITION = new FlowDataType("npc_definition", null, 0xBF7A4A, "NPC");
     public static final FlowDataType ADVANCEMENT_TREE_DEFINITION = new FlowDataType("advancement_tree_definition", null, 0xFFD34E, "Advancement Tree Definition");
     public static final FlowDataType RECIPE_DEFINITION = new FlowDataType("recipe_definition", null, 0x71C76F, "Recipe Definition");

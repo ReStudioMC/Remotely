@@ -23,6 +23,7 @@ public final class ResourceDesigners {
             case TRADE_PROFILE -> new TradeDesignerScreen(owner, id, resource, serverId, parent);
             case NPC_DEFINITION -> new NpcDesignerScreen(owner, id, resource, serverId, parent);
             case HISTORY_TYPE_DEFINITION -> new HistoryTypeDesignerScreen(owner, id, resource, serverId, parent);
+            case NAMETAG_DEFINITION -> new NametagDesignerScreen(owner, id, resource, serverId, parent);
             case LOOT_TABLE -> new LootTableDesignerScreen(owner, id, resource, serverId, parent);
             default -> new ManagedResourceDesignerScreen(owner, typeId, id, resource, serverId, parent);
         };

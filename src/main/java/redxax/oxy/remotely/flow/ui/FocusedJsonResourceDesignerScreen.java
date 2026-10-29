@@ -732,12 +732,14 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         List<String> fields = editorFields().stream().filter(field -> !"id".equals(field) && !"enabled".equals(field)).toList();
         preloadFieldCatalogs(fields);
         List<AnimatedWidget> widgets = new ArrayList<>();
-        MountableButtonWidget summary = new MountableButtonWidget.Builder(resourceDisplayName())
-            .description(resourceSummary())
-            .iconPath(studioResourceIconPath(type, id))
-            .build();
-        summary.setSize(rowWidth, 30);
-        widgets.add(summary);
+        if (resourcePanelSummaryVisible()) {
+            MountableButtonWidget summary = new MountableButtonWidget.Builder(resourceDisplayName())
+                .description(resourceSummary())
+                .iconPath(studioResourceIconPath(type, id))
+                .build();
+            summary.setSize(rowWidth, 30);
+            widgets.add(summary);
+        }
         for (ResourcePanelSection section : editorSections(fields)) {
             if (!section.title().isBlank()) {
                 widgets.add(studioPanelState.hint(section.title(), rowWidth));
@@ -761,6 +763,10 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected void appendResourcePanelWidgets(List<AnimatedWidget> widgets, int rowWidth) {
+    }
+
+    protected boolean resourcePanelSummaryVisible() {
+        return true;
     }
 
     protected boolean resourcePanelSaveButtonVisible() {
@@ -3247,6 +3253,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "Chat Designer";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade Designer";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC Designer";
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametag Designer";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type Designer";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table Designer";
             default -> "Resource Designer";
@@ -3262,6 +3269,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "chat.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "text.png";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "resources.png";
             default -> "edit.png";

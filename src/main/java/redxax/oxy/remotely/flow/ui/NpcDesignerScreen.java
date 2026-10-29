@@ -3,6 +3,7 @@ package redxax.oxy.remotely.flow.ui;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.OptionCatalogCache;
 import redxax.oxy.remotely.data.flow.OptionCatalogLoader;
+import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
@@ -87,7 +88,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
         return appendRemainingSections(List.of(
-            new ResourcePanelSection("NPC", fields.stream().filter(field -> List.of("displayName", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange").contains(field)).toList()),
+            new ResourcePanelSection("NPC", fields.stream().filter(field -> List.of("displayName", "nametag", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange").contains(field)).toList()),
             new ResourcePanelSection("Skin", fields.stream().filter(field -> field.startsWith("skin.")).toList()),
             new ResourcePanelSection("Interaction", fields.stream().filter(field -> List.of("dialog", "tradeProfile", "lootTable").contains(field)).toList()),
             new ResourcePanelSection("Hooks", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
@@ -126,6 +127,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     protected List<String> customSelectorOptions(String field) {
         return switch (field) {
             case "entityType" -> entityTypeOptions();
+            case "nametag" -> jsonResourceOptions(ReSyncResourceType.NAMETAG_DEFINITION);
             default -> null;
         };
     }
@@ -136,6 +138,11 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
             case "entityType" -> ENTITY_TYPE_OPTIONS_SOURCE;
             default -> null;
         };
+    }
+
+    @Override
+    protected String selectorCreateResourceType(String field) {
+        return "nametag".equals(field) ? ReSyncResourceDragPayload.NAMETAG_DEFINITION : super.selectorCreateResourceType(field);
     }
 
     @Override
@@ -159,6 +166,10 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     @Override
     protected boolean handleSpecialJsonTextWrite(String field, String value) {
+        if ("nametag".equals(field)) {
+            putJsonPathText(field, value == null || "none".equalsIgnoreCase(value) ? "" : value);
+            return true;
+        }
         if (!"skin.username".equals(field) || value == null || value.isBlank()) {
             return false;
         }
@@ -175,7 +186,11 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     @Override
     protected String fieldLabel(String field) {
-        return "skin.username".equals(field) ? "Username" : super.fieldLabel(field);
+        return switch (field) {
+            case "skin.username" -> "Username";
+            case "nametag" -> "Nametag";
+            default -> super.fieldLabel(field);
+        };
     }
 
     @Override
@@ -185,6 +200,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
         }
         return switch (field) {
             case "displayName" -> "Name shown above the NPC.\nAlso used in the designer preview.\nLeave empty to hide the name.";
+            case "nametag" -> "Formatted nametag attached above this NPC.\nChoose None to use its normal display name.";
             case "entityType" -> "Minecraft entity used for this NPC.\nPlayer NPCs use Username for their skin.";
             case "ai" -> "Normal mob behavior.\nOn: the NPC can move and act on its own.\nOff: mob AI stays disabled.";
             case "gravity" -> "Controls whether gravity moves the NPC.\nTurn off to keep it from falling when unsupported.";
@@ -543,7 +559,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     protected List<String> npcFields() {
         List<String> fields = new ArrayList<>(List.of(
-            "displayName", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "hooks.spawnAction", "hooks.interactAction",
+            "displayName", "nametag", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "hooks.spawnAction", "hooks.interactAction",
             "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction"
         ));
         if (npcPlayerEntityType()) {
