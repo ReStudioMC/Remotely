@@ -1298,7 +1298,8 @@ public class ServerConfigurationScreen extends ReScreen {
         String oldServerSoftware = originalInstance.software();
         String oldServerBuild = originalInstance.build();
         boolean versionChanged = !Objects.equals(oldLoader, tempInstance.modLoader()) || !Objects.equals(oldVersion, tempInstance.version())
-                || !Objects.equals(oldServerSoftware, tempInstance.software()) || !Objects.equals(oldServerBuild, tempInstance.build());
+                || !Objects.equals(oldServerSoftware, tempInstance.software()) || !Objects.equals(oldServerBuild, tempInstance.build())
+                || !Objects.equals(originalInstance.modLoaderVersion(), tempInstance.modLoaderVersion());
         if (versionChanged && !isReStudioBackend && !stopConfirmed && screenHost().state(originalInstance.raw()) == ServerScreenHost.ServerState.RUNNING) {
             showUpdatePopup();
             return;
@@ -1317,6 +1318,8 @@ public class ServerConfigurationScreen extends ReScreen {
                 .thenCompose(ignored -> isReStudioBackend ? saveRemoteVariables(allowedReStudioStartupChanges) : Async.completed(null))
                 .thenRun(() -> ScreenManager.getInstance().execute(() -> {
                     editInFlight = false;
+                    if (configurationUi != null && configurationUi.startupLoaded() != null) configurationUi.startupLoaded().run();
+                    if (settingsScreen != null) settingsScreen.refreshTab("Java");
                     if (versionChanged) {
                         if (!isReStudioBackend) {
                             ServerScreenHost.HostView host = resolveRemoteHostForOriginalInstance();

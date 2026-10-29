@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.settings.controllers;
 
 import restudio.rescreen.platform.Async;
+import restudio.rebase.settings.controllers.SettingsActionCapability;
 
 import java.util.List;
 
@@ -20,6 +21,10 @@ public interface ServerJvmSettingsProvider {
     List<RuntimeOption> remoteRuntimes();
 
     Async<Void> refreshRemoteRuntimes();
+
+    default SettingsActionCapability manualRuntimePath() {
+        return SettingsActionCapability.supported("settings.java-path");
+    }
 
     int minimumJavaVersion(String minecraftVersion);
 

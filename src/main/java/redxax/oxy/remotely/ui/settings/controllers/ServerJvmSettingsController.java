@@ -24,8 +24,57 @@ public class ServerJvmSettingsController {
     private Setting setting;
     private TextInputWidget jarFileInput;
     private TextInputWidget maxRamInput;
+    private TextInputWidget jvmArgsInput;
     private DropDownWidget<RuntimeOption> runtimeDropdown;
     private boolean runtimeLoading;
+    private long projection;
+
+    public void refreshProjection() {
+        projection++;
+        if (jvmArgsInput != null) {
+            String before = jvmArgsInput.getText();
+            String after = parseAdditionalArgs(getJvmArgs());
+            if (!before.equals(after)) {
+                TextInputWidget.CollaborationState previous = (TextInputWidget.CollaborationState) jvmArgsInput.captureCollaborationState();
+                int prefix = 0;
+                while (prefix < Math.min(before.length(), after.length()) && before.charAt(prefix) == after.charAt(prefix)) prefix++;
+                int suffix = 0;
+                while (suffix < Math.min(before.length(), after.length()) - prefix
+                        && before.charAt(before.length() - suffix - 1) == after.charAt(after.length() - suffix - 1)) suffix++;
+                int anchor = previous.cursor() == previous.selectionStart() ? previous.selectionEnd() : previous.selectionStart();
+                jvmArgsInput.setText(after);
+                jvmArgsInput.setEditableSelection(remapSelection(anchor, prefix, before.length() - suffix, after.length() - suffix),
+                        remapSelection(previous.cursor(), prefix, before.length() - suffix, after.length() - suffix));
+            }
+        }
+        if (runtimeDropdown != null) {
+            ServerJvmSettingsProvider current = provider();
+            RuntimeOption fallback = new RuntimeOption(current.remote() ? "Auto-install compatible Java" : "Auto-detect (Default)", null, 0);
+            List<RuntimeOption> runtimes = new ArrayList<>();
+            runtimes.add(fallback);
+            runtimes.addAll(current.remote() ? current.remoteRuntimes() : current.runtimes());
+            String path = current.remote() ? parseRemoteJavaPath(getJvmArgs()) : parseJavaPath(getJvmArgs());
+            RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
+            if (selected == null && path != null) {
+                selected = new RuntimeOption("Configured Java", path, 0);
+                runtimes.add(selected);
+            }
+            runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
+        }
+        runtimeLoading = false;
+        if (setting != null && (setting.hasFocusedInput() || setting.hasPendingChanges())) return;
+        setting = null;
+        jarFileInput = null;
+        maxRamInput = null;
+        jvmArgsInput = null;
+        runtimeDropdown = null;
+    }
+
+    private static int remapSelection(int offset, int start, int beforeEnd, int afterEnd) {
+        if (offset <= start) return offset;
+        if (offset >= beforeEnd) return offset + afterEnd - beforeEnd;
+        return start + Math.min(offset - start, afterEnd - start);
+    }
 
     public ServerJvmSettingsController(Object instance) {
         if (instance instanceof ServerJvmSettingsProvider settingsProvider) provider = settingsProvider;
@@ -70,7 +119,7 @@ public class ServerJvmSettingsController {
                         .findFirst()
                         .orElse(null);
                 if (selectedRuntime == null && remoteJavaPath != null) {
-                    selectedRuntime = new RuntimeOption(remoteJavaPath, remoteJavaPath, 0);
+                    selectedRuntime = new RuntimeOption("Configured Java", remoteJavaPath, 0);
                     runtimes.add(selectedRuntime);
                 }
                 if (selectedRuntime == null) selectedRuntime = defaultRuntime;
@@ -92,7 +141,11 @@ public class ServerJvmSettingsController {
                         .onChange(text -> updateJvmArgs(null, parseRam(getJvmArgs()), parseAdditionalArgs(getJvmArgs()), text))
                         .size(500, 20)
                         .build();
-                builder.addRow("Manual Remote Java Path", remoteJavaInput);
+                var manualPath = provider.manualRuntimePath();
+                remoteJavaInput.setActive(manualPath.available());
+                remoteJavaInput.setHint(manualPath.reason());
+                builder.addRow(new PopupWidget.PopupRow.Builder("Manual Remote Java Path", remoteJavaInput)
+                        .description(manualPath.reason()).build());
             } else {
                 List<RuntimeOption> runtimes = new ArrayList<>();
                 RuntimeOption defaultRuntime = new RuntimeOption("Auto-detect (Default)", null, 0);
@@ -104,7 +157,7 @@ public class ServerJvmSettingsController {
                         .findFirst()
                         .orElse(null);
                 if (selectedRuntime == null && currentJavaPath != null) {
-                    selectedRuntime = new RuntimeOption(currentJavaPath, currentJavaPath, 0);
+                    selectedRuntime = new RuntimeOption("Configured Java", currentJavaPath, 0);
                     runtimes.add(selectedRuntime);
                 }
                 if (selectedRuntime == null) selectedRuntime = defaultRuntime;
@@ -158,7 +211,7 @@ public class ServerJvmSettingsController {
 
             builder.addRow("Memory (MB)", ramSlider, ramInput);
 
-            TextInputWidget jvmArgsInput = new TextInputWidget.Builder()
+            jvmArgsInput = new TextInputWidget.Builder()
                     .text(additionalArgs)
                     .onChange(text -> updateJvmArgs(isRemote ? null : parseJavaPath(getJvmArgs()), parseRam(getJvmArgs()), text, isRemote ? parseRemoteJavaPath(getJvmArgs()) : null))
                     .build();
@@ -193,7 +246,9 @@ public class ServerJvmSettingsController {
     private void refreshRemoteRuntimes() {
         if (runtimeLoading) return;
         runtimeLoading = true;
+        long expected = projection;
         provider().refreshRemoteRuntimes().thenRun(() -> ScreenManager.getInstance().execute(() -> {
+            if (expected != projection) return;
             runtimeLoading = false;
             if (runtimeDropdown == null) return;
             List<RuntimeOption> runtimes = new ArrayList<>();
@@ -203,12 +258,12 @@ public class ServerJvmSettingsController {
             String path = parseRemoteJavaPath(getJvmArgs());
             RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
             if (selected == null && path != null) {
-                selected = new RuntimeOption(path, path, 0);
+                selected = new RuntimeOption("Configured Java", path, 0);
                 runtimes.add(selected);
             }
             runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
         })).exceptionally(error -> {
-            ScreenManager.getInstance().execute(() -> runtimeLoading = false);
+            ScreenManager.getInstance().execute(() -> { if (expected == projection) runtimeLoading = false; });
             return null;
         });
     }

@@ -246,6 +246,7 @@ public final class ServerConfigurationUiComposition {
                             preview.value(PoolAllocationEditor.Resource.DISK).toString(),
                             "0");
                 }, () -> {
+                    java.refreshProjection();
                     version.refreshRemoteVariables(remoteVariables);
                     if (profile == null) return;
                     ResourcePoolModels.DraftOptions available = options.get();
