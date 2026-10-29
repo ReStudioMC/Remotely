@@ -9,8 +9,10 @@ import restudio.rebase.api.RebaseApiFactory;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rescreen.config.AppStoragePaths;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.ImportedIconLibrary;
 import restudio.rescreen.util.Identifier;
@@ -268,52 +270,87 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             }
             return;
         }
-        AsyncTools.run(TaskSchedulers.current(), () -> {
-            String instanceKey = getInstanceUniqueId(instance);
-            long generation;
-            synchronized (assets) {
-                if (assets.closed || !assets.remoteIconsLoaded.add(instanceKey)) return;
-                generation = assets.generation(instanceKey);
+        TaskScheduler scheduler = TaskSchedulers.current();
+        RemoteIcon load;
+        synchronized (assets) {
+            IconSource source = iconSource(instance);
+            if (assets.closed || source.local() || assets.remoteIconsLoaded.containsKey(source.key())) return;
+            load = new RemoteIcon(source, assets.generation(source.key()));
+            assets.remoteIconsLoaded.put(source.key(), load);
+        }
+        Async<Boolean> work = AsyncTools.supply(scheduler, () -> prepareRemoteIcon(instance, load)).thenCompose(directory -> directory == null
+                ? Async.completed(false) : loadRemoteIcon(instance, load, directory, 0, scheduler));
+        work.whenComplete((loaded, failure) -> finishRemoteIcon(instance, load, Boolean.TRUE.equals(loaded), failure, scheduler, onComplete));
+        load.completion.onCancel(work::cancel);
+    }
+
+    private Path prepareRemoteIcon(Instance instance, RemoteIcon load) {
+        if (!remoteIconCurrent(instance, load, load.generation)) return null;
+        Path directory;
+        try {
+            directory = Files.createTempDirectory("icon_load");
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could Not Prepare Server Icon", failure);
+        }
+        synchronized (load) {
+            if (!load.retired) {
+                load.directory = directory;
+                return directory;
             }
-            boolean loaded = false;
+        }
+        deleteDirectoryQuietly(directory);
+        return null;
+    }
+
+    private Async<Boolean> loadRemoteIcon(Instance instance, RemoteIcon load, Path directory, int candidate, TaskScheduler scheduler) {
+        if (!remoteIconCurrent(instance, load, load.generation)) return Async.completed(false);
+        String name = candidate == 0 ? "icon.png" : "server-icon.png";
+        Async<Void> download;
+        try {
+            download = JvmAsyncBridge.fromFuture(RebaseApiFactory.get(instance).download(List.of(Path.of(load.source.path(), name)), directory));
+        } catch (Exception failure) {
+            download = Async.failed(failure);
+        }
+        return download.handle((ignored, failure) -> failure == null).thenCompose(downloaded -> AsyncTools.supply(scheduler, () -> {
+            if (!downloaded || !remoteIconCurrent(instance, load, load.generation)) return false;
+            Path path = directory.resolve(name);
+            if (!Files.exists(path)) return false;
             try {
-                BackendConfig backendConfig = instance.getBackendConfig();
-                if (backendConfig == null || "LOCAL".equalsIgnoreCase(backendConfig.type)) {
-                    return;
-                }
-                Path tempDir = Files.createTempDirectory("icon_load");
-                try {
-                    for (String candidate : List.of("icon.png", "server-icon.png")) {
-                        Path candidatePath = tempDir.resolve(candidate);
-                        try {
-                            RebaseApiFactory.get(instance)
-                                    .download(List.of(Path.of(instance.getPath(), candidate)), tempDir)
-                                    .join();
-                            if (!Files.exists(candidatePath)) {
-                                continue;
-                            }
-                            BufferedImage icon = ImageIO.read(candidatePath.toFile());
-                            if (icon != null) {
-                                loaded = saveToCache(instance, icon, instanceKey, generation);
-                                if (loaded && onComplete != null) {
-                                    ScreenManager.getInstance().execute(onComplete);
-                                }
-                                break;
-                            }
-                        } catch (Exception ignored) {
-                        }
-                    }
-                } finally {
-                    deleteDirectoryQuietly(tempDir);
-                }
-            } catch (Exception ignored) {
-            } finally {
-                synchronized (assets) {
-                    if (!loaded && generation == assets.generation(instanceKey)) {
-                        assets.remoteIconsLoaded.remove(instanceKey);
-                    }
-                }
+                BufferedImage icon = ImageIO.read(path.toFile());
+                return icon != null && saveToCache(instance, icon, load.source.key(), load.generation);
+            } catch (Exception failure) {
+                return false;
             }
+        })).thenCompose(loaded -> loaded || candidate == 1
+                ? Async.completed(loaded) : loadRemoteIcon(instance, load, directory, 1, scheduler));
+    }
+
+    private boolean remoteIconCurrent(Instance instance, RemoteIcon load, long generation) {
+        synchronized (assets) {
+            return !assets.closed && !load.completion.isCancelled() && assets.remoteIconsLoaded.get(load.source.key()) == load
+                    && generation == assets.generation(load.source.key()) && load.source.equals(iconSource(instance));
+        }
+    }
+
+    private void finishRemoteIcon(Instance instance, RemoteIcon load, boolean loaded, Throwable failure, TaskScheduler scheduler, Runnable onComplete) {
+        Path directory;
+        synchronized (load) {
+            load.retired = true;
+            directory = load.directory;
+            load.directory = null;
+        }
+        synchronized (assets) {
+            if (!loaded) assets.remoteIconsLoaded.remove(load.source.key(), load);
+        }
+        Async<Void> retirement = directory == null ? Async.completed(null) : AsyncTools.run(scheduler, () -> deleteDirectoryQuietly(directory))
+                .exceptionallyCompose(rejected -> Async.supplyAsync(() -> { deleteDirectoryQuietly(directory); return null; }));
+        retirement.whenComplete((ignored, cleanupFailure) -> {
+            Throwable problem = failure != null ? failure : cleanupFailure;
+            if (problem == null) load.completion.complete(null);
+            else load.completion.fail(problem);
+            if (loaded && onComplete != null) ScreenManager.getInstance().execute(() -> {
+                if (remoteIconCurrent(instance, load, load.generation + 1)) onComplete.run();
+            });
         });
     }
 
@@ -385,9 +422,11 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         icon = centerCrop(icon);
         try {
             saveToCache(instance, icon);
+            RemoteIcon previous;
             synchronized (assets) {
-                assets.remoteIconsLoaded.remove(getInstanceUniqueId(instance));
+                previous = assets.remoteIconsLoaded.remove(getInstanceUniqueId(instance));
             }
+            if (previous != null) previous.completion.cancel();
             BackendConfig backendConfig = instance.getBackendConfig();
             if (backendConfig == null || "LOCAL".equalsIgnoreCase(backendConfig.type)) {
                 File iconFile = new File(instance.getPath(), "icon.png");
@@ -431,37 +470,43 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         if (instance == null) {
             return;
         }
+        RemoteIcon previous = null;
         try {
             synchronized (assets) {
                 String key = getInstanceUniqueId(instance);
                 File cacheFile = getCachePath(key);
                 if (cacheFile != null) Files.deleteIfExists(cacheFile.toPath());
                 assets.invalidate(key);
-                assets.remoteIconsLoaded.remove(key);
+                previous = assets.remoteIconsLoaded.remove(key);
             }
         } catch (Exception exception) {
             devPrint("Failed to clear cache: " + exception.getMessage());
         }
+        if (previous != null) previous.completion.cancel();
     }
 
     @Override
     public void clearAllRemoteTracking() {
+        List<RemoteIcon> pending;
         synchronized (assets) {
             Set<String> keys = new HashSet<>(assets.generations.keySet());
             keys.addAll(assets.icons.keySet());
             keys.addAll(assets.paths.keySet());
             keys.addAll(assets.loads.keySet());
-            keys.addAll(assets.remoteIconsLoaded);
+            keys.addAll(assets.remoteIconsLoaded.keySet());
             keys.forEach(assets::invalidate);
+            pending = List.copyOf(assets.remoteIconsLoaded.values());
             assets.remoteIconsLoaded.clear();
             assets.selections.clear();
             assets.customizations.clear();
         }
+        pending.forEach(load -> load.completion.cancel());
     }
 
     @Override
     public void close() {
         List<IconLoad> pending;
+        List<RemoteIcon> downloads;
         synchronized (OWNERS) {
             synchronized (assets) {
                 if (assets.closed) return;
@@ -473,12 +518,14 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
                 assets.customizations.clear();
                 assets.generations.clear();
                 assets.keys.clear();
+                downloads = List.copyOf(assets.remoteIconsLoaded.values());
                 assets.remoteIconsLoaded.clear();
                 pending = List.copyOf(assets.loads.values());
                 assets.loads.clear();
             }
             if (ownerKey != null && OWNERS.get(ownerKey) == assets) OWNERS.remove(ownerKey);
         }
+        downloads.forEach(load -> load.completion.cancel());
         pending.forEach(load -> load.completion.complete(null));
     }
 
@@ -810,6 +857,19 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         }
     }
 
+    private static final class RemoteIcon {
+        private final IconSource source;
+        private final long generation;
+        private final Async<Void> completion = Async.pending();
+        private Path directory;
+        private boolean retired;
+
+        private RemoteIcon(IconSource source, long generation) {
+            this.source = source;
+            this.generation = generation;
+        }
+    }
+
     private static final class AssetOwner {
         private final Map<String, Optional<Identifier>> icons = new HashMap<>();
         private final Map<String, IconLoad> loads = new HashMap<>();
@@ -818,7 +878,7 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         private final Map<String, CachedCustomization> customizations = new HashMap<>();
         private final Map<String, Long> generations = new HashMap<>();
         private final Map<String, KeySnapshot> keys = new HashMap<>();
-        private final Set<String> remoteIconsLoaded = new HashSet<>();
+        private final Map<String, RemoteIcon> remoteIconsLoaded = new HashMap<>();
         private boolean closed;
 
         private long generation(String key) {
