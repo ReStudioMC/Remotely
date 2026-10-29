@@ -6,6 +6,7 @@ import redxax.oxy.remotely.ui.server.rewind.RewindView.Action;
 import redxax.oxy.remotely.ui.server.rewind.RewindView.Control;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.BrowserSafeState;
+import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.feature.RewindFeature;
 import restudio.rebase.rewind.RewindDiffDocument;
 import restudio.rebase.rewind.RewindFeatures;
@@ -90,12 +91,14 @@ public final class ServerRewindController implements AutoCloseable {
     private Map<Action, Control> controls = Map.of();
     private String inspectedPath = "";
     private boolean fileHistory;
-    private long diffGeneration;
-    private TaskScheduler.ScheduledTask diffDispatch;
     private TaskScheduler.ScheduledTask previewExpiry;
     private DiffStamp diffStamp;
     private RewindDiffDocument diffDocument;
-    private final Map<DiffStamp, PreparedDiff> documents = new LinkedHashMap<>();
+    private final Map<DiffStamp, PreparedDiff> documents = new LinkedHashMap<>(16, 0.75f, true);
+    private DiffStamp readingDiff;
+    private long readingGeneration;
+    private final Set<DiffStamp> prefetched = new LinkedHashSet<>();
+    private int recordingReports;
     private int documentChars;
     private boolean diffLoading;
     private String diffError = "";
@@ -204,7 +207,16 @@ public final class ServerRewindController implements AutoCloseable {
     }
 
     private void load(String path) {
-        if (!ready()) return;
+        if (!authorityCurrent() || busy) return;
+        CapabilityDescriptor capability = feature.capability();
+        if (!capability.available()) {
+            generation++;
+            error = capability.detail().isBlank() ? "Rewind Is Unavailable. Refresh History To Try Again" : capability.detail();
+            outcome = "";
+            invalidatePreview();
+            publish();
+            return;
+        }
         invalidatePreview();
         run(feature::status, value -> {
             admit(value);
@@ -306,19 +318,19 @@ public final class ServerRewindController implements AutoCloseable {
         if (policySetting != null) policySetting.setFocusedWidget(null);
         status = null;
         savedPoints = List.of();
+        recordingReports = 0;
         pointSelections.clear();
         pointTitles.clear();
         recordingGaps = List.of();
         entry = null;
-        documents.clear();
-        documentChars = 0;
+        invalidateDocuments();
         invalidatePreview();
         dismissConfirmation();
         hidePopup(policySetting);
         hidePopup(detailPopup);
         hidePopup(actionsPopup);
         clearDiff();
-        error = "Session Changed. Close And Reopen Rewind";
+        error = "Your Sign-In Session Changed. Close And Reopen Rewind";
         publish();
     }
 
@@ -371,12 +383,15 @@ public final class ServerRewindController implements AutoCloseable {
     }
 
     private void admit(RewindModels.Status value) {
-        if (value.available() && value.revision().isBlank()) throw new IllegalStateException("Rewind Revision Is Missing. Refresh Again");
+        if (value.available() && value.revision().isBlank()) throw new IllegalStateException("Rewind Could Not Verify The Loaded History. Refresh History To Try Again");
         if (new BigInteger(value.policy().maxBytes()).signum() <= 0 || value.policy().retentionDays() <= 0 || value.policy().checkpointHours() <= 0) {
-            throw new IllegalStateException("Rewind Limits Are Invalid. Refresh Again");
+            throw new IllegalStateException("Rewind Received Invalid Storage Or Retention Settings. Refresh History To Try Again");
         }
+        if (status == null || !status.revision().equals(value.revision()) || !status.policyRevision().equals(value.policyRevision())
+                || status.available() != value.available() || status.canChangePolicy() != value.canChangePolicy()) invalidateDocuments();
         status = value;
         savedPoints = value.entries().stream().filter(ServerRewindController::savedPoint).toList();
+        recordingReports = value.entries().size() - savedPoints.size();
         pointSelections.keySet().retainAll(savedPoints.stream().map(RewindModels.Entry::id).toList());
         for (DiffStamp cached : List.copyOf(documents.keySet())) {
             if (!value.available() || value.entries().stream().noneMatch(point -> point.id().equals(cached.entryId())
@@ -420,15 +435,16 @@ public final class ServerRewindController implements AutoCloseable {
 
     private void publish() {
         if (closed) return;
+        CapabilityDescriptor capability = feature.capability();
         RewindModels.OperationState operation = operations();
         boolean working = busy || operation.inFlight();
         boolean tracking = status != null && status.policy().enabled();
         List<Detail> details = new ArrayList<>();
-        if (!feature.capability().available()) details.add(new Detail("Rewind Unavailable", feature.capability().detail()));
-        if (!error.isBlank()) details.add(new Detail("Request Failed", error));
+        if (!capability.available()) details.add(new Detail("Rewind Unavailable", capability.detail()));
+        if (!error.isBlank()) details.add(new Detail("Rewind Could Not Finish", error));
         if (waitExpired) details.add(new Detail("Request Still Running", "Refresh To Check Its Result Before Trying Another Restore"));
         if (status != null && !status.available() && !status.reason().isBlank()) details.add(new Detail("History Unavailable", status.reason()));
-        if (!operation.error().isBlank()) details.add(new Detail("Restore Access", operation.error()));
+        if (!operation.error().isBlank()) details.add(new Detail("Restore Recovery Information Unavailable", operation.error()));
         if (status != null && "unknown".equals(status.restoreGuard())) details.add(new Detail("Restore Needs Attention", "The Server Could Not Confirm Its Previous Restore. Refresh Before Continuing"));
         if (pending()) details.add(new Detail("Unfinished Restore", "Stop The Server, Then Recover The Previous Restore"));
         for (Detail gap : gaps) details.add(new Detail(gap.name().isBlank() ? "Recording Interrupted" : gap.name(), gap.description()));
@@ -445,7 +461,7 @@ public final class ServerRewindController implements AutoCloseable {
         nextControls.put(Action.ENABLE, new Control(tracking ? "Disable Rewind" : "Enable Rewind", canChangePolicy(), true));
         nextControls.put(Action.SETTINGS, new Control("Tracking Settings", status != null && authorityCurrent(), true));
         nextControls.put(Action.CAPTURE, new Control("Save Point", available() && guardClear() && serverPendingId().isBlank() && tracking, true));
-        nextControls.put(Action.REFRESH, new Control(working ? "Working" : "Refresh History", ready(), true));
+        nextControls.put(Action.REFRESH, new Control(busy ? "Working" : "Refresh History", authorityCurrent() && !busy, true));
         nextControls.put(Action.ALL, new Control("Review All Tracked Files", available() && entry != null, true));
         nextControls.put(Action.PREVIEW, new Control(preview == null ? "Review Restore" : "Preview Again", available() && entry != null
                 && (allFiles || !paths.isEmpty() && paths.size() <= MAX_RESTORE_PATHS), entry != null));
@@ -464,20 +480,27 @@ public final class ServerRewindController implements AutoCloseable {
         Set<String> missing = preview == null ? Set.of() : new LinkedHashSet<>(preview.missing().stream().map(RewindModels.Missing::path).toList());
         List<RewindView.File> files = displayedChanges.stream().map(change -> new RewindView.File(change.path(), change.kind(),
                 (missing.contains(change.path()) ? "Original Needed • " : "") + words(change.kind()) + " • " + words(change.recovery()))).toList();
-        String title = !feature.capability().available() ? "Rewind Unavailable" : working ? "Rewind Is Working" : "Rewind";
-        String subtitle = status == null ? loaded ? "Refresh History To Try Again" : "Loading Saved History"
-                : (tracking ? "Tracking On" : "Tracking Off") + " • " + retained.size() + " Saved Points • " + size(status.usedBytes()) + " Stored";
-        String selectedTitle = entry == null ? status == null ? working ? "Loading History" : "History Is Not Loaded" : "No Saved Points Yet"
+        RewindView.State state = !retained.isEmpty() ? RewindView.State.HISTORY : !authorityCurrent() || !capability.available()
+                ? RewindView.State.UNAVAILABLE : status == null
+                ? busy || !loaded && error.isBlank() ? RewindView.State.LOADING : RewindView.State.UNAVAILABLE
+                : !status.available() && !status.canChangePolicy() ? RewindView.State.UNAVAILABLE
+                : !tracking ? RewindView.State.DISABLED : !status.available() ? RewindView.State.UNAVAILABLE : RewindView.State.EMPTY;
+        String title = state == RewindView.State.UNAVAILABLE || !capability.available() ? "Rewind Unavailable" : working ? "Rewind Is Working" : "Rewind";
+        String subtitle = status == null ? state == RewindView.State.LOADING ? "Loading Saved History" : "Refresh History To Try Again"
+                : (tracking ? "Tracking On" : "Tracking Off") + " • " + retained.size() + " Saved Points • " + size(status.usedBytes()) + " Stored"
+                + (recordingReports == 0 ? "" : " • " + recordingReports + " Recording Notices");
+        String selectedTitle = entry == null ? status == null ? state == RewindView.State.LOADING ? "Loading History" : "History Is Not Loaded" : "No Saved Points Yet"
                 : pointLabel(entry) + " • " + entry.changes().size() + " Changes";
         String selectedDescription = entry == null ? status == null ? "Refresh To Load Saved Points"
-                : tracking ? "Changes Will Appear Here Automatically. Save Point Records A Point Now" : "Enable Rewind To Start Recording Changes"
+                : recordingReports > 0 ? "No File Changes Were Saved During " + recordingReports + " Recording Attempts. View Issues For Details"
+                : tracking ? "File Changes Are Saved Automatically. Choose Save Point To Record Changes Now" : "Enable Rewind To Start Recording Changes"
                 : date(entry.created());
         String diffTitle = inspectedPath.isBlank() ? "" : diffLoading ? "Reading File" : preview != null && !preview.changes().isEmpty() ? "Current → Saved"
                 : diffDocument != null && !diffDocument.comparable() ? "Available File Content" : "Earlier → Saved";
         RewindView.ContentState contentState = inspectedPath.isBlank() ? RewindView.ContentState.EMPTY
                 : diffDocument != null ? diffDocument.readable() ? RewindView.ContentState.READY : RewindView.ContentState.UNAVAILABLE
                 : diffLoading ? RewindView.ContentState.LOADING : !diffError.isBlank() ? RewindView.ContentState.FAILED : RewindView.ContentState.IDLE;
-        String diffSummary = inspectedPath.isBlank() ? "Select A File In The Tree" : !diffError.isBlank() ? diffError
+        String diffSummary = inspectedPath.isBlank() ? "Choose A File To View Its Saved Changes" : !diffError.isBlank() ? diffError
                 : diffDocument != null ? diffDocument.summary() : diffLoading ? "Reading Its Saved Version" : "Read The Saved Version To Inspect Its Content";
         String scope = allFiles ? "All Tracked Files" : paths.size() + " Selected Files";
         boolean fileDefault = !allFiles && paths.isEmpty();
@@ -488,7 +511,7 @@ public final class ServerRewindController implements AutoCloseable {
                 : preview.changes().isEmpty() ? "Some Files Cannot Be Restored" : "Restore Review • " + preview.changes().size() + " Files";
         String restoreSummary = pending() ? operation.ready() ? "Stop Server, Then Recover The Existing Restore Request" : "Retry Access To Read The Previous Restore Before Continuing"
                 : operation.inFlight() ? "Waiting For The Current Restore To Finish"
-                : matched ? "No Restore Is Needed. The Diff Above Shows Its Recorded Changes"
+                : matched ? "No Restore Is Needed. The View Above Shows The Saved Changes"
                 : preview == null ? fileDefault ? "Review Changes Before Replacing This File" : "Compare Current Files With This Saved Point"
                 : !preview.missing().isEmpty() ? preview.missing().size() + " Files Need Attention. Open Issues For Details"
                 : !preview.canRestore() ? "Some Files Cannot Be Restored. Open Issues For Details"
@@ -496,19 +519,14 @@ public final class ServerRewindController implements AutoCloseable {
                 : preview.requiresStop() ? "Stop The Server Before Restoring. Your Current Files Will Be Kept For Undo"
                 : "Review Complete. Your Current Files Will Be Saved For Undo";
         String notice = !error.isBlank() ? error : pending() ? "Restore Needs Recovery. Stop Server First"
-                : waitExpired ? "Outcome Unknown. Refresh To Check" : status != null && !status.available() ? status.reason()
+                : waitExpired ? "Rewind Has Not Confirmed The Result Yet. Refresh History To Check" : status != null && !status.available() ? status.reason()
                 : !gaps.isEmpty() ? "Some Files Were Not Recorded"
                 : preview != null && !preview.missing().isEmpty() ? preview.missing().size() + " Files Need Attention Before Restoring"
                 : preview != null && !preview.warnings().isEmpty() ? preview.warnings().size() + " Restore Notices. Open Issues For Details"
                 : !allFiles && paths.size() > MAX_RESTORE_PATHS ? "Select At Most 128 Files Before Previewing"
                 : outcome.equals("No New Changes Since The Latest Point") || outcome.equals("Saved Current Point")
                 || outcome.startsWith("Restore ") || outcome.startsWith("Recovery ") ? outcome : "";
-        if (!feature.capability().available()) notice = feature.capability().detail();
-        RewindView.State state = !retained.isEmpty() ? RewindView.State.HISTORY : !authorityCurrent() || !feature.capability().available()
-                ? RewindView.State.UNAVAILABLE : status == null
-                ? working || !loaded && error.isBlank() ? RewindView.State.LOADING : RewindView.State.UNAVAILABLE
-                : !status.available() && !status.canChangePolicy() ? RewindView.State.UNAVAILABLE
-                : !tracking ? RewindView.State.DISABLED : !status.available() ? RewindView.State.UNAVAILABLE : RewindView.State.EMPTY;
+        if (!capability.available() && !capability.detail().isBlank()) notice = capability.detail();
         boolean recoveryRequired = pending() || status != null && !guardClear();
         view = new RewindView(state, tracking, recoveryRequired, title, subtitle, selectedTitle, selectedDescription, entry == null ? null : entry.id(),
                 fileHistory && preview == null && !inspectedPath.isBlank() ? "Recorded Events For " + inspectedPath : "Choose A Saved Point, Then A File To Inspect Its Changes",
@@ -536,7 +554,7 @@ public final class ServerRewindController implements AutoCloseable {
     private List<RewindView.Event> eventsFor(String path) {
         List<RewindModels.Entry> retained = savedPoints;
         List<RewindModels.Entry> points = retained.stream().filter(point -> path.isBlank() || point.changes().stream()
-                .anyMatch(change -> change.path().equals(path))).sorted(Comparator.comparingLong(this::pointTime)).limit(256).toList();
+                .anyMatch(change -> change.path().equals(path))).sorted(Comparator.comparingLong(this::pointTime)).toList();
         List<RewindView.Event> events = new ArrayList<>();
         long earliest = points.isEmpty() ? 0 : pointTime(points.getFirst());
         long latest = points.isEmpty() ? 0 : pointTime(points.getLast());
@@ -623,36 +641,33 @@ public final class ServerRewindController implements AutoCloseable {
     }
 
     private void clearDiff() {
-        diffGeneration++;
-        if (diffDispatch != null) diffDispatch.cancel();
-        diffDispatch = null;
         diffStamp = null;
         diffDocument = null;
         diffLoading = false;
         diffError = "";
     }
 
-    private DiffStamp selectedDiff() {
-        return entry == null || inspectedPath.isBlank() ? null : new DiffStamp(entry.id(), inspectedPath, preview == null || preview.changes().isEmpty() ? null : preview.id());
+    private void invalidateDocuments() {
+        readingGeneration++;
+        readingDiff = null;
+        prefetched.clear();
+        documents.clear();
+        documentChars = 0;
+        clearDiff();
     }
 
-    private void deferDiff() {
-        clearDiff();
-        DiffStamp selected = selectedDiff();
-        if (selected == null) return;
-        long request = diffGeneration;
-        diffLoading = true;
-        try {
-            diffDispatch = client.getComposition().scheduler().schedule(() -> ScreenManager.getInstance().execute(() -> {
-                if (!authorityCurrent() || request != diffGeneration || !selected.equals(selectedDiff())) return;
-                diffDispatch = null;
-                diffLoading = false;
-                requestDiff();
-            }), Duration.ofMillis(150));
-        } catch (RuntimeException failure) {
-            diffLoading = false;
-            diffError = message(failure);
-        }
+    private DiffStamp selectedDiff() {
+        return entry == null || inspectedPath.isBlank() || status == null ? null
+                : diffStamp(entry.id(), inspectedPath, preview == null || preview.changes().isEmpty() ? null : preview.id());
+    }
+
+    private DiffStamp diffStamp(String entryId, String path, String previewId) {
+        return new DiffStamp(entryId, path, previewId, status.revision(), status.policyRevision(), owner);
+    }
+
+    private boolean currentDiff(DiffStamp stamp) {
+        return authorityCurrent() && status != null && stamp.owner().equals(owner) && status.revision().equals(stamp.revision())
+                && status.policyRevision().equals(stamp.policyRevision());
     }
 
     private void requestDiff() {
@@ -665,11 +680,23 @@ public final class ServerRewindController implements AutoCloseable {
             return;
         }
         clearDiff();
-        long request = diffGeneration;
+        prefetched.clear();
         diffStamp = selected;
+        PreparedDiff cached = selected.previewId() == null ? documents.get(selected) : null;
+        if (cached != null) {
+            diffDocument = cached.document();
+            publish();
+            prefetchDiff();
+            return;
+        }
         diffLoading = true;
         publish();
-        PreparedDiff cached = selected.previewId() == null ? documents.get(selected) : null;
+        if (readingDiff == null) readDiff(selected);
+    }
+
+    private void readDiff(DiffStamp selected) {
+        long request = ++readingGeneration;
+        readingDiff = selected;
         Async<PreparedDiff> reading;
         try {
             reading = Objects.requireNonNull(feature.diff(selected.entryId(), selected.path(), selected.previewId()), "File Change Is Unavailable")
@@ -677,7 +704,6 @@ public final class ServerRewindController implements AutoCloseable {
                         if (!selected.entryId().equals(value.entryId()) || !selected.path().equals(value.path()) || !Objects.equals(selected.previewId(), value.previewId())) {
                             throw new IllegalStateException("File Change Does Not Match This Selection");
                         }
-                        if (cached != null && cached.source().equals(value)) return Async.completed(cached);
                         return AsyncTools.supply(client.getComposition().scheduler(), () -> new PreparedDiff(value, RewindDiffDocument.from(value)));
                     });
         } catch (RuntimeException failure) {
@@ -685,18 +711,46 @@ public final class ServerRewindController implements AutoCloseable {
         }
         AsyncTools.withTimeout(reading, client.getComposition().scheduler(), Duration.ofSeconds(120))
                 .whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (!authorityCurrent() || diffGeneration != request || !selected.equals(selectedDiff())) return;
-                    if (selected.previewId() != null && previewExpires <= client.getComposition().clock().millis()) {
-                        expiredPreview();
-                        return;
+                    if (request != readingGeneration || !currentDiff(selected)) return;
+                    readingDiff = null;
+                    boolean selectedNow = selected.equals(diffStamp) && selected.equals(selectedDiff());
+                    if (selected.previewId() != null && (!selectedNow || previewExpires <= client.getComposition().clock().millis())) {
+                        if (selectedNow) expiredPreview();
+                    } else {
+                        if (failure == null && selected.previewId() == null) remember(selected, value);
+                        if (selectedNow) {
+                            diffLoading = false;
+                            if (failure == null) diffDocument = value.document();
+                            else diffError = message(failure);
+                            publish();
+                        }
                     }
-                    diffLoading = false;
-                    if (failure == null) {
-                        diffDocument = value.document();
-                        if (selected.previewId() == null) remember(selected, value);
-                    } else diffError = message(failure);
-                    publish();
+                    if (diffLoading && diffStamp != null && diffStamp.equals(selectedDiff())) {
+                        PreparedDiff cached = diffStamp.previewId() == null ? documents.get(diffStamp) : null;
+                        if (cached != null) {
+                            diffLoading = false;
+                            diffDocument = cached.document();
+                            publish();
+                        } else readDiff(diffStamp);
+                    }
+                    if (failure == null && readingDiff == null) prefetchDiff();
                 }));
+    }
+
+    private void prefetchDiff() {
+        if (!browseable() || readingDiff != null || diffLoading || diffDocument == null || diffStamp == null || diffStamp.previewId() != null) return;
+        List<RewindView.Event> events = view.fileEvents();
+        int selected = -1;
+        for (int index = 0; index < events.size(); index++) if (events.get(index).id().equals(entry.id())) { selected = index; break; }
+        if (selected < 0) return;
+        for (int index : new int[]{selected - 1, selected + 1}) {
+            if (index < 0 || index >= events.size()) continue;
+            DiffStamp neighbor = diffStamp(events.get(index).id(), inspectedPath, null);
+            if (!documents.containsKey(neighbor) && prefetched.add(neighbor)) {
+                readDiff(neighbor);
+                return;
+            }
+        }
     }
 
     private void remember(DiffStamp stamp, PreparedDiff value) {
@@ -755,16 +809,16 @@ public final class ServerRewindController implements AutoCloseable {
             checkpoints = input("", 8);
             allowance = input("", 40);
             policySetting = new PopupWidget.Builder("Tracking Settings").size(560, 400).setResizable(true).build();
-            row(policySetting, "Worlds Stay Excluded", "Tracks Configs, Scripts And Selected Data");
-            control(policySetting, "Include Paths", "Comma-Separated Files Or Folders", includes);
-            control(policySetting, "Exclude Paths", "Excluded Paths Always Win", excludes);
+            row(policySetting, "Worlds Stay Excluded", "Records Configs, Scripts And Selected Data. World Saves Are Not Recorded");
+            control(policySetting, "Include Paths", "Files Or Folders Inside The Server Folder, Separated By Commas", includes);
+            control(policySetting, "Exclude Paths", "Files Or Folders To Skip, Even When Included Above", excludes);
             control(policySetting, "History Days", "Days To Keep Saved Changes", retention);
-            control(policySetting, "Checkpoint Hours", "Hours Between Recovery Checkpoints", checkpoints);
+            control(policySetting, "Checkpoint Hours", "Hours Between Saved Recovery Checkpoints", checkpoints);
             allowanceLabel = new MountableButtonWidget.Builder("Allowance MiB").description("Maximum History Storage").addWidget(allowance).build();
             policySetting.addRow("", allowanceLabel);
             control(policySetting, "Keep Dependency Files", "Keep JARs For Offline Recovery", dependencies);
             row(policySetting, "Also Skipped", "Logs, Caches And Generated Files");
-            row(policySetting, "Databases", "Require A Consistent Snapshot");
+            row(policySetting, "Databases", "Use A Database Backup To Keep Related Data Consistent");
             policySave = action(policySetting, "Save Settings", "", () -> savePolicy(policyExactBytes), true);
         }
         dependencies.setValue(policy.retainDependencies());
@@ -827,6 +881,9 @@ public final class ServerRewindController implements AutoCloseable {
     private void showPopup(PopupWidget popup) {
         Screen target = screen.get();
         if (target == null || closed) return;
+        popup.setWidth(Math.min(popup.getWidth(), Math.max(100, target.width - 24)));
+        popup.fitContentHeight(Math.max(80, Math.min(popup.getHeight(), target.height - 24)));
+        popup.setPosition(Math.max(8, (target.width - popup.getWidth()) / 2), Math.max(8, (target.height - popup.getHeight()) / 2));
         target.remove(popup);
         target.addDrawableChild(popup);
         popup.show();
@@ -854,21 +911,27 @@ public final class ServerRewindController implements AutoCloseable {
 
     private Detail gapDetail(RewindModels.Gap gap, boolean earlier) {
         String reason = gap.reason();
+        if (reason.equalsIgnoreCase("Rewind Refuses Hard Linked Files") || reason.equalsIgnoreCase("Rewind Refuses Hard-Linked Files")) {
+            reason = "Skipped This File Because Its Data Is Shared With Another File";
+        } else if (reason.equalsIgnoreCase("Database Capture Requires A Proven Consistent Snapshot")
+                || reason.equalsIgnoreCase("Database configuration requires a proven consistent snapshot, which is unavailable")) {
+            reason = "Skipped This Database File. Use A Database Backup To Save It Safely";
+        }
         if (gap.path().isBlank()) {
             String from = "Capture unavailable from ";
             String since = "Capture unavailable since ";
             if (reason.startsWith(from)) {
                 int split = reason.indexOf(" to ", from.length());
                 int end = split < 0 ? -1 : reason.indexOf(": ", split + 4);
-                if (end > split) return new Detail("Recording Interrupted", date(reason.substring(from.length(), split)) + " → " + date(reason.substring(split + 4, end)));
+                if (end > split) return new Detail("Recording Interrupted", date(reason.substring(from.length(), split)) + " → " + date(reason.substring(split + 4, end)) + ". Reason: " + reason.substring(end + 2));
             }
             if (reason.startsWith(since)) {
                 int end = reason.indexOf(": ", since.length());
-                if (end > 0) return new Detail("Recording Paused", "Since " + date(reason.substring(since.length(), end)));
+                if (end > 0) return new Detail("Recording Paused", "Since " + date(reason.substring(since.length(), end)) + ". Reason: " + reason.substring(end + 2));
             }
             return new Detail("Recording Interrupted", reason);
         }
-        if (reason.equals("A selected directory is now a regular file and cannot prove descendant absence")) reason = "A File Was Found Where A Folder Was Expected";
+        if (reason.equals("A selected directory is now a regular file and cannot prove descendant absence")) reason = "A File Replaced This Folder. Rewind Could Not Check The Files That Were Inside It";
         return new Detail((earlier ? "At This Point • " : "") + gap.path(), reason);
     }
 
@@ -935,7 +998,7 @@ public final class ServerRewindController implements AutoCloseable {
             draft = new RewindModels.Policy(status.policy().enabled(), rules(includes.getText()), rules(excludes.getText()), days, hours,
                     bytes.toString(), dependencies.getValue());
         } catch (RuntimeException failure) {
-            new Notification("Check Rewind Policy", message(failure), Notification.Type.WARN);
+            new Notification("Check Tracking Settings", message(failure), Notification.Type.WARN);
             return;
         }
         applyPolicy(draft);
@@ -958,10 +1021,10 @@ public final class ServerRewindController implements AutoCloseable {
             admit(value);
             if (!value.policy().equals(draft) || !stored.equals(draft)
                     && (value.policyRevision().isBlank() || policyRevision.equals(value.policyRevision()))) {
-                throw new IllegalStateException(value.reason().isBlank() ? "Policy Change Was Not Confirmed. Refresh Rewind" : value.reason());
+                throw new IllegalStateException(value.reason().isBlank() ? "Tracking Settings Were Not Confirmed. Refresh History To Check Whether They Were Saved" : value.reason());
             }
             if (stored.equals(value.policy())) makePolicy(value.policy());
-            outcome = stored.enabled() == value.policy().enabled() ? "Rewind Policy Saved"
+            outcome = stored.enabled() == value.policy().enabled() ? "Tracking Settings Saved"
                     : value.policy().enabled() ? "Rewind Enabled" : "Rewind Disabled";
         });
     }
@@ -972,7 +1035,7 @@ public final class ServerRewindController implements AutoCloseable {
         invalidatePreview();
         run(() -> feature.capture("Manual Capture"), value -> {
             admit(value);
-            if (!value.available()) throw new IllegalStateException(value.reason().isBlank() ? "Capture Was Not Confirmed. Refresh Rewind" : value.reason());
+            if (!value.available()) throw new IllegalStateException(value.reason().isBlank() ? "Rewind Could Not Confirm The New Saved Point. Refresh History To Check" : value.reason());
             outcome = value.entries().stream().anyMatch(point -> !prior.contains(point.id())) ? "Saved Current Point" : "No New Changes Since The Latest Point";
         });
     }
@@ -984,7 +1047,7 @@ public final class ServerRewindController implements AutoCloseable {
     private void select(RewindModels.Entry selected, PointSelection selection) {
         if (!browseable()) return;
         if (entry != null && entry.id().equals(selected.id())) return;
-        if (entry != null && pointSelections.containsKey(entry.id())) pointSelections.put(entry.id(), new PointSelection(inspectedPath, fileHistory));
+        if (entry != null) pointSelections.put(entry.id(), new PointSelection(inspectedPath, fileHistory));
         entry = selected;
         if (selection != null) {
             inspectedPath = selection.path();
@@ -998,7 +1061,7 @@ public final class ServerRewindController implements AutoCloseable {
         allFiles = false;
         invalidatePreview();
         updateGaps();
-        deferDiff();
+        requestDiff();
         publish();
     }
 
@@ -1060,14 +1123,14 @@ public final class ServerRewindController implements AutoCloseable {
                 return;
             }
             if (!stopped.getValue()) {
-                new Notification("Stop Server First", "Stop Server, Then Confirm It Is Stopped", Notification.Type.WARN);
+                new Notification("Stop Server First", "Stop The Server, Then Confirm It Is Stopped In The Restore Window", Notification.Type.WARN);
                 return;
             }
             String operation;
             try {
                 operation = RewindFeatures.operationId();
                 if (operation == null || !operation.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
-                    throw new IllegalStateException("Secure Restore Request ID Is Unavailable. Close And Reopen Server Settings");
+                    throw new IllegalStateException("Rewind Could Not Safely Start The Restore. Close And Reopen Server Settings");
                 }
             } catch (RuntimeException failure) {
                 error = message(failure);
@@ -1230,7 +1293,7 @@ public final class ServerRewindController implements AutoCloseable {
 
     private static String message(Throwable failure) {
         while (failure.getCause() != null && failure.getCause() != failure) failure = failure.getCause();
-        return failure.getMessage() == null || failure.getMessage().isBlank() ? "Rewind Request Failed" : failure.getMessage();
+        return failure.getMessage() == null || failure.getMessage().isBlank() ? "Rewind Could Not Finish The Request. Refresh History To Check Its Result" : failure.getMessage();
     }
 
     @Override
@@ -1246,12 +1309,12 @@ public final class ServerRewindController implements AutoCloseable {
         host.removeAuthStateListener(authListener);
         status = null;
         savedPoints = List.of();
+        recordingReports = 0;
         pointSelections.clear();
         pointTitles.clear();
         recordingGaps = List.of();
         entry = null;
-        documents.clear();
-        documentChars = 0;
+        invalidateDocuments();
         dates.clear();
         pointTimes.clear();
         timelineStatus = null;
@@ -1262,7 +1325,7 @@ public final class ServerRewindController implements AutoCloseable {
         invalidatePreview();
     }
 
-    private record DiffStamp(String entryId, String path, String previewId) {}
+    private record DiffStamp(String entryId, String path, String previewId, String revision, String policyRevision, Stamp owner) {}
     private record PreparedDiff(RewindModels.FileDiff source, RewindDiffDocument document) {}
     private record PointSelection(String path, boolean fileHistory) {}
     private record Detail(String name, String description) {}

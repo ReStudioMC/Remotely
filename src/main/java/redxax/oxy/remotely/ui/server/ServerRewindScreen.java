@@ -15,6 +15,7 @@ import restudio.rebase.ui.widgets.editor.plugins.impl.DiffSyntaxHighlighter;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
@@ -39,6 +40,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 
 public final class ServerRewindScreen extends ReScreen implements DesktopWindowBehaviorProvider {
@@ -116,6 +118,31 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
     public void selectPointOnOpen(String id) {
         if (loaded || closed) throw new IllegalStateException("Rewind Is Already Open");
         initialPoint = Objects.requireNonNull(id, "id");
+    }
+
+    @Override public boolean navigateRoute(String state) {
+        if (closed) return false;
+        if (!state.isEmpty()) {
+            try { UUID.fromString(state); }
+            catch (IllegalArgumentException invalid) { return false; }
+        }
+        if (!built || !controller.view().browseable()) {
+            initialPoint = state.isEmpty() ? null : state;
+            return true;
+        }
+        if (state.isEmpty()) tabs().setActiveTab(history);
+        else {
+            if (controller.pointTitle(state) == null) return false;
+            openPoint(state);
+        }
+        return true;
+    }
+
+    private void routeState() {
+        ScreenRoute route = screenRoute();
+        if (route == null) return;
+        String point = activePoint == null ? "" : activePoint.selected;
+        if (point != null && !point.equals(route.state())) screenRoute(route.state(point));
     }
 
     @Override public String getDesktopAppId() { return "server-rewind"; }
@@ -244,6 +271,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
                 openPoint(point);
             }
             refreshContent();
+            routeState();
         } finally {
             refreshing = false;
         }
@@ -256,7 +284,9 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
         tracking.setValue(view.tracking());
         updateControl(tracking, view.controls().get(Action.ENABLE));
         trackingRow.setDescription(view.subtitle());
-        trackingSection.setVisible(saved);
+        tracking.setHint(view.tracking() ? "Turn Off To Stop Recording. Saved Points Are Kept" : "Turn On To Record File Changes");
+        Control recording = view.controls().get(Action.ENABLE);
+        trackingSection.setVisible(recording != null && recording.visible() && view.state() != RewindView.State.LOADING);
         historySection.setVisible(saved);
         historySection.setTitleBadge(Integer.toString(view.events().size()));
         emptySection.setVisible(!saved);
@@ -294,7 +324,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             case REFRESH -> "Refresh";
             default -> "Review";
         });
-        restoreRow.setName(view.recoveryRequired() && restoreAction == Action.REFRESH ? "Refresh Restore State" : view.restoreTitle());
+        restoreRow.setName(view.recoveryRequired() && restoreAction == Action.REFRESH ? "Check The Previous Restore" : view.restoreTitle());
         restoreRow.setDescription(view.restoreSummary());
         updateControl(allFiles, view.controls().get(Action.ALL));
         restoreSection.setRowVisibility("all", !view.recoveryRequired() && view.selectedId() != null);
@@ -323,10 +353,10 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             case HISTORY -> "";
         });
         emptyRow.setDescription(view.recoveryRequired() ? view.restoreSummary() : switch (view.state()) {
-            case LOADING -> "Reading Saved Points";
-            case UNAVAILABLE -> "Refresh To Try Again";
-            case DISABLED -> "Keep Configs And Scripts Recoverable. Worlds Stay Excluded";
-            case EMPTY -> "Changes Are Saved Automatically. Save A Point To Start Now";
+            case LOADING -> "Loading Saved Points And Recording Notices";
+            case UNAVAILABLE -> "Choose Refresh History To Try Again. View Issues For Details";
+            case DISABLED -> "Enable Rewind To Save Config And Script Changes Automatically. World Saves Are Not Recorded";
+            case EMPTY -> view.selectedDescription();
             case HISTORY -> "";
         });
         if (!controller.fileHistoryPath().isBlank() && view.selectedId() == null
@@ -399,7 +429,15 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             matches |= visible;
         }
         historySection.setRowVisibility("empty", !matches);
+        fitHistory();
         history.updateWidgetPositions();
+    }
+
+    private void fitHistory() {
+        if (historySection.isCollapsed) return;
+        int trackingHeight = trackingSection.isVisible() ? trackingSection.getHeight() + 4 : 0;
+        int noticeHeight = historyNotice.isVisible() ? Math.min(80, historyNotice.getHeight()) + 4 : 0;
+        historySection.fitContentHeight(Math.max(70, history.getHeight() - trackingHeight - noticeHeight - 12));
     }
 
     private void updateFileState() {
@@ -475,6 +513,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             point = new PointTab(tab);
             pointTabs.put(id, point);
         }
+        point.selected = id;
         tabs().setActiveTab(tabs().getTabs().indexOf(point.tab));
     }
 
@@ -485,7 +524,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             else if (!title.equals(entry.getValue().tab.getName())) entry.getValue().tab.setName(title);
         }
         String selected = controller.view().selectedId();
-        if (activePoint != null && selected != null && !selected.equals(activePoint.tab.getData())) openPoint(selected);
+        if (activePoint != null && selected != null) activePoint.selected = selected;
     }
 
     private void savePointView() {
@@ -519,7 +558,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             if (next != null) fileQuery = next.query;
         }
         getContainerLifecycle().selectContainer(tab.getContainer());
-        if (activePoint != null) controller.selectEvent((String) activePoint.tab.getData());
+        if (activePoint != null) controller.selectEvent(activePoint.selected);
         fileTree.setActive(changesActive() && controller.view().browseable());
         if (header().searchBox instanceof TextInputWidget input) {
             String query = changesActive() ? fileQuery : pointQuery;
@@ -552,6 +591,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
         int left = changesActive() ? files.layoutWidth(5) : 5;
         history.bounds(5, 54, Math.max(100, width - 10), Math.max(80, height - 59));
         changes.bounds(left, 54, Math.max(100, width - left - 5), Math.max(80, height - 59));
+        fitHistory();
         fileTree.layout();
         int restoreHeight = restoreSection.isVisible() ? 96 : 0;
         int noticeHeight = changeNotice.isVisible() ? 60 : 0;
@@ -588,6 +628,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
     private static final class PointTab {
         private final TabsManager.Tab tab;
         private FileChangesTreeWidget.ViewState tree;
+        private String selected;
         private String query = "";
         private String path = "";
         private float editorX;
@@ -596,6 +637,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
 
         private PointTab(TabsManager.Tab tab) {
             this.tab = tab;
+            selected = (String) tab.getData();
         }
     }
 

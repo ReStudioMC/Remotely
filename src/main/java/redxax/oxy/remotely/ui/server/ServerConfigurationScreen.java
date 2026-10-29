@@ -583,7 +583,7 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>(configurationUi.settings());
         if (isEditMode) settingsByTab.put(STORAGE_TAB, this::storageSettings);
-        if (isEditMode && RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id()).capability().available()) {
+        if (isEditMode && screenHost().rewindFeature(originalInstance.raw()).capability().available()) {
             settingsByTab.put("Rewind", this::rewindSettings);
         }
         List<Runnable> cleanupActions = new ArrayList<>();
@@ -694,7 +694,7 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private List<Setting> rewindSettings() {
-        if (screenClosed || !RewindFeatures.forTarget(originalInstance.raw(), originalInstance.id()).capability().available()) return List.of();
+        if (screenClosed || !screenHost().rewindFeature(originalInstance.raw()).capability().available()) return List.of();
         if (rewindSettings == null) {
             MountableButtonWidget open = new MountableButtonWidget.Builder("Open Rewind")
                     .iconPath("Rewind.png")
