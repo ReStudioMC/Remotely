@@ -17,6 +17,7 @@ import redxax.oxy.remotely.flow.ui.OptionCatalogSelector;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.SidePanel;
@@ -159,6 +160,37 @@ public final class LuckPermsDashboardScreen extends ReScreen {
     private boolean networkTreeAttached;
     private int networkRefreshAttempts;
     private long previewSequence;
+    private String pendingRoute;
+
+    private void routeState(String state) {
+        ScreenRoute route = screenRoute();
+        if (route != null && state.length() <= 192) screenRoute(route.state(state));
+    }
+
+    @Override public boolean navigateRoute(String state) {
+        boolean valid = state.isEmpty() || Set.of("overview", "check", "compose", "inheritance", "network").contains(state)
+                || state.startsWith("user:") || state.startsWith("group:") || state.startsWith("track:");
+        if (!valid || state.length() > 192) return false;
+        if (!loaded || state.startsWith("track:") && loadingTracks) { pendingRoute = state; return true; }
+        pendingRoute = null;
+        if (state.startsWith("user:") || state.startsWith("group:")) {
+            int separator = state.indexOf(':');
+            String id = state.substring(separator + 1);
+            if (id.isBlank()) return false;
+            openSubject(new SubjectRef(state.startsWith("user:") ? SubjectType.USER : SubjectType.GROUP, id));
+        } else if (state.startsWith("track:")) {
+            String name = state.substring(6);
+            if (tracks.stream().noneMatch(track -> track.name().equals(name))) return false;
+            openTrack(name);
+        } else switch (state) {
+            case "check" -> showPermissionCheck();
+            case "compose" -> showGlobalPermissionComposer();
+            case "inheritance" -> showInheritance();
+            case "network" -> showNetwork();
+            default -> showOverview();
+        }
+        return true;
+    }
 
     public LuckPermsDashboardScreen(Screen parent, ReSyncLuckPermsClient client) {
         this(parent, client, new LuckPermsServerIcons());
@@ -169,6 +201,8 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         this.client = client;
         this.serverIcons = serverIcons == null ? new LuckPermsServerIcons() : serverIcons;
         networkClient = client.network();
+        ScreenRoute route = parent == null ? null : parent.screenRoute();
+        if (route != null) screenRoute(new ScreenRoute(route.target(), "permissions", ""));
     }
 
     public static Async<LuckPermsDashboardScreen> prepare(Screen parent, ReSyncLuckPermsClient client) {
@@ -237,6 +271,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         available = client.isAvailable();
         showOverview();
         loadAll();
+        if (pendingRoute != null) navigateRoute(pendingRoute);
     }
 
     private void buildWorkTree() {
@@ -468,10 +503,12 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             setTreeState(tracksTree, "loading", "No Tracks", "Create A Track For Ordered Promotions");
             tracksTree.setRowVisibility("loading", values.isEmpty());
             filterTree();
+            if (pendingRoute != null && pendingRoute.startsWith("track:")) navigateRoute(pendingRoute);
         }, "Could Not Load Tracks", () -> loadingTracks = false);
     }
 
     private void openSubject(SubjectRef subject) {
+        routeState(subject.type() == SubjectType.USER ? "user:" + subject.id() : "group:" + subject.id());
         SubjectView cached = subjectViews.get(subject);
         if (cached != null) {
             activeSubject = cached;
@@ -500,28 +537,33 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         TrackView view = trackViews.computeIfAbsent(name, ignored -> new TrackView(track));
         activeTrack = view;
         activeSubject = null;
+        routeState("track:" + name);
         show(view.setting);
     }
 
     private void showOverview() {
+        routeState("overview");
         activeSubject = null;
         activeTrack = null;
         show(overviewView);
     }
 
     private void showPermissionCheck() {
+        routeState("check");
         activeSubject = null;
         activeTrack = null;
         show(checkView);
     }
 
     private void showGlobalPermissionComposer() {
+        routeState("compose");
         activeSubject = null;
         activeTrack = null;
         show(addPermissionView);
     }
 
     private void showInheritance() {
+        routeState("inheritance");
         activeSubject = null;
         activeTrack = null;
         show(inheritanceView);
@@ -529,6 +571,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
     }
 
     private void showNetwork() {
+        routeState("network");
         if (networkSnapshot == null || networkSnapshot.networkId().isBlank()) {
             setStatus("No Permission Network", "This Server Saves Permissions Locally", "calm");
             return;

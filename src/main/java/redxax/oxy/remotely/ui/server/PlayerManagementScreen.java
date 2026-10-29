@@ -27,6 +27,7 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerModelPreviewWidget;
 import restudio.rebase.ui.widgets.ViewSwitcherWidget;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.Container;
@@ -101,6 +102,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private PlayerInventorySections inventorySections;
     private ViewSwitcherWidget inventoryView;
     private int pendingInventoryIndex = -1;
+    private String pendingRoute;
     private SearchMode analyticsSearch;
     private SearchMode inventorySearch;
     private PlayerManagementService owner;
@@ -167,6 +169,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     @Override public void init() {
         super.init();
         disposed = false;
+        Object routeTarget = controller.getInstance();
+        if (routeTarget != null && screenRoute() == null) screenRoute(new ScreenRoute(routeTarget, "player", player.getUuid().toString()));
         if (renderScopeLease == null && RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
             ServerScreenHost host = RemotelyClient.INSTANCE.getHost().serverScreenHost(RemotelyClient.INSTANCE);
             renderScopeLease = ServerPackContent.acquire(host, controller.getInstance(), controller.getReSyncServerId());
@@ -217,6 +221,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 return;
             }
             inventoryIndex = index;
+            if (inventory != null) routeState(inventory);
             if (inventoryTab()) activateInventory();
         });
         inventoryView.build();
@@ -224,6 +229,41 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         activateTab(overview);
         controller.addPlayerListener(rosterListener);
         updatePositions();
+        if (pendingRoute != null) {
+            String route = pendingRoute;
+            pendingRoute = null;
+            navigateRoute(route);
+        }
+    }
+
+    @Override public boolean navigateRoute(String state) {
+        String[] parts = state.split(":", -1);
+        if (parts.length > 3) return false;
+        UUID id;
+        try { id = parts[0].equals("server") ? null : UUID.fromString(parts[0]); }
+        catch (IllegalArgumentException invalid) { return false; }
+        String tab = parts.length > 1 ? parts[1] : "overview";
+        if (!List.of("overview", "inventory", "analytics", "extensions").contains(tab)) return false;
+        if (parts.length > 2 && !List.of("0", "1").contains(parts[2])) return false;
+        if (overview == null || inventoryView == null) { pendingRoute = state; return true; }
+        if (id == null) { selectServer(); return true; }
+        if (!player.getUuid().equals(id)) {
+            UnifiedPlayer selected = controller.getOnlinePlayers().stream().filter(value -> value.getUuid().equals(id)).findFirst().orElseGet(() -> new UnifiedPlayer(id, ""));
+            adoptPlayer(selected);
+        }
+        serverSelected = false;
+        expandedPlayer = id;
+        if (parts.length > 2) inventoryView.setActiveIndex(Integer.parseInt(parts[2]));
+        activateTab(switch (tab) { case "inventory" -> inventory; case "analytics" -> analytics; case "extensions" -> extensions; default -> overview; });
+        return true;
+    }
+
+    private void routeState(Container container) {
+        ScreenRoute route = screenRoute();
+        if (route == null) return;
+        String tab = container == inventory ? "inventory" : container == analytics ? "analytics" : container == extensions ? "extensions" : "overview";
+        String state = serverSelected ? "server:analytics" : player.getUuid() + ":" + tab + (container == inventory ? ":" + inventoryIndex : "");
+        if (!state.equals(route.state())) screenRoute(route.state(state));
     }
 
     private Container content(String id, SearchMode mode) {
@@ -436,6 +476,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             renderRoster();
         }
         if (!serverSelected) playerTabs.put(player.getUuid(), tab.getContainer());
+        routeState(tab.getContainer());
         if (tab.getContainer() == inventory) activateInventory();
         else setActiveContainer(tab.getContainer());
         if (inventoryView != null) inventoryView.getWidget().setVisible(inventoryTab());
