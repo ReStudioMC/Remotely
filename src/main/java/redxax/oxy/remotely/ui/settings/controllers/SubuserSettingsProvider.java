@@ -1,9 +1,12 @@
 package redxax.oxy.remotely.ui.settings.controllers;
 
 import restudio.rescreen.platform.Async;
+import restudio.rebase.settings.ControllerSettingsRules;
 import restudio.rebase.restudio.api.models.ServerModels;
 
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 public interface SubuserSettingsProvider {
     Async<List<ServerModels.Subuser>> getSubusers();
@@ -15,6 +18,19 @@ public interface SubuserSettingsProvider {
     default String collaborationResourceId() { return ""; }
     default boolean available() { return true; }
     default String unavailableReason() { return "Subuser Feature Is Unavailable"; }
+
+    static ServerModels.SystemPermissions sharedPermissions() {
+        Map<String, ServerModels.PermissionCategory> categories = new LinkedHashMap<>();
+        ControllerSettingsRules.sharedPermissions().categories().forEach((name, source) -> {
+            ServerModels.PermissionCategory category = new ServerModels.PermissionCategory();
+            category.description = source.description();
+            category.keys = source.keys();
+            categories.put(name, category);
+        });
+        ServerModels.SystemPermissions result = new ServerModels.SystemPermissions();
+        result.permissions = Map.copyOf(categories);
+        return result;
+    }
 
     static SubuserSettingsProvider unavailable(String reason) {
         return new SubuserSettingsProvider() {

@@ -45,7 +45,6 @@ import java.util.function.Supplier;
 import static restudio.rescreen.util.SoundUtils.playSound;
 
 public class ServerSubuserSettingsController {
-    private static final String ACCESS_TAB = "ReCollab";
     private static final long LOAD_TIMEOUT_MS = 30000L;
 
     private final Supplier<Screen> popupOwner;
@@ -177,12 +176,12 @@ public class ServerSubuserSettingsController {
                 if (row == null) row = new PopupRow.Builder("", createSubuserWidget(subuser)).build();
                 MountableButtonWidget widget = (MountableButtonWidget) row.getWidgets().getFirst();
                 widget.setName(resolveSubuserDisplayName(subuser));
-                int permissionCount = subuser.permissions == null ? 0 : subuser.permissions.size();
                 List<String> descriptionParts = new ArrayList<>();
                 if (subuser.restudioUser != null && !safe(subuser.restudioUser.username).isBlank()) descriptionParts.add("@" + subuser.restudioUser.username);
-                descriptionParts.add(permissionCount + " Permissions");
+                descriptionParts.add(PermissionEditor.summary(subuser.permissions == null ? List.of() : subuser.permissions));
                 widget.setDescription(String.join(" \u00b7 ", descriptionParts));
                 widget.setHiddenText("Created " + (safe(subuser.createdAt).isBlank() ? "Unknown" : formatDateTime(subuser.createdAt)));
+                widget.setHint(subuser.permissions == null ? "No Permissions" : String.join("\n", subuser.permissions));
                 next.put(subuser.uuid, row);
                 rows.add(row);
             }
@@ -280,12 +279,11 @@ public class ServerSubuserSettingsController {
     private MountableButtonWidget createSubuserWidget(ServerModels.Subuser subuser) {
             String name = resolveSubuserDisplayName(subuser);
 
-            int permissionCount = subuser.permissions == null ? 0 : subuser.permissions.size();
             List<String> descriptionParts = new ArrayList<>();
             if (subuser.restudioUser != null && !safe(subuser.restudioUser.username).isBlank()) {
                 descriptionParts.add("@" + subuser.restudioUser.username);
             }
-            descriptionParts.add(permissionCount + " Permissions");
+            descriptionParts.add(PermissionEditor.summary(subuser.permissions == null ? List.of() : subuser.permissions));
             String description = String.join(" \u00b7 ", descriptionParts);
             String createdAt = safe(subuser.createdAt).isBlank() ? "Unknown" : formatDateTime(subuser.createdAt);
 
@@ -391,21 +389,37 @@ public class ServerSubuserSettingsController {
     }
 
     private String personUnavailable(Person person) {
+        if (person.id().isBlank()) return "Account Identity Is Unavailable";
         if (person.username().isBlank()) return "Username Is Unavailable";
         for (ServerModels.Subuser subuser : subuserCache) {
-            if (person.username().equalsIgnoreCase(safe(subuser.username)) || subuser.restudioUser != null
-                    && (person.id().equals(safe(subuser.restudioUser.id)) || person.username().equalsIgnoreCase(safe(subuser.restudioUser.username)))) return "Already Added";
+            if (subuser.restudioUser != null && person.id().equals(safe(subuser.restudioUser.id))) return "Already Added";
         }
         return "";
     }
 
     private void showEditPopup(ServerModels.Subuser subuser, Map<String, ServerModels.PermissionCategory> categories) {
         if (closed || loadingAction || safe(subuser.uuid).isBlank() || popupOwner.get() == null) return;
+        Screen screen = popupOwner.get();
+        ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+        String account = provider.userId();
+        boolean authenticated = provider.isAuthenticated();
         PopupWidget.Builder builder = form("Edit Subuser");
+        PopupWidget owner = popup;
+        long stamp = popupStamp;
         builder.addRow("identity", "", new MountableButtonWidget.Builder(resolveSubuserDisplayName(subuser)).iconPath("person.png").description("Choose The Server Features They Can Use").build());
         Set<String> selected = subuser.permissions == null ? Set.of() : new LinkedHashSet<>(subuser.permissions);
         PermissionEditor editor = new PermissionEditor(builder, categories, null, selected);
-        builder.addTitleAction("Update", () -> { if (!closed && !loadingAction) updateSubuser(subuser, editor.selected()); }, PopupWidget.TitleActionRole.PRIMARY);
+        builder.addTitleAction("Update", () -> {
+            if (closed || loadingAction || popup != owner || popupStamp != stamp || !owner.isVisible() || popupOwner.get() != screen
+                    || ReStudioCommunityProviders.current() != provider || authenticated != provider.isAuthenticated() || !account.equals(provider.userId())) return;
+            ServerModels.Subuser current = currentSubuser(subuser.uuid);
+            if (!subuser.uuid.equals(current.uuid) || !Set.copyOf(current.permissions == null ? List.of() : current.permissions).equals(selected)) {
+                new Notification("Access Changed", "Reopen Permissions Before Saving", Notification.Type.INFO);
+                closePopup(owner, stamp);
+                return;
+            }
+            updateSubuser(current, editor.selected());
+        }, PopupWidget.TitleActionRole.PRIMARY);
         show(builder); editor.attach(popup);
     }
 
@@ -509,7 +523,7 @@ public class ServerSubuserSettingsController {
     private void refreshSubusers() {
         if (closed) return;
         refreshRows();
-        if (popupOwner.get() instanceof SettingsScreen settings) settings.refreshTab(ACCESS_TAB);
+        if (popupOwner.get() instanceof SettingsScreen settings) settings.refreshTab("ReCollab");
     }
 
     private Map<String, ServerModels.PermissionCategory> normalizeCategories(ServerModels.SystemPermissions permissions) {
