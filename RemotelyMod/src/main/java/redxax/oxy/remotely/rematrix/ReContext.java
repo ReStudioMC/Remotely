@@ -5,6 +5,7 @@ import redxax.restudio.Remodel.api.ModelDraw;
 import redxax.restudio.Remodel.graphics.ModelViewport;
 
 public interface ReContext {
+    default void drawCursorOverlay(Runnable draw) { draw.run(); }
     ReMatrixStack matrices();
     ReScissorStack scissors();
     ReTextureCache textures();

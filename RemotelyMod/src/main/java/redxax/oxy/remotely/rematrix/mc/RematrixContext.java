@@ -126,6 +126,7 @@ import net.minecraft.world.level.Level;
 //#endif
 import org.jetbrains.annotations.NotNull;
 import org.joml.Matrix4f;
+import org.joml.Matrix3f;
 //#if MC >= 1.21.6 || MC >= 26.1
 import org.joml.Matrix3x2fStack;
 //#endif
@@ -160,6 +161,7 @@ import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
+import restudio.rescreen.ui.core.ScreenManager;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.platform.ClipRect;
 import restudio.rescreen.text.StyledText;
@@ -2374,6 +2376,7 @@ public final class RematrixContext implements ReContext {
     }
 
     private static final class McMatrixStack implements ReMatrixStack {
+        private int depth;
         //#if MC >= 1.21.6 || MC >= 26.1
         private final Matrix3x2fStack pose;
         private final PoseFrames frames;
@@ -2400,6 +2403,7 @@ public final class RematrixContext implements ReContext {
             //#if MC < 1.21.6 && MC < 26.1
             //$$ pose.pushPose();
             //#endif
+            depth++;
         }
 
         @Override
@@ -2410,6 +2414,7 @@ public final class RematrixContext implements ReContext {
             //#if MC < 1.21.6 && MC < 26.1
             //$$ pose.popPose();
             //#endif
+            depth--;
         }
 
         @Override
@@ -2756,6 +2761,48 @@ public final class RematrixContext implements ReContext {
             }
             return trimmed.toString();
         }
+    }
+
+    @Override
+    public void drawCursorOverlay(Runnable draw) {
+        //#if MC >= 1.21.6 || MC >= 26.1
+        Matrix3x2f saved = new Matrix3x2f(graphics.pose());
+        //#endif
+        //#if MC < 1.21.6 && MC < 26.1
+        //$$ Matrix4f saved = new Matrix4f(graphics.pose().last().pose());
+        //$$ Matrix3f savedNormal = new Matrix3f(graphics.pose().last().normal());
+        //#endif
+        List<float[]> captured = ((McScissorStack) scissors).stack.stream().map(float[]::clone).toList();
+        Runnable overlay = () -> {
+            McMatrixStack matrixStack = (McMatrixStack) matrices;
+            McScissorStack scissorStack = (McScissorStack) scissors;
+            int matrixDepth = matrixStack.depth;
+            int scissorDepth = scissorStack.stateStack.size();
+            matrices.push();
+            scissors.pushState();
+            restoreAfter(() -> {
+                //#if MC >= 1.21.6 || MC >= 26.1
+                graphics.pose().set(saved);
+                //#endif
+                //#if MC < 1.21.6 && MC < 26.1
+                //$$ graphics.pose().last().pose().set(saved);
+                //$$ graphics.pose().last().normal().set(savedNormal);
+                //#endif
+                scissors.clear();
+                for (int index = captured.size() - 1; index >= 0; index--) {
+                    float[] clip = captured.get(index);
+                    scissors.enable(clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
+                }
+                beginLayer();
+                draw.run();
+            }, () -> restoreAfter(() -> {
+                while (scissorStack.stateStack.size() > scissorDepth) scissors.popState();
+            }, () -> {
+                if (matrixStack.depth < matrixDepth) throw new IllegalStateException("Cursor Pose Stack Was Lost");
+                while (matrixStack.depth > matrixDepth) matrices.pop();
+            }));
+        };
+        if (!ScreenManager.getInstance().deferCursorOverlay(overlay)) overlay.run();
     }
 
     private void drawTooltipOnTop(Runnable draw) {

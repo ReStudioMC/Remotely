@@ -103,6 +103,28 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
         return matrices;
     }
 
+    @Override
+    public void drawCursorOverlay(Runnable draw) {
+        flushText();
+        Matrix4f saved = new Matrix4f(transform);
+        boolean savedPlanar = planarTransform;
+        ctx.drawCursorOverlay(() -> {
+            flushText();
+            Matrix4f previous = transform;
+            boolean previousPlanar = planarTransform;
+            Deque<TransformState> previousTransforms = new ArrayDeque<>(transforms);
+            transform = new Matrix4f(saved);
+            planarTransform = savedPlanar;
+            transforms.clear();
+            restoreAfter(draw, () -> restoreAfter(this::flushText, () -> {
+                transform = previous;
+                planarTransform = previousPlanar;
+                transforms.clear();
+                transforms.addAll(previousTransforms);
+            }));
+        });
+    }
+
     @Override public void pushScissorState() { flushText(); ctx.scissors().pushState(); }
     @Override public void popScissorState() { restoreAfter(this::flushText, ctx.scissors()::popState); }
     @Override public void clearScissor() { restoreAfter(this::flushText, ctx.scissors()::clear); }

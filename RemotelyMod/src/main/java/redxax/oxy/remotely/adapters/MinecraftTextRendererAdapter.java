@@ -1,7 +1,11 @@
 package redxax.oxy.remotely.adapters;
 
+import com.ibm.icu.text.Bidi;
 import net.minecraft.client.Minecraft;
+import net.minecraft.locale.Language;
 import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.util.FormattedCharSink;
+import net.minecraft.util.StringDecomposer;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.network.chat.FontDescription;
 //#endif
@@ -16,9 +20,11 @@ import redxax.oxy.remotely.rematrix.mc.RematrixContext;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.text.TextAdvances;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.text.rich.RichCapabilities;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -132,6 +138,57 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
     @Override
     public int getWidth(String text, Object font) {
         return cachedWidth(text, font);
+    }
+
+    @Override
+    public TextAdvances prepareAdvances(String text, Object font) {
+        if (text == null || text.isEmpty()) return TextAdvances.of(new int[]{0});
+        refreshMetrics();
+        FormattedCharSequence sequence = RematrixContext.prepareText(text, font);
+        int[] offsets = new int[text.length()];
+        int[] codes = new int[text.length()];
+        int[] count = {0};
+        StringBuilder plain = new StringBuilder(text.length());
+        StringDecomposer.iterateFormatted(text, Style.EMPTY, (offset, style, codepoint) -> {
+            offsets[count[0]] = offset;
+            codes[count[0]++] = codepoint;
+            plain.appendCodePoint(codepoint);
+            return true;
+        });
+        Bidi bidi = new Bidi(plain.toString(), Language.getInstance().isDefaultRightToLeft() ? 127 : 126);
+        if (!bidi.isLeftToRight()) return TextAdvances.unmapped(text.length(), Minecraft.getInstance().font.width(sequence));
+        int[] advances = new int[text.length() + 1];
+        int[] cursor = {0};
+        int[] raw = {0};
+        float[] width = {0};
+        var splitter = Minecraft.getInstance().font.getSplitter();
+        AdvanceGlyph glyph = new AdvanceGlyph();
+        boolean unchanged = sequence.accept((index, style, codepoint) -> {
+            int position = cursor[0];
+            if (position >= count[0] || codes[position] != codepoint) return false;
+            int end = offsets[position] + Character.charCount(codepoint);
+            Arrays.fill(advances, raw[0], end, (int) Math.ceil(width[0]));
+            glyph.style = style;
+            glyph.codepoint = codepoint;
+            width[0] += splitter.stringWidth(glyph);
+            advances[end] = (int) Math.ceil(width[0]);
+            raw[0] = end;
+            cursor[0]++;
+            return true;
+        });
+        if (!unchanged || cursor[0] != count[0]) return TextAdvances.unmapped(text.length(), Minecraft.getInstance().font.width(sequence));
+        Arrays.fill(advances, raw[0], advances.length, (int) Math.ceil(width[0]));
+        return TextAdvances.of(advances);
+    }
+
+    private static final class AdvanceGlyph implements FormattedCharSequence {
+        private Style style;
+        private int codepoint;
+
+        @Override
+        public boolean accept(FormattedCharSink sink) {
+            return sink.accept(0, style, codepoint);
+        }
     }
 
     private int cachedWidth(String text, Object font) {
