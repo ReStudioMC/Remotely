@@ -21,6 +21,7 @@ import redxax.oxy.remotely.ui.settings.controllers.SubuserSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsSettingsController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import restudio.rebase.settings.controllers.ModpackSettingsController;
+import restudio.rebase.settings.controllers.ModpackSettingsProvider;
 import restudio.rebase.settings.controllers.VersionSettingsController;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
@@ -90,9 +91,15 @@ public final class ServerConfigurationUiComposition {
         version.onServerSoftwareChanged(ignored -> reload.run());
         ServerGeneralSettingsController general = new ServerGeneralSettingsController(platform.generalSettingsProvider(),
                 state.editMode() || state.resourcePoolCreation());
-        ModpackSettingsController modpack = new ModpackSettingsController(platform.modpackTarget(), platform.managedModpackTarget(), platform.modpackProvider());
+        ModpackSettingsProvider modpackProvider = platform.modpackProvider();
+        ModpackSettingsController modpack = modpackProvider == null ? null
+                : new ModpackSettingsController(platform.modpackTarget(), platform.managedModpackTarget(), modpackProvider);
+        var modpackCapability = platform.modpackCapability();
+        List<Setting> unavailableModpack = modpack != null && modpackCapability.available() ? List.of()
+                : List.of(new Setting.Builder("Modpack").addRow("", new MountableButtonWidget.Builder("Modpack Management Unavailable")
+                .description(modpackCapability.reason().isBlank() ? "This Server Does Not Expose Modpack Management" : modpackCapability.reason()).build()).build());
         boolean linkedModpack = platform.modpackTarget().linkedModpack();
-        cleanup.add(modpack::cleanup);
+        if (modpack != null) cleanup.add(modpack::cleanup);
         ServerPlanSettingsController plan = state.restudioCreation() && !state.resourcePoolCreation()
                 ? new ServerPlanSettingsController(platform.planSettingsProvider()) : null;
         TextInputWidget subdomain = state.resourcePoolCreation() && owner instanceof ServerConfigurationScreen
@@ -140,8 +147,8 @@ public final class ServerConfigurationUiComposition {
                 result.addAll(version.getSettings());
             }
             result.addAll(storageSettings);
-            if (state.editMode() && state.restudioBackend()) {
-                result.addAll(modpack.getSettings());
+            if (state.editMode()) {
+                result.addAll(unavailableModpack.isEmpty() ? modpack.getSettings() : unavailableModpack);
             }
             return result;
         });
@@ -166,7 +173,7 @@ public final class ServerConfigurationUiComposition {
             settings.put("Schedules", schedules::getSettings);
             cleanup.add(schedules::cleanup);
         }
-        if (state.editMode() && state.restudioBackend()) {
+        if (state.editMode()) {
             ServerNetworkSettingsController network = new ServerNetworkSettingsController(screen, platform.portProvider());
             settings.put("Network", network::getSettings);
             cleanup.add(network::cleanup);

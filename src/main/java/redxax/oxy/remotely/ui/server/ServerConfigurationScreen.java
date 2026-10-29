@@ -8,7 +8,6 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import redxax.oxy.remotely.RemotelyClient;
-import redxax.oxy.remotely.ui.collaboration.CollaborationCursors;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
@@ -30,7 +29,7 @@ import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.ui.core.Screen;
-import restudio.rescreen.ui.core.Widget;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
@@ -46,6 +45,7 @@ import restudio.rescreen.util.Sound;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.function.BooleanSupplier;
 import java.util.*;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.ui.settings.controllers.ProviderSettingsController;
@@ -479,9 +479,11 @@ public class ServerConfigurationScreen extends ReScreen {
         }
 
         if (host.usesInstanceMetadataReloads()) {
-            observeConfigurationLoad(revision, "Server Settings",
-                    host.configurationLoad("Server Settings", host.reloadInstanceSettings(tempInstance.raw(), remote), () -> null),
-                    fixedSettingsSuppliers.keySet());
+            if (!isReStudioBackend) {
+                observeConfigurationLoad(revision, "Server Settings",
+                        host.configurationLoad("Server Settings", host.reloadInstanceSettings(tempInstance.raw(), remote), () -> null),
+                        fixedSettingsSuppliers.keySet());
+            }
             observeConfigurationLoad(revision, "Modpack Settings",
                     host.configurationLoad("Modpack Settings", host.loadInstanceModpack(tempInstance.raw()), () -> null),
                     Set.of("General"));

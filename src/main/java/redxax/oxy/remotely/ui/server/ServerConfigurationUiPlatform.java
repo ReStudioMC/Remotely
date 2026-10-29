@@ -38,6 +38,10 @@ public interface ServerConfigurationUiPlatform {
 
     ModpackSettingsProvider modpackProvider();
 
+    default SettingsActionCapability modpackCapability() {
+        return SettingsActionCapability.supported("settings.modpack");
+    }
+
     DiscordRpcSettingsController.InstanceSettings discordSettings();
 
     default SettingsActionCapability discordCapability() {
