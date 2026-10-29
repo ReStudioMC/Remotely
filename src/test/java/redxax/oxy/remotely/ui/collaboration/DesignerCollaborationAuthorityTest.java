@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
@@ -51,26 +52,26 @@ class DesignerCollaborationAuthorityTest {
         SelectorProbe target = new SelectorProbe(null);
         sender.addDrawableChild(source);
         receiver.addDrawableChild(target);
-        JsonObject publication = DesignerCollaborationAuthority.widgetStates(sender);
-        DesignerCollaborationAuthority.RemoteWidgetState admitted =
-            new DesignerCollaborationAuthority.RemoteWidgetState(publication, 7L);
+        JsonObject publication = CollaborationPresentation.widgetStates(sender);
+        CollaborationPresentation.RemoteWidgetState admitted =
+            new CollaborationPresentation.RemoteWidgetState(publication, 7L);
         JsonObject entry = publication.entrySet().iterator().next().getValue().getAsJsonObject();
         entry.getAsJsonObject("state").addProperty("selected", 1);
 
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertEquals(first, target.state);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertEquals(first, target.state);
 
-        DesignerCollaborationAuthority.RemoteWidgetState replacement =
-            new DesignerCollaborationAuthority.RemoteWidgetState(publication, 7L);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(replacement));
+        CollaborationPresentation.RemoteWidgetState replacement =
+            new CollaborationPresentation.RemoteWidgetState(publication, 7L);
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(replacement));
         assertEquals(new CollaborativeWidget.DropDownState(true, 12f, 1), target.state);
 
         entry.getAsJsonArray("path").remove(0);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(replacement));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(replacement));
         assertEquals(new CollaborativeWidget.DropDownState(true, 12f, 1), target.state);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of());
+        CollaborationPresentation.applyWidgetStates(receiver, List.of());
         assertNull(target.state);
     }
 
@@ -89,30 +90,30 @@ class DesignerCollaborationAuthorityTest {
         targetContainer.addWidget(target);
         sender.expose("resource", sourceContainer);
         receiver.expose("resource", targetContainer);
-        DesignerCollaborationAuthority.RemoteWidgetState admitted = new DesignerCollaborationAuthority.RemoteWidgetState(
-            DesignerCollaborationAuthority.widgetStates(sender), 1L);
+        CollaborationPresentation.RemoteWidgetState admitted = new CollaborationPresentation.RemoteWidgetState(
+            CollaborationPresentation.widgetStates(sender), 1L);
 
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertEquals(state, target.state);
         localInput.setFocused(true);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertNull(target.state);
         localInput.setFocused(false);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertEquals(state, target.state);
 
         Container rebuiltContainer = new Container("target", 0, 0, 200, 200);
         SelectorProbe rebuilt = new SelectorProbe(null);
         rebuiltContainer.addWidget(rebuilt);
         receiver.expose("resource", rebuiltContainer);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertNull(target.state);
         assertEquals(state, rebuilt.state);
-        DesignerCollaborationAuthority.clearWidgetStates(receiver);
+        CollaborationPresentation.clearWidgetStates(receiver);
         assertNull(rebuilt.state);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of());
+        CollaborationPresentation.applyWidgetStates(receiver, List.of());
         assertNull(rebuilt.state);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(admitted));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(admitted));
         assertEquals(state, rebuilt.state);
     }
 
@@ -129,10 +130,10 @@ class DesignerCollaborationAuthorityTest {
         sender.addDrawableChild(source);
         receiver.addDrawableChild(target);
 
-        JsonObject publication = DesignerCollaborationAuthority.widgetStates(sender);
+        JsonObject publication = CollaborationPresentation.widgetStates(sender);
         assertFalse(publication.isEmpty());
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(publication, 1L)));
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(publication, 1L)));
 
         assertEquals(state, target.state);
     }
@@ -149,11 +150,11 @@ class DesignerCollaborationAuthorityTest {
         selector.openEmbedded();
         screen.addDrawableChild(selector);
 
-        JsonObject first = DesignerCollaborationAuthority.widgetStates(screen);
+        JsonObject first = CollaborationPresentation.widgetStates(screen);
         JsonArray firstItems = selectorItems(first);
         assertEquals(1, firstItems.size());
         selector.setSelectedItem("Stone");
-        JsonObject selection = DesignerCollaborationAuthority.widgetStates(screen);
+        JsonObject selection = CollaborationPresentation.widgetStates(screen);
         assertEquals("", selectorState(first).get("selectedItem").getAsString());
         assertEquals("Stone", selectorState(selection).get("selectedItem").getAsString());
 
@@ -162,7 +163,7 @@ class DesignerCollaborationAuthorityTest {
             new ItemSelectorWidget.AsyncItem("Dirt", "", "dirt", () -> {})
         ), false, "No Items");
         selector.setAsyncItems(null, () -> catalog[0]);
-        JsonObject next = DesignerCollaborationAuthority.widgetStates(screen);
+        JsonObject next = CollaborationPresentation.widgetStates(screen);
         assertEquals(1, firstItems.size());
         assertEquals("Stone", firstItems.get(0).getAsJsonObject().get("label").getAsString());
         assertEquals(2, selectorItems(next).size());
@@ -170,7 +171,7 @@ class DesignerCollaborationAuthorityTest {
 
         catalog[0] = new ItemSelectorWidget.AsyncItemSnapshot(List.of(new ItemSelectorWidget.AsyncItem("Oak", "", "oak", () -> {})), false, "No Items");
         selector.setAsyncItems(null, () -> catalog[0]);
-        JsonObject replacement = DesignerCollaborationAuthority.widgetStates(screen);
+        JsonObject replacement = CollaborationPresentation.widgetStates(screen);
         assertEquals(2, selectorItems(next).size());
         assertEquals(1, selectorItems(replacement).size());
         assertEquals("Oak", selectorItems(replacement).get(0).getAsJsonObject().get("label").getAsString());
@@ -202,10 +203,10 @@ class DesignerCollaborationAuthorityTest {
         Widget visible = selector.getOverlayChildren().stream().filter(IconButton.class::isInstance).findFirst().orElseThrow();
         Widget hidden = selector.getChildWidgets().getLast();
         assertFalse(selector.getOverlayChildren().contains(hidden));
-        assertSame(visible, DesignerCollaborationAuthority.hit(screen,
+        assertSame(visible, CollaborationPresentation.hit(screen,
             visible.getX() + visible.getWidth() / 2, visible.getY() + visible.getHeight() / 2, null));
-        assertSame(mode, DesignerCollaborationAuthority.resolve(screen, DesignerCollaborationAuthority.path(screen, mode)));
-        assertEquals(1024, selectorItems(DesignerCollaborationAuthority.widgetStates(screen)).size());
+        assertSame(mode, CollaborationPresentation.resolve(screen, CollaborationPresentation.path(screen, mode)));
+        assertEquals(1024, selectorItems(CollaborationPresentation.widgetStates(screen)).size());
     }
 
     private static JsonArray selectorItems(JsonObject publication) {
@@ -239,10 +240,10 @@ class DesignerCollaborationAuthorityTest {
         sender.addDrawableChild(source);
         receiver.addDrawableChild(remote);
 
-        JsonObject publication = DesignerCollaborationAuthority.widgetStates(sender, source);
+        JsonObject publication = CollaborationPresentation.widgetStates(sender, source);
         assertFalse(publication.toString().contains("\"type\":\"selector\""));
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(publication, 1L)));
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(publication, 1L)));
 
         assertEquals("boolean", remoteInput.getText());
     }
@@ -264,14 +265,14 @@ class DesignerCollaborationAuthorityTest {
         sourceInput.setFocused(true);
         sourceInput.setText("#445566");
 
-        JsonObject publication = DesignerCollaborationAuthority.widgetStates(sender);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(publication, 1L)));
+        JsonObject publication = CollaborationPresentation.widgetStates(sender);
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(publication, 1L)));
 
         assertEquals("#445566", targetInput.getText());
-        assertSame(targetInput, DesignerCollaborationAuthority.resolve(receiver,
-            DesignerCollaborationAuthority.path(sender, sourceInput)));
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of());
+        assertSame(targetInput, CollaborationPresentation.resolve(receiver,
+            CollaborationPresentation.path(sender, sourceInput)));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of());
         assertEquals("#112233", targetInput.getText());
     }
 
@@ -310,11 +311,11 @@ class DesignerCollaborationAuthorityTest {
         senderPanel.setWidgets(List.of(optional, sourceWorld));
         receiverPanel.setWidgets(List.of(remoteWorld));
 
-        JsonArray path = DesignerCollaborationAuthority.path(sender, sourceWorld);
+        JsonArray path = CollaborationPresentation.path(sender, sourceWorld);
 
         assertEquals("panel:resource", path.get(0).getAsString());
         assertEquals("key:resource-field:world", path.get(1).getAsString());
-        assertSame(remoteWorld, DesignerCollaborationAuthority.resolve(receiver, path));
+        assertSame(remoteWorld, CollaborationPresentation.resolve(receiver, path));
     }
 
     @Test
@@ -334,14 +335,14 @@ class DesignerCollaborationAuthorityTest {
         receiverPanel.setWidgets(List.of(remote));
         source.onClick(source.getX() + 1, source.getY() + 1, 0);
 
-        JsonObject states = DesignerCollaborationAuthority.widgetStates(sender);
+        JsonObject states = CollaborationPresentation.widgetStates(sender);
         assertEquals(1, states.size());
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(states, 1L)));
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(states, 1L)));
 
         assertFalse(remote.isExpanded());
         assertTrue(remote.isDropdownVisible());
-        assertTrue(DesignerCollaborationAuthority.widgetStates(receiver).isEmpty());
+        assertTrue(CollaborationPresentation.widgetStates(receiver).isEmpty());
     }
 
     @Test
@@ -362,12 +363,12 @@ class DesignerCollaborationAuthorityTest {
         sourceWorld.setFocused(true);
         sourceInput.setFocused(true);
 
-        JsonArray path = DesignerCollaborationAuthority.path(sender, sourceInput);
-        DesignerCollaborationAuthority.applyFocusAccents(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteFocus(path, 0xFFFF0000)));
+        JsonArray path = CollaborationPresentation.path(sender, sourceInput);
+        CollaborationPresentation.applyFocusAccents(receiver,
+            List.of(new CollaborationPresentation.RemoteFocus(path, 0xFFFF0000)));
 
-        assertSame(sourceInput, DesignerCollaborationAuthority.focused(sender));
-        assertSame(remoteInput, DesignerCollaborationAuthority.resolve(receiver, path));
+        assertSame(sourceInput, CollaborationPresentation.focused(sender));
+        assertSame(remoteInput, CollaborationPresentation.resolve(receiver, path));
         assertNotNull(remoteInput.getCollaborationAccent());
     }
 
@@ -388,8 +389,8 @@ class DesignerCollaborationAuthorityTest {
         receiver.addDrawableChild(remote);
         sender.mouseMoved(mouseMoved(sender, 110, 100));
 
-        JsonObject state = DesignerCollaborationAuthority.pointer(sender, 110, 100, null);
-        DesignerCollaborationAuthority.Pointer pointer = DesignerCollaborationAuthority.resolvePointer(receiver, state);
+        JsonObject state = CollaborationPresentation.pointer(sender, 110, 100, null);
+        CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(receiver, state);
 
         assertNotNull(pointer);
         assertEquals(160, pointer.x());
@@ -409,11 +410,11 @@ class DesignerCollaborationAuthorityTest {
         sender.addDrawableChild(source);
         receiver.addDrawableChild(remote);
         source.onClick(41, 21, 0);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(
-            new DesignerCollaborationAuthority.RemoteWidgetState(DesignerCollaborationAuthority.widgetStates(sender), 1)));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(
+            new CollaborationPresentation.RemoteWidgetState(CollaborationPresentation.widgetStates(sender), 1)));
 
-        JsonObject state = DesignerCollaborationAuthority.pointer(sender, 130, 47, null);
-        DesignerCollaborationAuthority.Pointer pointer = DesignerCollaborationAuthority.resolvePointer(receiver, state);
+        JsonObject state = CollaborationPresentation.pointer(sender, 130, 47, null);
+        CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(receiver, state);
 
         assertTrue(remote.isDropdownVisible());
         assertFalse(remote.isExpanded());
@@ -440,11 +441,11 @@ class DesignerCollaborationAuthorityTest {
         remote.setPosition(270, 78);
         remote.setWidth(240);
         source.onClick(21, 39, 0);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver, List.of(
-            new DesignerCollaborationAuthority.RemoteWidgetState(DesignerCollaborationAuthority.widgetStates(sender), 1)));
+        CollaborationPresentation.applyWidgetStates(receiver, List.of(
+            new CollaborationPresentation.RemoteWidgetState(CollaborationPresentation.widgetStates(sender), 1)));
 
-        JsonObject state = DesignerCollaborationAuthority.pointer(sender, 110, 65, null);
-        DesignerCollaborationAuthority.Pointer pointer = DesignerCollaborationAuthority.resolvePointer(receiver, state);
+        JsonObject state = CollaborationPresentation.pointer(sender, 110, 65, null);
+        CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(receiver, state);
 
         assertTrue(remote.isDropdownVisible());
         assertFalse(remote.isExpanded());
@@ -467,11 +468,11 @@ class DesignerCollaborationAuthorityTest {
         receiver.addDrawableChild(button("Unrelated"));
         receiver.addDrawableChild(remotePopup);
 
-        JsonArray path = DesignerCollaborationAuthority.path(sender, sourceInput);
+        JsonArray path = CollaborationPresentation.path(sender, sourceInput);
 
         assertEquals("PopupWidget:World Settings", path.get(0).getAsJsonObject().get("identity").getAsString());
         assertEquals("key:popup:world-settings/row:world:0/0", path.get(1).getAsString());
-        assertSame(remoteInput, DesignerCollaborationAuthority.resolve(receiver, path));
+        assertSame(remoteInput, CollaborationPresentation.resolve(receiver, path));
     }
 
     @Test
@@ -491,9 +492,9 @@ class DesignerCollaborationAuthorityTest {
         source.selectAll();
         source.setFocused(true);
 
-        JsonObject states = DesignerCollaborationAuthority.widgetStates(sender);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(states, 1L)));
+        JsonObject states = CollaborationPresentation.widgetStates(sender);
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(states, 1L)));
 
         assertEquals("Selected Name", remote.getText());
     }
@@ -515,11 +516,11 @@ class DesignerCollaborationAuthorityTest {
         receiverPanel.setWidgets(List.of(new TitledRowWidget.Builder().title("Paths").size(180, 34).addWidget(remote).build()));
         sourceInput.setFocused(true);
 
-        JsonArray path = DesignerCollaborationAuthority.path(sender, sourceInput);
-        DesignerCollaborationAuthority.applyFocusAccents(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteFocus(path, 0xFFFF0000)));
+        JsonArray path = CollaborationPresentation.path(sender, sourceInput);
+        CollaborationPresentation.applyFocusAccents(receiver,
+            List.of(new CollaborationPresentation.RemoteFocus(path, 0xFFFF0000)));
 
-        assertSame(remoteInput, DesignerCollaborationAuthority.resolve(receiver, path));
+        assertSame(remoteInput, CollaborationPresentation.resolve(receiver, path));
         assertNotNull(remoteInput.getCollaborationAccent());
     }
 
@@ -551,13 +552,13 @@ class DesignerCollaborationAuthorityTest {
         receiver.expose("studio_resource", remoteContainer);
         source.onClick(source.getX() + 1, source.getY() + 1, 0);
 
-        JsonArray path = DesignerCollaborationAuthority.path(sender, source);
-        JsonObject states = DesignerCollaborationAuthority.widgetStates(sender);
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(states, 1L)));
+        JsonArray path = CollaborationPresentation.path(sender, source);
+        JsonObject states = CollaborationPresentation.widgetStates(sender);
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(states, 1L)));
 
         assertEquals("panel:studio_resource", path.get(0).getAsString());
-        assertSame(remote, DesignerCollaborationAuthority.resolve(receiver, path));
+        assertSame(remote, CollaborationPresentation.resolve(receiver, path));
         assertTrue(remote.isDropdownVisible());
     }
 

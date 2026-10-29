@@ -66,6 +66,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static restudio.rescreen.config.Config.shadow;
 import static restudio.rescreen.render.TextRenderer.tr;
@@ -73,6 +75,7 @@ import static restudio.rescreen.render.TextRenderer.tr;
 public class ReSyncMarketplaceScreen extends ReScreen {
     private static final String MARKETPLACE = "resync-community";
     private static final String CUSTOM_FUNCTION_PREFIX = "custom_function:";
+    private static final Pattern TEXT_REFERENCE = Pattern.compile("%resync_(?:animation|text)[:_]([^%]+)%", Pattern.CASE_INSENSITIVE);
     private static final List<String> BUNDLE_TAGS = List.of(
             "Admin",
             "Automation",
@@ -723,6 +726,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.DIALOG -> "VanillaButton.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE -> "text.png";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "resources.png";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             default -> "flow.png";
@@ -741,6 +745,8 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 || ReSyncResourceDragPayload.TRADE_PROFILE.equals(type)
                 || ReSyncResourceDragPayload.NPC_DEFINITION.equals(type)
                 || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(type)
+                || ReSyncResourceDragPayload.NAMETAG_DEFINITION.equals(type)
+                || ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(type)
                 || ReSyncResourceDragPayload.LOOT_TABLE.equals(type);
     }
 
@@ -813,7 +819,8 @@ public class ReSyncMarketplaceScreen extends ReScreen {
     private Map<String, List<String>> buildIdIndex() {
         Map<String, List<String>> index = new HashMap<>();
         for (AssetEntry asset : assets.values()) {
-            if (ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(asset.type)) {
+            if (ReSyncResourceDragPayload.NAMETAG_DEFINITION.equals(asset.type) || ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(asset.type)
+                || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(asset.type)) {
                 continue;
             }
             index.computeIfAbsent(asset.id, ignored -> new ArrayList<>()).add(asset.key());
@@ -836,7 +843,10 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.GUI -> collectGuiDependencies(manager.getGuisForServer(serverId).get(asset.id), idIndex, result);
             case ReSyncResourceDragPayload.SCOREBOARD -> collectJsonDependencies(scoreboardJson(manager.getScoreboardsForServer(serverId).get(asset.id)), idIndex, result);
             case ReSyncResourceDragPayload.TAB -> collectJsonDependencies(tabJson(manager.getTabsForServer(serverId).get(asset.id)), idIndex, result);
-            case ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE ->
+                collectTextDependencies(manager.getJsonResourcesForServer(serverId, ReSyncResourceType.byTypeId(asset.type)).get(asset.id), result);
+            case ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
+                 ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(asset.type);
                 if (resourceType != null) {
                     collectJsonDependencies(manager.getJsonResourcesForServer(serverId, resourceType).get(asset.id), idIndex, result);
@@ -914,7 +924,34 @@ public class ReSyncMarketplaceScreen extends ReScreen {
         }
         if (element.isJsonObject()) {
             for (Map.Entry<String, JsonElement> child : element.getAsJsonObject().entrySet()) {
-                collectJsonDependencies(child.getValue(), idIndex, result);
+                if ("nametag".equals(child.getKey()) && child.getValue().isJsonPrimitive() && child.getValue().getAsJsonPrimitive().isString()) {
+                    String id = child.getValue().getAsString();
+                    if (!"none".equalsIgnoreCase(id)) {
+                        includeResource(ReSyncResourceDragPayload.NAMETAG_DEFINITION, id, result);
+                    }
+                } else {
+                    collectJsonDependencies(child.getValue(), idIndex, result);
+                }
+            }
+        }
+    }
+
+    private void collectTextDependencies(JsonElement element, Set<String> result) {
+        if (element == null || element.isJsonNull()) {
+            return;
+        }
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+            Matcher references = TEXT_REFERENCE.matcher(element.getAsString());
+            while (references.find()) {
+                includeResource(ReSyncResourceDragPayload.TEXT_TEMPLATE, references.group(1), result);
+            }
+        } else if (element.isJsonArray()) {
+            for (JsonElement child : element.getAsJsonArray()) {
+                collectTextDependencies(child, result);
+            }
+        } else if (element.isJsonObject()) {
+            for (Map.Entry<String, JsonElement> child : element.getAsJsonObject().entrySet()) {
+                collectTextDependencies(child.getValue(), result);
             }
         }
     }
@@ -1201,7 +1238,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.SCOREBOARD -> scoreboardJson(manager.getScoreboardsForServer(serverId).get(asset.id));
             case ReSyncResourceDragPayload.TAB -> tabJson(manager.getTabsForServer(serverId).get(asset.id));
             case ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
+                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(asset.type);
                 yield resourceType != null ? manager.getJsonResourcesForServer(serverId, resourceType).get(asset.id) : null;
             }
@@ -1509,7 +1546,9 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 case ReSyncResourceDragPayload.DIALOG -> "Dialog";
                 case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade";
                 case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC";
+                case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametag";
                 case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type";
+                case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
                 case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table";
                 default -> "Flow";
             };
@@ -1526,7 +1565,9 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 case ReSyncResourceDragPayload.DIALOG -> "Dialogs";
                 case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trades";
                 case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPCs";
+                case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametags";
                 case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Types";
+                case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
                 case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Tables";
                 default -> "Flows";
             };

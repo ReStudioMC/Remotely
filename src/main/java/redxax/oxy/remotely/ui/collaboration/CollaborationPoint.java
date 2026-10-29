@@ -26,6 +26,16 @@ public class CollaborationPoint {
         initialized = true;
     }
 
+    public void translate(double dx, double dy) {
+        if (!initialized || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(x) || !Double.isFinite(y)
+                || !Double.isFinite(targetX) || !Double.isFinite(targetY) || !Double.isFinite(x + dx) || !Double.isFinite(y + dy)
+                || !Double.isFinite(targetX + dx) || !Double.isFinite(targetY + dy)) return;
+        x += dx;
+        y += dy;
+        targetX += dx;
+        targetY += dy;
+    }
+
     public void update(float delta) {
         double factor = 1.0 - Math.exp(-SPEED * Math.max(0.0F, delta));
         x += (targetX - x) * factor;

@@ -6,17 +6,96 @@ import com.google.gson.JsonObject;
 import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rescreen.util.JsonTreeParser;
+import restudio.resync.flow.canonical.CanonicalJson;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 
 public final class ReSyncCollaborationClient extends CollaborationService {
     private String presenceSessionId = "";
     private long presenceRevision;
+    private final CollaborationService navigation;
+    private final Map<String, Route> routes = new LinkedHashMap<>();
+    private final Map<Resource, String> routeIds = new LinkedHashMap<>();
+    private String server = "";
+    private int generation = -1;
+    private Object studioOwner;
+    private String homeAwareness = "";
+
+    public record Resource(String type, String id) {
+        public Resource {
+            Objects.requireNonNull(type);
+            Objects.requireNonNull(id);
+            if (ReSyncResourceType.byTypeId(type) == null || id.isBlank() || id.length() > 256) throw new IllegalArgumentException("ReSync Resource Is Invalid");
+        }
+    }
+
+    private record Route(Resource resource, String awareness) { }
 
     public ReSyncCollaborationClient(Gson gson, String clientId) {
         super(clientId);
+        navigation = new CollaborationService(clientId);
     }
+
+    public CollaborationService navigation() { return navigation; }
+
+    public synchronized boolean current(String server, int generation) { return this.server.equals(server) && this.generation == generation; }
+
+    public synchronized void select(String server, int generation) {
+        if (this.server.equals(server) && this.generation == generation) return;
+        this.server = Objects.requireNonNull(server);
+        this.generation = generation;
+        routes.clear();
+        routeIds.clear();
+        studioOwner = null;
+        homeAwareness = awareness("home");
+        navigation.connectionLost();
+    }
+
+    public synchronized boolean publishStudioPresence(Object owner, boolean active, String type, String id, String view, double x, double y, boolean typing) {
+        Objects.requireNonNull(owner);
+        if (!active) {
+            if (studioOwner != owner) return false;
+            studioOwner = null;
+            PresenceUpdate previous = localPresence();
+            return publishPresence(previous.target(), previous.x(), previous.y(), false, false);
+        }
+        studioOwner = owner;
+        return publishPresence(type, id, view, x, y, true, typing);
+    }
+
+    private String awareness(String route) {
+        JsonObject location = new JsonObject();
+        location.addProperty("server", server);
+        location.addProperty("surface", "screen");
+        location.addProperty("path", "/");
+        location.addProperty("view", "route:resync:" + route);
+        JsonObject awareness = new JsonObject();
+        awareness.add("location", location);
+        return JsonTreeParser.write(awareness);
+    }
+
+    public synchronized String route(String type, String id) {
+        if (server.isBlank() || generation < 0) throw new IllegalStateException("ReSync Connection Is Unavailable");
+        Resource resource = new Resource(type, id);
+        String resident = routeIds.get(resource);
+        if (resident != null) return resident;
+        String stamp = CanonicalJson.sha256("remotely-resync-route", Map.of("server", server, "type", type, "id", id));
+        Route previous = routes.get(stamp);
+        if (previous != null && !previous.resource().equals(resource)) throw new IllegalArgumentException("ReSync Route Identity Is Ambiguous");
+        if (routes.size() >= 256) {
+            String oldest = routes.keySet().iterator().next();
+            routeIds.remove(routes.remove(oldest).resource());
+        }
+        routes.put(stamp, new Route(resource, awareness(stamp)));
+        routeIds.put(resource, stamp);
+        return stamp;
+    }
+
+    public synchronized Resource resource(String route) { Route resident = routes.get(route); return resident == null ? null : resident.resource(); }
 
     public synchronized boolean applySnapshot(String json) {
         JsonObject root;
@@ -46,14 +125,34 @@ public final class ReSyncCollaborationClient extends CollaborationService {
         });
         presenceSessionId = selfSessionId;
         presenceRevision = revision;
-        return acceptSnapshot(selfSessionId, identity(FlowJson.object(root, "selfIdentity")), selfSessionIds,
-            collaborators);
+        Identity self = identity(FlowJson.object(root, "selfIdentity"));
+        if (self != null) { identify(self); navigation.identify(self); }
+        boolean changed = acceptSnapshot(selfSessionId, self, selfSessionIds, collaborators);
+        List<Presence> locations = new ArrayList<>();
+        if (!server.isBlank() && generation >= 0) for (Presence presence : collaborators) {
+            try {
+                boolean home = presence.resourceType().isBlank() && presence.resourceId().isBlank() && "studio-home".equals(presence.viewId());
+                String route = home ? "home" : route(presence.resourceType(), presence.resourceId());
+                String view = "route:resync:" + route;
+                locations.add(new Presence(presence.sessionId(), presence.clientId(), presence.identity(), "screen", server, view,
+                    presence.x(), presence.y(), presence.active(), presence.typing(), presence.color(), presence.customColor(), presence.updatedAt(), home ? homeAwareness : routes.get(route).awareness()));
+            } catch (IllegalArgumentException invalid) { }
+        }
+        navigation.acceptSnapshot(selfSessionId, self, selfSessionIds, locations);
+        return changed;
     }
 
     @Override
     public synchronized void connectionLost() {
         presenceSessionId = "";
         presenceRevision = 0L;
+        routes.clear();
+        routeIds.clear();
+        server = "";
+        generation = -1;
+        studioOwner = null;
+        homeAwareness = "";
+        navigation.connectionLost();
         super.connectionLost();
     }
 

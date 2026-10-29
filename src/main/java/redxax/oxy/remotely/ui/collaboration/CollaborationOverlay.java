@@ -3,6 +3,7 @@ package redxax.oxy.remotely.ui.collaboration;
 import restudio.rebase.collaboration.CollaborationService;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.Accent;
+import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.util.Identifier;
@@ -69,10 +70,7 @@ public final class CollaborationOverlay {
     }
 
     public int color(CollaborationService.Presence presence) {
-        if (presence == null) {
-            return 0xFF4E8CFF;
-        }
-        return presence.customColor() ? presence.color() : CollaborationVisuals.avatarColor(avatar(presence), presence.color());
+        return CollaborationVisuals.collaboratorColor(presence, presence == null ? null : avatar(presence));
     }
 
     public Accent accent(CollaborationService.Presence presence) {
@@ -200,10 +198,15 @@ public final class CollaborationOverlay {
 
     public void renderCursor(IDrawContext context, CollaborationService.Presence presence,
                              int x, int y, int screenWidth, int screenHeight) {
+        renderCursor(context, presence == null ? "" : presence.sessionId(), presence, x, y, screenWidth, screenHeight);
+    }
+
+    public void renderCursor(IDrawContext context, String participant, CollaborationService.Presence presence,
+                             int x, int y, int screenWidth, int screenHeight) {
         if (presence == null || presence.identity() == null) {
             return;
         }
-        CollaborationCursorWidget cursor = cursors.computeIfAbsent(presence.sessionId(),
+        CollaborationCursorWidget cursor = cursors.computeIfAbsent(participant,
             ignored -> new CollaborationCursorWidget(180));
         Activity activity = activity(presence);
         cursor.update(compactName(presence.identity().displayName(), 72), color(presence), avatar(presence),
@@ -243,7 +246,13 @@ public final class CollaborationOverlay {
         }
     }
 
-    public void retainCursors(Set<String> sessions) { cursors.keySet().retainAll(sessions); }
+    public void retainCursors(Set<String> participants) {
+        cursors.entrySet().removeIf(entry -> {
+            if (participants.contains(entry.getKey())) return false;
+            entry.getValue().close();
+            return true;
+        });
+    }
 
     public void tick() {
         badges.values().forEach(IconButton::tick);
@@ -258,8 +267,11 @@ public final class CollaborationOverlay {
         }
         messages.clear();
         messageIds.clear();
+        cursors.values().forEach(CollaborationCursorWidget::close);
         cursors.clear();
+        badges.values().forEach(badge -> WidgetCleanup.cleanup(badge));
         badges.clear();
+        activities.values().forEach(CollaborationActivityWidget::close);
         activities.clear();
     }
 

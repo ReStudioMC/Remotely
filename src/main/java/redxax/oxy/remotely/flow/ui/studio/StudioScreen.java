@@ -66,6 +66,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.rescreen.TabsManager;
@@ -84,6 +85,7 @@ import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.resync.permissions.LuckPermsManagementContract;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.Identifier;
 import restudio.resync.flow.command.CommandGraphContract;
@@ -221,6 +223,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     private int lastPresenceY = Integer.MIN_VALUE;
     private String lastPresenceDocument = "";
     private boolean lastPresenceTyping;
+    private boolean lastPresenceActive;
     protected final List<AnimatedWidget> studioResourcePanelWidgets = new ArrayList<>();
     protected String studioResourcePanelKey = "";
     protected final Map<String, TextInputWidget> studioResourcePanelInputs = new HashMap<>();
@@ -229,6 +232,10 @@ public class StudioScreen extends StudioInfiniteScreen {
     private AnimatedButton studioCatalogStatus;
     private ReSyncFlowClient studioCatalogClient;
     private ReSyncFlowClient.CatalogLoadState studioCatalogState;
+    private volatile AgentFocusStamp studioAgentStamp;
+    private volatile AgentFocus studioAgentFocus = AgentFocus.empty();
+    private record AgentFocusStamp(String target, String server, String type, String id, String title,
+                                   ReSyncCollaborativeView view, long lifecycle, long version) {}
     protected final List<StudioDocument> studioDocuments = new ArrayList<>();
     protected static final long STUDIO_TAB_STATE_REFRESH_NANOS = 50_000_000L;
     private static final String AUTOMATION_DOCUMENT_TYPE = "automation_definition_workspace";
@@ -1569,10 +1576,8 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (assistantPanel == null) {
             FlowManager manager = FlowManager.getInstance();
             RemotelyClient client = manager == null ? null : manager.getClient();
-            if (client != null && client.getComposition().assistantVisible()) assistantPanel = client.getComposition().assistant(client).mount(this, () ->
-                    new AgentFocus("resync", studioServerId(), "", activeStudioDocument == null ? "" : activeStudioDocument.type(),
-                            activeStudioDocument == null ? "" : activeStudioDocument.id(),
-                            activeStudioDocument == null ? "ReSync Studio" : activeStudioDocument.title()))
+            if (client != null && client.getComposition().assistantVisible()) assistantPanel = client.getComposition().assistant(client).mount(this, this::studioAgentFocus)
+                    .peers(() -> activeStudioViewScreen() instanceof ReScreen screen ? screen : null)
                     .bounds(this::studioPanelTop, () -> studioPanelBottomReserve() + getTotalBottomSidePanelHeight()).renderedByOwner();
         }
         if (studioContentBrowser == null) {
@@ -1597,10 +1602,65 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
     }
 
+    private AgentFocus studioAgentFocus() {
+        FlowManager manager = FlowManager.getInstance();
+        String server = Objects.requireNonNullElse(studioServerId(), "");
+        String target = manager == null ? server : manager.reSyncTargetId(server);
+        StudioDocument document = activeStudioDocument;
+        ReSyncCollaborativeView view = document != null && document.view() instanceof ReSyncCollaborativeView collaborative
+            && collaborative.supportsCollaboration() ? collaborative : null;
+        AgentFocusStamp stamp = new AgentFocusStamp(target, server, document == null ? "" : document.type(),
+            document == null ? "" : document.id(), document == null ? "ReSync Studio" : document.title(), view,
+            view == null ? 0L : view.collaborationLifecycle(), view == null ? -1L : view.collaborationEditVersion());
+        if (stamp.equals(studioAgentStamp)) {
+            return studioAgentFocus;
+        }
+        studioAgentStamp = stamp;
+        studioAgentFocus = studioAgentFocus(stamp, "", view == null ? "Read The Resource Through ReSync." : "Editor Draft Context Is Loading.");
+        if (view != null) {
+            boolean accepted = view.requestCollaborationDocument(snapshot -> {
+                if (!stamp.equals(studioAgentStamp) || snapshot.owner() != view || snapshot.lifecycle() != stamp.lifecycle()
+                    || snapshot.editVersion() != stamp.version()) {
+                    return;
+                }
+                if (!snapshot.successful()) {
+                    updateStudioAgentFocus(stamp, "", "Editor Draft Context Is Unavailable. Read The Resource Through ReSync.");
+                    return;
+                }
+                Async.supplyAsync(() -> snapshot.document().toString()).whenComplete((json, failure) -> {
+                    if (failure != null) {
+                        updateStudioAgentFocus(stamp, "", "Editor Draft Context Is Unavailable. Read The Resource Through ReSync.");
+                    } else if (json.length() <= 4096) {
+                        updateStudioAgentFocus(stamp, json, "Current Editor Draft");
+                    } else {
+                        updateStudioAgentFocus(stamp, "", "The Editor Draft Is Too Large For Inline Context. Read The Resource Through ReSync.");
+                    }
+                });
+            });
+            if (!accepted) updateStudioAgentFocus(stamp, "", "Editor Draft Context Is Unavailable. Read The Resource Through ReSync.");
+        }
+        return studioAgentFocus;
+    }
+
+    private void updateStudioAgentFocus(AgentFocusStamp stamp, String json, String state) {
+        ScreenManager.getInstance().execute(() -> {
+            if (stamp.equals(studioAgentStamp)) studioAgentFocus = studioAgentFocus(stamp, json, state);
+        });
+    }
+
+    private AgentFocus studioAgentFocus(AgentFocusStamp stamp, String json, String state) {
+        Map<String, String> facts = new LinkedHashMap<>();
+        facts.put("reSyncServerId", stamp.server());
+        facts.put("resourceType", stamp.type());
+        facts.put("resourceId", stamp.id());
+        if (!json.isBlank()) facts.put("resourceJson", json);
+        if (!state.isBlank()) facts.put("resourceState", state);
+        return new AgentFocus("resync", stamp.target(), "", stamp.type(), stamp.id(), stamp.title(), stamp.id(), facts, null);
+    }
+
     protected void updateStudioLayout() {
         if (studioTabsManager != null) {
-            studioTabsManager.setPosition(10, 5);
-            studioTabsManager.setSize(Math.max(80, width - studioHeaderRightReserve() - 20), 18);
+            studioTabsManager.layoutBounds(10, 5, Math.max(80, width - studioHeaderRightReserve() - 20), 18);
         }
         if (studioContentBrowser != null) {
             studioContentBrowser.clampHeight();
@@ -1628,7 +1688,7 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     protected int studioHeaderRightReserve() {
         int reserve = 0;
-        List<AnimatedWidget> buttons = visibleStudioHeaderButtons();
+        List<AnimatedWidget> buttons = header().rightButtons;
         int visibleCount = 0;
         for (AnimatedWidget button : buttons) {
             if (button != null && button.visible) {
@@ -3936,6 +3996,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (selected.view() == null || selected.view().hasPanel()) {
             refreshStudioResourcePanel();
         }
+        if (assistantPanel != null) assistantPanel.refreshPeers();
         updatePositions();
     }
 
@@ -4002,7 +4063,14 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         afterActiveStudioDocumentCleared();
         refreshActiveViewHeaderButtons();
+        if (assistantPanel != null) assistantPanel.refreshPeers();
         updatePositions();
+    }
+
+    public void openStudioHome() {
+        if (!studioMode) return;
+        clearActiveStudioDocument();
+        if (studioTabsManager != null) studioTabsManager.clearActiveTab();
     }
 
     protected void beforeClearActiveStudioDocument() {
@@ -4232,7 +4300,6 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceKeyPressed(ReKeyEvent event) {
-        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().keyPressed(event)) return true;
         if (collaborationChatInput != null) {
             return false;
         }
@@ -4268,7 +4335,6 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceTextInput(ReTextInputEvent event) {
-        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().textInput(event)) return true;
         if (collaborationChatInput != null) {
             return false;
         }
@@ -4301,7 +4367,6 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean handleStudioWorkspaceMouseScrolled(ReScrollEvent event) {
-        if (assistantPanel != null && assistantPanel.panel().isVisible() && assistantPanel.panel().mouseScrolled(event)) return true;
         if (studioTabsManager != null && Widget.dispatchMouseScrolled(studioTabsManager, event)) {
             return true;
         }
@@ -4616,6 +4681,12 @@ public class StudioScreen extends StudioInfiniteScreen {
         updateStudioCatalogStatus();
         reconcileFullEditorHeaderButtons();
         header().build();
+        if (studioTabsManager != null) {
+            int available = Math.max(80, width - studioHeaderRightReserve() - 20);
+            if (studioTabsManager.getWidth() != available) {
+                studioTabsManager.layoutBounds(10, 5, available, 18);
+            }
+        }
     }
 
     private void updateStudioCatalogStatus() {
@@ -4849,28 +4920,30 @@ public class StudioScreen extends StudioInfiniteScreen {
         String id = activeStudioDocument != null ? safeStudioText(activeStudioDocument.id()) : "";
         String document = type + '\u0000' + id;
         boolean typing = collaborationChatInput != null && !collaborationChatInput.getText().isBlank();
+        boolean active = client.isScreenActive(this);
         long now = System.currentTimeMillis();
         if (mouseX == lastPresenceX && mouseY == lastPresenceY && document.equals(lastPresenceDocument)
-            && typing == lastPresenceTyping && now - lastPresenceAt < 1000L) {
+            && typing == lastPresenceTyping && active == lastPresenceActive && now - lastPresenceAt < 1000L) {
             return;
         }
-        if (document.equals(lastPresenceDocument) && typing == lastPresenceTyping && now - lastPresenceAt < 35L) {
+        if (document.equals(lastPresenceDocument) && typing == lastPresenceTyping && active == lastPresenceActive && now - lastPresenceAt < 35L) {
             return;
         }
         lastPresenceX = mouseX;
         lastPresenceY = mouseY;
         lastPresenceDocument = document;
         lastPresenceTyping = typing;
+        lastPresenceActive = active;
         lastPresenceAt = now;
         ReSyncStudioView view = activeStudioView();
         ReSyncFlowClient client = manager.existingFlowClient(studioServerId());
         if (client == null) {
             return;
         }
-        client.collaboration().publishPresence(type, id,
-            view != null ? TaskIdentities.typeName(view) : "",
+        client.collaboration().publishStudioPresence(this, active, type, id,
+            activeStudioDocument == null ? "studio-home" : view != null ? TaskIdentities.typeName(view) : "",
             width > 0 ? (double) mouseX / width : 0.0, height > 0 ? (double) mouseY / height : 0.0,
-            activeStudioDocument != null, typing);
+            typing);
     }
 
     private void renderStudioCollaboration(IDrawContext context) {
@@ -5078,6 +5151,8 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     @Override
     public void removed() {
+        studioAgentStamp = null;
+        studioAgentFocus = AgentFocus.empty();
         studioOverlayPaint.clear();
         studioLivePaint.clear();
         setMinecraftRenderScope(null);
@@ -5094,7 +5169,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (studioMode && manager != null && manager.isFlowClientConnected(studioServerId())) {
             ReSyncFlowClient client = manager.existingFlowClient(studioServerId());
             if (client != null) {
-                client.collaboration().publishPresence("", "", "", 0.0, 0.0, false, false);
+                client.collaboration().publishStudioPresence(this, false, "", "", "", 0.0, 0.0, false);
             }
         }
         super.removed();
@@ -5257,6 +5332,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             case ReSyncResourceDragPayload.DIALOG -> "VanillaButton.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "text.png";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             case ReSyncResourceDragPayload.WORLDGEN -> "map.png";
             case ReSyncResourceDragPayload.WORLD -> "earth.png";

@@ -29,7 +29,8 @@ public final class ReSyncWorkspaceClient {
     private final Map<Listener, AdapterRegistration> adapters = new HashMap<>();
     private final Map<Listener, Set<String>> listenerTargets = new HashMap<>();
     private long registrationEpoch;
-    private int connectionGeneration = Integer.MIN_VALUE;
+    private volatile int connectionGeneration = Integer.MIN_VALUE;
+    private volatile Set<String> joinedTargets = Set.of();
     private int highestGeneration = Integer.MIN_VALUE;
     private int fallbackGeneration;
     private BooleanSupplier lifecycleAdmission = () -> true;
@@ -120,7 +121,9 @@ public final class ReSyncWorkspaceClient {
             }
             AdapterRegistration registration = adapters.computeIfAbsent(listener,
                 ignored -> new AdapterRegistration(listener, ++registrationEpoch));
-            return documents.join(target, registration.adapter);
+            boolean joined = documents.join(target, registration.adapter);
+            refreshJoinedTargets();
+            return joined;
         }
     }
 
@@ -140,7 +143,9 @@ public final class ReSyncWorkspaceClient {
                 listenerTargets.remove(listener, targets);
                 adapters.remove(listener, registration);
             }
-            return documents.leave(target, registration.adapter);
+            boolean left = documents.leave(target, registration.adapter);
+            refreshJoinedTargets();
+            return left;
         }
     }
 
@@ -184,23 +189,38 @@ public final class ReSyncWorkspaceClient {
         return documents.publishAwareness(target(type, resourceId), state != null ? state : new JsonObject());
     }
 
+    boolean joined(WorkspaceTarget target) {
+        return connectionGeneration != Integer.MIN_VALUE && joinedTargets.contains(target.key());
+    }
+
+    private void refreshJoinedTargets() {
+        Set<String> targets = new HashSet<>();
+        listenerTargets.values().forEach(targets::addAll);
+        joinedTargets = Set.copyOf(targets);
+    }
+
     private void applySnapshot(String json, int generation, long sourceEpoch) {
+        JsonObject value = parse(json, root -> root);
+        if (value != null) applySnapshot(value, generation, sourceEpoch);
+    }
+
+    private void applySnapshot(JsonObject value, int generation, long sourceEpoch) {
         if (!lifecycleAllowed()) return;
         synchronized (documents) {
             if (generation != connectionGeneration) {
                 return;
             }
-            applyCurrentSnapshot(json, generation, sourceEpoch);
+            applyCurrentSnapshot(value, generation, sourceEpoch);
         }
     }
 
-    private void applyCurrentSnapshot(String json, int generation, long sourceEpoch) {
-        Snapshot snapshot = parse(json, this::decodeSnapshot);
+    private void applyCurrentSnapshot(JsonObject value, int generation, long sourceEpoch) {
+        Snapshot snapshot = decode(value, this::decodeSnapshot);
         if (snapshot == null || snapshot.document() == null) {
             return;
         }
         List<LiveDocumentChannel.Awareness<JsonObject, CollaborationService.Identity>> awareness = snapshot.awareness() == null
-            ? List.of() : snapshot.awareness().stream().filter(value -> !isOwn(value.authorSessionId())).map(this::toGeneric).toList();
+            ? List.of() : snapshot.awareness().stream().filter(entry -> !isOwn(entry.authorSessionId())).map(this::toGeneric).toList();
         documents.acceptSnapshot(new LiveDocumentChannel.Snapshot<>(
             target(snapshot.type(), snapshot.resourceId()), snapshot.sequence(),
             new WorkspaceDocument(snapshot.document(), snapshot.editability()), awareness), generation, sourceEpoch);
@@ -227,17 +247,22 @@ public final class ReSyncWorkspaceClient {
     }
 
     private void applyAwareness(String json, int generation, long sourceEpoch) {
+        JsonObject value = parse(json, root -> root);
+        if (value != null) applyAwareness(value, generation, sourceEpoch);
+    }
+
+    private void applyAwareness(JsonObject value, int generation, long sourceEpoch) {
         if (!lifecycleAllowed()) return;
         synchronized (documents) {
             if (generation != connectionGeneration) {
                 return;
             }
-            applyCurrentAwareness(json, generation, sourceEpoch);
+            applyCurrentAwareness(value, generation, sourceEpoch);
         }
     }
 
-    private void applyCurrentAwareness(String json, int generation, long sourceEpoch) {
-        Awareness awareness = parse(json, this::decodeAwareness);
+    private void applyCurrentAwareness(JsonObject value, int generation, long sourceEpoch) {
+        Awareness awareness = decode(value, this::decodeAwareness);
         if (awareness != null && !isOwn(awareness.authorSessionId())) {
             documents.acceptAwareness(toGeneric(awareness), generation, sourceEpoch);
         }
@@ -389,6 +414,11 @@ public final class ReSyncWorkspaceClient {
         }
     }
 
+    private <T> T decode(JsonObject value, Function<JsonObject, T> decoder) {
+        try { return decoder.apply(value); }
+        catch (RuntimeException exception) { return null; }
+    }
+
     public final class WorkspaceSource {
         private final long epoch;
 
@@ -400,12 +430,20 @@ public final class ReSyncWorkspaceClient {
             ReSyncWorkspaceClient.this.applySnapshot(json, generation, epoch);
         }
 
+        public void applySnapshot(JsonObject value, int generation) {
+            ReSyncWorkspaceClient.this.applySnapshot(value, generation, epoch);
+        }
+
         public void applyOperation(String json, int generation) {
             ReSyncWorkspaceClient.this.applyOperation(json, generation, epoch);
         }
 
         public void applyAwareness(String json, int generation) {
             ReSyncWorkspaceClient.this.applyAwareness(json, generation, epoch);
+        }
+
+        public void applyAwareness(JsonObject value, int generation) {
+            ReSyncWorkspaceClient.this.applyAwareness(value, generation, epoch);
         }
 
         public void applyResync(String json, int generation) {

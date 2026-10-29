@@ -121,7 +121,9 @@ import redxax.oxy.remotely.flow.ui.studio.TabStudioPreviewView;
 import redxax.oxy.remotely.ui.collaboration.CollaborationOverlay;
 import redxax.oxy.remotely.ui.collaboration.CollaborationPoint;
 import redxax.oxy.remotely.ui.collaboration.CollaborationVisuals;
-import redxax.oxy.remotely.ui.collaboration.DesignerCollaborationAuthority;
+import redxax.oxy.remotely.ui.collaboration.CollaborationCursors;
+import restudio.rebase.collaboration.CollaborationPublication;
+import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen;
@@ -151,8 +153,10 @@ import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.theme.Accent;
-import restudio.rescreen.ui.collaboration.ScreenCollaborationSurface;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.*;
@@ -335,33 +339,100 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private volatile boolean workspaceUpdateOverflow;
     private final Map<String, ReSyncWorkspaceClient.Awareness> workspaceAwareness = BrowserSafeState.map();
     private final Map<String, WorkspacePoint> workspaceCursorPositions = new HashMap<>();
-    private final Map<String, WorkspacePoint> workspaceDesignerCursorPositions = new HashMap<>();
+    private final Map<String, WorkspacePointer> workspaceDesignerCursorPositions = new HashMap<>();
     private final Map<String, WorkspacePoint> workspaceNodePositions = new HashMap<>();
     private final Map<String, String> workspaceNodeAuthors = new HashMap<>();
     private final Map<String, Long> workspaceNodeAwarenessWatermarks = new HashMap<>();
     private final Map<Integer, Accent> workspaceAccents = new HashMap<>();
     private final Map<String, Integer> workspaceSelectionColors = new HashMap<>();
     private final Map<String, WorkspaceSelectionSnapshot> workspaceSelectionSnapshots = new HashMap<>();
-    private final Map<String, WorkspaceWidgetState> workspaceWidgetStatesBySession = new HashMap<>();
+    private final Map<String, WorkspacePresentation> workspacePresentations = new HashMap<>();
     private final BrowserSafeState.ReferenceValue<WorkspaceAwarenessSnapshot> workspaceAwarenessSnapshot = new BrowserSafeState.ReferenceValue<>();
 
-    private record WorkspaceWidgetState(ReSyncWorkspaceClient.Awareness publication,
-                                        DesignerCollaborationAuthority.RemoteWidgetState state) {
+    private record WorkspacePresentation(ReSyncWorkspaceClient.Awareness publication,
+                                         ReSyncWorkspaceClient.Awareness resolved, WorkspaceDomain domain, CollaborationPresentation.Frame frame, long snapshots) implements AutoCloseable {
+        @Override public void close() { if (frame != null) frame.close(); }
+    }
+
+    private record WorkspaceDomain(Map<String, Object> stamps, Map<String, JsonElement> fields, JsonObject state) { }
+
+    private record WorkspaceFrameInput(ReSyncWorkspaceClient.Awareness awareness, WorkspaceDomain previous, long generation, long snapshots) { }
+
+    private final Map<String, WorkspaceFrameInput> workspaceFrameInputs = new LinkedHashMap<>();
+    private boolean workspaceFrameQueued;
+    private volatile WorkspacePresence workspacePresence;
+    private long workspaceCompactSequence;
+
+    private final class WorkspacePresence implements AutoCloseable {
+        private final ReSyncFlowClient client;
+        private final long lifecycle;
+        private final int connection;
+        private final String type;
+        private final String id;
+        private final CollaborationService service;
+        private final CollaborationPublication publication;
+        private final CollaborationPresentation.Reader reader = new CollaborationPresentation.Reader();
+        private volatile Map<String, CollaborationService.Snapshot> snapshots = Map.of();
+        private volatile long revision;
+        private final Object snapshotLock = new Object();
+        private final Consumer<List<CollaborationService.Snapshot>> listener = this::acceptSnapshots;
+
+        private void acceptSnapshots(List<CollaborationService.Snapshot> values) {
+            synchronized (snapshotLock) {
+                if (values != service.catalogSnapshots()) return;
+                Map<String, CollaborationService.Snapshot> next = new HashMap<>();
+                values.forEach(value -> next.put(value.participantId() + '\u0000' + value.id(), value));
+                snapshots = Map.copyOf(next);
+                revision++;
+            }
+            FrameSchedule.request();
+        }
+
+        private WorkspacePresence(ReSyncFlowClient client, long lifecycle, String type, String id) {
+            this.client = client;
+            this.lifecycle = lifecycle;
+            connection = client.collaborationGeneration();
+            this.type = type;
+            this.id = id;
+            service = client.workspacePresentation(type, id);
+            service.addSnapshotListener(listener);
+            publication = new CollaborationPublication(service, new CollaborationService.Target(type, id, "workspace"), client.scheduler(),
+                ScreenManager.getInstance()::execute, Set.of("designer", "graphPointer", "selectedNodeIds", "nodePositions", "wire", "slotSelection"));
+        }
+
+        private boolean matches(ReSyncFlowClient client, long lifecycle, String type, String id) {
+            return this.client == client && this.lifecycle == lifecycle && connection == client.collaborationGeneration() && this.type.equals(type) && this.id.equals(id);
+        }
+
+        private WorkspaceDomain domain(WorkspaceDomain previous, CollaborationPresentation.Frame frame) {
+            Map<String, Object> stamps = new HashMap<>();
+            Map<String, JsonElement> fields = new HashMap<>();
+            JsonObject state = new JsonObject();
+            for (String field : List.of("scope", "scopeKey", "designer", "pointer", "graphPointer", "x", "y", "selectedNodeIds", "nodePositions", "wire", "slotSelection")) {
+                Object stamp = frame.fieldStamp(field);
+                if (stamp == null) continue;
+                JsonElement value = previous != null && previous.stamps().get(field) == stamp ? previous.fields().get(field) : frame.field(field);
+                if (value == null) continue;
+                stamps.put(field, stamp);
+                fields.put(field, value);
+                state.add(field, value);
+            }
+            return new WorkspaceDomain(Map.copyOf(stamps), Map.copyOf(fields), state);
+        }
+
+        @Override public void close() { service.removeSnapshotListener(listener); publication.close(); reader.close(); }
     }
 
     private record WorkspaceAwarenessSnapshot(long generation, List<ReSyncWorkspaceClient.Awareness> values) {
     }
-    private final Map<String, ItemSelectorWidget> workspaceSelectorMirrors = new HashMap<>();
-    private final Map<String, SelectorPublication> workspaceSelectorStates = new HashMap<>();
-    private ItemSelectorWidget workspacePublishedSelector;
-    private ItemSelectorWidget.CollaborationState workspacePublishedSelectorSnapshot;
-    private JsonObject workspacePublishedSelectorState;
-    private ItemSelectorWidget workspaceWidgetStatesSelector;
-
-    private record SelectorPublication(ReSyncWorkspaceClient.Awareness publication, ItemSelectorWidget.CollaborationState state) {
-    }
+    private final String workspacePresentationId = UUID.randomUUID().toString();
+    private String workspacePresentationChannel;
+    private long workspacePresentationGeneration = -1L;
     private Screen workspacePresentationScreen;
     private GraphEditorScreen workspacePresentationEditor;
+    private ReSyncFlowClient collaborationSource;
+    private int collaborationSourceGeneration = -1;
+    private List<CollaborationCursors.Channel> collaborationChannels = List.of();
     private Map<String, ReSyncWorkspaceClient.Awareness> delegatedWorkspaceAwareness;
     private final ReSyncWorkspaceClient.Listener workspaceListener = new ReSyncWorkspaceClient.Listener() {
         @Override
@@ -453,11 +524,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private long workspaceAwarenessSurfaceVersion = 1L;
     private long workspacePublishedAwarenessPointerVersion = -1L;
     private long workspacePublishedAwarenessSurfaceVersion = -1L;
-    private long workspaceWidgetStatesVersion = -1L;
     private int workspaceAwarenessMouseX = Integer.MIN_VALUE;
     private int workspaceAwarenessMouseY = Integer.MIN_VALUE;
     private boolean workspaceAwarenessPublicationInFlight;
-    private JsonObject workspaceWidgetStates = new JsonObject();
     private final BrowserSafeState.ReferenceValue<WorkspaceAwarenessPublicationResult> workspaceAwarenessPublicationResult = new BrowserSafeState.ReferenceValue<>();
     private boolean workspaceResyncPending;
     private boolean workspacePendingRepublish;
@@ -636,6 +705,24 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private static final class WorkspacePoint extends CollaborationPoint {
+    }
+
+    private static final class WorkspacePointer extends CollaborationPoint {
+        private ReSyncWorkspaceClient.Awareness publication;
+        private JsonObject state;
+        private long snapshots;
+        private CollaborationPresentation.PointerState pointer;
+        private boolean presented;
+
+        private CollaborationPresentation.PointerState accept(ReSyncWorkspaceClient.Awareness publication, JsonObject state, long snapshots) {
+            if (this.publication != publication || this.state != state || this.snapshots != snapshots) {
+                this.publication = publication;
+                this.state = state;
+                this.snapshots = snapshots;
+                pointer = new CollaborationPresentation.PointerState(state.getAsJsonObject("pointer"));
+            }
+            return pointer;
+        }
     }
 
     private record NodeSelectorVariant(NodeDefinition.PinDefinition selectorPin, String option) {
@@ -2505,6 +2592,55 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
         queueNodeCatalogRefresh();
         adoptPreparedGraphRenderState();
+        FlowManager manager = FlowManager.getInstance();
+        RemotelyClient client = manager == null ? null : manager.getClient();
+        if (client != null && client.collaboration() != null) client.collaboration().bindCursorSource(this, this::collaborationView, this::collaborationChannels);
+    }
+
+    private ReSyncFlowClient collaborationSource() {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient source = manager == null || lifecycleClosed ? null : manager.existingFlowClient(serverId);
+        return source != null && source.isConnectedState() && source.handshakeObservation().authenticated()
+            && source.collaboration().current(serverId, source.collaborationGeneration()) ? source : null;
+    }
+
+    private List<CollaborationCursors.Channel> collaborationChannels() {
+        ReSyncFlowClient source = collaborationSource();
+        int generation = source == null ? -1 : source.collaborationGeneration();
+        if (source != collaborationSource || generation != collaborationSourceGeneration) {
+            collaborationSource = source;
+            collaborationSourceGeneration = generation;
+            collaborationChannels = source == null ? List.of() : List.of(new CollaborationCursors.Channel("resync:" + serverId + ':' + generation,
+                "resync:" + serverId, serverId, source, source.collaboration().navigation(), false));
+        }
+        return collaborationChannels;
+    }
+
+    private CollaborationCursors.View collaborationView() {
+        ScreenRoute route = screenRoute();
+        return route == null || !route.id().equals("resync") ? null : new CollaborationCursors.View(serverId, "screen", "/", "route:resync:" + route.state());
+    }
+
+    @Override public ScreenRoute screenRoute() {
+        ReSyncFlowClient source = collaborationSource();
+        String type = activeStudioDocument != null ? activeStudioDocument.type() : graph == null ? "" : graph.getResourceType();
+        String id = activeStudioDocument != null ? activeStudioDocument.id() : graph == null ? "" : graph.getId();
+        try {
+            if (source == null || (!studioMode && (type == null || id == null || id.isBlank()))) { super.screenRoute(null); return null; }
+            String state = studioMode && activeStudioDocument == null ? "home" : source.collaboration().route(type, id);
+            ScreenRoute route = super.screenRoute();
+            if (route == null || route.target() != source || !route.state().equals(state)) super.screenRoute(new ScreenRoute(source, "resync", state));
+            return super.screenRoute();
+        } catch (IllegalArgumentException invalid) { super.screenRoute(null); return null; }
+    }
+
+    @Override public boolean navigateRoute(String state) {
+        ReSyncFlowClient source = collaborationSource();
+        if (source != null && studioMode && "home".equals(state)) { openStudioHome(); return true; }
+        ReSyncCollaborationClient.Resource resource = source == null ? null : source.collaboration().resource(state);
+        if (resource == null) return false;
+        openWorkspaceDesigner(resource.type(), resource.id(), false);
+        return true;
     }
 
     @Override
@@ -3513,6 +3649,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             case ReSyncResourceDragPayload.DIALOG -> "dialog_id";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade_profile_id";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "npc_id";
+            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "nametag_id";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "loot_table_id";
             case ReSyncResourceDragPayload.WORLDGEN -> "worldgen_id";
             case ReSyncResourceDragPayload.WORLD -> "world";
@@ -13738,16 +13875,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         ItemSelectorWidget selector = activeWorkspaceSelector();
-        Widget pointerTarget = DesignerCollaborationAuthority.hit(screen, mouseX, mouseY, selector);
+        Widget pointerTarget = CollaborationPresentation.hit(screen, mouseX, mouseY, selector);
         boolean graphPointer = isWorkspaceGraphView() && pointerTarget == null && (selector == null || !selector.isMouseOver(mouseX, mouseY));
-        workspaceWidgetStates = DesignerCollaborationAuthority.widgetStates(screen, selector);
-        workspaceWidgetStatesVersion = workspaceAwarenessSurfaceVersion;
-        workspaceWidgetStatesSelector = selector;
         JsonObject state = new JsonObject();
         if (isWorkspaceGraphView()) {
             addGraphWorkspaceAwareness(state, editor, mouseX, mouseY, graphPointer);
         }
-        addDesignerWorkspaceAwareness(state, screen, editor, selector, mouseX, mouseY, graphPointer, workspaceWidgetStates);
+        addDesignerWorkspaceAwareness(state, screen, editor, selector, mouseX, mouseY, graphPointer);
         WorkspaceAwarenessPublicationJob job = new WorkspaceAwarenessPublicationJob(workspacePublicationGeneration,
             workspaceType, workspaceResourceId, workspaceAwarenessPointerVersion, workspaceAwarenessSurfaceVersion,
             state, lastWorkspaceAwarenessState, lastWorkspaceAwareness, keepalive, client);
@@ -13796,63 +13930,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void addDesignerWorkspaceAwareness(JsonObject state, Screen screen, GraphEditorScreen editor, ItemSelectorWidget selector,
-                                               int mouseX, int mouseY, boolean graphPointer, JsonObject widgetStates) {
-        if (screen == null) {
-            return;
-        }
-        state.addProperty("designer", true);
-        String scope = screen.collaborationScope();
-        String scopeKey = screen.collaborationScopeKey();
-        if (!scope.isBlank()) {
-            state.addProperty("scope", scope);
-        }
-        if (!scopeKey.isBlank()) {
-            state.addProperty("scopeKey", scopeKey);
-        }
-        if (!graphPointer) {
-            state.add("pointer", DesignerCollaborationAuthority.pointer(screen, mouseX, mouseY, selector));
-        }
-        Widget focused = DesignerCollaborationAuthority.focused(screen);
-        if (focused != null && focused != selector && focused.isVisible()) {
-            JsonArray focusPath = DesignerCollaborationAuthority.path(screen, focused);
-            if (!focusPath.isEmpty()) {
-                state.add("focusPath", focusPath);
+                                               int mouseX, int mouseY, boolean graphPointer) {
+        if (screen == null) return;
+        JsonObject presentation = CollaborationPresentation.capture(screen, mouseX, mouseY, selector);
+        if (graphPointer) presentation.remove("pointer");
+        if (screen instanceof CollaborativeSlotView slotView) presentation.add("slotSelection", slotView.collaborationSlots());
+        if (presentation.has("selector") && selector == editor.nodeItemSelector && isWorkspaceGraphView()) {
+            JsonObject selectorState = presentation.getAsJsonObject("selector");
+            if (!selectorState.has("anchorPath")) {
+                double[] world = editor.targetScreenToWorld(selector.getX(), selector.getY());
+                selectorState.addProperty("graphX", world[0]);
+                selectorState.addProperty("graphY", world[1]);
             }
         }
-        if (screen instanceof CollaborativeSlotView slotView) {
-            state.add("slotSelection", slotView.collaborationSlots());
-        }
-        if (widgetStates != null && !widgetStates.isEmpty()) {
-            state.add("widgetStates", widgetStates);
-        }
-        if (selector == null || !selector.isOpen() || !selector.isVisible()) {
-            workspacePublishedSelector = null;
-            workspacePublishedSelectorState = null;
-            workspacePublishedSelectorSnapshot = null;
-            return;
-        }
-        ItemSelectorWidget.CollaborationState selectorSnapshot = selector.collaborationState();
-        if (workspacePublishedSelector != selector || !selectorSnapshot.equals(workspacePublishedSelectorSnapshot)) {
-            workspacePublishedSelectorState = DesignerCollaborationAuthority.encodeState(selectorSnapshot);
-            workspacePublishedSelector = selector;
-            workspacePublishedSelectorSnapshot = selectorSnapshot;
-        }
-        JsonObject selectorState = new JsonObject();
-        selectorState.add("state", workspacePublishedSelectorState);
-        selectorState.addProperty("screenX", screen.width > 0 ? Math.clamp((double) selector.getX() / screen.width, 0.0, 1.0) : 0.0);
-        selectorState.addProperty("screenY", screen.height > 0 ? Math.clamp((double) selector.getY() / screen.height, 0.0, 1.0) : 0.0);
-        JsonArray anchorPath = DesignerCollaborationAuthority.path(screen, selector.getCollaborationAnchor());
-        if (!anchorPath.isEmpty()) {
-            Widget anchor = DesignerCollaborationAuthority.resolve(screen, anchorPath);
-            selectorState.add("anchorPath", anchorPath);
-            selectorState.addProperty("offsetX", anchor != null ? selector.getX() - anchor.getX() : 0);
-            selectorState.addProperty("offsetY", anchor != null ? selector.getY() - anchor.getY() : 0);
-        } else if (selector == editor.nodeItemSelector && isWorkspaceGraphView()) {
-            double[] world = editor.targetScreenToWorld(selector.getX(), selector.getY());
-            selectorState.addProperty("graphX", world[0]);
-            selectorState.addProperty("graphY", world[1]);
-        }
-        state.add("selector", selectorState);
+        presentation.entrySet().forEach(entry -> state.add(entry.getKey(), entry.getValue()));
     }
 
     private ItemSelectorWidget activeWorkspaceSelector() {
@@ -13902,13 +13993,24 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         WorkspaceAwarenessPublicationResult result;
         try {
-            String signature = workspaceAwarenessSignature(job.state(), job.previousState(), job.previousSignature());
-            boolean publish = job.keepalive() || !signature.equals(job.previousSignature());
+            boolean compact = job.client().workspaceSnapshotsAvailable();
+            boolean unchanged = job.previousState() != null && job.previousState().equals(job.state());
+            String signature = compact ? unchanged ? job.previousSignature() : "compact:" + ++workspaceCompactSequence
+                : workspaceAwarenessSignature(job.state(), job.previousState(), job.previousSignature());
+            boolean publish = job.keepalive() || !unchanged;
             if (publish) {
                 if (job.generation() != workspacePublicationGeneration) {
                     return;
                 }
-                job.client().publishWorkspaceAwareness(job.type(), job.resourceId(), job.state());
+                if (compact) {
+                    WorkspacePresence presence = workspacePresence(job.client(), job.generation(), job.type(), job.resourceId());
+                    if (presence == null) return;
+                    presence.publication.publish(job.state(), 0, 0, false).whenComplete((ignored, failure) -> {
+                        if (failure != null) ScreenManager.getInstance().execute(() -> {
+                            if (job.generation() == workspacePublicationGeneration) { lastWorkspaceAwarenessAt = 0; lastWorkspaceAwarenessState = null; FrameSchedule.request(); }
+                        });
+                    });
+                } else job.client().publishWorkspaceAwareness(job.type(), job.resourceId(), job.state());
             }
             result = new WorkspaceAwarenessPublicationResult(job.generation(), job.type(), job.resourceId(),
                 job.pointerVersion(), job.surfaceVersion(), job.state(), signature, publish, false);
@@ -13923,6 +14025,88 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     static String workspaceAwarenessSignature(JsonObject state, JsonObject previous, String signature) {
         return previous != null && previous.equals(state) ? signature : GSON.toJson(state);
+    }
+
+    private WorkspacePresence workspacePresence(ReSyncFlowClient client, long generation, String type, String id) {
+        WorkspacePresence current = workspacePresence;
+        if (current != null && current.matches(client, generation, type, id)) return current;
+        WorkspacePresence next = new WorkspacePresence(client, generation, type, id);
+        synchronized (workspaceUpdateLock) {
+            if (generation != workspacePublicationGeneration) { next.close(); return null; }
+            current = workspacePresence;
+            if (current != null && current.matches(client, generation, type, id)) { next.close(); return current; }
+            workspacePresence = next;
+        }
+        if (current != null) current.close();
+        return next;
+    }
+
+    private void queueWorkspaceFrame(ReSyncWorkspaceClient.Awareness awareness, long snapshots) {
+        boolean schedule;
+        synchronized (workspaceUpdateLock) {
+            WorkspaceFrameInput previous = workspaceFrameInputs.get(awareness.authorSessionId());
+            if (previous != null && previous.awareness() == awareness && previous.snapshots() == snapshots) return;
+            if (previous == null && workspaceFrameInputs.size() >= WORKSPACE_AWARENESS_UPDATE_LIMIT) return;
+            WorkspacePresentation retained = workspacePresentations.get(awareness.authorSessionId());
+            workspaceFrameInputs.put(awareness.authorSessionId(), new WorkspaceFrameInput(awareness, retained == null ? null : retained.domain(), workspacePublicationGeneration, snapshots));
+            schedule = !workspaceFrameQueued;
+            workspaceFrameQueued = true;
+        }
+        if (schedule) try { WORKSPACE_INBOUND_PREPARATIONS.execute(this::prepareWorkspaceFrames); }
+        catch (IllegalStateException failure) { synchronized (workspaceUpdateLock) { workspaceFrameQueued = false; } }
+    }
+
+    private void prepareWorkspaceFrames() {
+        List<WorkspaceFrameInput> inputs;
+        synchronized (workspaceUpdateLock) {
+            if (workspaceFrameInputs.isEmpty()) { workspaceFrameQueued = false; return; }
+            inputs = List.copyOf(workspaceFrameInputs.values());
+        }
+        for (WorkspaceFrameInput input : inputs) {
+            ReSyncWorkspaceClient.Awareness awareness = input.awareness();
+            CollaborationPresentation.Frame frame = null;
+            ReSyncWorkspaceClient.Awareness resolved = awareness;
+            WorkspaceDomain domain = null;
+            long snapshots = -1;
+            try {
+                FlowManager manager = FlowManager.getInstance();
+                ReSyncFlowClient client = manager == null ? null : manager.existingFlowClient(serverId);
+                if (input.generation() == workspacePublicationGeneration && client != null) {
+                    WorkspacePresence presence = workspacePresence(client, input.generation(), awareness.type(), awareness.resourceId());
+                    if (presence != null) {
+                        snapshots = presence.revision;
+                        frame = presence.reader.frame(awareness.state(), awareness.updatedAt(), id -> {
+                            CollaborationService.Snapshot value = presence.snapshots.get(awareness.authorSessionId() + '\u0000' + id);
+                            return value == null ? null : new CollaborationPresentation.Payload(value, value.payload(), value.bytes());
+                        });
+                        domain = presence.domain(input.previous(), frame);
+                        resolved = new ReSyncWorkspaceClient.Awareness(awareness.type(), awareness.resourceId(), awareness.authorSessionId(), awareness.author(), domain.state(), awareness.updatedAt());
+                    }
+                }
+            } catch (RuntimeException unavailable) {
+                if (frame != null) frame.close();
+                frame = null;
+            }
+            CollaborationPresentation.Frame prepared = frame;
+            ReSyncWorkspaceClient.Awareness admitted = resolved;
+            WorkspaceDomain projection = domain;
+            long revision = snapshots;
+            synchronized (workspaceUpdateLock) { workspaceFrameInputs.remove(awareness.authorSessionId(), input); }
+            ScreenManager.getInstance().execute(() -> {
+                if (input.generation() != workspacePublicationGeneration || workspaceAwareness.get(awareness.authorSessionId()) != awareness) {
+                    if (prepared != null) prepared.close();
+                    return;
+                }
+                WorkspacePresentation previous = workspacePresentations.put(awareness.authorSessionId(), new WorkspacePresentation(awareness, admitted, projection, prepared, revision));
+                if (previous != null) previous.close();
+                FrameSchedule.request();
+            });
+        }
+        synchronized (workspaceUpdateLock) {
+            if (workspaceFrameInputs.isEmpty()) { workspaceFrameQueued = false; return; }
+        }
+        try { WORKSPACE_INBOUND_PREPARATIONS.execute(this::prepareWorkspaceFrames); }
+        catch (IllegalStateException failure) { synchronized (workspaceUpdateLock) { workspaceFrameQueued = false; } }
     }
 
     private void applyWorkspaceAwarenessPublicationResult() {
@@ -14297,7 +14481,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (snapshot != null && snapshot.generation() == workspacePublicationGeneration) {
             workspaceAwareness.clear();
-            workspaceWidgetStatesBySession.clear();
+            clearWorkspaceFrames();
             for (ReSyncWorkspaceClient.Awareness awareness : snapshot.values()) {
                 applyWorkspaceAwareness(awareness);
             }
@@ -14315,7 +14499,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (awareness.state() == null || awareness.state().isEmpty()) {
             workspaceAwareness.remove(awareness.authorSessionId());
-            workspaceWidgetStatesBySession.remove(awareness.authorSessionId());
+            WorkspacePresentation previous = workspacePresentations.remove(awareness.authorSessionId());
+            if (previous != null) previous.close();
         } else {
             workspaceAwareness.put(awareness.authorSessionId(), awareness);
         }
@@ -14587,6 +14772,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private void clearWorkspaceState() {
         WorkspaceCaptureJob captureJob = workspaceCaptureJob;
         workspacePublicationGeneration++;
+        WorkspacePresence presence = workspacePresence;
+        workspacePresence = null;
+        if (presence != null) presence.close();
+        synchronized (workspaceUpdateLock) { workspaceFrameInputs.clear(); }
         workspaceFrozenLeaseCancellation++;
         workspaceCaptureJob = null;
         studioGraphOpenGeneration++;
@@ -14663,20 +14852,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceAccents.clear();
         workspaceSelectionColors.clear();
         workspaceSelectionSnapshots.clear();
-        workspaceWidgetStatesBySession.clear();
+        clearWorkspaceFrames();
         workspaceAwarenessSnapshot.set(null);
-        workspacePublishedSelector = null;
-        workspacePublishedSelectorState = null;
-        workspacePublishedSelectorSnapshot = null;
-        workspaceWidgetStatesSelector = null;
         lastWorkspaceAwareness = "";
         lastWorkspaceAwarenessState = null;
         lastWorkspaceAwarenessAt = 0L;
         lastWorkspaceAwarenessCaptureAt = 0L;
         workspacePublishedAwarenessPointerVersion = -1L;
         workspacePublishedAwarenessSurfaceVersion = -1L;
-        workspaceWidgetStatesVersion = -1L;
-        workspaceWidgetStates = new JsonObject();
         workspaceAwarenessSurfaceVersion++;
         workspaceResyncPending = false;
         workspacePublishedMutationVersion = -1L;
@@ -15125,7 +15308,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         Set<String> dragging = new HashSet<>();
         Set<String> changed = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             JsonObject positions = state != null && state.has("nodePositions") && state.get("nodePositions").isJsonObject()
                 ? state.getAsJsonObject("nodePositions") : null;
             if (positions == null) {
@@ -15196,7 +15379,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (current != null && current.updatedAt() == awareness.updatedAt() && current.color() == color) {
                 continue;
             }
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             JsonArray selected = state != null && state.has("selectedNodeIds") && state.get("selectedNodeIds").isJsonArray()
                 ? state.getAsJsonArray("selectedNodeIds") : null;
             WorkspaceSelectionSnapshot next = workspaceSelectionSnapshot(current, awareness.updatedAt(), color, selected);
@@ -15445,11 +15628,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (nestedGraph) {
                 workspaceCursorPositions.clear();
                 workspaceDesignerCursorPositions.clear();
-                workspaceSelectorMirrors.values().forEach(workspaceScreen()::unregisterTransientWidget);
-                workspaceSelectorMirrors.clear();
-                workspaceSelectorStates.clear();
-            } else {
-                renderWorkspaceSelectors(context);
             }
             renderStudioOverlays(context, mouseX, mouseY, delta);
             return;
@@ -15550,7 +15728,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         long nodesFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         context.getMatrices().pop();
         renderCoreWidgetPublicationFailure(context);
-        renderWorkspaceSelectors(context);
         renderWireCompatibilityPreview(context, worldMouseX, worldMouseY);
         renderSelectionBox(context);
         renderStudioDocumentPreview(context);
@@ -15684,166 +15861,95 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return delegatedWorkspaceAwareness != null ? delegatedWorkspaceAwareness.values() : workspaceAwareness.values();
     }
 
+    private JsonObject workspaceState(ReSyncWorkspaceClient.Awareness awareness) {
+        WorkspacePresentation prepared = workspacePresentations.get(awareness.authorSessionId());
+        WorkspacePresence presence = workspacePresence;
+        return prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.revision)
+            ? prepared.resolved().state() : awareness.state();
+    }
+
     private boolean sharesWorkspaceScope(ReSyncWorkspaceClient.Awareness awareness) {
         Screen screen = workspaceScreen();
         if (screen == null || awareness == null || awareness.state() == null) {
             return false;
         }
         String localScope = screen.collaborationScope();
-        String remoteScope = stringValue(awareness.state().get("scope"));
+        String remoteScope = stringValue(workspaceState(awareness).get("scope"));
         return localScope.isBlank() && remoteScope.isBlank() || localScope.equals(remoteScope);
+    }
+
+    private void clearWorkspaceFrames() {
+        workspacePresentations.values().forEach(WorkspacePresentation::close);
+        workspacePresentations.clear();
     }
 
     private void clearWorkspacePresentation() {
         Screen screen = workspacePresentationScreen;
         if (screen != null) {
-            DesignerCollaborationAuthority.clearFocusAccents(screen);
-            DesignerCollaborationAuthority.clearWidgetStates(screen);
-            if (screen instanceof CollaborativeSlotView slotView) {
-                slotView.applyCollaborationSlots(List.of());
-            }
-            workspaceSelectorMirrors.values().forEach(screen::unregisterTransientWidget);
+            if (workspacePresentationChannel != null) CollaborationPresentation.clear(screen, workspacePresentationChannel);
+            if (screen instanceof CollaborativeSlotView slotView) slotView.applyCollaborationSlots(List.of());
         }
-        workspaceSelectorMirrors.clear();
-        workspaceSelectorStates.clear();
-        if (workspacePresentationEditor != null && workspacePresentationEditor != this) {
-            workspacePresentationEditor.delegatedWorkspaceAwareness = null;
-        }
+        if (workspacePresentationEditor != null && workspacePresentationEditor != this) workspacePresentationEditor.delegatedWorkspaceAwareness = null;
+        clearWorkspaceFrames();
         workspacePresentationScreen = null;
+        workspacePresentationChannel = null;
+        workspacePresentationGeneration = -1L;
         workspacePresentationEditor = null;
     }
 
     private void prepareWorkspaceCollaborationView() {
         Screen screen = workspaceScreen();
-        if (workspacePresentationScreen != screen) {
+        if (screen == null) { clearWorkspacePresentation(); return; }
+        if (workspacePresentationScreen != screen || workspacePresentationGeneration != workspacePublicationGeneration) {
             clearWorkspacePresentation();
             workspacePresentationScreen = screen;
+            workspacePresentationGeneration = workspacePublicationGeneration;
+            workspacePresentationChannel = "resync:" + serverId + ':' + workspaceType + ':' + workspaceResourceId + ':' + workspacePublicationGeneration + ':' + workspacePresentationId;
         }
-        List<DesignerCollaborationAuthority.RemoteFocus> focuses = new ArrayList<>();
-        List<DesignerCollaborationAuthority.RemoteWidgetState> widgetStates = new ArrayList<>();
+        List<CollaborationPresentation.RemoteFrame> frames = new ArrayList<>();
         List<CollaborativeSlotView.RemoteSlotSelection> slotSelections = new ArrayList<>();
+        Set<String> active = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : workspaceAwarenessValues()) {
-            JsonObject state = awareness.state();
-            String remoteScopeKey = state != null ? stringValue(state.get("scopeKey")) : "";
-            if (!sharesWorkspaceScope(awareness)) {
-                Widget scopeTarget = ScreenCollaborationSurface.findByKey(screen, remoteScopeKey);
-                JsonArray scopePath = DesignerCollaborationAuthority.path(screen, scopeTarget);
-                if (!scopePath.isEmpty()) {
-                    focuses.add(new DesignerCollaborationAuthority.RemoteFocus(scopePath, workspaceColor(awareness.authorSessionId())));
-                }
-                continue;
-            }
-            if (state != null && state.has("focusPath") && state.get("focusPath").isJsonArray()) {
-                focuses.add(new DesignerCollaborationAuthority.RemoteFocus(state.getAsJsonArray("focusPath"), workspaceColor(awareness.authorSessionId())));
-            }
-            if (state != null && state.has("widgetStates") && state.get("widgetStates").isJsonObject()) {
-                WorkspaceWidgetState retained = workspaceWidgetStatesBySession.get(awareness.authorSessionId());
-                if (retained == null || retained.publication() != awareness) {
-                    retained = new WorkspaceWidgetState(awareness,
-                        new DesignerCollaborationAuthority.RemoteWidgetState(state.getAsJsonObject("widgetStates"), awareness.updatedAt()));
-                    workspaceWidgetStatesBySession.put(awareness.authorSessionId(), retained);
-                }
-                widgetStates.add(retained.state());
-            }
+            String participant = awareness.authorSessionId();
+            active.add(participant);
+            WorkspacePresentation retained = workspacePresentations.get(participant);
+            WorkspacePresence presence = workspacePresence;
+            long revision = presence == null ? -1 : presence.revision;
+            if (retained == null || retained.publication() != awareness || retained.snapshots() != revision) queueWorkspaceFrame(awareness, revision);
+            int color = workspaceColor(participant);
+            if (retained != null && retained.publication() == awareness && retained.snapshots() == revision && retained.frame() != null) frames.add(new CollaborationPresentation.RemoteFrame(participant, color, awareness.updatedAt(), retained.frame()));
+            if (!sharesWorkspaceScope(awareness)) continue;
+            JsonObject state = workspaceState(awareness);
             JsonArray slots = state != null && state.has("slotSelection") && state.get("slotSelection").isJsonArray()
                 ? state.getAsJsonArray("slotSelection") : null;
             if (slots != null) {
                 List<Integer> selected = new ArrayList<>();
-                for (JsonElement slot : slots) {
-                    if (slot.isJsonPrimitive() && slot.getAsJsonPrimitive().isNumber()) {
-                        selected.add(slot.getAsInt());
-                    }
-                }
-                slotSelections.add(new CollaborativeSlotView.RemoteSlotSelection(awareness.authorSessionId(), selected,
-                    workspaceColor(awareness.authorSessionId()), awareness.updatedAt()));
+                for (JsonElement slot : slots) if (slot.isJsonPrimitive() && slot.getAsJsonPrimitive().isNumber()) selected.add(slot.getAsInt());
+                slotSelections.add(new CollaborativeSlotView.RemoteSlotSelection(participant, selected, color, awareness.updatedAt()));
             }
         }
-        DesignerCollaborationAuthority.applyWidgetStates(screen, widgetStates);
-        DesignerCollaborationAuthority.applyFocusAccents(screen, focuses);
-        if (screen instanceof CollaborativeSlotView slotView) {
-            slotView.applyCollaborationSlots(slotSelections);
-        }
-        GraphEditorScreen editor = workspaceEditor();
-        workspacePresentationEditor = editor;
-        if (editor != this) {
-            editor.delegatedWorkspaceAwareness = new LinkedHashMap<>(workspaceAwareness);
-        }
-    }
-
-    private void renderWorkspaceSelectors(IDrawContext context) {
-        Screen screen = workspaceScreen();
-        GraphEditorScreen editor = workspaceEditor();
-        Set<String> activeSessions = new HashSet<>();
-        Set<String> observedSessions = new HashSet<>();
-        for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
-            JsonObject state = awareness.state();
-            JsonObject selector = state != null && state.has("selector") && state.get("selector").isJsonObject()
-                ? state.getAsJsonObject("selector") : null;
-            if (selector == null || !selector.has("state")) {
-                continue;
-            }
-            String sessionId = awareness.authorSessionId();
-            observedSessions.add(sessionId);
-            SelectorPublication retained = workspaceSelectorStates.get(sessionId);
-            if (retained == null || retained.publication() != awareness) {
-                ItemSelectorWidget.CollaborationState decoded;
-                try {
-                    decoded = DesignerCollaborationAuthority.decodeSelector(selector.getAsJsonObject("state"));
-                } catch (RuntimeException exception) {
-                    decoded = null;
-                }
-                retained = new SelectorPublication(awareness, decoded);
-                workspaceSelectorStates.put(sessionId, retained);
-            }
-            ItemSelectorWidget.CollaborationState selectorState = retained.state();
-            if (selectorState == null) {
-                continue;
-            }
-            activeSessions.add(sessionId);
-            ItemSelectorWidget mirror = workspaceSelectorMirrors.computeIfAbsent(sessionId, ignored -> {
-                ItemSelectorWidget widget = new ItemSelectorWidget.Builder(screen).size(selectorState.width(), selectorState.height()).build();
-                widget.setLayer(900);
-                widget.setPriority(30);
-                widget.openEmbedded();
-                screen.registerTransientWidget(widget);
-                return widget;
-            });
-            mirror.applyCollaborationState(selectorState);
-            mirror.setCollaborationAccent(CollaborationVisuals.accent(workspaceColor(sessionId)));
-            int selectorX;
-            int selectorY;
-            Widget anchor = selector.has("anchorPath") ? DesignerCollaborationAuthority.resolve(screen, selector.get("anchorPath")) : null;
-            if (anchor != null) {
-                selectorX = anchor.getX() + intValue(selector.get("offsetX"), 0);
-                selectorY = anchor.getY() + intValue(selector.get("offsetY"), anchor.getHeight());
-            } else if (selector.has("graphX") && selector.has("graphY") && isWorkspaceGraphView()) {
-                double[] position = editor.worldToScreen(numberValue(selector.get("graphX"), 0.0), numberValue(selector.get("graphY"), 0.0));
-                selectorX = (int) Math.round(position[0]);
-                selectorY = (int) Math.round(position[1]);
-            } else {
-                selectorX = (int) Math.round(numberValue(selector.get("screenX"), 0.0) * Math.max(1, screen.width));
-                selectorY = (int) Math.round(numberValue(selector.get("screenY"), 0.0) * Math.max(1, screen.height));
-            }
-            selectorX = Math.clamp(selectorX, 0, Math.max(0, screen.width - mirror.getWidth()));
-            selectorY = Math.clamp(selectorY, 0, Math.max(0, screen.height - mirror.getHeight()));
-            mirror.setPosition(selectorX, selectorY);
-        }
-        workspaceSelectorStates.keySet().retainAll(observedSessions);
-        workspaceSelectorMirrors.entrySet().removeIf(entry -> {
-            if (activeSessions.contains(entry.getKey())) {
-                return false;
-            }
-            entry.getValue().setCollaborationAccent(null);
-            screen.unregisterTransientWidget(entry.getValue());
+        workspacePresentations.entrySet().removeIf(entry -> {
+            if (active.contains(entry.getKey())) return false;
+            entry.getValue().close();
             return true;
         });
-    }
-
-    private int intValue(JsonElement value, int fallback) {
-        try {
-            return value != null && value.isJsonPrimitive() ? value.getAsInt() : fallback;
-        } catch (RuntimeException exception) {
-            return fallback;
+        GraphEditorScreen editor = workspaceEditor();
+        if (editor != this && workspacePresentationEditor != editor) editor.clearWorkspacePresentation();
+        CollaborationPresentation.submit(screen, workspacePresentationChannel, frames, selector -> {
+            if (!selector.has("graphX") || !selector.has("graphY") || !isWorkspaceGraphView()) return null;
+            double[] position = editor.worldToScreen(numberValue(selector.get("graphX"), 0.0), numberValue(selector.get("graphY"), 0.0));
+            return new CollaborationPresentation.Pointer((int) Math.round(position[0]), (int) Math.round(position[1]));
+        });
+        if (screen instanceof CollaborativeSlotView slotView) slotView.applyCollaborationSlots(slotSelections);
+        workspacePresentationEditor = editor;
+        if (editor != this) {
+            Map<String, ReSyncWorkspaceClient.Awareness> delegated = new LinkedHashMap<>();
+            workspaceAwareness.forEach((participant, awareness) -> {
+                WorkspacePresentation prepared = workspacePresentations.get(participant);
+                WorkspacePresence presence = workspacePresence;
+                delegated.put(participant, prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.revision) ? prepared.resolved() : awareness);
+            });
+            editor.delegatedWorkspaceAwareness = delegated;
         }
     }
 
@@ -15890,7 +15996,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         GraphEditorScreen editor = workspaceEditor();
         Set<String> activeSessions = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : awarenessValues) {
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             ReSyncCollaborationClient.Presence presence = presenceBySession.get(awareness.authorSessionId());
             if (state == null || presence == null || !booleanValue(state.get("graphPointer")) || !state.has("x") || !state.has("y")) {
                 continue;
@@ -15913,31 +16019,39 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         Set<String> activeSessions = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             if (state == null || !booleanValue(state.get("designer")) || !state.has("pointer") || !state.get("pointer").isJsonObject()) {
                 continue;
             }
-            workspaceCursorPositions.remove(awareness.authorSessionId());
-            DesignerCollaborationAuthority.Pointer pointer = DesignerCollaborationAuthority.resolvePointer(screen, state.getAsJsonObject("pointer"));
+            String sessionId = awareness.authorSessionId();
+            workspaceCursorPositions.remove(sessionId);
+            activeSessions.add(sessionId);
+            WorkspacePointer position = workspaceDesignerCursorPositions.computeIfAbsent(sessionId, ignored -> new WorkspacePointer());
+            WorkspacePresence owner = workspacePresence;
+            CollaborationPresentation.PointerState retained = position.accept(awareness, state, owner == null ? -1 : owner.revision);
+            CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(screen, retained, workspacePresentationChannel, sessionId);
             if (pointer == null) {
+                position.presented = false;
                 continue;
             }
-            ReSyncCollaborationClient.Presence presence = collaborationPresence(awareness.authorSessionId());
+            ReSyncCollaborationClient.Presence presence = collaborationPresence(sessionId);
             if (presence != null) {
-                String sessionId = awareness.authorSessionId();
-                activeSessions.add(sessionId);
-                WorkspacePoint position = workspaceDesignerCursorPositions.computeIfAbsent(sessionId, ignored -> new WorkspacePoint());
-                position.target(pointer.x(), pointer.y());
+                if (position.presented) position.target(pointer.x(), pointer.y());
+                else position.start(pointer.x(), pointer.y());
+                position.presented = true;
                 position.update(Config.deltaTime);
+                if (!CollaborationPresentation.isPointerPublic(screen, (int) Math.round(position.x), (int) Math.round(position.y))) {
+                    position.start(pointer.x(), pointer.y());
+                }
                 renderCollaborationCursor(context, presence, (int) Math.round(position.x), (int) Math.round(position.y));
-            }
+            } else position.presented = false;
         }
         workspaceDesignerCursorPositions.keySet().removeIf(sessionId -> !activeSessions.contains(sessionId));
     }
 
     private void renderWorkspaceNodeLabels(IDrawContext context) {
         for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             JsonArray selected = state != null && state.has("selectedNodeIds") && state.get("selectedNodeIds").isJsonArray()
                 ? state.getAsJsonArray("selectedNodeIds") : null;
             ReSyncCollaborationClient.Presence presence = collaborationPresence(awareness.authorSessionId());
@@ -16000,6 +16114,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected boolean isSidePanelActive(SidePanel panel) {
+        if (studioMode && startupState != StudioStartupState.READY) {
+            return false;
+        }
         if (panel == paletteSidePanel) {
             return !isItemComponentEditorOpen() && activeStudioDocument != null && activeStudioView() == null
                 && usesStudioPalette(activeStudioDocument);
@@ -16951,7 +17068,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void renderWorkspaceWires(IDrawContext context) {
         for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
-            JsonObject state = awareness.state();
+            JsonObject state = workspaceState(awareness);
             JsonObject wire = state != null && state.has("wire") && state.get("wire").isJsonObject() ? state.getAsJsonObject("wire") : null;
             if (wire == null || !wire.has("sourceNodeId") || !wire.has("sourcePin") || !wire.has("x") || !wire.has("y")) {
                 continue;

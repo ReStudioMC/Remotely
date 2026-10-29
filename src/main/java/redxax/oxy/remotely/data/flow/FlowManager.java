@@ -1323,6 +1323,8 @@ public class FlowManager {
 
     public boolean hasNetworkReSyncSession(String serverId) { return connectionManager.hasNetworkSession(serverId); }
 
+    public String reSyncTargetId(String serverId) { return connectionManager.targetId(serverId); }
+
     public Async<ReSyncConnectionManager.ProfileResolution> resolveReSyncProfile(String serverId, ClientServerView server) {
         return connectionManager.resolveAndStoreProfile(serverId, server);
     }

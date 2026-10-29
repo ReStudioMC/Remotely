@@ -11,7 +11,7 @@ import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
 import redxax.oxy.remotely.flow.ui.studio.StudioDocument;
 import redxax.oxy.remotely.flow.ui.studio.StudioViewportState;
 import redxax.oxy.remotely.test.TestDrawContext;
-import redxax.oxy.remotely.ui.collaboration.DesignerCollaborationAuthority;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.theme.ThemeManager;
@@ -193,7 +193,7 @@ class GraphEditorCoreCollaborationTest {
 
             assertTrue(editor.getScreenWidgetRoots().contains(editor.widget()));
             assertFalse(editor.getCaptureWidgetRoots().contains(editor.widget()));
-            assertFalse(DesignerCollaborationAuthority.path(editor, editor.widget()).isEmpty());
+            assertFalse(CollaborationPresentation.path(editor, editor.widget()).isEmpty());
         } finally {
             editor.removed();
         }
@@ -210,7 +210,7 @@ class GraphEditorCoreCollaborationTest {
             var picker = new ItemSelectorWidget.CollaborationState(160, 120, "stone", "Blocks", "No Matches", false,
                 0f, 24, List.of());
             JsonObject selector = new JsonObject();
-            selector.add("state", DesignerCollaborationAuthority.encodeState(picker));
+            selector.add("state", CollaborationPresentation.encodeState(picker));
             selector.addProperty("screenX", 0.2);
             selector.addProperty("screenY", 0.2);
             JsonObject state = new JsonObject();

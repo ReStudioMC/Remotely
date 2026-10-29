@@ -19,6 +19,7 @@ import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollaborativeView, StudioSelectorView, WorldStudioDocumentView {
@@ -366,10 +367,17 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     private void withScreenScope(Runnable action) {
+        withInputScope(() -> {
+            ScreenManager.getInstance().withRenderingScreen(screen, action);
+            return true;
+        });
+    }
+
+    private boolean withInputScope(BooleanSupplier action) {
         Screen previous = ScreenManager.currentScreen;
         ScreenManager.currentScreen = screen;
         try {
-            ScreenManager.getInstance().withRenderingScreen(screen, action);
+            return action.getAsBoolean();
         } finally {
             if (ScreenManager.currentScreen == screen) ScreenManager.currentScreen = previous;
         }
@@ -385,34 +393,37 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
                 }
             }
         }
-        return Screen.dispatchMouseClicked(screen, event.retarget(screen, event.x(), event.y()));
+        return withInputScope(() -> Screen.dispatchMouseClicked(screen, event.retarget(screen, event.x(), event.y())));
     }
 
     @Override
     public boolean mouseReleased(ReMouseEvent event) {
-        return initialized && Screen.dispatchMouseReleased(screen, event.retarget(screen, event.x(), event.y()));
+        return initialized && withInputScope(() -> Screen.dispatchMouseReleased(screen, event.retarget(screen, event.x(), event.y())));
     }
 
     @Override
     public boolean mouseDragged(ReMouseEvent event) {
-        return initialized && Screen.dispatchMouseDragged(screen, event.retarget(screen, event.x(), event.y(), event.deltaX(), event.deltaY()));
+        return initialized && withInputScope(() -> Screen.dispatchMouseDragged(screen, event.retarget(screen, event.x(), event.y(), event.deltaX(), event.deltaY())));
     }
 
     @Override
     public void mouseMoved(ReMouseEvent event) {
         if (initialized) {
-            Screen.dispatchMouseMoved(screen, event.retarget(screen, event.x(), event.y()));
+            withInputScope(() -> {
+                Screen.dispatchMouseMoved(screen, event.retarget(screen, event.x(), event.y()));
+                return true;
+            });
         }
     }
 
     @Override
     public boolean mouseScrolled(ReScrollEvent event) {
-        return initialized && Screen.dispatchMouseScrolled(screen, event.retarget(screen, event.x(), event.y()));
+        return initialized && withInputScope(() -> Screen.dispatchMouseScrolled(screen, event.retarget(screen, event.x(), event.y())));
     }
 
     @Override
     public boolean keyPressed(ReKeyEvent event) {
-        return initialized && Screen.dispatchKeyPressed(screen, event.retarget(screen));
+        return initialized && withInputScope(() -> Screen.dispatchKeyPressed(screen, event.retarget(screen)));
     }
 
     @Override
@@ -426,7 +437,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public boolean textInput(ReTextInputEvent event) {
-        return initialized && Screen.dispatchTextInput(screen, event.retarget(screen));
+        return initialized && withInputScope(() -> Screen.dispatchTextInput(screen, event.retarget(screen)));
     }
 
     @Override

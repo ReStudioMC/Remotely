@@ -4,6 +4,8 @@ import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.theme.Accent;
+import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 
@@ -11,6 +13,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static restudio.rescreen.render.TextRenderer.tr;
 
@@ -46,7 +51,12 @@ public final class CollaborationActivityWidget {
         List<Message> messages = nextMessages == null ? List.of() : nextMessages;
         int offset = Math.max(0, messages.size() - MAX_MESSAGES);
         List<Message> visible = messages.subList(offset, messages.size());
-        messageBubbles.keySet().retainAll(visible.stream().map(Message::id).toList());
+        Set<String> retained = visible.stream().map(Message::id).collect(Collectors.toSet());
+        messageBubbles.entrySet().removeIf(entry -> {
+            if (retained.contains(entry.getKey())) return false;
+            entry.getValue().close();
+            return true;
+        });
         visibleMessages.clear();
         for (Message message : visible) {
             MessageBubble bubble = messageBubbles.computeIfAbsent(message.id(), ignored -> new MessageBubble());
@@ -60,6 +70,13 @@ public final class CollaborationActivityWidget {
             dot.accentType = accent;
             dot.setOpacity(1f);
         }
+    }
+
+    public void close() {
+        messageBubbles.values().forEach(MessageBubble::close);
+        messageBubbles.clear();
+        visibleMessages.clear();
+        for (AnimatedButton dot : typingDots) WidgetCleanup.cleanup(dot);
     }
 
     public boolean isVisible() {
@@ -185,6 +202,10 @@ public final class CollaborationActivityWidget {
         private final AnimatedButton body = new AnimatedButton.Builder().size(24, 16).animateLayout(false)
             .entranceCorner(AnimatedWidget.EntranceCorner.CENTER).active(false).build();
         private final List<AnimatedButton> lines = new ArrayList<>();
+        private String message;
+        private int width;
+        private long metrics = -1;
+        private List<String> wrapped = List.of();
         private double targetOffsetY;
         private double offsetY;
         private boolean offsetInitialized;
@@ -194,7 +215,14 @@ public final class CollaborationActivityWidget {
         }
 
         private void update(String message, float opacity, Accent accent, int maxWidth) {
-            List<String> nextLines = wrap(message, maxWidth);
+            long nextMetrics = TextRenderer.metricsRevision();
+            if (!Objects.equals(this.message, message) || width != maxWidth || metrics != nextMetrics) {
+                wrapped = List.copyOf(wrap(message, maxWidth));
+                this.message = message;
+                width = maxWidth;
+                metrics = nextMetrics;
+            }
+            List<String> nextLines = wrapped;
             while (lines.size() < nextLines.size()) {
                 AnimatedButton line = new AnimatedButton.Builder().size(24, ITextRenderer.fontHeight + 1).animateLayout(false)
                     .transparent(true).entranceCorner(AnimatedWidget.EntranceCorner.CENTER).active(false).build();
@@ -218,6 +246,12 @@ public final class CollaborationActivityWidget {
             body.setHeight(Math.max(16, nextLines.size() * (ITextRenderer.fontHeight + 1) + 4));
             body.setOpacity(opacity);
             body.accentType = accent;
+        }
+
+        private void close() {
+            WidgetCleanup.cleanup(body);
+            lines.forEach(WidgetCleanup::cleanup);
+            lines.clear();
         }
 
         private boolean isBlank() {

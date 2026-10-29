@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.platform.assets.ImageAssetRegistry;
 import restudio.rescreen.platform.assets.PixelImage;
@@ -15,6 +16,20 @@ public final class CollaborationVisuals {
     private static final Map<Identifier, AvatarColor> AVATAR_COLORS = BrowserSafeState.map();
     private static final Map<Integer, Accent> ACCENTS = BrowserSafeState.map();
     private static ImageAssetRegistry avatarRegistry;
+
+    private static final int[] PALETTE = {0xFF4E8CFF, 0xFFE5534B, 0xFF3FB950, 0xFFD29922, 0xFFA371F7, 0xFF39C5CF, 0xFFF778BA, 0xFFFF8A3D};
+
+    public static int collaboratorColor(CollaborationService.Presence presence, Identifier avatar) {
+        if (presence == null) return PALETTE[0];
+        if (presence.customColor() && presence.color() != 0) return 0xFF000000 | presence.color();
+        int fallback = presence.color() != 0 ? 0xFF000000 | presence.color() : identityColor(presence.identity());
+        return avatarColor(avatar, fallback);
+    }
+
+    public static int identityColor(CollaborationService.Identity identity) {
+        if (identity == null) return PALETTE[0];
+        return PALETTE[Math.floorMod((identity.source() + ':' + identity.subjectId()).hashCode(), PALETTE.length)];
+    }
 
     public static int avatarColor(Identifier avatar, int fallback) {
         if (avatar == null) {

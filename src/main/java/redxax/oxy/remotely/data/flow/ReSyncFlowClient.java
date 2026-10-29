@@ -85,6 +85,7 @@ import restudio.resync.contract.canonical.CanonicalUuids;
 import restudio.resync.flow.workspace.LiveDocumentChannel;
 import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.flow.workspace.WorkspaceTarget;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
@@ -857,6 +858,7 @@ public class ReSyncFlowClient {
     private final ReSyncIdentityProvider identityProvider;
     private final ReSyncLuckPermsProvider luckPermsProvider;
     private final ReSyncCollaborationClient collaboration;
+    private final ReSyncCollaborationSnapshots collaborationSnapshots;
     private final ReSyncWorkspaceClient workspaces;
     private final ReSyncWorkspaceClient.WorkspaceSource workspaceSource;
     private final ProtocolEnvelopeCodec<Map<String, Object>> protocolEnvelopeCodec = new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json());
@@ -989,10 +991,16 @@ public class ReSyncFlowClient {
         this.collaboration = new ReSyncCollaborationClient(gson, stableClientId);
         this.collaboration.bindMutationAdmission(() -> !shutdownRequested);
         this.collaboration.setListenerDelivery(this::submitCurrentConnectionCallback);
+        this.collaboration.navigation().setListenerDelivery(this::submitCurrentConnectionCallback);
         bindCollaborationChannel();
         this.workspaces = new ReSyncWorkspaceClient(gson, collaboration);
         this.workspaces.bindLifecycleAdmission(() -> !shutdownRequested);
         this.workspaces.bindMutationAdmission(() -> !shutdownRequested && catalogAuthorityAllowsWorkspacePublication());
+        this.collaborationSnapshots = new ReSyncCollaborationSnapshots(this, gson, (target, snapshot) -> {
+            JsonObject request = workspaceTarget(target);
+            snapshot.entrySet().forEach(entry -> request.add(entry.getKey(), entry.getValue()));
+            return sendWorkspacePacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS, request, true);
+        });
         this.workspaceSource = bindWorkspaceChannel();
         for (ReSyncResourceType type : ReSyncResourceType.values()) {
             pendingOpenResources.put(type, BrowserSafeState.set());
@@ -2638,7 +2646,37 @@ public class ReSyncFlowClient {
         return collaboration;
     }
 
+    public int collaborationGeneration() { return activeTransportGeneration(); }
+
+    public CollaborationService workspacePresentation(String type, String id) { return collaborationSnapshots.service(type, id); }
+
+    public boolean workspaceSnapshotsAvailable() { return isConnectedState() && supportsFlowCapability(WorkspaceSnapshotProtocol.CAPABILITY); }
+
+    boolean workspaceJoined(WorkspaceTarget target) { return workspaces.joined(target); }
+
+    public Async<Void> readCollaborationResource(String route, BooleanSupplier current) {
+        try {
+            ReSyncCollaborationClient.Resource resource = collaboration.resource(route);
+            ReSyncResourceType type = resource == null ? null : ReSyncResourceType.byTypeId(resource.type());
+            if (type == null || !current.getAsBoolean() || !resourceOperationAvailable(type, ResourceOperationKind.LOAD)) return Async.failed(new IllegalStateException("This Resource Is Not Available In Your Session"));
+            int generation = collaborationGeneration();
+            BooleanSupplier admitted = () -> current.getAsBoolean() && generation == collaborationGeneration() && isConnectedState()
+                && collaboration.current(serverId, generation) && resource.equals(collaboration.resource(route));
+            ServerResourceLocator locator = new ServerResourceLocator(ServerId.parseCanonicalText(serverId),
+                ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(resource.type())), resource.id());
+            return requestResource(new ResourceLoadRequest(locator), admitted).thenApply(ignored -> {
+                if (!admitted.getAsBoolean()) throw new IllegalStateException("The ReSync Connection Changed");
+                return null;
+            });
+        } catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
     private void bindCollaborationChannel() {
+        collaboration.navigation().bind(new CollaborationService.Channel() {
+            @Override public boolean available() { return isConnectedState() && handshakeObservation().authenticated(); }
+            @Override public void publishPresence(CollaborationService.PresenceUpdate update) { }
+            @Override public void publishMessage(CollaborationService.MessageDraft message) { collaboration.publishMessage(message.target(), message.message()); }
+        });
         collaboration.bind(new CollaborationService.Channel() {
             @Override
             public boolean available() {
@@ -2695,7 +2733,7 @@ public class ReSyncFlowClient {
             public boolean publishAwareness(WorkspaceTarget target, JsonObject state) {
                 JsonObject request = workspaceTarget(target);
                 request.add("state", state != null ? state : new JsonObject());
-                return sendWorkspacePacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS, request);
+                return sendWorkspacePacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS, request, true);
             }
         }, this::submitCurrentConnectionCallback);
     }
@@ -3816,6 +3854,7 @@ public class ReSyncFlowClient {
         if (packet == ReSyncProtocolContract.FLOW_PACKET_TRACE_SNAPSHOT) {
             return replaceableInboundAdmission("trace:" + generation + ':', inboundResourceKey(frame, start + 13));
         }
+        if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS && snapshotControl(frame, start + 13)) return InboundAdmission.critical();
         if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT
             || packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS) {
             return replaceableInboundAdmission("workspace:" + generation + ':' + (packet & 0xFF) + ':',
@@ -9534,13 +9573,16 @@ public class ReSyncFlowClient {
                 handleResourceActivationResult(buffer);
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT:
-                workspaceSource.applySnapshot(readRemainingJson(buffer), generation);
+                JsonObject snapshot = JsonTreeParser.parseStrict(readRemainingJson(buffer)).getAsJsonObject();
+                acceptWorkspaceSnapshots(snapshot, true);
+                workspaceSource.applySnapshot(snapshot, generation);
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_OPERATION:
                 workspaceSource.applyOperation(readRemainingJson(buffer), generation);
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS:
-                workspaceSource.applyAwareness(readRemainingJson(buffer), generation);
+                JsonObject awareness = JsonTreeParser.parseStrict(readRemainingJson(buffer)).getAsJsonObject();
+                if (!acceptWorkspaceSnapshots(awareness, false)) workspaceSource.applyAwareness(awareness, generation);
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_RESYNC:
                 workspaceSource.applyResync(readRemainingJson(buffer), generation);
@@ -11746,7 +11788,22 @@ public class ReSyncFlowClient {
     }
 
     private void handlePresenceSnapshot(ByteBuffer buffer) {
+        collaboration.select(serverId, activeTransportGeneration);
         collaboration.applySnapshot(readRemainingJson(buffer));
+    }
+
+    private boolean acceptWorkspaceSnapshots(JsonObject value, boolean bootstrap) {
+        if (!workspaceSnapshotsAvailable()) return false;
+        JsonElement snapshot = value.get("snapshot");
+        if (snapshot == null || snapshot.isJsonNull()) {
+            JsonElement state = value.get("state");
+            if (state != null && state.isJsonObject() && state.getAsJsonObject().isEmpty()) collaborationSnapshots.departed(
+                new WorkspaceTarget(FlowJson.string(value, "type", ""), FlowJson.string(value, "resourceId", "")), FlowJson.string(value, "authorSessionId", ""));
+            return false;
+        }
+        if (!snapshot.isJsonObject()) throw new IllegalArgumentException("Workspace Snapshot Is Invalid");
+        collaborationSnapshots.accept(new WorkspaceTarget(FlowJson.string(value, "type", ""), FlowJson.string(value, "resourceId", "")), snapshot.getAsJsonObject(), bootstrap);
+        return true;
     }
 
     private void handleResourceEvent(ByteBuffer buffer, boolean deleted, int generation) {
@@ -12036,6 +12093,8 @@ public class ReSyncFlowClient {
     public void leaveWorkspace(String type, String resourceId, ReSyncWorkspaceClient.Listener listener) {
         if (shutdownRequested) return;
         workspaces.leave(type, resourceId, listener);
+        WorkspaceTarget target = new WorkspaceTarget(type, resourceId);
+        if (!workspaces.joined(target)) collaborationSnapshots.leave(target);
     }
 
     public String publishWorkspaceOperation(String type, String resourceId, List<WorkspacePatch<JsonElement>> patches) {
@@ -23113,6 +23172,7 @@ public class ReSyncFlowClient {
 
     private void disconnectCollaboration(String reason, int generation) {
         collaboration.connectionLost();
+        collaborationSnapshots.clear();
         workspaces.disconnect(reason, generation);
     }
 
@@ -23222,7 +23282,9 @@ public class ReSyncFlowClient {
             && payload.length > 0 && (payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CLIENT_RECEIVED
                 || payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED
                 || payload[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_REJECTED);
-        boolean disposable = receipt || messageType == ReSyncProtocolContract.MESSAGE_SUBSCRIBE
+        boolean awareness = messageType == ReSyncProtocolContract.MESSAGE_DATA && channel == numericChannel("flow", FLOW_CHANNEL_ID)
+            && payload.length > 0 && payload[0] == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS;
+        boolean disposable = receipt || awareness || messageType == ReSyncProtocolContract.MESSAGE_SUBSCRIBE
             || messageType == ReSyncProtocolContract.MESSAGE_UNSUBSCRIBE;
         return admitPendingSendPlanLocked(null, Math.max(1, payload.length), priority, coalesceKey, fence, () -> {
             byte[] retainedPayload = payload.clone();
@@ -23243,6 +23305,7 @@ public class ReSyncFlowClient {
             return PendingSendPriority.STANDARD;
         }
         byte packet = payload[0];
+        if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS && snapshotControl(ByteBuffer.wrap(payload), 1)) return PendingSendPriority.CONTROL;
         if (packet == ReSyncProtocolContract.FLOW_PACKET_PRESENCE_UPDATE
             || packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS
             || packet == ReSyncProtocolContract.FLOW_PACKET_TRACE_TOGGLE

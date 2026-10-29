@@ -448,6 +448,19 @@ public class ReSyncConnectionManager {
         return serverId == null ? null : profileConnectionKeys.getOrDefault(serverId, serverId);
     }
 
+    public String targetId(String serverId) {
+        if (serverId == null || serverId.isBlank()) return serverId;
+        synchronized (profileResolutionLock) {
+            CachedProfileResolution cached = profileResolutionCache.get(serverId);
+            if (cached == null || staleProfileAliases.contains(serverId) || !cached.resolution().available()
+                || !cached.resolution().serverId().equals(connectionKey(serverId))
+                || cached.target().instanceId().isBlank()) {
+                return serverId;
+            }
+            return cached.target().instanceId();
+        }
+    }
+
     public boolean isFlowClientConnected(String serverId) {
         if (serverId != null && staleProfileAliases.contains(serverId)) {
             return false;

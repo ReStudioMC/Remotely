@@ -2,6 +2,9 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.Accent;
+import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconButton;
@@ -16,9 +19,10 @@ import static restudio.rescreen.render.TextRenderer.tr;
 
 public final class CollaborationCursorWidget {
     private static final int CURSOR_SIZE = (int) mouseSize + 2;
+    private static final int AVATAR_INSET = 2;
     private static final int TAIL_OFFSET = 4;
-    private final IconButton main = new IconButton.Builder().size(CURSOR_SIZE, CURSOR_SIZE).iconSize(CURSOR_SIZE)
-        .iconPadding(1).centered(true).animateLayout(false)
+    private final IconButton main = new IconButton.Builder().size(CURSOR_SIZE, CURSOR_SIZE).iconSize(Math.max(1, CURSOR_SIZE - AVATAR_INSET * 2))
+        .iconPadding(AVATAR_INSET + 1).centered(true).animateLayout(false)
         .entranceCorner(AnimatedWidget.EntranceCorner.CENTER).active(false).build();
     private final AnimatedButton tail = new AnimatedButton.Builder().size((int) tailSize, (int) tailSize)
         .animateLayout(false).enableHoverColors(false)
@@ -30,6 +34,7 @@ public final class CollaborationCursorWidget {
     private Identifier avatarId;
     private String name = "";
     private int color;
+    private boolean closed;
 
     public CollaborationCursorWidget(int maxMessageWidth) {
         activity = new CollaborationActivityWidget(maxMessageWidth);
@@ -64,13 +69,38 @@ public final class CollaborationCursorWidget {
         activity.tick();
     }
 
+    public void close() {
+        closed = true;
+        WidgetCleanup.cleanup(main);
+        WidgetCleanup.cleanup(tail);
+        WidgetCleanup.cleanup(label);
+        activity.close();
+    }
+
     public void render(IDrawContext context, int x, int y, int screenWidth, int screenHeight) {
+        ScreenManager manager = ScreenManager.getInstance();
+        Screen current = manager.getCurrentScreen();
+        long frame = manager.frameRevision();
+        context.drawCursorOverlay(overlay -> {
+            if (closed || current != manager.getCurrentScreen() || frame != manager.frameRevision()) return;
+            overlay.pushScissorState();
+            try {
+                boolean depth = overlay.disableDepthTest();
+                try {
+                    overlay.clearScissor();
+                    draw(overlay, x, y, screenWidth, screenHeight);
+                } finally { overlay.restoreDepthTest(depth); }
+            } finally { overlay.popScissorState(); }
+        });
+    }
+
+    private void draw(IDrawContext context, int x, int y, int screenWidth, int screenHeight) {
         boolean inlineTyping = activity.showsTyping();
         label.setMessage(inlineTyping ? "" : name);
         label.setWidth(inlineTyping ? 26 : Math.max(18, tr.getWidth(name) + 8));
         int labelX = Math.clamp(x + CURSOR_SIZE + 4, 0, Math.max(0, screenWidth - label.getWidth()));
         int labelY = Math.clamp(y + CURSOR_SIZE + 1, 0, Math.max(0, screenHeight - label.getHeight()));
-        main.setPosition(x + 1, y + 3);
+        main.setPosition(x, y);
         tail.setPosition(main.getX() + CURSOR_SIZE / 2 + TAIL_OFFSET,
             main.getY() + CURSOR_SIZE / 2 + TAIL_OFFSET);
         label.setPosition(labelX, labelY);
