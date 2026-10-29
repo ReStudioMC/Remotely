@@ -324,6 +324,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private static final String REPEATABLE_COUNT_PREFIX = "__repeatable_count:";
     private static final String LEGACY_PERMISSION_COUNT_KEY = "__permission_count";
     private static final String REMOVED_OPTIONAL_INPUTS_KEY = "__removed_optional_inputs";
+    private static final String HISTORY_CATALOG = "server:resync:history_type_definition";
     private static final String VARIABLE_CATALOG = "server:resync:variable_definition";
     private static final String TIMER_CATALOG = "server:resync:timer_definition";
     private static final String SCHEDULE_CATALOG = "server:resync:schedule_definition";
@@ -1646,6 +1647,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private String managedResourceType(NodeDefinition.PinDefinition input) {
         String source = input != null ? input.getOptionsSource() : null;
         return switch (source != null ? source : "") {
+            case HISTORY_CATALOG -> ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION;
             case VARIABLE_CATALOG -> ReSyncResourceDragPayload.VARIABLE_DEFINITION;
             case TIMER_CATALOG -> ReSyncResourceDragPayload.TIMER_DEFINITION;
             case SCHEDULE_CATALOG -> ReSyncResourceDragPayload.SCHEDULE_DEFINITION;

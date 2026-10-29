@@ -11083,6 +11083,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPCs";
             case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametags";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Types";
+            case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Tables";
             default -> "Flows";
         };

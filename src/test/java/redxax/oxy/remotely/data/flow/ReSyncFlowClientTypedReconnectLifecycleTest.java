@@ -277,11 +277,7 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             transport.receive(handshakeResponse(capabilities(publication.key())));
             assertEquals(ReSyncFlowClient.ConnectionState.CONNECTED, client.connectionState());
             assertEquals(ReSyncFlowClient.CatalogAuthority.TYPED_RECONCILIATION, client.catalogAuthority());
-            assertTrue(transport.sentFrames.stream().anyMatch(frame ->
-                frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
-                    && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
-                    && frame.payload().length == 1
-                    && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST));
+            assertTrue(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogSubscription));
             assertFalse(transport.sentFrames.stream().anyMatch(frame ->
                 frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                     && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
@@ -386,11 +382,7 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             transport.receive(handshakeResponse(capabilities.toString()));
 
             assertEquals(ReSyncFlowClient.CatalogAuthority.TYPED_RECONCILIATION, client.catalogAuthority());
-            assertTrue(transport.sentFrames.stream().anyMatch(frame ->
-                frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
-                    && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
-                    && frame.payload().length == 1
-                    && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST));
+            assertTrue(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogSubscription));
             assertFalse(transport.sentFrames.stream().anyMatch(frame ->
                 frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                     && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
@@ -528,11 +520,7 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             assertEquals(ReSyncFlowClient.ConnectionState.CONNECTED, client.connectionState());
             assertEquals(ReSyncFlowClient.CatalogAuthority.TYPED_RECONCILIATION, client.catalogAuthority());
             assertEquals(publication.key(), ReSyncTypedCatalogConsumer.authorityKey(client).orElseThrow());
-            assertTrue(transport.sentFrames.stream().anyMatch(frame ->
-                frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
-                    && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
-                    && frame.payload().length == 1
-                    && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST));
+            assertTrue(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogSubscription));
             assertFalse(transport.sentFrames.stream().anyMatch(frame ->
                 frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                     && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
@@ -557,11 +545,7 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             transport.receive(handshakeResponse(capabilities.toString()));
 
             assertEquals(ReSyncFlowClient.CatalogAuthority.TYPED_RECONCILIATION, client.catalogAuthority());
-            assertTrue(transport.sentFrames.stream().anyMatch(frame ->
-                frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
-                    && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
-                    && frame.payload().length == 1
-                    && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST));
+            assertTrue(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogSubscription));
             assertFalse(transport.sentFrames.stream().anyMatch(frame ->
                 frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                     && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
@@ -737,11 +721,11 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
     }
 
     @Test
-    void warmCatalogWaitsForSessionReceiptBeforeCoalescedResourceLists(@TempDir Path directory) throws Exception {
+    void warmCatalogWaitsForSessionReceiptBeforeRefreshAndCoalescedResourceLists(@TempDir Path directory) throws Exception {
         ServerId server = new ServerId(UUID.randomUUID());
         CatalogCachePublication publication = publication(server);
         CapturingTransport transport = new CapturingTransport(server);
-        transport.blockAppliedReceipt = true;
+        transport.holdAppliedDelivery = true;
         ReSyncCatalogPublicationCache cache = isolatedCache(directory, "delayed-lists");
         seedCatalogPublication(cache, publication);
         ReSyncFlowClient client = new ReSyncFlowClient(server.canonicalText(), transport, null, cache);
@@ -752,14 +736,11 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             client.connect().join();
             assertHydratedPublicationEventually(client, publication);
             transport.receive(handshakeResponse(capabilities.toString()));
+            assertFalse(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogRequest));
+            assertTrue(client.requestCatalogPublication(true));
+            assertFalse(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogRequest));
             ReSyncDecodedFrame subscription = transport.sentFrames.stream()
-                .filter(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_SUBSCRIBE)
-                .filter(frame -> {
-                    ByteBuffer payload = ByteBuffer.wrap(frame.payload());
-                    byte[] channel = new byte[payload.getInt()];
-                    payload.get(channel);
-                    return "flow".equals(new String(channel, StandardCharsets.UTF_8));
-                }).findFirst().orElseThrow();
+                .filter(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogSubscription).findFirst().orElseThrow();
             ByteBuffer payload = ByteBuffer.wrap(subscription.payload());
             payload.position(4 + payload.getInt());
             byte[] data = new byte[payload.getInt()];
@@ -778,12 +759,19 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             assertEquals(publication.entries().getFirst(), client.catalogPublicationProjection().active().orElseThrow()
                 .entries().get(publication.entries().getFirst().definitionKey()));
             assertFalse(transport.sentFrames.stream().anyMatch(frame -> frame.messageType() == ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE));
-            transport.blockAppliedReceipt = false;
-            transport.sendReadyHandler.run();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (transport.appliedDelivery.get() == null && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertTrue(transport.appliedDelivery.get() != null);
+            assertFalse(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogRequest));
+            transport.holdAppliedDelivery = false;
+            transport.appliedDelivery.getAndSet(null).accept(ReSyncFrameTransport.SendReceipt.immediate(System.nanoTime(), 1));
             List<ProtocolEnvelope<Map<String, Object>>> requests = awaitGenericReadRequests(transport);
             assertEquals(2, requests.size());
             assertNegotiatedRead(requests, version, ResourceOperationKind.LIST, "flow", null);
             assertNegotiatedRead(requests, version, ResourceOperationKind.LIST, "gui", null);
+            assertTrue(transport.sentFrames.stream().anyMatch(ReSyncFlowClientTypedReconnectLifecycleTest::isCatalogRequest));
         } finally {
             client.shutdown();
         }
@@ -1023,6 +1011,21 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
         } finally {
             client.shutdown();
         }
+    }
+
+    private static boolean isCatalogSubscription(ReSyncDecodedFrame frame) {
+        if (frame.messageType() != ReSyncProtocolContract.MESSAGE_SUBSCRIBE) return false;
+        ByteBuffer payload = ByteBuffer.wrap(frame.payload());
+        byte[] channel = new byte[payload.getInt()];
+        payload.get(channel);
+        return "flow".equals(new String(channel, StandardCharsets.UTF_8));
+    }
+
+    private static boolean isCatalogRequest(ReSyncDecodedFrame frame) {
+        return frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+            && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID
+            && frame.payload().length > 0
+            && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST;
     }
 
     private static ReSyncCatalogPublicationCache isolatedCache(Path tempDirectory, String name) {
@@ -1267,7 +1270,6 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
         private Consumer<byte[]> frameHandler;
         private Runnable closeHandler;
         private Runnable sendReadyHandler;
-        private volatile boolean blockAppliedReceipt;
         private volatile boolean holdAppliedDelivery;
         private volatile boolean blockWorldData;
         private final AtomicReference<Consumer<SendResult>> appliedDelivery = new AtomicReference<>();
@@ -1301,9 +1303,6 @@ class ReSyncFlowClientTypedReconnectLifecycleTest {
             ReSyncDecodedFrame decoded = new ReSyncFrameCodec().decode(frame, null);
             if (blockWorldData && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                 && decoded.channel() == ReSyncProtocolContract.CHANNEL_WORLD_MANAGEMENT_ID) return SendAdmission.QUEUE_FULL;
-            if (blockAppliedReceipt && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
-                && decoded.payload().length > 0
-                && decoded.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED) return SendAdmission.QUEUE_FULL;
             if (holdAppliedDelivery && decoded.messageType() == ReSyncProtocolContract.MESSAGE_DATA
                 && decoded.payload().length > 0
                 && decoded.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CACHE_APPLIED) {

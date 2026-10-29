@@ -1369,6 +1369,9 @@ public class ReSyncFlowClient {
             startup = startupSubscriptionGeneration == generation;
         }
         String subscriptionData = "flow".equals(channelId) ? catalogSubscriptionData() : data;
+        if (startup && typedCatalogAuthorityAdvertised && "flow".equals(channelId)) {
+            beginCatalogSubscription(generation, subscriptionData.isEmpty());
+        }
         boolean accepted = startup ? sendStartupSubscribe(channelId, subscriptionData, generation)
             : sendSubscribe(channelId, subscriptionData, generation);
         if (!accepted) throw new IllegalStateException("ReSync Subscription Was Rejected");
@@ -3934,7 +3937,7 @@ public class ReSyncFlowClient {
             if (current == '}' || current == ']') {
                 depth--;
                 if (depth < 0) {
-                    return null;
+                    return -1;
                 }
                 continue;
             }
@@ -3964,24 +3967,9 @@ public class ReSyncFlowClient {
             while (cursor < limit && Character.isWhitespace(frame.get(cursor) & 0xFF)) {
                 cursor++;
             }
-            if (cursor >= limit || frame.get(cursor++) != '"') {
-                return null;
-            }
-            byte[] value = new byte[INBOUND_COALESCE_VALUE_BYTES];
-            int length = 0;
-            while (cursor < limit && length < value.length) {
-                byte next = frame.get(cursor++);
-                if (next == '\\') {
-                    return null;
-                }
-                if (next == '"') {
-                    return length == 0 ? null : new String(value, 0, length, StandardCharsets.UTF_8);
-                }
-                value[length++] = next;
-            }
-            return null;
+            return cursor < limit ? cursor : -1;
         }
-        return null;
+        return -1;
     }
 
     private void processBinaryMessage(byte[] data, int generation, ConnectionSource source) {
@@ -5018,7 +5006,9 @@ public class ReSyncFlowClient {
     }
 
     private boolean currentTypedResourcePage(PendingTypedResourceRequest pending, int generation) {
-        return pending != null && generation >= 0 && pending.transportGeneration() == generation
+        CoreResourceCall direct = pending != null ? coreResourceCall(pending.correlationId()) : null;
+        return pending != null && (!pending.directRequest() || direct != null && direct.current())
+            && generation >= 0 && pending.transportGeneration() == generation
             && isConnectionReadyGeneration(generation)
             && pendingTypedResourceRequests.get(pending.requestId()) == pending;
     }
@@ -10738,6 +10728,9 @@ public class ReSyncFlowClient {
             notifyCatalogAuthorityUpdated();
         }
         drainCatalogPublicationReceiptOutbox(delivery.generation());
+        if (delivery.terminal()) {
+            queueCatalogAcquisitionDrain();
+        }
     }
 
     private record CatalogReceiptSend(int generation, ReSyncCatalogPublicationReceiptOutbox.Pending receipt, boolean terminal) {}
@@ -15270,6 +15263,30 @@ public class ReSyncFlowClient {
         return hydration != null || ensureCatalogPublication(fullSnapshot);
     }
 
+    private void beginCatalogSubscription(int generation, boolean fullSnapshot) {
+        synchronized (catalogLifecycleLock) {
+            if (shutdownRequested || !authenticated.get() || generation != activeTransportGeneration
+                || generation != connectionGeneration.get()) return;
+            CatalogAcquisition acquisition = catalogAcquisition;
+            long now = catalogAcquisitionNanos();
+            if (!currentCatalogAcquisitionLocked(acquisition) || acquisition.failed || acquisition.settled) {
+                acquisition = new CatalogAcquisition(++catalogAcquisitionSequence, generation, handshakeAuthorityEpoch,
+                    new CatalogDemand(++catalogDemandSequence, fullSnapshot, 0L), now);
+                catalogAcquisition = acquisition;
+            } else if (acquisition.full && !fullSnapshot) {
+                acquisition.followUpSequence = Math.max(acquisition.followUpSequence, acquisition.demandSequence);
+                acquisition.followUpFull = true;
+            }
+            acquisition.full = fullSnapshot;
+            acquisition.pending = false;
+            acquisition.attempts = Math.max(1, acquisition.attempts);
+            acquisition.startedAt = now;
+            acquisition.progressAt = now;
+            acquisition.phase = "waiting";
+            armCatalogAcquisitionTimeoutLocked(acquisition);
+        }
+    }
+
     private boolean requestCatalogAcquisition(boolean fullSnapshot, boolean explicitRefresh) {
         if (shutdownRequested) return false;
         Optional<String> identityDiagnostic = catalogPublicationProjection.identityDiagnostic();
@@ -15369,7 +15386,8 @@ public class ReSyncFlowClient {
         synchronized (catalogLifecycleLock) {
             acquisition = catalogAcquisition;
             if (!currentCatalogAcquisitionLocked(acquisition)
-                || catalogPublicationWorkBytes.get() != 0L || !catalogPublicationWorker.getQueue().isEmpty()) {
+                || catalogPublicationWorkBytes.get() != 0L || !catalogPublicationWorker.getQueue().isEmpty()
+                || catalogPublicationReceiptOutbox.size() != 0) {
                 return;
             }
             if ((acquisition.settled || acquisition.failed) && acquisition.followUpSequence > 0L) {
@@ -15404,7 +15422,8 @@ public class ReSyncFlowClient {
         synchronized (catalogLifecycleLock) {
             if (catalogAcquisition != acquisition || !currentCatalogAcquisitionLocked(acquisition)
                 || acquisition.failed || acquisition.settled || !acquisition.pending
-                || catalogPublicationWorkBytes.get() != 0L || !catalogPublicationWorker.getQueue().isEmpty()) {
+                || catalogPublicationWorkBytes.get() != 0L || !catalogPublicationWorker.getQueue().isEmpty()
+                || catalogPublicationReceiptOutbox.size() != 0) {
                 acquisition.sendQueued = false;
                 return true;
             }

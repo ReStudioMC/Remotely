@@ -342,7 +342,7 @@ public final class DesktopReSyncFlowClientState implements ReSyncFlowClientState
         else if (type == ReSyncResourceType.TAB) manager.handleTabDataReceived(serverId, (TabDefinition) item);
         else if (type == ReSyncResourceType.ADVANCEMENT_TREE && item instanceof JsonObject value) manager.handleAdvancementTreeDataReceived(serverId, value);
         else if (type == ReSyncResourceType.DIALOG && item instanceof JsonObject value) manager.handleDialogDataReceived(serverId, value);
-        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject value) manager.handleFocusedJsonResourceDataReceived(serverId, type, value);
+        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.NAMETAG_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject value) manager.handleFocusedJsonResourceDataReceived(serverId, type, value);
     }
 
     private ReSyncSaveTarget target(DesignerSaveNotifications.SaveTarget target) {

@@ -6,6 +6,7 @@ import restudio.rebase.resync.ReSyncFrameCodec;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -965,17 +966,31 @@ class ReSyncFlowClientCatalogChunkTest {
             ReSyncDecodedFrame decoded = codec.decode(frame, null);
             sentFrames.add(decoded);
             Consumer<byte[]> handler = catalogRequestHandler;
-            if (handler != null && isCatalogRequest(decoded)) handler.accept(decoded.payload());
+            byte[] request = catalogRequest(decoded);
+            if (handler != null && request != null) handler.accept(request);
         }
 
         private List<byte[]> catalogRequests() {
-            return sentFrames.stream().filter(CapturingTransport::isCatalogRequest)
-                .map(ReSyncDecodedFrame::payload).toList();
+            return sentFrames.stream().map(CapturingTransport::catalogRequest)
+                .filter(request -> request != null).toList();
         }
 
-        private static boolean isCatalogRequest(ReSyncDecodedFrame frame) {
-            return frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID && frame.payload().length > 0
-                && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST;
+        private static byte[] catalogRequest(ReSyncDecodedFrame frame) {
+            if (frame.messageType() == ReSyncProtocolContract.MESSAGE_DATA
+                && frame.channel() == ReSyncProtocolContract.CHANNEL_FLOW_ID && frame.payload().length > 0
+                && frame.payload()[0] == ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST) return frame.payload();
+            if (frame.messageType() != ReSyncProtocolContract.MESSAGE_SUBSCRIBE) return null;
+            ByteBuffer payload = ByteBuffer.wrap(frame.payload());
+            byte[] channel = new byte[payload.getInt()];
+            payload.get(channel);
+            if (!"flow".equals(new String(channel, StandardCharsets.UTF_8))) return null;
+            byte[] data = new byte[payload.getInt()];
+            payload.get(data);
+            JsonObject offer = data.length == 0 ? null : JsonParser.parseString(new String(data, StandardCharsets.UTF_8))
+                .getAsJsonObject().getAsJsonObject("catalogCache");
+            byte[] key = offer == null ? new byte[0] : offer.get("key").getAsString().getBytes(StandardCharsets.UTF_8);
+            return ByteBuffer.allocate(1 + key.length).put(ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_REQUEST)
+                .put(key).array();
         }
 
         @Override
