@@ -2254,6 +2254,10 @@ public final class RematrixContext implements ReContext {
     }
 
     public boolean drawNativeTexture(Object texture, float x, float y, float width, float height, float u, float v, float regionWidth, float regionHeight, float textureWidth, float textureHeight) {
+        return drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, 0xFFFFFFFF);
+    }
+
+    public boolean drawNativeTexture(Object texture, float x, float y, float width, float height, float u, float v, float regionWidth, float regionHeight, float textureWidth, float textureHeight, int color) {
         if (texture == null) return false;
         int dw = Math.max(1, (int) Math.ceil(width));
         int dh = Math.max(1, (int) Math.ceil(height));
@@ -2268,37 +2272,43 @@ public final class RematrixContext implements ReContext {
                 return false;
             }
             //#endif
-            graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th);
+            graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
             return true;
         }
         //#endif
         //#if MC >= 1.21.9 && MC < 1.21.11
         //$$ if (texture instanceof ResourceLocation id) {
-        //$$     graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th);
+        //$$     graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
         //$$     return true;
         //$$ }
         //#endif
         //#if MC >= 1.21.6 && MC < 1.21.9
         //$$ if (texture instanceof ResourceLocation id) {
-        //$$     graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th);
+        //$$     graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
         //$$     return true;
         //$$ }
         //#endif
         //#if MC >= 1.21.5 && MC < 1.21.6
         //$$ if (texture instanceof ResourceLocation id) {
-        //$$     graphics.blit(RenderType::guiTextured, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th);
+        //$$     graphics.blit(RenderType::guiTextured, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
         //$$     return true;
         //$$ }
         //#endif
         //#if MC >= 1.21.4 && MC < 1.21.5
         //$$ if (texture instanceof ResourceLocation id) {
-        //$$     graphics.blit(RenderType::guiTextured, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th);
+        //$$     graphics.blit(RenderType::guiTextured, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
         //$$     return true;
         //$$ }
         //#endif
         //#if MC >= 1.20.1 && MC < 1.21.4
         //$$ if (texture instanceof ResourceLocation id) {
-        //$$     graphics.blit(id, (int) Math.round(x), (int) Math.round(y), dw, dh, u, v, rw, rh, tw, th);
+        //$$     float[] previous = RenderSystem.getShaderColor().clone();
+        //$$     RenderSystem.setShaderColor((color >> 16 & 255) / 255f, (color >> 8 & 255) / 255f, (color & 255) / 255f, (color >>> 24) / 255f);
+        //$$     try {
+        //$$         graphics.blit(id, (int) Math.round(x), (int) Math.round(y), dw, dh, u, v, rw, rh, tw, th);
+        //$$     } finally {
+        //$$         RenderSystem.setShaderColor(previous[0], previous[1], previous[2], previous[3]);
+        //$$     }
         //$$     return true;
         //$$ }
         //#endif

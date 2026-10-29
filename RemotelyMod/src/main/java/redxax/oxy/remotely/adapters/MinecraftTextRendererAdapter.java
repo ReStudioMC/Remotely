@@ -17,7 +17,6 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.text.rich.RichText;
-import restudio.rescreen.text.rich.RichSprites;
 import restudio.rescreen.text.rich.RichCapabilities;
 
 import java.util.LinkedHashMap;
@@ -48,7 +47,7 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
     }
 
     public void drawRichText(IDrawContext ctx, String text, int x, int y, int color, boolean shadow) {
-        if (ctx != null) RichText.cached(text).draw(ctx, x, y, color, shadow, RichSprites.NONE);
+        if (ctx != null) RichText.cached(text).draw(ctx, x, y, color, shadow);
     }
 
     @Override

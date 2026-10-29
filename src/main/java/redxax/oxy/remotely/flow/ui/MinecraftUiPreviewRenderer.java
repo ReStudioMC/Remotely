@@ -5,7 +5,7 @@ import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.render.Render;
-import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.util.Identifier;
 
 import java.util.function.Consumer;
@@ -155,7 +155,7 @@ public final class MinecraftUiPreviewRenderer {
     }
 
     static int richTextWidth(String text) {
-        return TextRenderer.getWidth(plainPreviewText(text));
+        return RichText.cached(text).width();
     }
 
     static String plainPreviewText(String text) {

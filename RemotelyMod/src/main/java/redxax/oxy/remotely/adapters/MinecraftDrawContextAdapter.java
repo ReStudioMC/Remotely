@@ -427,20 +427,32 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
 
     @Override
     public void drawImageRegion(Identifier identifier, float x, float y, float width, float height, float sourceX, float sourceY, float sourceWidth, float sourceHeight, boolean pixelated, float alpha) {
+        drawImageRegion(identifier, x, y, width, height, sourceX, sourceY, sourceWidth, sourceHeight, pixelated, alpha, 0xFFFFFFFF);
+    }
+
+    @Override
+    public void drawImageRegion(Identifier identifier, float x, float y, float width, float height, float sourceX, float sourceY, float sourceWidth, float sourceHeight, boolean pixelated, float alpha, int tint) {
         flushText();
         BufferedImage image = ResourceManager.getInstance().resolveImage(identifier);
         if (image == null) return;
+        int color = Math.round(Math.clamp(alpha, 0f, 1f) * 255f) << 24 | tint & 0xFFFFFF;
         int sx = Math.max(0, Math.min(image.getWidth() - 1, Math.round(sourceX)));
         int sy = Math.max(0, Math.min(image.getHeight() - 1, Math.round(sourceY)));
         int sw = Math.max(1, Math.min(image.getWidth() - sx, Math.round(sourceWidth)));
         int sh = Math.max(1, Math.min(image.getHeight() - sy, Math.round(sourceHeight)));
         if (ctx instanceof RematrixContext mc) {
             var handle = ctx.textures().getTexture(image);
-            if (mc.drawNativeTexture(handle.getId(), x, y, width, height, sx, sy, sw, sh, handle.getWidth(), handle.getHeight())) {
+            if (mc.drawNativeTexture(handle.getId(), x, y, width, height, sx, sy, sw, sh, handle.getWidth(), handle.getHeight(), color)) {
                 return;
             }
         }
         drawBufferedImage(image.getSubimage(sx, sy, sw, sh), x, y, width, height);
+    }
+
+    @Override
+    public boolean drawNativeTexture(Object texture, float x, float y, float width, float height, float u, float v, float regionWidth, float regionHeight, float textureWidth, float textureHeight, int color) {
+        flushText();
+        return ctx instanceof RematrixContext mc && mc.drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, color);
     }
 
     @Override
