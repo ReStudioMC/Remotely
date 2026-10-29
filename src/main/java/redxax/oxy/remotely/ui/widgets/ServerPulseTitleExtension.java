@@ -426,11 +426,11 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
                 subscription = null;
             }
             if (subscription == null) {
-                PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
                 long generation = ++playerSubscriptionGeneration;
                 PlayerSubscription created = new PlayerSubscription(instance, generation);
                 subscriptions.put(id, created);
                 try {
+                    PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
                     created.observation = controller.observePresence(snapshot -> {
                         PlayerSubscription current = subscriptions.get(id);
                         if (!closed && current == created && current.generation == generation) applyPlayers(instance, snapshot);
