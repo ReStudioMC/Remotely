@@ -14,7 +14,7 @@ import redxax.oxy.remotely.flow.data.FlowResourceReference;
 import redxax.oxy.remotely.flow.data.FlowTypeRef;
 import redxax.oxy.remotely.flow.registry.NodeDefinition;
 import redxax.oxy.remotely.test.TestDrawContext;
-import redxax.oxy.remotely.ui.collaboration.DesignerCollaborationAuthority;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -164,16 +164,16 @@ class NodeWidgetCoreValueMutationTest {
         focusInput(source);
         assertTrue(source.textInput(text(source, 'x')));
 
-        var publication = DesignerCollaborationAuthority.widgetStates(sender);
+        var publication = CollaborationPresentation.widgetStates(sender);
         assertFalse(publication.isEmpty());
         assertTrue(stringInput(source).getCollaborationKey().contains(PIN.canonicalText()));
-        DesignerCollaborationAuthority.applyWidgetStates(receiver,
-            List.of(new DesignerCollaborationAuthority.RemoteWidgetState(publication, 1L)));
+        CollaborationPresentation.applyWidgetStates(receiver,
+            List.of(new CollaborationPresentation.RemoteWidgetState(publication, 1L)));
 
         assertEquals("oldx", stringInput(target).getText());
         assertSame(stringInput(source), source.getFocusedDescendant());
-        assertSame(stringInput(target), DesignerCollaborationAuthority.resolve(receiver,
-            DesignerCollaborationAuthority.path(sender, stringInput(source))));
+        assertSame(stringInput(target), CollaborationPresentation.resolve(receiver,
+            CollaborationPresentation.path(sender, stringInput(source))));
     }
 
     @Test
