@@ -62,7 +62,12 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
 
     @Override
     public int getGlyphWidth(RichText.Glyph glyph, Object font) {
-        return glyph(glyph, font).width();
+        return (int) Math.ceil(glyph(glyph, font).advance());
+    }
+
+    @Override
+    public float getGlyphAdvance(RichText.Glyph glyph, Object font) {
+        return glyph(glyph, font).advance();
     }
 
     private PreparedGlyph glyph(RichText.Glyph glyph, Object font) {
@@ -97,13 +102,13 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
             }
             return true;
         };
-        PreparedGlyph result = new PreparedGlyph(prepared, Minecraft.getInstance().font.width(prepared));
+        PreparedGlyph result = new PreparedGlyph(prepared, Minecraft.getInstance().font.getSplitter().stringWidth(prepared));
         glyphCache.put(key, result);
         if (glyphCache.size() > WIDTH_CACHE_LIMIT) glyphCache.remove(glyphCache.keySet().iterator().next());
         return result;
     }
 
-    private record PreparedGlyph(FormattedCharSequence sequence, int width) {
+    private record PreparedGlyph(FormattedCharSequence sequence, float advance) {
     }
 
     private record GlyphKey(String text, boolean bold, boolean italic, boolean underlined, boolean strikethrough, boolean obfuscated, Object font) {

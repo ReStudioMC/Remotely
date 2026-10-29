@@ -73,6 +73,7 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.network.chat.FontDescription;
+import net.minecraft.network.chat.ComponentSerialization;
 //#endif
 //#if MC < 1.21.6 && MC < 26.1
 //$$ import net.minecraft.client.renderer.RenderType;
@@ -626,13 +627,23 @@ public final class RematrixContext implements ReContext {
     //$$ }
     //#endif
 
+    private final Map<MinecraftTextComponent, Component> tooltipText = new IdentityHashMap<>();
+
     private Component toNativeComponent(MinecraftTextComponent component) {
         if (component == null) {
             return Component.empty();
         }
+        Component cached = tooltipText.get(component);
+        if (cached != null) return cached;
         MutableComponent nativeComponent;
         if (component.sprite() != null && component.sprite().id() != null) {
             nativeComponent = Component.literal(component.sprite().id());
+            //#if MC >= 1.21.9 || MC >= 26.1
+            if (component.raw().containsKey("object")) {
+                Component decoded = ComponentSerialization.CODEC.parse(JsonOps.INSTANCE, MODEL_DATA_JSON.toJsonTree(component.raw())).result().orElse(null);
+                if (decoded != null) nativeComponent = decoded.copy();
+            }
+            //#endif
         } else if (component.translate() != null && !component.translate().isBlank()) {
             nativeComponent = Component.translatable(component.translate(), component.with().stream().map(this::toNativeComponent).toArray());
         } else {
@@ -646,11 +657,16 @@ public final class RematrixContext implements ReContext {
         for (MinecraftTextComponent extra : component.extra()) {
             nativeComponent.append(toNativeComponent(extra));
         }
+        if (tooltipText.size() >= 256) tooltipText.clear();
+        tooltipText.put(component, nativeComponent);
         return nativeComponent;
     }
 
     private Style toNativeStyle(MinecraftTextComponent component) {
         Style style = Style.EMPTY;
+        //#if MC >= 1.21.9 || MC >= 26.1
+        if (component.raw().get("shadow_color") instanceof Number color) style = style.withShadowColor(color.intValue());
+        //#endif
         if (component.color() != null) {
             style = style.withColor(component.color() & 0xFFFFFF);
         }

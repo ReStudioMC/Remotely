@@ -638,7 +638,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         if (title != null && !title.isBlank()) {
             int titleX = guiBackgroundX + Math.round(GUI_TITLE_X * guiScale);
             int titleY = guiBackgroundY + Math.round(GUI_TITLE_Y * guiScale);
-            context.drawText(title, titleX, titleY, TITLE_COLOR, false);
+            context.drawRichText(title, titleX, titleY, TITLE_COLOR, false);
         }
         int invLabelX = guiBackgroundX + Math.round(GUI_TITLE_X * guiScale);
         int invLabelY = guiBackgroundY + Math.round((GUI_TOP_MARGIN + rows * SLOT_BASE_SIZE + 3) * guiScale);
