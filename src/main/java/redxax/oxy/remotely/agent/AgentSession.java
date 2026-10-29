@@ -161,6 +161,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
     private record ConnectionGate(long generation, AgentAccess.Connection authority, boolean available) { }
     private record Change(boolean connection, AgentAccess.Connection authority) { }
     private record PromptGate(long generation, long turn, AgentContext context, AgentTargets.Stamp selection, List<TaskOwner> owners) { }
+    record Resumption(long turn, AgentContext context, AgentProfile profile, Settings settings, List<TaskOwner> owners) { }
     private static final AgentControls.View NO_CONTROLS = AgentControls.View.unavailable("Connect To Negotiate Agent Controls");
     private final List<Output> history = new ArrayList<>();
     private List<AgentUpdate> residentHistory = List.of();
@@ -1174,6 +1175,26 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
     }
 
     private Async<JsonObject> sendPrompt(AgentPrompt payload, String reference, AgentContext expectedContext, AuthorityFence.Stamp original, Queued queuedEntry) {
+        return sendPrompt(payload, reference, expectedContext, original, queuedEntry, null);
+    }
+
+    synchronized Resumption resumption() {
+        PromptGate gate = promptGate;
+        return turn.state() == TurnState.RUNNING && !turn.dispatching() && promptCurrent(gate)
+                ? new Resumption(turn.id(), gate.context(), profile, settings, gate.owners()) : null;
+    }
+
+    Async<JsonObject> resume(Resumption saved) {
+        return sendPrompt(AgentPrompt.text("The agent connection was interrupted. Continue the unfinished user request from this conversation. First inspect current state and the original recovery receipts for any actions whose outcomes are uncertain. Do not repeat a write or command merely because its confirmation was lost."),
+                "", null, saved.context().authority(), null, saved);
+    }
+
+    private boolean resumptionCurrent(Resumption saved) {
+        return turn.id() == saved.turn() && (turn.state() == TurnState.INTERRUPTED || turn.state() == TurnState.FAILED) && profile.equals(saved.profile())
+                && settings.equals(saved.settings()) && saved.context().authority().current() && saved.owners().stream().allMatch(TaskOwner::current);
+    }
+
+    private Async<JsonObject> sendPrompt(AgentPrompt payload, String reference, AgentContext expectedContext, AuthorityFence.Stamp original, Queued queuedEntry, Resumption resumed) {
         AgentContext captured;
         AgentTargets.Stamp selection;
         try {
@@ -1205,6 +1226,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         Turn started;
         synchronized (this) {
             if (retiring || state != State.READY || generation != promptGeneration || !(connection instanceof AgentTransport value) || !value.available() || !connectionCurrent(generation)) return Async.failed(new IllegalStateException("Agent Is Not Connected"));
+            if (resumed != null && !resumptionCurrent(resumed)) return Async.failed(new IllegalStateException("Interrupted Turn Authority Changed. Send A New Message To Continue"));
             if (!captured.sameAccess(context) || expectedContext != null && !captured.sameAccess(expectedContext)) {
                 return Async.failed(new IllegalStateException("Agent Context Changed"));
             }
@@ -2009,6 +2031,23 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
 
     public void disconnected(long expectedGeneration, String reason) {
         detach(expectedGeneration, State.DISCONNECTED, reason);
+    }
+
+    void connectionLost(long expectedGeneration, String reason) {
+        synchronized (this) {
+            if (generation != expectedGeneration || state != State.READY) return;
+            recordHistory(AgentUpdate.notice(expectedGeneration, reason));
+        }
+        disconnected(expectedGeneration, reason);
+    }
+
+    void connectionNotice(long expectedGeneration, String reason) {
+        synchronized (this) {
+            if (generation != expectedGeneration || state != State.READY) return;
+            detail = bounded(reason);
+            recordHistory(AgentUpdate.notice(expectedGeneration, detail));
+        }
+        publish();
     }
 
     public void fail(long expectedGeneration, String reason) { fail(expectedGeneration, reason, false); }

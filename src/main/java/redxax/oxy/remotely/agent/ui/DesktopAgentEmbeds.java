@@ -18,8 +18,13 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerFeature;
+import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.ControllerReady;
+import restudio.rebase.content.ContentService;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourceType;
+import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rebase.ui.screens.resources.ResourceContainerEvent;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
@@ -70,17 +75,19 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         private final Instance.Binding binding;
         private final ControllerUiAccess access;
         private final ControllerBinding controller;
-        private volatile Object stamp = new Object();
+        private volatile Map<String, Feature> features;
 
         private Target(Instance.Binding binding, ControllerUiAccess access, ControllerBinding controller) {
             this.binding = binding;
             this.access = access;
             this.controller = controller;
+            features = features(access);
         }
 
         private boolean current() { return binding.current() && Objects.equals(controller, controller(access)); }
     }
-    private record Resolution(Instance.Binding binding, Object authority, FlowManager manager, FlowManager.ServerConnectionToken connection, String server, ReadinessState readiness, boolean connected, boolean ambiguous, String problem) {}
+    private record Feature(String revision, ControllerOwner owner, ControllerReady ready) {}
+    private record Resolution(Instance.Binding binding, ControllerBinding controller, Feature feature, FlowManager manager, FlowManager.ServerConnectionToken connection, String server, ReadinessState readiness, boolean connected, boolean ambiguous, String problem) {}
 
     @FunctionalInterface
     private interface Handler {
@@ -138,9 +145,11 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
             if (access != null) {
                 subscriptions.add(access.observe(() -> {
                     if (indexGeneration != generation) return;
-                    target.stamp = new Object();
+                    Map<String, Feature> next = features(access);
+                    if (!target.features.equals(next)) target.features = next;
                     if (!Objects.equals(controller, controller(access))) indexDirty = true;
                 }));
+                target.features = features(access);
                 if (!Objects.equals(controller, controller(access))) indexDirty = true;
             }
             for (String id : aliases) {
@@ -188,6 +197,29 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         catch (RuntimeException problem) { return null; }
     }
 
+    private static Map<String, Feature> features(ControllerUiAccess access) {
+        if (access == null) return Map.of();
+        try {
+            Map<String, Feature> features = new HashMap<>();
+            for (ControllerFeature feature : access.features()) features.put(feature.id(), new Feature(feature.revision(), feature.owner(), feature.ready()));
+            return Map.copyOf(features);
+        } catch (RuntimeException problem) { return Map.of(); }
+    }
+
+    private static String feature(AgentEmbed embed) {
+        return switch (embed.kind()) {
+            case "player" -> "players";
+            case "resource", "plugin", "mod", "file", "folder" -> ContentService.FEATURE;
+            case "server", "instance" -> "server-execution";
+            case "schedule" -> "schedules";
+            case "backup" -> "backups";
+            case "java", "runtime" -> "java";
+            case "rewind" -> RewindFeatures.CAPABILITY;
+            case "job" -> embed.attribute("feature");
+            default -> "";
+        };
+    }
+
     private Resolution resolve(AgentEmbed embed, Resolution previous) {
         InstanceManager manager = instances.get();
         index(manager);
@@ -196,7 +228,8 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         Target target = catalogCurrent ? targets.get(embed.server()) : null;
         Instance.Binding binding = target != null && target.current() ? target.binding : null;
         if (target != null && binding == null) indexDirty = true;
-        Object authority = binding == null ? null : target.stamp;
+        ControllerBinding controller = binding == null ? null : target.controller;
+        Feature feature = target == null ? null : target.features.get(feature(embed));
         boolean synced = AgentDomainEmbeds.reSync(embed.kind()) || embed.kind().equals("world") || embed.kind().equals("worldgen");
         FlowManager flows = synced ? FlowManager.getInstance() : null;
         String server = binding == null ? embed.server() : binding.metadata().id();
@@ -212,9 +245,9 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         }
         boolean connected = !conflict && flows != null && flows.isCurrentServerConnection(connection);
         ReadinessState readiness = connection == null || connection.source() == null ? ReadinessState.DISCONNECTED : connection.source().readiness();
-        if (previous != null && Objects.equals(previous.binding(), binding) && previous.authority() == authority
+        if (previous != null && Objects.equals(previous.binding(), binding) && Objects.equals(previous.controller(), controller) && Objects.equals(previous.feature(), feature)
                 && previous.manager() == flows && Objects.equals(previous.connection(), connection) && previous.server().equals(server) && previous.readiness() == readiness && previous.connected() == connected && previous.ambiguous() == conflict && previous.problem().equals(indexFailure)) return previous;
-        return new Resolution(binding, authority, flows, connection, server, readiness, connected, conflict, indexFailure);
+        return new Resolution(binding, controller, feature, flows, connection, server, readiness, connected, conflict, indexFailure);
     }
 
     private final class Retained {

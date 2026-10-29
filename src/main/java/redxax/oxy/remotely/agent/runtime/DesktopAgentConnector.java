@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -94,14 +95,18 @@ public final class DesktopAgentConnector implements AgentService.Connector, Auto
     }
 
     @Override public Async<AgentTransport> prepare(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current) {
+        return prepare(session, profile, generation, current, failure -> session.disconnected(generation, detail(failure)));
+    }
+
+    @Override public Async<AgentTransport> prepare(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
         try {
             if (!current.getAsBoolean() || !session.connectionCurrent(generation)) return Async.failed(new AgentTransport.Stale());
             return Objects.requireNonNull(discovery.apply(profile), "discovery request")
-                    .thenCompose(ignored -> prepareDiscovered(session, profile, generation, current));
+                    .thenCompose(ignored -> prepareDiscovered(session, profile, generation, current, onClosed));
         } catch (RuntimeException failure) { return Async.failed(failure); }
     }
 
-    private Async<AgentTransport> prepareDiscovered(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current) {
+    private Async<AgentTransport> prepareDiscovered(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
         try {
             Objects.requireNonNull(profile, "profile");
             Objects.requireNonNull(current, "current");
@@ -119,7 +124,7 @@ public final class DesktopAgentConnector implements AgentService.Connector, Auto
             return workspace.thenCompose(view -> pool(key, profile, authority, reusable, current).thenApply(pool -> {
                 if (!current.getAsBoolean() || !session.connectionCurrent(generation) || !evidence.equals(sources.apply(profile))) throw new AgentTransport.Stale();
                 return transport(session, profile, generation, current, new PooledHost(key, profile, authority, reusable, pool, current),
-                        scope(thread, session.journalOwner(), profile, evidence, view.directory()), view.directory());
+                        scope(thread, session.journalOwner(), profile, evidence, view.directory()), view.directory(), onClosed);
             }));
         } catch (RuntimeException failure) { return Async.failed(failure); }
     }
@@ -179,11 +184,11 @@ public final class DesktopAgentConnector implements AgentService.Connector, Auto
         throw new IllegalStateException("Desktop Agent Connections Require Asynchronous Command Validation");
     }
 
-    private AgentTransport transport(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, AgentTransport.Host host, String scope, String directory) {
+    private AgentTransport transport(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, AgentTransport.Host host, String scope, String directory, Consumer<Throwable> onClosed) {
         AgentLaunch launch = profile.launch();
         return new AcpAgentTransport(host, scheduler, new SessionMcpBridge(session), current,
                 directory, launch.allowDraft(), profile.integrations(), update -> session.update(generation, update),
-                failure -> session.disconnected(generation, detail(failure)), scope);
+                onClosed, scope);
     }
 
     private static String scope(String thread, AgentThreadStore.Owner owner, AgentProfile profile, List<AgentDirectory.Candidate> sources, String directory) {

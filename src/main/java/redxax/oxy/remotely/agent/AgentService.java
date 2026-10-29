@@ -25,6 +25,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.ArrayList;
@@ -60,6 +61,10 @@ public final class AgentService implements AutoCloseable {
                 }
                 return transport;
             });
+        }
+
+        default Async<AgentTransport> prepare(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
+            return prepare(session, profile, generation, current);
         }
     }
 
@@ -111,6 +116,25 @@ public final class AgentService implements AutoCloseable {
     private volatile Map<String, ConnectIntent> connectIntents = Map.of();
     private long connectSequence;
     private final Set<String> starting = new HashSet<>();
+    private final Map<String, Recovery> recovering = new LinkedHashMap<>();
+
+    private static final class Recovery {
+        private final ConnectIntent origin;
+        private final AgentProfile profile;
+        private final AgentSession.Settings settings;
+        private final AgentSession.Resumption resumption;
+        private long generation;
+        private int attempts;
+        private TaskScheduler.ScheduledTask timer;
+
+        private Recovery(ConnectIntent origin, AgentSession.Settings settings, AgentSession.Resumption resumption, long generation) {
+            this.origin = origin;
+            this.profile = origin.session().snapshot().profile();
+            this.settings = settings;
+            this.resumption = resumption;
+            this.generation = generation;
+        }
+    }
 
     private record ConnectIntent(long id, String sessionId, AgentSession session, long generation, AgentProfile profile,
                                  AgentAccess.Connection authority) {}
@@ -246,12 +270,22 @@ public final class AgentService implements AutoCloseable {
                 return Async.supply(() -> transport(session, profile, generation, current));
             }
 
+            @Override
+            public Async<AgentTransport> prepare(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
+                if (!current.getAsBoolean()) return Async.failed(new AgentTransport.Stale());
+                return Async.supply(() -> transport(session, profile, generation, current, onClosed));
+            }
+
             private AgentTransport transport(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current) {
+                return transport(session, profile, generation, current, failure -> session.disconnected(generation, "Agent Connection Closed"));
+            }
+
+            private AgentTransport transport(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
                 return new AcpAgentTransport(host, scheduler, bridge.apply(session), current,
                         cwd, allowDraft, profile.integrations(), event -> {
                             session.update(generation, event);
                             updates.accept(event);
-                        }, failure -> session.disconnected(generation, "Agent Connection Closed"));
+                        }, onClosed);
             }
         };
     }
@@ -780,9 +814,82 @@ public final class AgentService implements AutoCloseable {
         }
         try { intent.session().fail(generation, detail, recovery); }
         finally { synchronized (this) { starting.remove(intent.sessionId()); } }
+        Recovery retry;
+        synchronized (this) { retry = recovering.get(intent.sessionId()); }
+        if (retry != null && retry.generation == generation) {
+            if (recovery) stopRecovery(retry);
+            else {
+                retry.generation = intent.session().snapshot().generation();
+                scheduleRecovery(retry);
+            }
+        }
+    }
+
+    private void connectionClosed(ConnectIntent intent, long generation, Throwable failure) {
+        AgentSession current = intent.session();
+        AgentSession.Resumption resume = current.resumption();
+        dispatch.accept(() -> {
+            if (!intentCurrent(intent, generation)) return;
+            if (current.snapshot().state() != AgentSession.State.READY) {
+                fail(intent, generation, "Agent Connection Closed Before It Was Ready. Retry To Continue");
+                return;
+            }
+            String reason = failure == null || failure.getMessage() == null || failure.getMessage().isBlank() ? "Agent Connection Closed" : failure.getMessage();
+            if (reason.length() > 512) reason = reason.substring(0, 512);
+            current.connectionLost(generation, reason + ". Reconnecting");
+            Recovery retry = new Recovery(intent, current.settings(), resume, current.snapshot().generation());
+            Recovery previous;
+            synchronized (this) { previous = recovering.put(intent.sessionId(), retry); }
+            if (previous != null && previous.timer != null) previous.timer.cancel();
+            scheduleRecovery(retry);
+        });
+    }
+
+    private boolean recoveryCurrent(Recovery retry) {
+        AgentSession current = retry.origin.session();
+        AgentSession.Snapshot captured = current.snapshot();
+        AgentThreadStore.Owner owner;
+        try { owner = currentOwner(); }
+        catch (RuntimeException unavailable) { return false; }
+        synchronized (this) {
+            SessionEntry entry = sessions.get(retry.origin.sessionId());
+            return !closed && !closing && !publishingProfiles && recovering.get(retry.origin.sessionId()) == retry
+                    && entry != null && entry.session() == current && entry.owner().equals(owner) && retry.origin.authority().current()
+                    && captured.generation() == retry.generation && captured.profile().equals(retry.profile)
+                    && current.settings().equals(retry.settings) && savedPolicy(captured.profile());
+        }
+    }
+
+    private void stopRecovery(Recovery retry) {
+        synchronized (this) { recovering.remove(retry.origin.sessionId(), retry); }
+        if (retry.timer != null) retry.timer.cancel();
+    }
+
+    private void scheduleRecovery(Recovery retry) {
+        if (!recoveryCurrent(retry) || retry.attempts >= 3) {
+            stopRecovery(retry);
+            return;
+        }
+        Duration delay = Duration.ofSeconds(1L << retry.attempts++);
+        try {
+            TaskScheduler.ScheduledTask timer = ports.scheduler().schedule(() -> dispatch.accept(() -> {
+                if (!recoveryCurrent(retry)) { stopRecovery(retry); return; }
+                try { connect(retry.origin.session(), retry); }
+                catch (RuntimeException unavailable) { stopRecovery(retry); }
+            }), delay);
+            retry.timer = timer;
+            synchronized (this) { if (recovering.get(retry.origin.sessionId()) != retry) timer.cancel(); }
+        } catch (RuntimeException unavailable) { stopRecovery(retry); }
     }
 
     private void connect(AgentSession current) {
+        Recovery previous;
+        synchronized (this) { previous = recovering.get(current.snapshot().id()); }
+        if (previous != null) stopRecovery(previous);
+        connect(current, null);
+    }
+
+    private void connect(AgentSession current, Recovery retry) {
         AgentSession.Snapshot captured = current.snapshot();
         current.context();
         AgentAccess.Connection authority = ports.access().connection();
@@ -792,6 +899,9 @@ public final class AgentService implements AutoCloseable {
             SessionEntry entry = sessions.get(captured.id());
             if (closed || publishingProfiles || entry == null || entry.session() != current || !entry.owner().equals(owner)) throw new IllegalStateException("Agent Conversation Is Unavailable");
             if (starting.contains(captured.id())) throw new IllegalStateException("An Agent Connection Transition Is In Progress");
+            if (retry != null && (!recoveryCurrent(retry) || captured.state() != AgentSession.State.DISCONNECTED && captured.state() != AgentSession.State.FAILED)) {
+                throw new IllegalStateException("Agent Recovery Request Was Retired");
+            }
             if (!savedPolicy(captured.profile())) throw new IllegalStateException("Agent Profile Changed Or Was Removed. Open A New Conversation");
             if (connectSequence == Long.MAX_VALUE || captured.generation() == Long.MAX_VALUE) throw new IllegalStateException("Agent Connection Identity Is Exhausted");
             intent = new ConnectIntent(++connectSequence, captured.id(), current, captured.generation(), captured.profile(), authority);
@@ -808,6 +918,7 @@ public final class AgentService implements AutoCloseable {
                 return;
             }
             generation = current.connecting(intent.generation());
+            if (retry != null) retry.generation = generation;
             if (generation != intent.generation() + 1 || !intentCurrent(intent, generation)) {
                 retire(intent);
                 current.fail(generation, "Agent Connection Request Was Retired");
@@ -831,7 +942,8 @@ public final class AgentService implements AutoCloseable {
         BooleanSupplier live = () -> active(intent) && current.connectionCurrent(generation);
         Async<AgentTransport> preparing;
         try {
-            preparing = Objects.requireNonNull(connector.prepare(current, intent.profile(), generation, live), "preparing");
+            preparing = Objects.requireNonNull(connector.prepare(current, intent.profile(), generation, live,
+                    failure -> connectionClosed(intent, generation, failure)), "preparing");
         } catch (RuntimeException failure) {
             fail(intent, generation, commandDetail(failure));
             return;
@@ -902,7 +1014,23 @@ public final class AgentService implements AutoCloseable {
             }
             AgentTransport.Negotiation negotiated = ready.negotiation();
             String identity = negotiated.acpVersion() + ":" + negotiated.mcpVersion() + ":" + negotiated.mode().name();
-            try { current.connected(generation, transport, new AgentSession.Protocol(identity, false), description, ready.conversation(), ready.continuity()); }
+            try {
+                if (current.connected(generation, transport, new AgentSession.Protocol(identity, false), description, ready.conversation(), ready.continuity())) {
+                    Recovery retry;
+                    synchronized (this) { retry = recovering.get(intent.sessionId()); }
+                    if (retry != null && retry.generation == generation) {
+                        boolean resume = recoveryCurrent(retry) && retry.resumption != null
+                                && (ready.continuity() == AgentTransport.Continuity.RESUMED || ready.continuity() == AgentTransport.Continuity.LOADED);
+                        stopRecovery(retry);
+                        if (resume) current.resume(retry.resumption).whenComplete((response, rejected) -> {
+                            if (rejected != null && current.snapshot().turn().id() == retry.resumption.turn()) current.connectionNotice(generation,
+                                    "Reconnected. Automatic Continuation Was Not Sent Because The Turn Or Its Access Changed. Send A New Message To Continue");
+                        });
+                        else if (retry.resumption != null) current.connectionNotice(generation,
+                                "Reconnected. The Interrupted Provider Conversation Could Not Be Restored For Automatic Continuation. Send A New Message To Continue");
+                    }
+                }
+            }
             catch (RuntimeException unavailable) { transport.close(); fail(intent, generation, "Saved Conversation Is No Longer Visible. Reconnect To Continue"); }
         }));
     }
@@ -972,6 +1100,8 @@ public final class AgentService implements AutoCloseable {
         synchronized (this) {
             if (closed || closing) return;
             closing = true;
+            for (Recovery retry : recovering.values()) if (retry.timer != null) retry.timer.cancel();
+            recovering.clear();
             connectIntents = Map.of();
             latest = List.copyOf(sessions.values());
         }

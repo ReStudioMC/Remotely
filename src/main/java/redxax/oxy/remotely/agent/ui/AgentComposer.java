@@ -66,9 +66,8 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private Object contextIdentity;
     private long importGeneration;
     private boolean reading;
-    private String contextLabel = "";
-    private String contextHint = "";
-    private Identifier contextIcon;
+    public record Context(String key, String label, Identifier icon, String hint) {}
+    private List<Context> contexts = List.of();
     private final Completions completionList = new Completions();
     private String tokens = "";
     private final Consumer<String> changed;
@@ -397,12 +396,13 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private int statusHeight() { return status != null && status.isVisible() ? 22 : 0; }
 
     public void context(String value, Identifier icon, String hint) {
-        String next = value == null ? "" : value;
-        String nextHint = hint == null ? "" : hint;
-        if (contextLabel.equals(next) && Objects.equals(contextIcon, icon) && contextHint.equals(nextHint)) return;
-        contextLabel = next;
-        contextIcon = icon;
-        contextHint = nextHint;
+        contexts(value == null || value.isBlank() ? List.of() : List.of(new Context("screen", value, icon, hint)));
+    }
+
+    public void contexts(List<Context> values) {
+        List<Context> next = List.copyOf(values);
+        if (contexts.equals(next)) return;
+        contexts = next;
         chips.rebuild();
     }
 
@@ -424,6 +424,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     public boolean insertMention(String token) {
+        if (token != null && tags.stream().anyMatch(tag -> token.equals(tag.token()))) { insertQuery(""); return true; }
         if (tags.size() >= 32 || token == null || getText().length() + token.length() + 1 > 24576) { reject(); return false; }
         insertQuery(token);
         return true;
@@ -431,13 +432,13 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     public void insertCommand(String command) { if (command != null && !command.isBlank()) insertQuery(command.startsWith("/") ? command : "/" + command); }
 
     private void insertQuery(String value) {
-        if (value == null || value.isBlank()) return;
+        if (value == null) return;
         updateQuery();
         State state = editor.editableState();
         int cursor = cursor();
         int start = queryStart >= 0 ? queryStart : state.selectionStart();
         int end = queryStart >= 0 ? cursor : state.selectionEnd();
-        String replacement = value + " ";
+        String replacement = value.isEmpty() ? "" : value + " ";
         editor.replaceEditableRange(start, end, replacement, start + replacement.length(), start + replacement.length());
         focusEditor();
     }
@@ -801,10 +802,11 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         private void rebuild() {
             placements = List.of();
             Map<Object, IconButton> next = new LinkedHashMap<>();
-            if (!contextLabel.isBlank()) {
-                IconButton chip = reuse("context", contextLabel, contextIcon, null);
-                chip.setHint(contextHint.isBlank() ? "Current Screen" : "Current Screen\n" + contextHint);
-                next.put("context", chip);
+            for (Context value : contexts) {
+                String key = "context:" + value.key();
+                IconButton chip = reuse(key, value.label(), value.icon(), null);
+                chip.setHint(value.hint() == null || value.hint().isBlank() ? "Current Screen" : "Current Screen\n" + value.hint());
+                next.put(key, chip);
             }
             for (StartQueryWidget.Tag tag : tags) {
                 String label = tag.token().length() > 3 && tag.token().contains("|") ? tag.token().substring(2, tag.token().lastIndexOf('|')) : tag.token();

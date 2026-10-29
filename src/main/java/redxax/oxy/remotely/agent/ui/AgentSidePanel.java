@@ -54,12 +54,16 @@ import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 public final class AgentSidePanel implements FileEditorScreen.Extension {
+    private static final int MIN_WIDTH = 220;
     private final ReScreen screen;
     private final AgentAssistant assistant;
     private final Supplier<AgentFocus> focusSource;
     private final Supplier<List<AgentFocus>> referencesSource;
     private final SidePanel panel;
-    private final List<SidePanel> displaced = new ArrayList<>();
+    private final List<DisplacedPanel> displaced = new ArrayList<>();
+    private record DisplacedPanel(ReScreen owner, SidePanel panel) {}
+    private Supplier<ReScreen> peerSource = () -> null;
+    private ReScreen peerScreen;
     private final AgentSettingsController controls;
     private final AgentConnectionPanel connection;
     private final AgentDirectoryPanel directory;
@@ -119,6 +123,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private String mentionSession = "";
     private String mentionRevision = "";
     private Map<String, StartEntry> contextChoices = Map.of();
+    private List<AgentFocus> completionResources = List.of();
     private Map<String, AgentControls.Command> commandChoices = Map.of();
     private long completionCatalog = -1;
     private long completionControls = -1;
@@ -260,7 +265,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         fast = button("Fast Mode", this::toggleFastMode);
         fast.selectable = true;
         fast.setHint("Fast Mode Uses More Of Your Provider Allowance");
-        SquareButtonWidget attach = new SquareButtonWidget.Builder().identifier(Identifier.icon("add.png")).hint("Attach Files Or Mention Context").onClick(this::attachments).size(18, 18).build();
+        SquareButtonWidget attach = new SquareButtonWidget.Builder().identifier(Identifier.icon("mention.png")).hint("Attach Files Or Mention Context").onClick(this::attachments).size(18, 18).build();
         attach.setCollaborationEnabled(false);
         actions = new RowWidget.Builder().addWidget(attach, model, thinking, fast, new RowWidget.Builder().build(), send).padding(4).size(260, 18).build();
         actions.setFixedWidth(model, () -> modelWidth());
@@ -290,7 +295,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         toolbar.headerPadding(6).mountedGap(4);
         toolbar.entranceAnimationEnabled = false;
         toolbar.setCollaborationEnabled(false);
-        panel = screen.createSidePanel("assistant").right().collapsible("Regen").width(330).minWidth(220).maxWidthRatio(65).relativeWidth()
+        panel = screen.createSidePanel("assistant").right().collapsible("Regen").inputPriority(true)
+                .minWidth(MIN_WIDTH).width(MIN_WIDTH).maxWidthRatio(65).relativeWidth()
                 .toolbar(toolbar).padding(6).gap(0).scrolling(false).layout(new ManagedLayout() {
                     @Override public void layout(Container container) {
                         allocate(container);
@@ -311,6 +317,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         panel.addWidget(transcript, empty, approvalsBox, composer);
         mounted = List.of(transcript, empty, approvalsBox, composer);
         panel.onUserVisibilityChanged(value -> {
+            syncPeerScreen();
             assistant.expanded(value);
             if (value) closePeers();
             else {
@@ -337,10 +344,36 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     public SidePanel panel() { return panel; }
     public AgentSidePanel renderedByOwner() { panel.renderedByOwner(); return this; }
 
+    public AgentSidePanel peers(Supplier<ReScreen> source) {
+        peerSource = Objects.requireNonNull(source);
+        refreshPeers();
+        return this;
+    }
+
+    public void refreshPeers() {
+        syncPeerScreen();
+        if (panel.isVisible()) closePeers();
+    }
+
+    private void syncPeerScreen() {
+        ReScreen next = peerSource.get();
+        if (next == screen) next = null;
+        if (next == peerScreen) return;
+        restorePeers(true);
+        peerScreen = next;
+        if (panel.isVisible()) closePeers();
+    }
+
     private void closePeers() {
-        for (SidePanel other : screen.getSidePanels()) {
-            if (rightPeer(other) && screen.isSidePanelShown(other)) {
-                if (!displaced.contains(other)) displaced.add(other);
+        closePeers(screen);
+        if (peerScreen != null) closePeers(peerScreen);
+    }
+
+    private void closePeers(ReScreen owner) {
+        for (SidePanel other : owner.getSidePanels()) {
+            if (rightPeer(other) && owner.isSidePanelShown(other)) {
+                DisplacedPanel entry = new DisplacedPanel(owner, other);
+                if (!displaced.contains(entry)) displaced.add(entry);
                 other.collapse(false);
             }
         }
@@ -351,12 +384,25 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     }
 
     private void restorePeers() {
-        if (screen.getSidePanels().stream().noneMatch(other -> rightPeer(other) && screen.isSidePanelShown(other))) {
-            for (SidePanel other : displaced) {
-                if (screen.getSidePanels().contains(other) && rightPeer(other) && other.isAvailable() && other.isCollapsed()) other.expand(false);
+        restorePeers(false);
+    }
+
+    private void restorePeers(boolean switching) {
+        if (switching || !hasVisiblePeer()) {
+            for (DisplacedPanel entry : displaced) {
+                SidePanel other = entry.panel();
+                if (entry.owner().getSidePanels().contains(other) && rightPeer(other) && other.isCollapsed()) other.collapsed(false);
             }
         }
         displaced.clear();
+    }
+
+    private boolean hasVisiblePeer() {
+        return hasVisiblePeer(screen) || peerScreen != null && hasVisiblePeer(peerScreen);
+    }
+
+    private boolean hasVisiblePeer(ReScreen owner) {
+        return owner.getSidePanels().stream().anyMatch(other -> rightPeer(other) && owner.isSidePanelShown(other));
     }
 
     private static AnimatedButton button(String label, Runnable action) {
@@ -491,9 +537,10 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     @Override
     public void tick() {
         if (closed) return;
+        syncPeerScreen();
         if (!screen.isSidePanelShown(panel) && composer.isFocused()) composer.setFocused(false);
         if (!screen.header().rightButtons.contains(toggle)) { screen.header().addRight(toggle); screen.header().build(); }
-        if (panel.isVisible() && screen.getSidePanels().stream().anyMatch(other -> rightPeer(other) && screen.isSidePanelShown(other))) panel.collapse();
+        if (panel.isVisible() && hasVisiblePeer()) panel.collapse();
         assistant.refresh();
         String user = assistant.user();
         AgentThreadStore.Owner draftOwner = assistant.owner();
@@ -532,14 +579,21 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentFocus sourceFocus = Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty());
         long catalogRevision = assistant.catalog().snapshot().revision();
         AgentFocus next = focus;
-        if (!sourceFocus.equals(rawFocus) || focusCatalog != catalogRevision) {
+        boolean catalogChanged = focusCatalog != catalogRevision;
+        if (!sourceFocus.equals(rawFocus) || catalogChanged) {
             rawFocus = sourceFocus;
             focusCatalog = catalogRevision;
             next = assistant.focus(sourceFocus);
         }
-        if (!next.equals(focus)) {
+        if (!next.equals(focus) || catalogChanged) {
             focus = next;
-            composer.context(focus.label(), focus.icon() == null ? Identifier.icon(focusIcon(focus.kind())) : focus.icon(), focus.path());
+            List<AgentComposer.Context> contexts = new ArrayList<>();
+            AgentFocus server = assistant.serverFocus(focus.serverId());
+            if (!server.kind().isBlank() && !focus.kind().equals("server")) {
+                contexts.add(new AgentComposer.Context(server.key(), server.label(), server.icon() == null ? Identifier.icon("server.png") : server.icon(), server.serverId()));
+            }
+            contexts.add(new AgentComposer.Context(focus.key(), focus.label(), focus.icon() == null ? Identifier.icon(focusIcon(focus.kind())) : focus.icon(), focus.detail()));
+            composer.contexts(contexts);
             toggle.setHint(focus.label() + (focus.path().isEmpty() ? "" : "\n" + focus.path()));
             composer.refreshTags();
         }
@@ -586,7 +640,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         }
         if (catalogReady && composer.queryPrefix() != 0 && (completionCatalog != assistant.catalog().snapshot().revision()
                 || !fileScopeReferences.equals(references) || !fileScopeServer.equals(focus.serverId())
-                || completionControls != (session == null ? -1 : session.controls().revision()))) queryMentions(completionQuery);
+                || completionControls != (session == null ? -1 : session.controls().revision())
+                || composer.queryPrefix() == '@' && completionResources != assistant.resourceReferences(fileServers, focus))) queryMentions(completionQuery);
         bindQueue(session);
         transcript.running(snapshot != null && snapshot.turn().pending());
         AgentSession.Transcript projection = session == null ? null : session.transcript();
@@ -1021,7 +1076,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             while (index >= 0) {
                 int end = index + token.length();
                 if ((index == 0 || Character.isWhitespace(value.charAt(index - 1))) && (end == value.length() || Character.isWhitespace(value.charAt(end)))) {
-                    result.add(new StartQueryWidget.Tag(index, end, token, reference.icon() == null ? Identifier.icon(reference.kind().equals("folder") ? "folder.png" : reference.kind().equals("file") ? "file.png" : "server.png") : reference.icon(), reference.label() + "\n" + reference.path()));
+                    result.add(new StartQueryWidget.Tag(index, end, token, reference.icon() == null ? Identifier.icon(reference.kind().equals("folder") ? "folder.png" : reference.kind().equals("file") ? "file.png" : "server.png") : reference.icon(), reference.label() + "\n" + reference.detail()));
                 }
                 index = value.indexOf(token, end);
             }
@@ -1046,6 +1101,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private void clearMentions() {
         mentionChoices = Map.of();
         contextChoices = Map.of();
+        completionResources = List.of();
         commandChoices = Map.of();
         completionCatalog = assistant.catalog().snapshot().revision();
         mentionAuthority = null;
@@ -1086,28 +1142,35 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             StartCatalog catalog = assistant.catalog();
             List<String> scopes = fileScopes();
             catalog.requestSearch(new StartMenuWidget.Search(requested.query(), List.of(), requested.category(), requested.provider(), true, scopes));
-            for (StartEntry entry : catalog.search(requested.query(), requested.category() == null ? Set.of() : Set.of(requested.category()), List.of(), true, scopes, 8)) {
-                try {
-                    AgentFocus value = AgentFocus.from(entry);
-                    choices.put(entry.id(), value);
-                    entries.put(entry.id(), entry);
-                    suggestions.add(new AgentComposer.Suggestion(entry.id(), entry.title(), entry.detail(), entry.icon()));
-                } catch (IllegalArgumentException invalid) { }
+            completionResources = assistant.resourceReferences(fileServers, focus);
+            List<AgentFocus> local = new ArrayList<>();
+            local.add(Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty()));
+            local.addAll(referencesSource.get());
+            local.addAll(completionResources);
+            String filter = requested.query().toLowerCase(Locale.ROOT);
+            for (AgentFocus value : local) {
+                if (value.kind().equals("resync") && (value.resourceType().isBlank() || value.resourceId().isBlank()
+                        || service.targets().snapshot().server(value.serverId()) == null)) continue;
+                if (value.kind().isBlank() || !(value.label() + " " + value.detail() + " " + value.resourceType()).toLowerCase(Locale.ROOT).contains(filter)) continue;
+                if (!value.serverId().isBlank() && !fileServers.contains(value.serverId())) continue;
+                if (requested.category() != null && !(requested.category() == StartEntry.Category.FILES && (value.kind().equals("file") || value.kind().equals("folder")))
+                        && !(requested.category() == StartEntry.Category.RESOURCES && value.kind().equals("resync"))) continue;
+                if (choices.values().stream().anyMatch(existing -> existing.key().equals(value.key()))) continue;
+                String id = "open:" + value.key();
+                choices.put(id, value);
+                suggestions.add(new AgentComposer.Suggestion(id, value.label(), value.detail(), value.icon() == null ? Identifier.icon(focusIcon(value.kind())) : value.icon()));
+                if (suggestions.size() == 8) break;
             }
             if (suggestions.size() < 8) {
-                List<AgentFocus> local = new ArrayList<>();
-                local.add(Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty()));
-                local.addAll(referencesSource.get());
-                String filter = requested.query().toLowerCase(Locale.ROOT);
-                for (AgentFocus value : local) {
-                    if (value.kind().isBlank() || !(value.label() + " " + value.path()).toLowerCase(Locale.ROOT).contains(filter)) continue;
-                    if ((value.kind().equals("file") || value.kind().equals("folder")) && !fileServers.contains(value.serverId())) continue;
-                    if (requested.category() != null && !(requested.category() == StartEntry.Category.FILES && (value.kind().equals("file") || value.kind().equals("folder")))) continue;
-                    if (choices.values().stream().anyMatch(existing -> existing.kind().equals(value.kind()) && existing.id().equals(value.id()) && existing.serverId().equals(value.serverId()))) continue;
-                    String id = "open:" + value.kind() + ":" + value.serverId() + ":" + value.id();
-                    choices.put(id, value);
-                    suggestions.add(new AgentComposer.Suggestion(id, value.label(), value.path(), value.icon() == null ? Identifier.icon(value.kind().equals("folder") ? "folder.png" : value.kind().equals("file") ? "file.png" : "server.png") : value.icon()));
-                    if (suggestions.size() == 8) break;
+                for (StartEntry entry : catalog.search(requested.query(), requested.category() == null ? Set.of() : Set.of(requested.category()), List.of(), true, scopes, 16)) {
+                    try {
+                        AgentFocus value = AgentFocus.from(entry);
+                        if (choices.values().stream().anyMatch(existing -> existing.key().equals(value.key()))) continue;
+                        choices.put(entry.id(), value);
+                        entries.put(entry.id(), entry);
+                        suggestions.add(new AgentComposer.Suggestion(entry.id(), entry.title(), entry.detail(), entry.icon()));
+                        if (suggestions.size() == 8) break;
+                    } catch (IllegalArgumentException invalid) { }
                 }
             }
         }
@@ -1125,8 +1188,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (fileScopeCatalog == catalog.revision() && fileScopeServer.equals(focus.serverId()) && fileScopeReferences.equals(references)) return fileScopes;
         Set<String> servers = new LinkedHashSet<>();
         if (!focus.serverId().isBlank()) servers.add(focus.serverId());
-        references.values().stream().filter(value -> value.kind().equals("server") || value.kind().equals("instance"))
-                .map(AgentFocus::serverId).filter(value -> !value.isBlank()).forEach(servers::add);
+        references.values().stream().map(AgentFocus::serverId).filter(value -> !value.isBlank()).forEach(servers::add);
         Set<String> scopes = new LinkedHashSet<>();
         for (StartEntry entry : catalog.entries()) {
             if (entry.selection() != null && servers.contains(entry.selection().facts().get("serverId")) && !entry.scopeId().isBlank()) scopes.add(entry.scopeId());
@@ -1143,7 +1205,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (!value.startsWith("#")) return new ContextQuery(value, null, "");
         int separator = value.indexOf(':');
         String token = separator < 0 ? value : value.substring(0, separator);
-        StartEntry.Category category = StartCatalog.parseCategory(token);
+        StartEntry.Category category = token.equalsIgnoreCase("#resync") ? StartEntry.Category.RESOURCES : StartCatalog.parseCategory(token);
         return category == null ? new ContextQuery(value, null, "") : new ContextQuery(separator < 0 ? "" : value.substring(separator + 1), category, "");
     }
 
@@ -1161,6 +1223,10 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             StartEntry selected = contextChoices.get(id);
             StartCatalog.Prepared current = assistant.catalog().snapshot().byId().get(id);
             List<String> scopes = fileScopes();
+            if (value.kind().equals("resync") && (service.targets().snapshot().server(value.serverId()) == null
+                    || completionResources != assistant.resourceReferences(fileServers, focus)
+                    || !fileServers.contains(value.serverId()) || !value.key().equals(Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty()).key())
+                    && completionResources.stream().noneMatch(resource -> resource.key().equals(value.key())))) { queryMentions(completionQuery); return; }
             if ((value.kind().equals("file") || value.kind().equals("folder"))
                     && (selected == null ? !fileServers.contains(value.serverId()) : !scopes.contains(selected.scopeId()))) { queryMentions(completionQuery); return; }
             if (selected != null && (current == null || !selected.equals(current.entry()))
@@ -1204,7 +1270,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     public void close() {
         if (closed) return;
         closed = true;
-        displaced.clear();
+        restorePeers();
+        peerScreen = null;
+        peerSource = () -> null;
         toggle.setActive(false);
         screen.removeSidePanel(panel);
         if (popup != null) popup.hideImmediately();

@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import restudio.rebase.backend.RemotePath;
 import restudio.rescreen.ui.desktop.StartEntry;
 import restudio.rescreen.util.Identifier;
+import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceKey;
@@ -12,7 +13,6 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public record AgentFocus(String kind, String serverId, String path, String resourceType, String resourceId, String label,
                          String id, Map<String, String> facts, Identifier icon) {
@@ -67,22 +67,36 @@ public record AgentFocus(String kind, String serverId, String path, String resou
         return next.length() <= limit ? next : "";
     }
 
+    public String key() {
+        return kind + "\n" + serverId + "\n" + (kind.equals("resync") ? resourceType + "\n" + resourceId : path.isBlank() ? id : path);
+    }
+
+    public String detail() {
+        if (kind.equals("resync")) {
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(resourceType);
+            return (type == null ? resourceType : type.displayName()) + " · " + resourceId;
+        }
+        return path;
+    }
+
     public JsonObject reference() {
         JsonObject reference = new JsonObject();
         reference.addProperty("kind", kind);
         reference.addProperty("id", id);
         reference.addProperty("label", label);
         JsonObject details = new JsonObject();
-        facts.forEach(details::addProperty);
-        if (kind.equals("resync") && Set.of("flow", "function", "command").contains(resourceType) && !resourceId.isBlank()) {
+        facts.forEach((key, value) -> {
+            if (!key.equals("serverId") && !key.equals("path") && !key.equals("resourceType") && !key.equals("resourceId")) details.addProperty(key, value);
+        });
+        if (kind.equals("resync") && ReSyncResourceType.byTypeId(resourceType) != null && !resourceId.isBlank()) {
             ResourceKey resource = new ResourceKey(ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(resourceType)), resourceId);
             details.addProperty("resourceKey", resource.canonicalText());
         }
         reference.add("facts", details);
         reference.addProperty("serverId", serverId);
-        reference.addProperty("path", path);
-        reference.addProperty("resourceType", resourceType);
-        reference.addProperty("resourceId", resourceId);
+        if (!path.isBlank()) reference.addProperty("path", path);
+        if (!resourceType.isBlank()) reference.addProperty("resourceType", resourceType);
+        if (!resourceId.isBlank()) reference.addProperty("resourceId", resourceId);
         return reference;
     }
 }

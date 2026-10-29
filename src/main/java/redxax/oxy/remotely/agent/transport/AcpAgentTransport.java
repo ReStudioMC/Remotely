@@ -49,6 +49,7 @@ public final class AcpAgentTransport implements AgentTransport {
     private volatile Ready ready;
     private boolean started;
     private volatile boolean closed;
+    private boolean terminating;
     private boolean nativeMcp;
     private long nextId;
     private Async<Ready> connecting;
@@ -682,7 +683,7 @@ public final class AcpAgentTransport implements AgentTransport {
         if (plan instanceof PromptWait deferred) return waitForControls(payload, origin, dispatched, deferred.result(), deferred.controls());
         PromptDispatch started = (PromptDispatch) plan;
         JsonObject params = promptParams(payload, started.ready().sessionId());
-        return request("session/prompt", params, Duration.ofMinutes(10), started.prepared(), started.response(), dispatched).whenComplete((reply, failure) -> {
+        return request("session/prompt", params, null, started.prepared(), started.response(), dispatched).whenComplete((reply, failure) -> {
             TaskScheduler.ScheduledTask cancelled;
             synchronized (this) {
                 if (activePrompt != started.id()) return;
@@ -874,13 +875,13 @@ public final class AcpAgentTransport implements AgentTransport {
         message.addProperty("method", method);
         message.add("params", params);
         try {
-            TaskScheduler.ScheduledTask timer = scheduler.schedule(() -> timeoutPending(id, value), timeout);
+            TaskScheduler.ScheduledTask timer = timeout == null ? null : scheduler.schedule(() -> timeoutPending(id, value), timeout);
             boolean live;
             synchronized (this) {
                 value.timeout = timer;
                 live = value.live && pending.get(id) == value;
             }
-            if (!live) { timer.cancel(); return value.result; }
+            if (!live) { if (timer != null) timer.cancel(); return value.result; }
             sendAsync(message, dispatch).whenComplete((ignored, failure) -> {
                 if (failure != null) rejectPending(id, value, failure);
                 else dispatched.run();
@@ -1352,9 +1353,13 @@ public final class AcpAgentTransport implements AgentTransport {
 
     private void terminate(Throwable failure) {
         boolean notify;
-        synchronized (this) { notify = !closed && connecting != null && connecting.isDone() && connecting.failure() == null; }
-        try { close(); }
-        finally { if (notify) onClosed.accept(failure == null ? new IllegalStateException("ACP Connection Closed") : failure); }
+        synchronized (this) {
+            if (closed || terminating) return;
+            terminating = true;
+            notify = connecting != null && connecting.isDone() && connecting.failure() == null;
+        }
+        try { if (notify) onClosed.accept(failure == null ? new IllegalStateException("ACP Connection Closed") : failure); }
+        finally { close(); }
     }
 
     @Override
