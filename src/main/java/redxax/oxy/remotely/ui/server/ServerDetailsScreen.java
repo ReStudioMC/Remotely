@@ -3781,6 +3781,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         onViewChanged(context, active);
         updatePositions();
         persistBrowserViewContext(context);
+        finishCollaborationInitialView(context);
     }
 
     private class TabContext {
