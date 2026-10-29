@@ -18,6 +18,7 @@ import restudio.rebase.controller.ControllerWireCodecs;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
+import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
@@ -50,7 +51,7 @@ public final class ServerRecovery implements AutoCloseable {
     private final ControllerBinding binding;
     private final PopupWidget popup;
     private final MountableButtonWidget status;
-    private final SquareButtonWidget refresh;
+    private final AnimatedButton refresh;
     private final SquareButtonWidget more;
     private final PopupWidget.PopupRow statusRow;
     private final PopupWidget.PopupRow controlsRow;
@@ -73,12 +74,12 @@ public final class ServerRecovery implements AutoCloseable {
         access = Objects.requireNonNull(target.recoveryAccess(), "Controller Recovery Is Unavailable");
         binding = Objects.requireNonNull(access.binding(), "Controller Binding Is Unavailable");
         status = new MountableButtonWidget.Builder("Unfinished Requests").description("Loading Requests").build();
-        refresh = new SquareButtonWidget.Builder().imagePath("reload.png").hint("Refresh Requests").size(18, 18).onClick(this::reload).build();
         more = new SquareButtonWidget.Builder().imagePath("next.png").hint("Load More Requests").size(18, 18).onClick(() -> load(next)).build();
         statusRow = new PopupWidget.PopupRow.Builder("", status).build();
-        controlsRow = new PopupWidget.PopupRow.Builder("", refresh, more).gap(3).contentWidth().build();
-        popup = new PopupWidget.Builder("Recovery · " + target.name()).width(380).setResizable(true).setAntiOutOfBound(true)
-                .addRow(statusRow).addRow(controlsRow).onClose(this::close).build();
+        controlsRow = new PopupWidget.PopupRow.Builder("", more).contentWidth().build();
+        popup = new PopupWidget.Builder("Unfinished Requests · " + target.name()).width(380).setResizable(true).setAntiOutOfBound(true)
+                .addRow(statusRow).addTitleAction("Refresh", this::reload, "Refresh Requests", PopupWidget.TitleActionRole.SECONDARY).onClose(this::close).build();
+        refresh = popup.getTitleActions().getFirst();
         screen.addDrawableChild(popup);
         popup.show();
         try {
@@ -287,7 +288,7 @@ public final class ServerRecovery implements AutoCloseable {
             row.cancel.setHint(effects.available() ? "Cancel Request" : effects.reason());
             visible.add(row.content);
         }
-        visible.add(controlsRow);
+        if (!next.isBlank()) visible.add(controlsRow);
         popup.setRows(visible);
         popup.fitContentHeight(280);
     }
