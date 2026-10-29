@@ -21,8 +21,6 @@ import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.util.Identifier;
 
 import java.lang.reflect.Field;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -127,20 +125,25 @@ class NodeWidgetPinHintTest {
     }
 
     @Test
-    void pinHintResolutionSharesTheExistingPinDrawTraversal() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/flow/ui/NodeWidget.java"));
-        String drawContent = source.substring(source.indexOf("protected void drawContent"),
-            source.indexOf("private void renderExpandedDropdownOverlays"));
-        String observePinHint = source.substring(source.indexOf("private boolean observePinHint"),
-            source.indexOf("private void completePinHintFrame"));
+    void repaintBeforeInteractionPreparationDrawsEveryPinLabel() {
+        NodeDefinition definition = new NodeDefinition.Builder("pin-repaint", "Pin Repaint", NodeDefinition.NodeCategory.FLOW)
+            .owner("builtin")
+            .input(new NodeDefinition.PinBuilder("input", NodeDefinition.PinType.DATA, NodeDefinition.PinDirection.INPUT,
+                FlowDataType.ENTITY).displayName("Input Value").description("Input Help").build())
+            .output(new NodeDefinition.PinBuilder("output", NodeDefinition.PinType.DATA, NodeDefinition.PinDirection.OUTPUT,
+                FlowDataType.ENTITY).displayName("Output Value").description("Output Help").build())
+            .build();
+        NodeWidget widget = new NodeWidget(40, 70,
+            new FlowNode("builtin:pin-repaint", 40, 70, new LinkedHashMap<>()), new FlowGraph(), "node", null,
+            null, null, definition, false);
+        RecordingDrawContext context = new RecordingDrawContext();
 
-        assertEquals(1, occurrences(drawContent, "for (InputPinLayout layout : inputPinLayouts)"));
-        assertEquals(1, occurrences(drawContent, "for (OutputPinLayout layout : outputPinLayouts)"));
-        assertEquals(2, occurrences(drawContent, "observePinHint(layout.pin(), layout.description()"));
-        assertFalse(drawContent.contains(".getDescription()"));
-        assertFalse(observePinHint.contains("for ("));
-        assertFalse(observePinHint.contains(".stream()"));
-        assertFalse(source.contains("private void updatePinHint"));
+        widget.prepareRenderLayout();
+        widget.refreshPaint(context);
+        widget.submitPrepared(context, -100, -100, 0f);
+
+        assertEquals(ThemeManager.getColor(ThemeColor.textDark), context.color("Input Value"));
+        assertEquals(ThemeManager.getColor(ThemeColor.textDark), context.color("Output Value"));
     }
 
     @Test
@@ -192,16 +195,6 @@ class NodeWidgetPinHintTest {
         Field field = AnimatedWidget.class.getDeclaredField("hintVisible");
         field.setAccessible(true);
         return field.getBoolean(widget);
-    }
-
-    private static int occurrences(String source, String value) {
-        int count = 0;
-        int offset = 0;
-        while ((offset = source.indexOf(value, offset)) >= 0) {
-            count++;
-            offset += value.length();
-        }
-        return count;
     }
 
     private static int inputLabelX(double[] bounds) {

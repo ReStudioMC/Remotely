@@ -365,8 +365,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private PopupWidget inspectorPopup;
     private Screen inspectorPopupOwner;
     private final PinHintState pinHint = new PinHintState();
-    private boolean[] inputPinHovered = new boolean[0];
-    private boolean[] outputPinHovered = new boolean[0];
     private int childLayoutLeftColumnWidth;
     private int childLayoutRightColumnWidth;
 
@@ -3812,19 +3810,16 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     protected void prepareContent(int mouseX, int mouseY) {
         super.prepareContent(mouseX, mouseY);
         ensureChildLayout();
-        if (inputPinHovered.length != inputPinLayouts.size()) inputPinHovered = new boolean[inputPinLayouts.size()];
-        if (outputPinHovered.length != outputPinLayouts.size()) outputPinHovered = new boolean[outputPinLayouts.size()];
         beginPinHintFrame();
-        for (int index = 0; index < inputPinLayouts.size(); index++) {
-            InputPinLayout layout = inputPinLayouts.get(index);
-            inputPinHovered[index] = definition != null && observePinHint(layout.pin(), layout.description(), layout.label(),
+        for (InputPinLayout layout : inputPinLayouts) {
+            if (definition != null) observePinHint(layout.pin(), layout.description(), layout.label(),
                 layout.textX(), layout.textY(), layout.labelWidth(), mouseX, mouseY);
         }
-        for (int index = 0; index < outputPinLayouts.size(); index++) {
-            OutputPinLayout layout = outputPinLayouts.get(index);
-            outputPinHovered[index] = definition != null && layout.showLabel()
-                && observePinHint(layout.pin(), layout.description(), layout.label(), layout.labelX(), layout.textY(),
+        for (OutputPinLayout layout : outputPinLayouts) {
+            if (definition != null && layout.showLabel()) {
+                observePinHint(layout.pin(), layout.description(), layout.label(), layout.labelX(), layout.textY(),
                     layout.labelWidth(), mouseX, mouseY);
+            }
         }
         completePinHintFrame();
     }
@@ -3914,16 +3909,16 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
         drawPassthroughGuides(ctx);
 
-        for (int index = 0; index < inputPinLayouts.size(); index++) {
-            InputPinLayout layout = inputPinLayouts.get(index);
+        for (InputPinLayout layout : inputPinLayouts) {
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
-            ctx.drawText(layout.label(), layout.textX(), layout.textY(), pinLabelColor(inputPinHovered[index], labelText, headerText), shadow);
+            ctx.drawText(layout.label(), layout.textX(), layout.textY(),
+                pinLabelColor(layout.pin(), layout.textX(), layout.textY(), labelText, headerText), shadow);
         }
 
-        for (int index = 0; index < outputPinLayouts.size(); index++) {
-            OutputPinLayout layout = outputPinLayouts.get(index);
+        for (OutputPinLayout layout : outputPinLayouts) {
             if (layout.showLabel()) {
-                ctx.drawText(layout.label(), layout.labelX(), layout.textY(), pinLabelColor(outputPinHovered[index], labelText, headerText), shadow);
+                ctx.drawText(layout.label(), layout.labelX(), layout.textY(),
+                    pinLabelColor(layout.pin(), layout.labelX(), layout.textY(), labelText, headerText), shadow);
             }
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
         }
@@ -4020,10 +4015,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         pinHint.hovered = false;
     }
 
-    private boolean observePinHint(NodeDefinition.PinDefinition pin, String description, String label, int x, int y,
-                                   int width, int mouseX, int mouseY) {
+    private void observePinHint(NodeDefinition.PinDefinition pin, String description, String label, int x, int y,
+                                int width, int mouseX, int mouseY) {
         if (!isHovered() || !describedPinLabelAt(description, label, x, y, width, mouseX, mouseY)) {
-            return false;
+            return;
         }
         if (pinHint.pin != pin) {
             pinHint.pin = pin;
@@ -4038,7 +4033,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             setHint(description);
         }
         pinHint.owned = true;
-        return true;
     }
 
     private void completePinHintFrame() {
@@ -4064,7 +4058,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             && mouseX >= x && mouseX <= x + width && mouseY >= y && mouseY <= y + ITextRenderer.fontHeight;
     }
 
-    private int pinLabelColor(boolean hovered, int base, int hover) {
+    private int pinLabelColor(NodeDefinition.PinDefinition pin, int x, int y, int base, int hover) {
+        boolean hovered = pinHint.hovered && pinHint.pin == pin && pinHint.x == x && pinHint.y == y;
         return hovered ? blendPinLabelColor(base, hover, pinHint.progress) : base;
     }
 
@@ -4641,6 +4636,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private void rebuildAbsolutePinLayout() {
+        beginPinHintFrame();
+        completePinHintFrame();
         childLayoutLeftColumnWidth = getLeftColumnWidth();
         childLayoutRightColumnWidth = getRightColumnWidth();
         inputPinLayouts.clear();
