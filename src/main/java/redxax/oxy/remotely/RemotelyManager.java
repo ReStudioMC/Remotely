@@ -318,13 +318,54 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         controllerStartup = result;
         controllerStarted = false;
         StartupTiming.mark("remotely.controller-operation.begin");
+        CompletableFuture<Void> work = connectController(generation, Instant.now().plus(CONTROLLER_START), 4);
+        work.whenCompleteAsync((ignored, failure) -> {
+            Throwable outcome = failure;
+            boolean firstUsable = false;
+            synchronized (this) {
+                try {
+                    requireControllerAttempt(generation);
+                    if (outcome == null) {
+                        if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
+                        controllerStarted = true;
+                        if (!controllerUsablePublished) {
+                            controllerUsablePublished = true;
+                            firstUsable = true;
+                        }
+                    }
+                } catch (RuntimeException changed) { outcome = changed; }
+            }
+            try {
+                Profiler.end("controller.startup.attempt", started);
+                if (firstUsable) {
+                    Profiler.end("controller.first-usable-operation", controllerUsableStart);
+                    StartupTiming.mark("remotely.controller-first-usable.ready");
+                }
+                StartupTiming.mark(outcome == null ? "remotely.controller-operation.ready" : "remotely.controller-operation.failed");
+                if (outcome != null) controllerFailed(outcome);
+            } finally {
+                finish(result, outcome);
+                if (outcome == null) controllerProjectionChanged();
+            }
+        });
+        if (controllerObserver != null) {
+            try { controllerObserver.accept(result.copy()); }
+            catch (RuntimeException failure) {
+                ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Controller Startup Could Not Be Displayed", failure);
+            }
+        }
+    }
+
+    private synchronized CompletableFuture<Void> connectController(long generation, Instant deadline, int remaining) {
         CompletableFuture<Void> work;
         try {
+            requireControllerAttempt(generation);
+            if (!Instant.now().isBefore(deadline)) return CompletableFuture.failedFuture(new IllegalStateException("Controller Admission Deadline Expired"));
             if (!controllerConnected()) {
                 controllerInventory = null;
                 controllerProfile = null;
                 long connecting = Profiler.start();
-                controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), Instant.now().plus(CONTROLLER_START))
+                controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), deadline)
                         .thenAcceptAsync(workspace -> {
                             synchronized (this) {
                                 requireControllerAttempt(generation);
@@ -351,15 +392,22 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                     return controllerInventory.copy();
                 }
             });
+            inventory.whenComplete((ignored, failure) -> {
+                if (failure == null) return;
+                synchronized (this) {
+                    if (servicesClosed || servicesDraining || generation != controllerGeneration) return;
+                }
+                ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyManager.class).warn("Java Runtime List Could Not Refresh", failure);
+            });
             CompletableFuture<Void> enrollment = controllerConnection.thenComposeAsync(ignored -> {
                 long enrolling = Profiler.start();
                 StartupTiming.mark("remotely.controller-servers.begin");
-                return enrollControllerServers(generation, Instant.now().plus(CONTROLLER_START)).whenComplete((value, failure) -> {
+                return enrollControllerServers(generation, deadline).whenComplete((value, failure) -> {
                     Profiler.end("controller.servers.enroll", enrolling);
                     StartupTiming.mark(failure == null ? "remotely.controller-servers.ready" : "remotely.controller-servers.failed");
                 });
             });
-            work = all(List.of(inventory, enrollment), "Controller Startup Is Still Incomplete").thenRunAsync(() -> {
+            work = enrollment.thenRunAsync(() -> {
                 synchronized (this) {
                     requireControllerAttempt(generation);
                     if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
@@ -371,41 +419,18 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         } catch (RuntimeException failure) {
             work = CompletableFuture.failedFuture(failure);
         }
-        work.whenCompleteAsync((ignored, failure) -> {
-            Throwable outcome = failure;
-            boolean firstUsable = false;
+        return work.exceptionallyComposeAsync(failure -> {
             synchronized (this) {
-                if (outcome == null) {
-                    try {
-                        requireControllerAttempt(generation);
-                        if (!controllerConnected() || !controller.serversReady(instanceManager)) throw new IllegalStateException("The Controller Changed Before Services Became Usable");
-                        controllerStarted = true;
-                        if (!controllerUsablePublished) {
-                            controllerUsablePublished = true;
-                            firstUsable = true;
-                        }
-                    } catch (RuntimeException changed) { outcome = changed; }
-                }
-            }
-            try {
-                Profiler.end("controller.startup.attempt", started);
-                if (firstUsable) {
-                    Profiler.end("controller.first-usable-operation", controllerUsableStart);
-                    StartupTiming.mark("remotely.controller-first-usable.ready");
-                }
-                StartupTiming.mark(outcome == null ? "remotely.controller-operation.ready" : "remotely.controller-operation.failed");
-                if (outcome != null) controllerFailed(outcome);
-            } finally {
-                finish(result, outcome);
-                if (outcome == null) controllerProjectionChanged();
+                requireControllerAttempt(generation);
+                if (remaining == 0 || !DesktopControllerSession.connectionChanged(failure)) return CompletableFuture.failedFuture(failure);
+                ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyManager.class).with("remaining", remaining)
+                        .warn("Controller Connection Changed During Startup. Reconnecting", failure);
+                controllerProfile = null;
+                controllerConnection = null;
+                controllerInventory = null;
+                return connectController(generation, deadline, remaining - 1);
             }
         });
-        if (controllerObserver != null) {
-            try { controllerObserver.accept(result.copy()); }
-            catch (RuntimeException failure) {
-                ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Controller Startup Could Not Be Displayed", failure);
-            }
-        }
     }
 
     private CompletableFuture<Void> enrollControllerServers(long generation, Instant deadline) {
