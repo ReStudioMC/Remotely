@@ -132,6 +132,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     @Override
     public void startRequested(ServerTerminal terminal) {
+        localSessionAvailable = false;
         localServerStartIssued.set(false);
         localStartGateOperationId.set("");
         localLaunchAllowed.set(false);
@@ -247,15 +248,19 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public boolean connectionLost(ServerTerminal terminal, String reason) {
         if (instance == null || !isLocal()) return false;
+        refreshLocalStatus(terminal);
+        return true;
+    }
+
+    private void refreshLocalStatus(ServerTerminal terminal) {
         long requestedAttachment = attachment;
-        Thread.ofVirtual().name("Remotely Local Connection Lost").start(() -> {
+        Thread.ofVirtual().name("Remotely Local Status").start(() -> {
             LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
             if (status == null || !status.ok || !status.knownSession) return;
             ScreenManager.getInstance().execute(() -> {
                 if (attached && terminal.current() && attachment == requestedAttachment) applyLocalStatus(terminal, status);
             });
         });
-        return true;
     }
 
     @Override
@@ -275,8 +280,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     private void applyState(ServerTerminal terminal, InstanceState state) {
         if (state == null || !terminal.current()) return;
         if (isLocal()) {
-            localSessionAvailable = state == InstanceState.RUNNING || state == InstanceState.STARTING || state == InstanceState.STOPPING;
-            if (localSessionAvailable && !terminal.isTerminalReady()) ScreenManager.getInstance().execute(terminal::start);
+            refreshLocalStatus(terminal);
         }
         terminal.acceptPlatformState(state.name());
         if (state == InstanceState.RUNNING && canStartTerminalFromInstanceState(isLocal()) && !terminal.isTerminalReady()) {
@@ -346,8 +350,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                     return;
                 }
                 lastFailureNotice = "";
-                terminal.acceptPlatformState("running");
-                instance.setState(InstanceState.RUNNING);
+                terminal.acceptPlatformState(status.ready ? "running" : "starting");
+                instance.setState(status.ready ? InstanceState.RUNNING : InstanceState.STARTING);
                 attachIfNeeded(terminal);
             }
             case "STOPPING" -> {
@@ -416,7 +420,9 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                     if ("STOPPING".equals(state) || LifecycleManager.isStopPending(instance)
                             || instance.getState() == InstanceState.STOPPING) return;
                     if ("RUNNING".equals(state)) {
-                        ScreenManager.getInstance().execute(() -> attachRunningLocalServer(terminal, operationId));
+                        ScreenManager.getInstance().execute(() -> {
+                            if (isStartOperationCurrent(operationId)) applyLocalStatus(terminal, status);
+                        });
                         return;
                     }
                     if (("STOPPED".equals(state) || "CRASHED".equals(state)) && !hasManagedProcess(status)) {
@@ -469,13 +475,6 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
             localLaunchAllowed.set(true);
             terminal.startServerProcess();
         });
-    }
-
-    private void attachRunningLocalServer(ServerTerminal terminal, String operationId) {
-        if (!isStartOperationCurrent(operationId)) return;
-        terminal.acceptPlatformState("running");
-        instance.setState(InstanceState.RUNNING);
-        attachIfNeeded(terminal);
     }
 
     private boolean isStartOperationCurrent(String operationId) {

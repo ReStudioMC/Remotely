@@ -893,17 +893,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private List<ServerModels.ClientServerView> sharedServers() {
         CollaborationComposition collaboration = remotelyClient.collaboration();
         if (collaboration == null || !authenticated()) return List.of();
-        List<ServerModels.ClientServerView> known = new ArrayList<>(restudioInstances);
-        for (TabsManager.Tab tab : tabs().getTabs()) {
-            if (!"RECOLLAB_MARKER".equals(tab.getData())) known.addAll(directInventory.getOrDefault(tab, List.of()));
-        }
-        Set<String> direct = new HashSet<>();
-        for (ServerModels.ClientServerView server : known) {
-            if (CollaborationComposition.isGuest(server)) continue;
-            direct.add(serverId(server));
-            if (server.uuid != null && !server.uuid.isBlank()) direct.add(server.uuid);
-        }
-        return collaboration.views().stream().filter(server -> !direct.contains(serverId(server)) && !direct.contains(collaboration.sourceId(server))).toList();
+        return collaboration.views();
     }
 
     private void maybeAddReStudioTab() {

@@ -14,6 +14,7 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
+import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.util.Identifier;
 
@@ -25,6 +26,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 public class ServerTerminal extends TerminalWidget implements ServerTerminalLifecycle {
     private static final ApplicationHost EMPTY_APPLICATION = new ApplicationHost() {
@@ -98,11 +101,8 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private final IconMessage operationMessage;
     private final IconMessage reconnectingMessage;
     private final AnimatedButton consoleFallbackButton;
-    private final IconMessage accessMessage;
-    private final AnimatedButton accessButton;
+    private final AccessView accessView;
     private ServerTerminalPlatform.Access access;
-    private ServerTerminalPlatform.Access shownAccess;
-    private boolean accessButtonVisible;
     private final Map<String, RemotelyServerApi.Player> players = new HashMap<>();
     private boolean playersLoaded;
     private boolean playersLoading;
@@ -160,12 +160,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         this.reconnectingMessage = new IconMessage(0, 0, 64, 64, "Connection Lost\nReconnecting...", "reverse.png");
         this.consoleFallbackButton = AnimatedButton.createRetained(0, 0, 150, 18, "Use WebSocket Console");
         this.consoleFallbackButton.setAction(this::useConsoleFallback);
-        this.accessMessage = new IconMessage(0, 0, 64, 64, "", "server.png");
-        this.accessButton = AnimatedButton.createRetained(0, 0, 150, 18, "Connect");
-        this.accessButton.setAction(() -> {
-            ServerTerminalPlatform.Access current = platform.access();
-            if (current() && current != null && current.request() != null) current.request().run();
-        });
+        this.accessView = new AccessView(platform::access, this::current);
         addOutputListener(this::onTerminalOutput);
         setOnConnectionLost(this::handleConnectionLost);
         platform.configure(this);
@@ -272,7 +267,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     public void tick() {
         super.tick();
         consoleFallbackButton.tick();
-        accessButton.tick();
+        accessView.tick();
         if (!current()) return;
         long now = System.currentTimeMillis();
         platform.tick(this, now);
@@ -299,24 +294,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     @Override
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
         access = platform.access();
-        accessButtonVisible = access != null && access.request() != null && access.action() != null && !access.action().isBlank();
         if (access != null) {
             consoleFallbackVisible = false;
-            if (shownAccess != access) {
-                shownAccess = access;
-                accessMessage.setMessage(access.message());
-                accessMessage.setIcon(access.icon());
-                if (access.action() != null) accessButton.setMessage(access.action());
-            }
-            int contentHeight = accessMessage.getContentHeight();
-            int groupHeight = contentHeight + (accessButtonVisible ? accessButton.getHeight() + 12 : 0);
-            int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
-            accessMessage.setPosition(getX() + (getWidth() - accessMessage.getWidth()) / 2, top);
-            accessMessage.render(context, mouseX, mouseY, Config.deltaTime);
-            if (accessButtonVisible) {
-                accessButton.setPosition(getX() + (getWidth() - accessButton.getWidth()) / 2, top + contentHeight + 12);
-                accessButton.render(context, mouseX, mouseY, Config.deltaTime);
-            }
+            accessView.setPosition(getX(), getY());
+            accessView.setWidth(getWidth());
+            accessView.setHeight(getHeight());
+            accessView.render(context, mouseX, mouseY, Config.deltaTime);
             return;
         }
         consoleFallbackVisible = !disposed && !isTerminalReady() && platform.canUseConsoleFallback(this);
@@ -366,10 +349,75 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
-        if (accessButtonVisible && accessButton.mouseClicked(event)) return true;
+        if (accessView.mouseClicked(event)) return true;
         if (platform.access() != null) return false;
         if (consoleFallbackVisible && platform.canUseConsoleFallback(this) && consoleFallbackButton.mouseClicked(event)) return true;
         return super.mouseClicked(event);
+    }
+
+    static final class AccessView extends AnimatedWidget {
+        private final Supplier<ServerTerminalPlatform.Access> source;
+        private final BooleanSupplier current;
+        private final IconMessage message = new IconMessage(0, 0, 64, 64, "", "server.png");
+        private final AnimatedButton button = AnimatedButton.createRetained(0, 0, 150, 18, "Connect");
+        private ServerTerminalPlatform.Access shown;
+
+        AccessView(Supplier<ServerTerminalPlatform.Access> source, BooleanSupplier current) {
+            super(0, 0, 0, 0, "");
+            this.source = source;
+            this.current = current;
+            transparent = true;
+            autoSetHovered = false;
+            entranceAnimationEnabled = false;
+            button.setVisible(false);
+            button.setAction(() -> {
+                ServerTerminalPlatform.Access access = source.get();
+                if (current.getAsBoolean() && access == shown && actionable(access)) access.request().run();
+            });
+        }
+
+        private boolean actionable(ServerTerminalPlatform.Access access) {
+            return access != null && access.request() != null && access.action() != null && !access.action().isBlank();
+        }
+
+        @Override
+        public void tick() {
+            super.tick();
+            if (!current.getAsBoolean()) button.setVisible(false);
+            button.tick();
+        }
+
+        @Override
+        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+            ServerTerminalPlatform.Access access = source.get();
+            button.setVisible(current.getAsBoolean() && actionable(access));
+            if (access == null) return;
+            if (shown != access) {
+                shown = access;
+                message.setMessage(access.message());
+                message.setIcon(access.icon());
+                if (access.action() != null) button.setMessage(access.action());
+            }
+            int contentHeight = message.getContentHeight();
+            int groupHeight = contentHeight + (button.isVisible() ? button.getHeight() + 12 : 0);
+            int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
+            message.setPosition(getX() + (getWidth() - message.getWidth()) / 2, top);
+            message.render(context, mouseX, mouseY, Config.deltaTime);
+            if (button.isVisible()) {
+                button.setPosition(getX() + (getWidth() - button.getWidth()) / 2, top + contentHeight + 12);
+                button.render(context, mouseX, mouseY, Config.deltaTime);
+            }
+        }
+
+        @Override
+        public boolean mouseClicked(ReMouseEvent event) {
+            return current.getAsBoolean() && shown == source.get() && actionable(shown) && button.isVisible() && button.mouseClicked(event);
+        }
+
+        @Override
+        public boolean canBeFocused() {
+            return false;
+        }
     }
 
     @Override
