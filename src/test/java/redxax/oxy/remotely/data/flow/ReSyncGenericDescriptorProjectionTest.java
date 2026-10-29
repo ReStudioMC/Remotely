@@ -272,9 +272,14 @@ class ReSyncGenericDescriptorProjectionTest {
     void qualifiedResourceOptionsUseSelectWhileBareReferencesStayUnsupported() {
         Map<String, Object> qualified = Map.of("kind", "resource", "resourceType",
             Map.of("ownerId", "extension.generic", "localId", "scene"));
+        Map<String, Object> optional = Map.of("kind", "optional", "element", qualified);
         String descriptor = CanonicalJson.canonicalize(Map.of("id", "generic.node", "pins", List.of(
             Map.of("id", "scene", "direction", "input", "type", qualified,
                 "default", Map.of("state", "null", "type", qualified),
+                "optionSource", Map.of("ownerId", "extension.generic", "localId", "scenes"),
+                "presentation", Map.of("widget", "SEARCHABLE_LIST"),
+                "editor", Map.of("ownerId", "extension.generic", "localId", "generic-editor")),
+            Map.of("id", "optional-scene", "direction", "input", "type", optional,
                 "optionSource", Map.of("ownerId", "extension.generic", "localId", "scenes"),
                 "presentation", Map.of("widget", "SEARCHABLE_LIST"),
                 "editor", Map.of("ownerId", "extension.generic", "localId", "generic-editor")),
@@ -293,6 +298,8 @@ class ReSyncGenericDescriptorProjectionTest {
         assertTrue(projection.fields().stream().filter(field -> field.id().equals("pin:bare"))
             .anyMatch(field -> !field.editable()
                 && field.editorKind() == ReSyncGenericDescriptorProjection.EditorKind.UNSUPPORTED));
+        assertTrue(projection.fields().stream().anyMatch(field -> field.id().equals("pin:optional-scene") && field.editable()
+            && field.editorKind() == ReSyncGenericDescriptorProjection.EditorKind.SELECT));
         assertEquals(ContractRef.of(OWNER, InspectorFieldId.of("scenes")),
             projection.pins().getFirst().optionSource());
         assertTrue(ReSyncGenericDescriptorProjection.ClientCapabilities.primitive()

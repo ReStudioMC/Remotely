@@ -52,6 +52,24 @@ class CoreGraphResourceProjectionTest {
     private static final UUID TRACE = UUID.fromString("66666666-6666-4666-8666-666666666666");
 
     @Test
+    void acceptsEquivalentLocatorFormsForCreatedFunctionsAndRejectsDifferentIdentityExtensions() {
+        FunctionSourceDocument source = function("created-function", 1L);
+        ServerResourceLocator compact = source.graph().resource();
+        ServerResourceLocator explicit = new ServerResourceLocator(SERVER, compact.key());
+        Map<String, Object> payload = assetPayload(FunctionSourceDocumentCodec.INSTANCE.encode(source), "function",
+            CoreGraphResourceProjection.FUNCTION_SOURCE_KIND, ResourceActivationState.ACTIVE, 1L, MUTATION);
+        ResourceDocument<Map<String, Object>> created = document(explicit, payload, 1L, MUTATION, ResourceActivationState.ACTIVE);
+        CoreGraphResourceProjection.Projection accepted = CoreGraphResourceProjection.project(
+            envelope(explicit, created, ResourceOperationKind.CREATE), Set.of("resources"));
+        assertTrue(accepted.live(), accepted.rejectionReason());
+        assertEquals(source.checksum(), accepted.functionSourceDocument().checksum());
+        ServerResourceLocator different = new ServerResourceLocator(SERVER, compact.key(), Map.of("futureIdentity", true));
+        ResourceDocument<Map<String, Object>> mismatched = document(different, payload, 1L, MUTATION, ResourceActivationState.ACTIVE);
+        assertTrue(CoreGraphResourceProjection.project(envelope(different, mismatched, ResourceOperationKind.CREATE),
+            Set.of("resources")).rejected());
+    }
+
+    @Test
     void decodesFlowCommandAndFunctionWithSharedCoreCodecs() {
         GraphDocument flow = graph("flow", "flow", 4, OpaqueData.of(Map.of("futureFlow", Map.of("keep", true))), Set.of());
         GraphDocument command = graph("command", "command", 5, OpaqueData.of(Map.of("futureCommand", List.of(1, true))), Set.of());

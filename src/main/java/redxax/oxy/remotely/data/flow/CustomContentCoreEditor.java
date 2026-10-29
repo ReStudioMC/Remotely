@@ -15,7 +15,6 @@ import redxax.oxy.remotely.flow.data.FlowSerializer;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
-import restudio.resync.flow.cache.CatalogAuthoringPublicationCodec;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
 import restudio.resync.flow.graph.GraphConnection;
@@ -46,6 +45,13 @@ public final class CustomContentCoreEditor {
     public static final String CONTENT_PROPERTIES = "contentProperties";
     public static final String CONTENT_INPUTS = "contentInputs";
     public static final String CATALOG_COMPATIBILITY = "contentCatalogCompatibility";
+    private static final String PROOF_V1_CATALOG = "21ddc854b06375c859556bfb59b80fb7d4878670cef5c105b071187189580853";
+    private static final String PROOF_V1_MANIFEST = "ea8d599c8e04cf95a70e928d90998794468cb471887eea75da81e88a99754e41";
+    private static final Map<String, String> PROOF_MIGRATION_V1_TO_V2 = Map.of(
+        "52828f34714e112840f20ed087738420f7497e9f629baeed2a8629f1d03106cb",
+        "677108fb9712d6fc7109ea0d7f2f1882ceac34bd002d829fb645d43e27b70748",
+        "00118f352f026ef69a9dafbf01fac9ac71530c455d5205ffdbe4a1d063e97bc1",
+        "b99997eb76c8703d55c8c7d1d55e0dc1d0bd2af6859c12f0ba7669eaf1e0371d");
 
     private CustomContentCoreEditor() {
     }
@@ -73,7 +79,7 @@ public final class CustomContentCoreEditor {
             if (!document.catalogBinding().equals(publication.binding())) {
                 if (document.catalogBinding().generation() >= publication.binding().generation()
                     || (!migrated.migrated()
-                    && !compatibleNodes(document, publication, entries))) {
+                    && !compatibleNodes(document, entries))) {
                     throw new IllegalArgumentException("Content Requires Server Catalog Migration");
                 }
             }
@@ -106,7 +112,7 @@ public final class CustomContentCoreEditor {
         if (!capabilities.containsAll(document.requiredCapabilities())) {
             throw new IllegalArgumentException("Custom content requires unavailable authoring capabilities");
         }
-        document = withCompatibility(document, publication, entries);
+        document = withCompatibility(document, entries);
         return new CoreGraphEditorSession(document, CatalogCachePublicationCodec.authoringPublicationChecksum(publication),
             capabilities, publication.advertisedEditCapabilities());
     }
@@ -119,7 +125,7 @@ public final class CustomContentCoreEditor {
         if (!session.catalogBinding().equals(publication.binding())) {
             throw new IllegalArgumentException("Content Catalog Changed Before Save");
         }
-        GraphDocument document = withCompatibility(session.graphDocument(), publication, entries);
+        GraphDocument document = withCompatibility(session.graphDocument(), entries);
         CoreGraphUiProjection.ProjectionResult result = new CoreGraphUiProjection().projectEditorSession(session);
         if (!result.complete()) {
             throw new IllegalArgumentException(result.compactReason());
@@ -141,6 +147,28 @@ public final class CustomContentCoreEditor {
         }
         content.setVersion(acknowledged.getVersion());
         return content;
+    }
+
+    public static JsonObject materializeDocument(CoreGraphEditorSession session, JsonObject acknowledged,
+                                                  CatalogAuthoringPublication publication,
+                                                  Collection<CatalogCachePublication.Entry> entries) {
+        CustomContentDefinition content = FlowSerializer.deserializeCustomContent(acknowledged.toString());
+        requireIdentity(content, session.resource());
+        if (!session.catalogBinding().equals(publication.binding())) {
+            throw new IllegalArgumentException("Content Catalog Changed Before Save");
+        }
+        FlowGraph original = Objects.requireNonNull(content.getGraph(), "Custom content graph is unavailable");
+        CoreGraphUiProjection.ProjectionResult projection = new CoreGraphUiProjection().projectEditorSession(session);
+        if (!projection.complete()) throw new IllegalArgumentException(projection.compactReason());
+        FlowGraph graph = projection.graph();
+        graph.setId(original.getId());
+        graph.setEnabled(original.isEnabled());
+        graph.setResourceType(ReSyncResourceType.CUSTOM_CONTENT.typeId());
+        graph.getOpaqueProperties().put(CORE_GRAPH,
+            JsonParser.parseString(GraphDocumentCodec.INSTANCE.encode(withCompatibility(session.graphDocument(), entries)).canonicalText()));
+        JsonObject document = acknowledged.deepCopy();
+        document.add("graph", FlowSerializer.toJsonObject(graph));
+        return document;
     }
 
     public static CoreGraphAuthoringAdapter.Result convert(FlowGraph graph, CoreGraphEditorSession session,
@@ -172,24 +200,38 @@ public final class CustomContentCoreEditor {
         }
     }
 
-    private static GraphDocument withCompatibility(GraphDocument document, CatalogAuthoringPublication publication,
-                                                   Collection<CatalogCachePublication.Entry> entries) {
+    private static GraphDocument withCompatibility(GraphDocument document, Collection<CatalogCachePublication.Entry> entries) {
         return new GraphDocument(document.schemaVersion(), document.resource(), document.revision(), document.catalogBinding(),
             document.requiredCapabilities(), document.nodes(), document.connections(), document.passthroughs(), document.variables(), document.functions(),
-            document.unknown().with(CATALOG_COMPATIBILITY, compatibility(document, publication, entries)));
+            document.unknown().with(CATALOG_COMPATIBILITY, compatibility(document, entries)));
     }
 
-    private static boolean compatibleNodes(GraphDocument document, CatalogAuthoringPublication publication,
-                                           Collection<CatalogCachePublication.Entry> entries) {
+    private static boolean compatibleNodes(GraphDocument document, Collection<CatalogCachePublication.Entry> entries) {
         Object stored = document.unknown().get(CATALOG_COMPATIBILITY);
-        if (!(stored instanceof Map<?, ?> compatibility) || !"1".equals(compatibility.get("version"))) {
+        if (!(stored instanceof Map<?, ?> compatibility)) {
             return false;
         }
-        return Objects.equals(compatibility.get("descriptorHash"), compatibility(document, publication, entries).get("descriptorHash"));
+        String contractHash = descriptorHash(document, entries, true);
+        if ("2".equals(compatibility.get("version"))) {
+            return Objects.equals(compatibility.get("descriptorHash"), contractHash);
+        }
+        return "1".equals(compatibility.get("version"))
+            && (Objects.equals(compatibility.get("descriptorHash"), descriptorHash(document, entries, false))
+                || migrateCompatibilityV1(document, compatibility.get("descriptorHash"), contractHash));
     }
 
-    private static Map<String, String> compatibility(GraphDocument document, CatalogAuthoringPublication publication,
-                                                     Collection<CatalogCachePublication.Entry> entries) {
+    private static boolean migrateCompatibilityV1(GraphDocument document, Object sourceHash, String contractHash) {
+        return PROOF_V1_CATALOG.equals(document.catalogBinding().catalogChecksum().canonicalText())
+            && PROOF_V1_MANIFEST.equals(document.catalogBinding().bindingManifestHash().canonicalText())
+            && sourceHash instanceof String hash && contractHash.equals(PROOF_MIGRATION_V1_TO_V2.get(hash));
+    }
+
+    private static Map<String, String> compatibility(GraphDocument document, Collection<CatalogCachePublication.Entry> entries) {
+        return Map.of("version", "2", "descriptorHash", descriptorHash(document, entries, true));
+    }
+
+    private static String descriptorHash(GraphDocument document, Collection<CatalogCachePublication.Entry> entries,
+                                         boolean contract) {
         Map<ContractRef<NodeId>, CatalogCachePublication.Entry> catalog = new LinkedHashMap<>();
         entries.forEach(entry -> catalog.put(entry.definitionKey(), entry));
         JsonObject definitions = new JsonObject();
@@ -203,14 +245,38 @@ public final class CustomContentCoreEditor {
             JsonArray capabilities = new JsonArray();
             entry.requiredCapabilities().stream().sorted().forEach(capability -> capabilities.add(capability.canonicalText()));
             definition.add("requiredCapabilities", capabilities);
-            definition.add("data", JsonParser.parseString(entry.data().canonicalText()));
+            JsonObject data = JsonParser.parseString(entry.data().canonicalText()).getAsJsonObject();
+            if (contract) removeCatalogDocumentation(data);
+            definition.add("data", data);
             definitions.add(reference.canonicalText(), definition);
         });
-        JsonObject authoring = JsonParser.parseString(new CatalogAuthoringPublicationCodec().encode(publication).canonicalText()).getAsJsonObject();
-        authoring.remove("binding");
-        return Map.of("version", "1",
-            "descriptorHash", CanonicalHash.sha256("content-descriptors", CanonicalCodec.decodePermissive(definitions.toString())),
-            "authoringHash", CanonicalHash.sha256("content-authoring", CanonicalCodec.decodePermissive(authoring.toString())));
+        return CanonicalHash.sha256(contract ? "content-contracts-v2" : "content-descriptors",
+            CanonicalCodec.decodePermissive(definitions.toString()));
+    }
+
+    private static void removeCatalogDocumentation(JsonObject data) {
+        data.remove("description");
+        removePinDescriptions(data, "pins");
+        if (!data.has("metadata") || !data.get("metadata").isJsonObject()) return;
+        JsonObject metadata = data.getAsJsonObject("metadata");
+        if (!metadata.has("authoredSource") || !metadata.get("authoredSource").isJsonObject()) return;
+        JsonObject authored = metadata.getAsJsonObject("authoredSource");
+        authored.remove("description");
+        removePinDescriptions(authored, "inputs");
+        removePinDescriptions(authored, "outputs");
+        if (authored.has("sourceProvenance") && authored.get("sourceProvenance").isJsonObject()) {
+            JsonObject provenance = authored.getAsJsonObject("sourceProvenance");
+            provenance.remove("sourceHash");
+            if (provenance.size() == 0) authored.remove("sourceProvenance");
+        }
+    }
+
+    private static void removePinDescriptions(JsonObject data, String field) {
+        if (data.has(field) && data.get(field).isJsonArray()) {
+            for (JsonElement pin : data.getAsJsonArray(field)) {
+                if (pin.isJsonObject()) pin.getAsJsonObject().remove("description");
+            }
+        }
     }
 
     private static EmbeddedMigration migrateEmbeddedDocument(GraphDocument document,

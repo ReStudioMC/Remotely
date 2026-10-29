@@ -3,6 +3,7 @@ package redxax.oxy.remotely.agent;
 import com.google.gson.JsonObject;
 import com.google.gson.Gson;
 import redxax.oxy.remotely.agent.resync.ReSyncAgentTools;
+import redxax.oxy.remotely.agent.resync.ReSyncQaAgentTools;
 import redxax.oxy.remotely.agent.catalog.AgentDirectory;
 import redxax.oxy.remotely.agent.transport.AcpAgentTransport;
 import redxax.oxy.remotely.agent.transport.AgentMcpEndpoint;
@@ -459,7 +460,8 @@ public final class AgentService implements AutoCloseable {
                     List<AgentContribution> contributions = List.of(new ServerAgentTools(targets).contribution(), session.own(new AgentControllerTools(targets, ports.scheduler())).contribution(),
                             new FileAgentTools(ports.files(), ports.scheduler(), session, targets).contribution(),
                             new ResourceAgentContribution(session, ports.resources(), targets).contribution(),
-                            session.own(new ReSyncAgentTools(ports.resync())).contribution());
+                            session.own(new ReSyncAgentTools(ports.resync())).contribution(),
+                            session.own(new ReSyncQaAgentTools(ports.resync())).contribution());
                     return contributions;
                 }, dispatch);
         try {

@@ -232,6 +232,9 @@ public final class ReSyncGenericDescriptorProjection {
             return false;
         }
         Map<String, Object> type = readMap(raw);
+        if ("optional".equalsIgnoreCase(text(type.get("kind")))) {
+            return qualifiedResourceType(type.get("element"));
+        }
         if (!"resource".equalsIgnoreCase(text(type.get("kind")))
             || !(type.get("resourceType") instanceof Map<?, ?> reference)) {
             return false;

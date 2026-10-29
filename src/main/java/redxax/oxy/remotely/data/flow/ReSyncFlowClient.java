@@ -134,6 +134,7 @@ import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.protocol.QaQuery;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
@@ -1826,6 +1827,129 @@ public class ReSyncFlowClient {
         return isConnectedState() && hasNegotiatedFlowCapability(resourceCapabilities(), ResourceAuthoringQuery.CAPABILITY.id().value());
     }
 
+    public boolean resourceSchemasAvailable() {
+        return resourceAuthoringAvailable() && hasNegotiatedFlowCapability(resourceCapabilities(), ResourceAuthoringQuery.SCHEMA_CAPABILITY.id().value());
+    }
+
+    public boolean qaAvailable() {
+        return isConnectedState() && hasNegotiatedFlowCapability(resourceCapabilities(), QaQuery.CAPABILITY.id().value());
+    }
+
+    public boolean resourceOperationAvailable(ReSyncResourceType type, ResourceOperationKind operation) {
+        boolean mutation = resourceMutationOperation(operation);
+        return isConnectedState() && typedMutationAuthorityReady()
+            && catalogAuthorityAllowsTypedDescriptorResolution(catalogAuthority)
+            && (!mutation || catalogAuthorityAllowsTypedMutation(catalogAuthority))
+            && supportsGenericResource(type, operation, mutation);
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestResource(ResourceOperation operation, BooleanSupplier admission) {
+        return requestResource(operation, operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L, admission);
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestResource(ResourceOperation operation, long expectedRevision,
+                                                                        BooleanSupplier admission) {
+        Objects.requireNonNull(operation, "Typed resource operation is required");
+        Objects.requireNonNull(admission, "Current authority is required");
+        ServerResourceLocator resource = operation instanceof ResourceLoadRequest load ? load.resource()
+            : operation instanceof ResourceCreateRequest<?> create ? create.resource()
+            : operation instanceof ResourceSaveRequest<?> save ? save.resource() : null;
+        ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.resourceType().value())
+            : operation instanceof ResourceListRequest list ? ReSyncResourceType.byTypeId(list.type().id().value()) : null;
+        if (!isProtocolResourceType(type) || protocolServerId() == null
+            || resource != null && (!protocolServerId().equals(resource.serverId()) || !PROTOCOL_OWNER.equals(resource.owner()))
+            || operation instanceof ResourceListRequest list && !PROTOCOL_OWNER.equals(list.type().owner())
+            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE).contains(operation.kind())) {
+            return Async.failed(new IllegalArgumentException("A supported typed resource read, create or save is required"));
+        }
+        if (type.isGraph()) return requestCoreResource(operation, expectedRevision, admission);
+        if (expectedRevision < 0L || expectedRevision == Long.MAX_VALUE
+            || operation instanceof ResourceSaveRequest<?> save && save.expectedRevision() != expectedRevision) {
+            return Async.failed(new IllegalArgumentException("Exact expected revision is required"));
+        }
+        if (operation instanceof ResourceListRequest list && normalizeOptionalText(list.cursor()) != null) {
+            return Async.failed(new IllegalArgumentException("An authoritative resource list must start at its first page"));
+        }
+        UUID mutation = operation instanceof ResourceCreateRequest<?> create ? create.mutationId()
+            : operation instanceof ResourceSaveRequest<?> save ? save.mutationId() : null;
+        CanonicalPayload<?> payload = operation instanceof ResourceCreateRequest<?> create ? create.canonicalPayload()
+            : operation instanceof ResourceSaveRequest<?> save ? save.canonicalPayload() : null;
+        ContentHash hash = payload != null ? payload.checksum() : null;
+        if (!supportsGenericResource(type, operation.kind(), mutation != null)) {
+            return Async.failed(new IllegalStateException(typedResourceCapabilityFailure(operation.kind())));
+        }
+        if (payload != null) {
+            try {
+                JsonElement encoded = gson.toJsonTree(payload.value());
+                Object decoded = encoded.isJsonObject() ? type.deserialize(encoded.toString()) : null;
+                if (decoded == null || !resource.id().equals(type.extractId(decoded))) {
+                    return Async.failed(new IllegalArgumentException("Resource payload ID must match its exact typed locator"));
+                }
+            } catch (RuntimeException failure) {
+                return Async.failed(new IllegalArgumentException("The typed resource payload is invalid", failure));
+            }
+        }
+        if (operation instanceof ResourceCreateRequest<?> create
+            && (create.presentation() == null || !supportsAggregateResourceCreation(type))) {
+            return Async.failed(new IllegalStateException("Creation requires supported durable presentation intent"));
+        }
+        CoreResourceCall call = new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), resource,
+            activeTransportGeneration, authorityEpochForTypedEnvelope(), admission);
+        if (mutation != null) {
+            ResourceSaveCapture capture = captureResourceSaveFence();
+            if (capture.fence() == null) return Async.failed(new IllegalStateException(
+                resourceSaveCaptureFailure(capture, resource, call.requestId, mutation)));
+            call.saveFence = capture.fence();
+        }
+        String query = operation instanceof ResourceListRequest list ? normalizeOptionalText(list.search()) : null;
+        if (operation.kind() == ResourceOperationKind.LIST) call.listKey = new CoreListKey(type, query);
+        if (!admitCoreResourceCall(call)) return call.result;
+        if (call.listKey != null) {
+            TypedResourceListKey key = new TypedResourceListKey(type, query);
+            UUID occupied;
+            synchronized (coreListGenerationLock) {
+                if (coreResourceCalls.get(call.requestId) != call) return call.result;
+                occupied = activeTypedResourceListCorrelations.putIfAbsent(key, call.correlationId);
+                if (occupied == null) typedResourceListResults.put(call.correlationId, new ArrayList<>());
+            }
+            if (occupied != null) {
+                finishCoreResourceCall(call, null, new IllegalStateException("The authoritative resource list is already refreshing"));
+                return call.result;
+            }
+        }
+        if (mutation != null) {
+            TypedSaveDraft draft = new TypedSaveDraft(call.requestId, mutation, resource, type, null,
+                resourceSaveGeneration(type, resource.id()), hash);
+            String rejection = null;
+            synchronized (transportMutationRetentionLock) {
+                if (!call.current() || coreResourceCalls.get(call.requestId) != call
+                    || typedSaveDrafts.size() >= MAX_PENDING_RESOURCE_PREPARATIONS
+                    || typedSaveDrafts.putIfAbsent(mutation, draft) != null) {
+                    rejection = "Resource save authority or recovery capacity is unavailable. Query the original mutation before retrying";
+                } else {
+                    call.mutationId = mutation;
+                    if (operation instanceof ResourceCreateRequest<?> create) {
+                        if (pendingCreatePresentations.putIfAbsent(mutation, create.presentation()) != null) {
+                            typedSaveDrafts.remove(mutation, draft);
+                            call.mutationId = null;
+                            rejection = "This mutation already has a pending creation. Query its original result before retrying";
+                        } else call.presentation = create.presentation();
+                    }
+                }
+            }
+            if (rejection != null) {
+                finishCoreResourceCall(call, null, new IllegalStateException(rejection));
+                return call.result;
+            }
+        }
+        PendingTypedResourceRequest pending = typedResourceRequest(type, operation, resource, expectedRevision, mutation,
+            hash, mutation != null, false, query, null, null, false, call.requestId, call.correlationId, call.traceId, null, true);
+        if (pending == null || !dispatchTypedResourceRequest(pending)) {
+            finishCoreResourceCall(call, null, new IllegalStateException("The typed resource request was not admitted"));
+        }
+        return call.result;
+    }
+
     public Async<ProtocolEnvelope<Map<String, Object>>> requestCoreResource(ResourceOperation operation, BooleanSupplier admission) {
         return requestCoreResource(operation, operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L, admission);
     }
@@ -1893,6 +2017,9 @@ public class ReSyncFlowClient {
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestResourceAuthoring(ResourceAuthoringQuery query, BooleanSupplier admission) {
         Objects.requireNonNull(query, "Resource authoring query is required");
+        if (query.kind() == ResourceAuthoringQuery.Kind.SCHEMA && !resourceSchemasAvailable()) {
+            return Async.failed(new IllegalStateException("This ReSync server needs an update to expose resource authoring schemas"));
+        }
         if (!resourceAuthoringAvailable() || !protocolServerId().equals(query.resource().serverId())) {
             return Async.failed(new IllegalStateException("This ReSync server does not advertise resource authoring validation and durable mutation lookup"));
         }
@@ -1903,7 +2030,8 @@ public class ReSyncFlowClient {
         ProtocolEnvelope<Map<String, Object>> envelope = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
             genericResourceContractVersion, UUID.randomUUID(), call.requestId, call.correlationId, call.traceId,
             protocolServerId(), null, 0L, call.authorityEpoch, null, ResourceAuthoringQuery.OPERATION,
-            Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
+            query.kind() == ResourceAuthoringQuery.Kind.SCHEMA ? Set.of(ResourceAuthoringQuery.CAPABILITY, ResourceAuthoringQuery.SCHEMA_CAPABILITY)
+                : Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
             null, null, null, null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
         try {
             if (!call.current() || !sendFrame(MESSAGE_PROTOCOL_ENVELOPE, protocolEnvelopeCodec.encodeBytes(envelope), CONTROL_CHANNEL_ID,
@@ -1913,6 +2041,26 @@ public class ReSyncFlowClient {
         } catch (RuntimeException failure) {
             finishCoreResourceCall(call, null, failure);
         }
+        return call.result;
+    }
+
+    public Async<ProtocolEnvelope<Map<String, Object>>> requestQa(QaQuery query, BooleanSupplier admission) {
+        Objects.requireNonNull(query, "QA query is required");
+        if (!qaAvailable()) return Async.failed(new IllegalStateException("This ReSync server does not advertise typed QA support"));
+        CoreResourceCall call = new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), null,
+            activeTransportGeneration, authorityEpochForTypedEnvelope(), Objects.requireNonNull(admission, "QA authority is required"));
+        call.qaQuery = query;
+        if (!admitCoreResourceCall(call)) return call.result;
+        ProtocolEnvelope<Map<String, Object>> envelope = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.REQUEST,
+            genericResourceContractVersion, UUID.randomUUID(), call.requestId, call.correlationId, call.traceId,
+            protocolServerId(), null, 0L, call.authorityEpoch, null, QaQuery.OPERATION, Set.of(QaQuery.CAPABILITY), QaQuery.TYPE,
+            null, null, false, null, null, null, null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
+        try {
+            if (!call.current() || !sendFrame(MESSAGE_PROTOCOL_ENVELOPE, protocolEnvelopeCodec.encodeBytes(envelope), CONTROL_CHANNEL_ID,
+                false, call.generation, false, delivery -> {
+                    if (!delivery.delivered()) finishCoreResourceCall(call, null, new IllegalStateException("QA delivery was not confirmed. Inspect the original run ID before retrying"));
+                })) finishCoreResourceCall(call, null, new IllegalStateException("QA request was not sent"));
+        } catch (RuntimeException failure) { finishCoreResourceCall(call, null, failure); }
         return call.result;
     }
 
@@ -1957,27 +2105,39 @@ public class ReSyncFlowClient {
     }
 
     private void finishCoreResourceCall(CoreResourceCall call, ProtocolEnvelope<Map<String, Object>> envelope, Throwable failure) {
-        if (call == null || !coreResourceCalls.remove(call.requestId, call)) return;
+        if (call == null || failure == null && envelope != null && envelope.requestId() != null
+            && aggregatePrimaryResponses.contains(envelope.requestId())) return;
+        if (!coreResourceCalls.remove(call.requestId, call)) return;
         synchronized (coreListGenerationLock) {
-            if (call.listKey != null) activeCoreListCorrelations.remove(call.listKey, call.correlationId);
+            if (call.listKey != null) {
+                activeCoreListCorrelations.remove(call.listKey, call.correlationId);
+                activeTypedResourceListCorrelations.remove(new TypedResourceListKey(call.listKey.type(), call.listKey.query()), call.correlationId);
+                typedResourceListResults.remove(call.correlationId);
+            }
         }
         TaskScheduler.ScheduledTask timeout = call.timeout;
         if (timeout != null) timeout.cancel();
-        if (call.presentation != null) pendingCreatePresentations.remove(call.mutationId, call.presentation);
         for (PendingCoreGraphRequest pending : List.copyOf(pendingCoreGraphRequests.values())) {
             if (!call.correlationId.equals(pending.correlationId())) continue;
             pendingCoreGraphRequests.remove(pending.requestId(), pending);
             coreRequestRecoveries.remove(pending.requestId());
             retainedCoreGraphSaves.remove(pending.requestId());
             retainedCoreTransportMutations.remove(pending.requestId());
-            if (pending.mutationId() != null) pendingCreatePresentations.remove(pending.mutationId());
             cancelPendingSend(pending.requestId().toString());
             activeCoreListCorrelations.remove(new CoreListKey(pending.type(), pending.query()), call.correlationId);
         }
         for (PendingTypedResourceRequest pending : List.copyOf(pendingTypedResourceRequests.values())) {
             if (!call.correlationId.equals(pending.correlationId())) continue;
             removePendingTypedResourceRequest(pending);
+            clearTypedResourceListState(pending);
             cancelPendingSend(pending.requestId().toString());
+        }
+        if (failure != null) discardUnsentMutation(call.mutationId);
+        synchronized (transportMutationRetentionLock) {
+            if (call.mutationId != null && !storedMutationIntents.containsKey(call.mutationId)) {
+                if (call.presentation != null) pendingCreatePresentations.remove(call.mutationId, call.presentation);
+                typedSaveDrafts.computeIfPresent(call.mutationId, (mutation, draft) -> draft.requestId().equals(call.requestId) ? null : draft);
+            }
         }
         for (Map.Entry<UUID, RetainedCoreTransportMutation> entry : List.copyOf(retainedCoreTransportMutations.entrySet())) {
             if (call.correlationId.equals(entry.getValue().pending().correlationId())) retainedCoreTransportMutations.remove(entry.getKey(), entry.getValue());
@@ -2003,6 +2163,8 @@ public class ReSyncFlowClient {
         private final Async<ProtocolEnvelope<Map<String, Object>>> result = Async.pending();
         private final CatalogVersion contractVersion = genericResourceContractVersion;
         private ResourceAuthoringQuery authoringQuery;
+        private QaQuery qaQuery;
+        private ResourceSaveFence saveFence;
         private UUID mutationId;
         private ResourcePresentationIntent presentation;
         private CoreListKey listKey;
@@ -2023,6 +2185,7 @@ public class ReSyncFlowClient {
             try {
                 return !shutdownRequested && admission.getAsBoolean() && isConnectionReadyGeneration(generation)
                     && ReSyncFlowClient.this.authorityEpoch() == authorityEpoch
+                    && (saveFence == null || currentResourceSaveFence(saveFence))
                     && Objects.equals(contractVersion, genericResourceContractVersion);
             } catch (RuntimeException failure) {
                 return false;
@@ -3849,27 +4012,88 @@ public class ReSyncFlowClient {
 
     private void handleDecodedProtocolEnvelope(ProtocolEnvelope<Map<String, Object>> envelope, int generation) {
         CoreResourceCall directCall = coreResourceCall(envelope.correlationId());
+        if (directCall != null && directCall.qaQuery != null) {
+            boolean matches = directCall.current() && directCall.requestId.equals(envelope.requestId()) && directCall.traceId.equals(envelope.traceId())
+                && protocolServerId().equals(envelope.serverId()) && envelope.resource() == null && envelope.mutationId() == null
+                && envelope.revision() == 0L && envelope.canonicalPayload() == null && envelope.payloadHash() == null && !envelope.deleted()
+                && directCall.generation == generation && directCall.authorityEpoch == envelope.authorityEpoch()
+                && QaQuery.OPERATION.equals(envelope.operation()) && QaQuery.TYPE.equals(envelope.payloadType())
+                && envelope.capabilities().equals(Set.of(QaQuery.CAPABILITY)) && directCall.contractVersion.equals(envelope.contractVersion());
+            if (matches && isRejectedProtocolEnvelope(envelope)) {
+                boolean rejected = envelope.body() instanceof ProtocolBody.ControlResponse control && RESOURCE_REJECTION_ACTION.equals(control.action())
+                    && directCall.requestId.toString().equals(control.values().get("requestId"))
+                    && directCall.correlationId.toString().equals(control.values().get("correlationId"))
+                    && directCall.traceId.toString().equals(control.values().get("traceId"))
+                    && QaQuery.OPERATION.canonicalText().equals(control.values().get("operation"));
+                finishCoreResourceCall(directCall, null, new IllegalStateException(rejected ? rejectionMessage(envelope) : "QA rejection identity differs from its request"));
+                return;
+            }
+            matches = matches && envelope.kind() == ProtocolEnvelope.Kind.RESPONSE && envelope.status() == ProtocolEnvelope.Status.OK
+                && envelope.body() instanceof ProtocolBody.ControlResponse control
+                && directCall.qaQuery.action().name().toLowerCase(Locale.ROOT).equals(control.action())
+                && protocolServerId().canonicalText().equals(control.values().get("serverId"))
+                && Long.toString(directCall.authorityEpoch).equals(control.values().get("authorityEpoch"))
+                && control.values().get("processId") instanceof String processId
+                && processId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                && control.values().get("result") instanceof Map<?, ?> result
+                && (result.get("runId") == null || directCall.qaQuery.runId() != null && directCall.qaQuery.runId().toString().equals(result.get("runId")))
+                && (result.get("runId") == null || processId.equals(result.get("processId")))
+                && (directCall.qaQuery.processId() == null || "QA_PROCESS_CHANGED".equals(result.get("code"))
+                    || directCall.qaQuery.processId().toString().equals(processId));
+            finishCoreResourceCall(directCall, matches ? envelope : null, matches ? null : new IllegalStateException("QA response did not match its request, run, process or authority"));
+            return;
+        }
         if (directCall != null && ResourceAuthoringQuery.OPERATION.equals(envelope.operation())) {
-            boolean matches = directCall.requestId.equals(envelope.requestId()) && directCall.traceId.equals(envelope.traceId())
+            boolean matches = directCall.current() && directCall.requestId.equals(envelope.requestId()) && directCall.traceId.equals(envelope.traceId())
                 && protocolServerId().equals(envelope.serverId()) && envelope.resource() == null
-                && envelope.mutationId() == null && envelope.revision() == 0L && envelope.payloadHash() == null && !envelope.deleted()
+                && envelope.mutationId() == null && envelope.revision() == 0L && envelope.canonicalPayload() == null
+                && envelope.payloadHash() == null && !envelope.deleted()
                 && directCall.generation == generation && directCall.authorityEpoch == envelope.authorityEpoch()
                 && ResourceAuthoringQuery.TYPE.equals(envelope.payloadType()) && envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
                 && directCall.contractVersion.equals(envelope.contractVersion()) && directCall.authoringQuery != null
-                && envelope.kind() == ProtocolEnvelope.Kind.RESPONSE && envelope.status() == ProtocolEnvelope.Status.OK
+                && (directCall.authoringQuery.kind() != ResourceAuthoringQuery.Kind.SCHEMA
+                    || envelope.capabilities().contains(ResourceAuthoringQuery.SCHEMA_CAPABILITY));
+            if (!matches) {
+                finishCoreResourceCall(directCall, null, new IllegalStateException("The authoring response did not match its request identity or current connection"));
+                return;
+            }
+            if (isRejectedProtocolEnvelope(envelope)) {
+                boolean rejected = envelope.body() instanceof ProtocolBody.ControlResponse control
+                    && RESOURCE_REJECTION_ACTION.equals(control.action())
+                    && control.values().keySet().equals(Set.of("rejectionCode", "rejectionMessage", "requestId", "correlationId", "traceId", "operation"))
+                    && directCall.requestId.toString().equals(control.values().get("requestId"))
+                    && directCall.correlationId.toString().equals(control.values().get("correlationId"))
+                    && directCall.traceId.toString().equals(control.values().get("traceId"))
+                    && ResourceAuthoringQuery.OPERATION.canonicalText().equals(control.values().get("operation"))
+                    && control.values().get("rejectionCode") instanceof String code && !code.isBlank()
+                    && control.values().get("rejectionMessage") instanceof String message && !message.isBlank()
+                    && Objects.equals(envelope.unknown().get("rejectionCode"), code)
+                    && Objects.equals(envelope.unknown().get("rejectionMessage"), message);
+                finishCoreResourceCall(directCall, null, new IllegalStateException(rejected
+                    ? "The ReSync server rejected the authoring query (" + ((ProtocolBody.ControlResponse) envelope.body()).values().get("rejectionCode") + "): " + rejectionMessage(envelope)
+                    : "The authoring rejection did not match its request or rejection details"));
+                return;
+            }
+            matches = envelope.kind() == ProtocolEnvelope.Kind.RESPONSE && envelope.status() == ProtocolEnvelope.Status.OK
                 && envelope.body() instanceof ProtocolBody.ControlResponse control
                 && control.action().equals(directCall.authoringQuery.kind().name().toLowerCase(Locale.ROOT))
                 && directCall.authoringQuery.mutationId().toString().equals(control.values().get("mutationId"))
                 && directCall.resource.canonicalText().equals(control.values().get("resource"))
                 && Long.toString(directCall.authorityEpoch).equals(control.values().get("authorityEpoch"))
-                && (directCall.authoringQuery.payload() == null || directCall.authoringQuery.payload().checksum().canonicalText().equals(control.values().get("payloadHash")));
+                && (directCall.authoringQuery.payload() == null
+                    || directCall.authoringQuery.payload().checksum().canonicalText().equals(control.values().get("payloadHash"))
+                        && control.values().get("valid") instanceof Boolean valid
+                        && control.values().get("status") instanceof String status && Set.of("valid", "invalid", "conflict").contains(status)
+                        && valid == status.equals("valid")
+                        && (!valid || Long.toString(directCall.authoringQuery.expectedRevision()).equals(control.values().get("revision")))
+                        && control.values().get("diagnostics") instanceof List<?>);
             finishCoreResourceCall(directCall, matches ? envelope : null,
-                matches ? null : new IllegalStateException("The authoring query returned a rejected or mismatched result"));
+                matches ? null : new IllegalStateException("The authoring result did not match the requested action, resource, mutation, authority, payload hash or validation outcome"));
             return;
         }
         if (directCall != null && isRejectedProtocolEnvelope(envelope)) {
-            PendingCoreGraphRequest core = pendingCoreGraphRequests.get(directCall.requestId);
-            PendingTypedResourceRequest typed = pendingTypedResourceRequests.get(directCall.requestId);
+            PendingCoreGraphRequest core = pendingCoreGraphRequests.get(envelope.requestId());
+            PendingTypedResourceRequest typed = pendingTypedResourceRequests.get(envelope.requestId());
             boolean matches = directCall.current() && directCall.generation == generation
                 && directCall.authorityEpoch == envelope.authorityEpoch() && matchesServer(envelope)
                 && (core != null && core.matchesRejection(envelope) || typed != null && typed.matchesRejection(envelope));
@@ -4614,6 +4838,8 @@ public class ReSyncFlowClient {
         if (!rawPage.complete()) {
             if (rawPage.nextCursor() == null || rawPage.nextCursor().isBlank()) {
                 clearTypedResourceListState(pending);
+                finishCoreResourceCall(coreResourceCall(pending.correlationId()), null,
+                    new IllegalStateException("The incomplete resource list has no continuation"));
                 return;
             }
             traceLifecycle(serverId, "authoritative_list_page", "serverId", serverId, "resourceKey",
@@ -4621,7 +4847,7 @@ public class ReSyncFlowClient {
                 pending.requestId(), "mutationId", pending.mutationId(), "generation", generation, "authorityEpoch",
                 envelope.authorityEpoch(), "memberCount", ids.size(), "elapsedMs",
                 temporaryLifecycleElapsed(pending.requestId(), true));
-            sendTypedResourceList(pending.type(), rawPage.nextCursor(), pending.query(), pending.correlationId(), pending.traceId());
+            sendTypedResourceList(pending.type(), rawPage.nextCursor(), pending.query(), pending.correlationId(), pending.traceId(), pending.directRequest());
             return;
         }
         List<String> completedIds;
@@ -4631,7 +4857,7 @@ public class ReSyncFlowClient {
         clearTypedResourceListState(pending);
         if (client != null && client.getFlowManager() != null) {
             markResourceListProjection(pending.type(), pending.operation(), pending.query());
-            applyServerResourceList(client.getFlowManager(), pending.type(), completedIds);
+            if (pending.query() == null) applyServerResourceList(client.getFlowManager(), pending.type(), completedIds);
             traceLifecycle(serverId, "authoritative_list_applied", "serverId", serverId, "resourceKey",
                 pending.type().typeId() + ":catalog", "operation", pending.operation(), "requestId",
                 pending.requestId(), "mutationId", pending.mutationId(), "generation", generation, "authorityEpoch",
@@ -4643,6 +4869,9 @@ public class ReSyncFlowClient {
         } else {
             temporaryLifecycleRequestStarts.remove(pending.requestId());
         }
+        finishCoreResourceCall(coreResourceCall(pending.correlationId()), envelope,
+            client != null && client.getFlowManager() != null ? null
+                : new IllegalStateException("The authoritative resource list could not be projected"));
     }
 
     private void rollbackTypedPageProjection(TypedPageProjection projection) {
@@ -12425,7 +12654,8 @@ public class ReSyncFlowClient {
                                                ResourceOperation resourceOperation, boolean mutation,
                                                boolean openWhenReceived, String query, String legacyPayload,
                                                String legacyRequestId, boolean activationEnabled,
-                                               CatalogVersion contractVersion, int transportGeneration, TypedSaveDraft recoveryDraft) {
+                                               CatalogVersion contractVersion, int transportGeneration, TypedSaveDraft recoveryDraft,
+                                               boolean directRequest) {
         private PendingTypedResourceRequest {
             requestId = Objects.requireNonNull(requestId, "requestId");
             correlationId = Objects.requireNonNull(correlationId, "correlationId");
@@ -12455,7 +12685,7 @@ public class ReSyncFlowClient {
         private PendingTypedResourceRequest forTransportGeneration(int generation) {
             return new PendingTypedResourceRequest(requestId, correlationId, traceId, mutationId, operation, resource,
                 expectedRevision, type, payloadHash, resourceOperation, mutation, openWhenReceived, query,
-                legacyPayload, legacyRequestId, activationEnabled, contractVersion, generation, recoveryDraft);
+                legacyPayload, legacyRequestId, activationEnabled, contractVersion, generation, recoveryDraft, directRequest);
         }
 
         private boolean matches(ProtocolEnvelope<Map<String, Object>> envelope,
@@ -17042,6 +17272,19 @@ public class ReSyncFlowClient {
                                                              String legacyPayload, String legacyRequestId,
                                                              boolean activationEnabled, UUID requestId,
                                                              UUID correlationId, UUID traceId, TypedSaveDraft recoveryDraft) {
+        return typedResourceRequest(type, operation, resource, expectedRevision, mutationId, payloadHash, mutation,
+            openWhenReceived, query, legacyPayload, legacyRequestId, activationEnabled, requestId, correlationId,
+            traceId, recoveryDraft, coreResourceCall(correlationId) != null);
+    }
+
+    private PendingTypedResourceRequest typedResourceRequest(ReSyncResourceType type, ResourceOperation operation,
+                                                             ServerResourceLocator resource, long expectedRevision,
+                                                             UUID mutationId, ContentHash payloadHash,
+                                                             boolean mutation, boolean openWhenReceived, String query,
+                                                             String legacyPayload, String legacyRequestId,
+                                                             boolean activationEnabled, UUID requestId,
+                                                             UUID correlationId, UUID traceId, TypedSaveDraft recoveryDraft,
+                                                             boolean directRequest) {
         synchronized (outboundLock) {
             int generation = activeTransportGeneration;
             if (generation < 0 && !mutation) {
@@ -17054,7 +17297,7 @@ public class ReSyncFlowClient {
                 correlationId == null ? UUID.randomUUID() : correlationId,
                 traceId == null ? UUID.randomUUID() : traceId, mutationId, operation.kind(), resource, expectedRevision,
                 type, payloadHash, operation, mutation, openWhenReceived, query, legacyPayload, legacyRequestId,
-                activationEnabled, genericResourceContractVersion, generation, recoveryDraft);
+                activationEnabled, genericResourceContractVersion, generation, recoveryDraft, directRequest);
             PendingTypedResourceRequest replaced = pendingTypedResourceRequests.put(pending.requestId(), pending);
             if (replaced != null && replaced != pending) {
                 clearPendingTypedReplays(pending.requestId());
@@ -17072,21 +17315,26 @@ public class ReSyncFlowClient {
     }
 
     private boolean dispatchTypedResourceRequest(PendingTypedResourceRequest pending) {
-        return dispatchTypedResourceRequest(pending, null);
+        return dispatchTypedResourceRequest(pending, resourceSaveFence(saveRequestId(pending)));
     }
 
     private boolean dispatchTypedResourceRequest(PendingTypedResourceRequest pending, ResourceSaveFence fence) {
         if (pending == null || !pendingTypedResourceRequests.containsKey(pending.requestId())) {
             return true;
         }
-        int expectedGeneration = fence != null ? fence.transportGeneration() : -1;
+        CoreResourceCall directCall = coreResourceCall(pending.correlationId());
+        if (pending.directRequest() && (directCall == null || !directCall.current())) {
+            failTypedResourceRequest(pending, "The original resource action authority changed");
+            return false;
+        }
+        int expectedGeneration = fence != null ? fence.transportGeneration() : directCall != null ? directCall.generation : -1;
         if (fence != null && !currentResourceSaveFence(fence)) {
             traceDeleteDispatchRejection(pending, "generation_fence_changed");
             failTypedResourceRequest(pending, "The ReSync connection changed before the resource update was sent.");
             return false;
         }
         if (!supportsGenericResource(pending.type(), pending.operation(), pending.mutation())) {
-            if (fence == null && pending.type().hasFlowPackets() && legacyCompatibilityAllowed(pending.operation())) {
+            if (directCall == null && fence == null && pending.type().hasFlowPackets() && legacyCompatibilityAllowed(pending.operation())) {
                 removePendingTypedResourceRequest(pending);
                 dispatchLegacyResourceRequest(pending);
                 return true;
@@ -17131,7 +17379,8 @@ public class ReSyncFlowClient {
         try {
             EncodedRequest encoded;
             synchronized (delivery) {
-                encoded = prepareRequest(delivery.encoded, pending.requestId(), pending.mutationId(), () -> typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : 0L));
+                encoded = prepareRequest(delivery.encoded, pending.requestId(), pending.mutationId(),
+                    () -> typedResourceEnvelope(pending, fence != null ? fence.authorityEpoch() : directCall != null ? directCall.authorityEpoch : 0L));
                 delivery.encoded = encoded;
             }
             if (pending.mutation() && !mutationStored(retainedMutation(encoded, pending.operation()), encoded.dispatch(),
@@ -17419,10 +17668,21 @@ public class ReSyncFlowClient {
 
     private void sendTypedResourceList(ReSyncResourceType type, String cursor, String query,
                                        UUID correlationId, UUID traceId) {
+        sendTypedResourceList(type, cursor, query, correlationId, traceId, false);
+    }
+
+    private void sendTypedResourceList(ReSyncResourceType type, String cursor, String query,
+                                       UUID correlationId, UUID traceId, boolean directRequest) {
+        CoreResourceCall direct = coreResourceCall(correlationId);
+        if (directRequest && (direct == null || !direct.current())) {
+            finishCoreResourceCall(direct, null, new IllegalStateException("The original resource list authority changed"));
+            return;
+        }
         String normalizedCursor = normalizeOptionalText(cursor);
         String normalizedQuery = normalizeOptionalText(query);
         if (activeTransportGeneration() < 0) {
-            deferTypedResourceList(type, normalizedCursor, normalizedQuery, correlationId, traceId);
+            if (directRequest) finishCoreResourceCall(direct, null, new IllegalStateException("The original resource list connection changed"));
+            else deferTypedResourceList(type, normalizedCursor, normalizedQuery, correlationId, traceId);
             return;
         }
         UUID checkedCorrelation = correlationId == null ? UUID.randomUUID() : correlationId;
@@ -17438,9 +17698,10 @@ public class ReSyncFlowClient {
         ContractRef<ResourceTypeId> resourceType = ContractRef.of(PROTOCOL_OWNER, ResourceTypeId.of(type.typeId()));
         ResourceListRequest operation = new ResourceListRequest(resourceType, normalizedCursor, 100, normalizedQuery);
         PendingTypedResourceRequest pending = typedResourceRequest(type, operation, null, 0L, null, null, false, false,
-            normalizedQuery, null, null, false, UUID.randomUUID(), checkedCorrelation, checkedTrace);
+            normalizedQuery, null, null, false, UUID.randomUUID(), checkedCorrelation, checkedTrace, null, directRequest);
         if (pending == null) {
-            deferTypedResourceList(type, normalizedCursor, normalizedQuery, checkedCorrelation, checkedTrace);
+            if (directRequest) finishCoreResourceCall(direct, null, new IllegalStateException("The resource list continuation was not admitted"));
+            else deferTypedResourceList(type, normalizedCursor, normalizedQuery, checkedCorrelation, checkedTrace);
             return;
         }
         logger().operation("Resource Hydration").debug("Requesting typed resource list: type=" + type.typeId()
@@ -18532,7 +18793,13 @@ public class ReSyncFlowClient {
         }
         synchronized (resourceSaveQueueLock) {
             ResourceSaveWork work = resourceSavesByTracker.get(trackerId);
-            return work != null ? work.fence() : null;
+            if (work != null) return work.fence();
+        }
+        try {
+            CoreResourceCall call = coreResourceCalls.get(UUID.fromString(trackerId));
+            return call != null ? call.saveFence : null;
+        } catch (IllegalArgumentException invalid) {
+            return null;
         }
     }
 

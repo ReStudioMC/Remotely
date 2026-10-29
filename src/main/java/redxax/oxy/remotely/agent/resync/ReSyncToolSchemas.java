@@ -2,9 +2,11 @@ package redxax.oxy.remotely.agent.resync;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import restudio.rebase.agent.AgentSchema;
 
 import java.util.Set;
+import java.util.List;
 
 final class ReSyncToolSchemas {
     private ReSyncToolSchemas() {
@@ -20,6 +22,7 @@ final class ReSyncToolSchemas {
         }
         if (tool.equals("DEFINITION")) {
             properties.add("definition", text(3, 257));
+            schemaRead(properties);
             return new AgentSchema(object(properties, "definition"));
         }
         if (tool.equals("TEMPLATE")) {
@@ -29,7 +32,7 @@ final class ReSyncToolSchemas {
         if (tool.equals("EDIT")) {
             properties.add("resourceKey", resourceKey());
             properties.add("expectedRevision", revision());
-            properties.add("document", described(text(2, 32768), "Exact document returned by Create ReSync Draft or a previous Edit ReSync Draft. Omit to start from the current saved resource."));
+            properties.add("document", described(text(2, 32768), "Complete document from a template, read or previous edit. For custom content, pass the entire resource-document containing graph and abilities. Omit to start from the current saved resource. The returned document stays in the same resource format for Plan, Validate and Apply."));
             JsonArray choices = new JsonArray();
             JsonObject add = new JsonObject();
             add.add("op", constant("addNode"));
@@ -59,6 +62,26 @@ final class ReSyncToolSchemas {
             disconnect.add("op", constant("disconnect"));
             disconnect.add("connectionId", text(36, 36));
             choices.add(object(disconnect, "op", "connectionId"));
+            for (String name : List.of("addParameter", "setParameter")) {
+                JsonObject parameter = new JsonObject();
+                parameter.add("op", constant(name));
+                if (name.equals("addParameter")) {
+                    JsonObject direction = text(5, 6);
+                    JsonArray directions = new JsonArray(); directions.add("input"); directions.add("output");
+                    direction.add("enum", directions);
+                    parameter.add("direction", direction);
+                } else parameter.add("parameterId", text(36, 36));
+                parameter.add("name", described(text(1, 128), "Unique parameter name, such as player. Keep the existing name when changing only its type or default."));
+                parameter.add("type", described(text(1, 512), "Acknowledged type from a node schema, such as player, string, builtin:player or list<string>."));
+                parameter.add("required", bool());
+                parameter.add("defaultJson", described(text(1, 8192), "An ordinary JSON default value. Omit to preserve an existing default. New parameters without a default are required unless required is false."));
+                parameter.add("clearDefault", bool());
+                choices.add(object(parameter, "op", name.equals("addParameter") ? "direction" : "parameterId", "name", "type"));
+            }
+            JsonObject parameter = new JsonObject();
+            parameter.add("op", constant("removeParameter"));
+            parameter.add("parameterId", text(36, 36));
+            choices.add(object(parameter, "op", "parameterId"));
             JsonObject operation = new JsonObject();
             operation.add("oneOf", choices);
             JsonObject operations = array(operation, 32);
@@ -86,11 +109,12 @@ final class ReSyncToolSchemas {
             activation.add("enum", activations);
             properties.add("activationState", activation);
             properties.add("displayName", described(text(0, 256), "For create, a nonempty display name. For save, an empty string. Apply must match the validated plan exactly."));
-            properties.add("path", described(text(0, 1024), "For create, a nonempty canonical relative asset path ending with the exact resource ID and .json. Use createPath from graph.template, or a path beneath its defaultFolder. For save, an empty string. Apply must match the validated plan exactly."));
+            properties.add("path", described(text(0, 1024), "For create, a canonical relative asset path beneath defaultFolder from a resource read or graph template, ending with the new resource ID and .json. For save, an empty string. Apply must match the validated plan exactly."));
             if (tool.equals("PLAN")) {
                 properties.add("document", text(2, 32768));
                 properties.add("expectedRevision", revision());
                 properties.add("mutationId", text(36, 36));
+                properties.add("validate", described(bool(), "Set true to validate this exact plan with the server before returning. Valid plans can be applied immediately without a separate validate call."));
                 return new AgentSchema(object(properties, "resourceKey", "operation", "activationState", "displayName", "path", "document", "expectedRevision"));
             }
             properties.add("planId", text(64, 64));
@@ -101,7 +125,9 @@ final class ReSyncToolSchemas {
             properties.add("query", text(0, 512));
             JsonObject type = text(1, 128);
             JsonArray types = new JsonArray();
-            for (String value : new String[]{"flow", "function", "command"}) types.add(value);
+            for (ReSyncResourceType value : ReSyncResourceType.values()) {
+                if (value.enabled() && value != ReSyncResourceType.PROJECT_METADATA) types.add(value.typeId());
+            }
             type.add("enum", types);
             properties.add("type", type);
             properties.add("after", text(0, 386));
@@ -116,9 +142,9 @@ final class ReSyncToolSchemas {
                 yield new AgentSchema(object(properties, "resourceKey"));
             }
             case "SCHEMA" -> {
-                properties.add("nodeId", text(1, 128));
-                properties.add("maxChars", integer(128, 32768));
-                yield new AgentSchema(object(properties, "resourceKey", "nodeId"));
+                properties.add("nodeId", described(text(1, 128), "For a graph, select a node from resource.read. Omit for a GUI or another resource document to read its server authoring contract."));
+                schemaRead(properties);
+                yield new AgentSchema(object(properties, "resourceKey"));
             }
             case "REFERENCES" -> {
                 properties.add("offset", integer(0, 4096));
@@ -137,7 +163,7 @@ final class ReSyncToolSchemas {
                 JsonObject row = new JsonObject();
                 row.add("definition", text(3, 257));
                 row.add("revision", revision());
-                if (tool.equals("DEFINITION")) row.add("descriptor", text(1, 32768));
+                if (tool.equals("DEFINITION")) schemaPage(row);
                 else { row.add("name", text(0, 512)); row.add("description", text(0, 8192)); }
                 properties.add("definitions", array(object(row, row.keySet().toArray(String[]::new)), 30));
                 properties.add("complete", bool());
@@ -148,6 +174,11 @@ final class ReSyncToolSchemas {
                 properties.add("document", text(2, 32768));
                 properties.add("format", text(1, 32));
                 properties.add("next", text(1, 512));
+                if (tool.equals("TEMPLATE")) {
+                    properties.add("expectedRevision", revision());
+                    properties.add("defaultFolder", text(0, 1024));
+                    properties.add("createPath", text(0, 4096));
+                }
                 if (tool.equals("EDIT")) {
                     properties.add("expectedRevision", revision());
                     JsonObject node = new JsonObject();
@@ -155,6 +186,14 @@ final class ReSyncToolSchemas {
                     node.add("nodeId", text(36, 36));
                     node.add("definition", text(3, 257));
                     properties.add("addedNodes", array(object(node, "ref", "nodeId", "definition"), 32));
+                    JsonObject parameter = new JsonObject();
+                    parameter.add("parameterId", text(36, 36));
+                    parameter.add("name", text(1, 128));
+                    parameter.add("direction", text(5, 6));
+                    parameter.add("typeJson", text(2, 8192));
+                    parameter.add("nodeId", text(36, 36));
+                    parameter.add("pin", text(1, 128));
+                    properties.add("parameters", array(object(parameter, "parameterId", "name", "direction", "typeJson", "nodeId", "pin"), 256));
                 }
             } else if (tool.equals("PLAN")) {
                 properties.add("planId", text(64, 64));
@@ -167,6 +206,8 @@ final class ReSyncToolSchemas {
                 properties.add("displayName", text(0, 256));
                 properties.add("path", text(0, 1024));
                 properties.add("validated", bool());
+                properties.add("validationStatus", text(1, 32));
+                properties.add("diagnostics", diagnostics());
                 properties.add("next", text(1, 512));
             } else if (tool.equals("APPLY")) {
                 properties.add("planId", text(64, 64));
@@ -176,6 +217,7 @@ final class ReSyncToolSchemas {
                 properties.add("payloadHash", text(0, 64));
                 properties.add("status", text(1, 64));
                 properties.add("durable", bool());
+                properties.add("recovered", bool());
             } else {
                 properties = new JsonObject();
                 properties.add("resource", text(5, 1024));
@@ -191,9 +233,7 @@ final class ReSyncToolSchemas {
                     return new AgentSchema(object(properties, "resource", "mutationId", "authorityEpoch", "status", "settled", "reason"));
                 }
                 properties.add("valid", bool());
-                JsonObject diagnostic = new JsonObject();
-                diagnostic.add("code", text(1, 256)); diagnostic.add("message", text(0, 512));
-                properties.add("diagnostics", array(object(diagnostic, "code", "message"), 50));
+                properties.add("diagnostics", diagnostics());
                 if (tool.equals("VALIDATE")) properties.add("planId", text(64, 64));
             }
             return new AgentSchema(object(properties, properties.keySet().toArray(String[]::new)));
@@ -201,28 +241,33 @@ final class ReSyncToolSchemas {
         JsonObject properties = tool.equals("SEARCH") ? stamp() : resource();
         switch (tool) {
             case "SEARCH" -> {
-                properties.add("scope", constant("Authoritative Graph Resources"));
+                properties.add("scope", constant("Authoritative Typed Resources"));
                 properties.add("viewRevision", text(64, 64));
                 JsonObject complete = new JsonObject();
                 complete.addProperty("const", true);
                 properties.add("serverComplete", complete);
                 properties.add("viewComplete", bool());
                 properties.add("next", text(0, 386));
-                properties.add("resources", array(object(resource(), resource().keySet().toArray(String[]::new)), 50));
+                JsonObject row = summary();
+                properties.add("resources", array(object(row, row.keySet().toArray(String[]::new)), 50));
             }
             case "READ" -> {
-                properties.add("scope", constant("Authoritative Graph Resources"));
+                properties.add("scope", constant("Authoritative Typed Resources"));
                 properties.add("payload", text(0, 32768));
                 properties.add("format", text(1, 64));
                 properties.add("payloadKind", text(0, 64));
+                properties.add("defaultFolder", text(0, 1024));
+                properties.add("createPath", text(0, 4096));
             }
             case "SCHEMA" -> {
-                properties.add("scope", constant("Selected Node Definition"));
-                properties.add("nodeId", text(1, 128));
+                properties.add("mutationId", text(0, 36));
+                properties.add("exists", bool());
+                properties.add("scope", text(1, 64));
+                properties.add("nodeId", text(0, 128));
                 properties.add("definition", text(3, 257));
                 properties.add("definitionRevision", revision());
                 properties.add("state", text(1, 64));
-                properties.add("descriptor", text(1, 32768));
+                schemaPage(properties);
             }
             case "REFERENCES" -> {
                 properties.add("scope", constant("Declared Function Bindings"));
@@ -244,18 +289,48 @@ final class ReSyncToolSchemas {
         return new AgentSchema(object(properties, properties.keySet().toArray(String[]::new)));
     }
 
+    private static void schemaRead(JsonObject properties) {
+        properties.add("pointer", described(text(0, 2048), "JSON pointer into the acknowledged schema. Use /pins to page pins, /pins/0 for one pin, or a pointer returned by a field-index view."));
+        properties.add("offset", integer(0, 65536));
+        properties.add("limit", integer(1, 50));
+        properties.add("maxChars", integer(128, 32768));
+    }
+
+    private static JsonObject diagnostics() {
+        JsonObject diagnostic = new JsonObject();
+        diagnostic.add("code", text(1, 256));
+        diagnostic.add("message", text(0, 512));
+        for (String field : List.of("remediation", "nodeId", "pinId", "sourceId", "value", "reason", "branchId", "elementId")) diagnostic.add(field, text(0, 512));
+        return array(object(diagnostic, "code", "message"), 50);
+    }
+
+    private static void schemaPage(JsonObject properties) {
+        properties.add("descriptor", text(1, 32768));
+        properties.add("pointer", text(0, 2048));
+        properties.add("view", text(1, 32));
+        properties.add("complete", bool());
+        properties.add("nextOffset", integer(0, 65536));
+        properties.add("total", integer(0, 65536));
+    }
+
     private static JsonObject resourceKey() {
         JsonObject schema = text(5, 386);
         JsonArray examples = new JsonArray();
         examples.add("restudio.resync/flow/00000000-0000-0000-0000-000000000000");
         schema.add("examples", examples);
         schema.addProperty("pattern", "^[^/]+/[^/]+/[^/]+$");
-        schema.addProperty("description", "Canonical owner/type/id From Find ReSync Resources Or The Current Screen Facts. For Graphs Use restudio.resync/flow/<id>, restudio.resync/function/<id> Or restudio.resync/command/<id>");
+        schema.addProperty("description", "Canonical owner/type/id from resource search or current screen facts. Preserve the exact registered type, such as restudio.resync/gui/<id> or restudio.resync/recipe_definition/<id>. Graphs use flow, function or command.");
         return schema;
     }
 
     private static JsonObject resource() {
         JsonObject properties = stamp();
+        summary().entrySet().forEach(entry -> properties.add(entry.getKey(), entry.getValue()));
+        return properties;
+    }
+
+    private static JsonObject summary() {
+        JsonObject properties = new JsonObject();
         properties.add("resourceKey", resourceKey());
         properties.add("revision", revision());
         properties.add("mutationId", text(36, 36));

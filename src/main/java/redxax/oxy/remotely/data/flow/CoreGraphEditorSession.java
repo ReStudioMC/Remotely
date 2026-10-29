@@ -1342,7 +1342,7 @@ public final class CoreGraphEditorSession {
     }
 
     private static String locatorIdentity(ServerResourceLocator locator) {
-        return IdentityCodec.encodeLocator(Objects.requireNonNull(locator, "Resource locator is required")).canonicalText();
+        return IdentityCodec.locatorIdentity(locator);
     }
 
     private static AuthoringTemplatePayload.Kind graphTemplateKind(GraphDocument graph) {

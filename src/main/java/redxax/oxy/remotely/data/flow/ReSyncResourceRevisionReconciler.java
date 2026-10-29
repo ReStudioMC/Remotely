@@ -8,10 +8,10 @@ import restudio.resync.flow.cache.GraphResourceState;
 import restudio.resync.flow.identity.ServerResourceLocator;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Map;
 
 public final class ReSyncResourceRevisionReconciler {
     public enum Outcome {
@@ -50,6 +50,8 @@ public final class ReSyncResourceRevisionReconciler {
                 result.authorityEpoch(), result.deleted());
         }
     }
+
+    public record ResourceIdentity(String typeId, String resourceId, Stamp stamp) { }
 
     public enum EpochOutcome {
         CURRENT,
@@ -108,6 +110,7 @@ public final class ReSyncResourceRevisionReconciler {
 
     private final Map<ResourceKey, ResourceResult> accepted = BrowserSafeState.map();
     private final Map<String, Long> authorityEpochs = BrowserSafeState.map();
+    private final Map<String, List<ResourceIdentity>> identities = new LinkedHashMap<>();
     private final CoreGraphResourceCache graphResources = new CoreGraphResourceCache();
 
     public record Snapshot(Map<String, ResourceResult> accepted, Map<String, Long> authorityEpochs,
@@ -128,6 +131,7 @@ public final class ReSyncResourceRevisionReconciler {
     public synchronized void restore(Snapshot snapshot) {
         Objects.requireNonNull(snapshot, "Resource reconciliation snapshot is required");
         accepted.clear();
+        identities.clear();
         snapshot.accepted().values().forEach(value -> accepted.put(
             new ResourceKey(value.serverId(), value.typeId(), value.resourceId()), copy(value)));
         authorityEpochs.clear();
@@ -255,6 +259,7 @@ public final class ReSyncResourceRevisionReconciler {
         }
         if (admission.outcome() == Outcome.APPLIED) {
             accepted.put(key, copy(incoming));
+            identities.remove(incoming.serverId());
             return new Decision(Outcome.APPLIED, incoming);
         }
         return new Decision(Outcome.DUPLICATE, copy(current));
@@ -278,7 +283,16 @@ public final class ReSyncResourceRevisionReconciler {
         } else {
             accepted.put(key, copy(admission.current()));
         }
+        identities.remove(incoming.serverId());
         return true;
+    }
+
+    public synchronized List<ResourceIdentity> identities(String serverId) {
+        String normalized = serverId == null ? "" : serverId.trim();
+        return identities.computeIfAbsent(normalized, server -> accepted.entrySet().stream()
+            .filter(entry -> entry.getKey().serverId().equals(server))
+            .map(entry -> new ResourceIdentity(entry.getKey().typeId(), entry.getKey().resourceId(), Stamp.from(entry.getValue())))
+            .toList());
     }
 
     public ResourceResult get(String serverId, String typeId, String resourceId) {
@@ -297,6 +311,7 @@ public final class ReSyncResourceRevisionReconciler {
     public synchronized void clearServer(String serverId) {
         String normalized = serverId == null ? "" : serverId.trim();
         accepted.keySet().removeIf(key -> key.serverId().equals(normalized));
+        identities.remove(normalized);
         graphResources.clearServer(normalized);
     }
 
@@ -331,6 +346,7 @@ public final class ReSyncResourceRevisionReconciler {
 
     private void resetForEpoch(String serverId, long authorityEpoch) {
         accepted.keySet().removeIf(key -> key.serverId().equals(serverId));
+        identities.remove(serverId);
         Map<ServerResourceLocator, GraphDraft> drafts = new LinkedHashMap<>();
         graphResources.drafts().forEach((resource, draft) -> {
             if (resource.serverId().canonicalText().equals(serverId)) {

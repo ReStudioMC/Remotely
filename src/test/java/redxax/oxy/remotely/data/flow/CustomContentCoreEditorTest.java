@@ -145,6 +145,32 @@ class CustomContentCoreEditorTest {
     }
 
     @Test
+    void embeddedDraftPreservesTheCompleteAggregateAndOriginalAbilityTargets() {
+        CustomContentDefinition content = content();
+        JsonObject original = JsonParser.parseString(FlowSerializer.serializeCustomContent(content)).getAsJsonObject();
+        original.addProperty("flowId", "external-default");
+        original.add("future", JsonParser.parseString("{\"keep\":[1,true,\"value\"]}"));
+        original.add("abilities", JsonParser.parseString("[{\"id\":\"custom-binding\",\"trigger\":\"item.use\",\"flowId\":\"content.item.item\",\"rule\":{\"cooldownTicks\":37},\"future\":true},{\"id\":\"external-binding\",\"trigger\":\"item.drop\",\"flowId\":\"external-flow\"}]"));
+        JsonObject snapshot = original.deepCopy();
+        CoreGraphEditorSession session = open(FlowSerializer.deserializeCustomContent(original.toString()), 4);
+        session.setNodePosition(ACTION, 320, 240);
+        session.setNodeValue(ACTION, PinId.of("value"), TypedValue.value(STRING, "Edited"));
+
+        JsonObject edited = CustomContentCoreEditor.materializeDocument(session, original, publication(), entries());
+
+        assertEquals(snapshot, original);
+        assertEquals(snapshot.getAsJsonObject("graph").get("id"), edited.getAsJsonObject("graph").get("id"));
+        JsonObject enclosing = edited.deepCopy();
+        enclosing.remove("graph");
+        snapshot.remove("graph");
+        assertEquals(snapshot, enclosing);
+        CoreGraphEditorSession reopened = open(FlowSerializer.deserializeCustomContent(edited.toString()), 5);
+        GraphNode action = reopened.graphDocument().nodes().stream().filter(node -> node.instanceId().equals(ACTION)).findFirst().orElseThrow();
+        assertEquals(320, action.x());
+        assertEquals("Edited", action.values().get(PinId.of("value")).value().value());
+    }
+
+    @Test
     void legacyCollectionOrderDoesNotChangeCanonicalCoreDocument() {
         String expected = null;
         for (int order = 0; order < 8; order++) {
@@ -263,6 +289,17 @@ class CustomContentCoreEditorTest {
             Map.of("unrelatedCatalogNote", "changed"));
         List<CatalogCachePublication.Entry> changedEntries = new ArrayList<>(entries());
         changedEntries.add(entry("unrelated", 1, List.of(pin("unused", "input", "number")), Map.of()));
+        JsonObject updated = JsonParser.parseString(changedEntries.getFirst().data().canonicalText()).getAsJsonObject();
+        updated.addProperty("description", "Updated Content Help");
+        updated.getAsJsonArray("pins").get(0).getAsJsonObject().addProperty("description", "Updated Pin Help");
+        JsonObject authored = updated.getAsJsonObject("metadata").getAsJsonObject("authoredSource");
+        authored.addProperty("description", "Updated Content Help");
+        JsonObject provenance = new JsonObject();
+        provenance.addProperty("sourceHash", "f".repeat(64));
+        authored.add("sourceProvenance", provenance);
+        CatalogCachePublication.Entry root = changedEntries.getFirst();
+        changedEntries.set(0, CatalogCachePublication.Entry.present(root.definitionKey(), root.revision(), root.state(),
+            root.requiredCapabilities(), root.opaque(), new CatalogCacheOpaque(CanonicalJson.canonicalBytes(CanonicalJson.parse(updated.toString())))));
 
         CoreGraphEditorSession reopened = CustomContentCoreEditor.prepare(saved, RESOURCE, 5, changed, changedEntries);
         assertEquals(binding, reopened.catalogBinding());

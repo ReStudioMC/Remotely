@@ -481,7 +481,7 @@ public final class CoreGraphResourceProjection {
     }
 
     private static boolean exactLocator(ServerResourceLocator first, ServerResourceLocator second) {
-        return IdentityCodec.encodeLocator(first).canonicalText().equals(IdentityCodec.encodeLocator(second).canonicalText());
+        return IdentityCodec.sameLocator(first, second);
     }
 
     private static Set<ContractRef<CapabilityId>> unsupportedCapabilities(

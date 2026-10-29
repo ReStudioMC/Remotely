@@ -729,7 +729,7 @@ public final class AutomationDefinitionDraft {
             case "list", "set", "queue", "stack" -> element.isJsonArray();
             case "string", "function", "flow_id", "command_id", "custom_content_id", "gui_id",
                  "scoreboard_id", "tab_id", "chat_id", "motd_profile_id", "message_rule_id", "recipe_id",
-                 "text_template_id", "advancement_tree_id", "dialog_id", "trade_profile_id", "npc_id",
+                 "text_template_id", "advancement_tree_id", "dialog_id", "trade_profile_id", "npc_id", "nametag_id",
                  "loot_table_id", "worldgen_id", "uuid", "gamemode", "difficulty", "entity_type",
                  "enchantment", "sound", "permission", "permission_group", "team", "region" ->
                 element.isJsonPrimitive() && element.getAsJsonPrimitive().isString();

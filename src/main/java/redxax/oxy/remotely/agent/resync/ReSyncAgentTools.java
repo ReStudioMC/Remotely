@@ -1,18 +1,25 @@
 package redxax.oxy.remotely.agent.resync;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.Gson;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncAccess;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
+import redxax.oxy.remotely.data.flow.ReSyncResourceRevisionReconciler;
+import redxax.oxy.remotely.data.flow.ReSyncResourceRevisionReconciler.ResourceIdentity;
 import redxax.oxy.remotely.data.flow.CoreGraphDocumentAuthoringAdapter;
 import redxax.oxy.remotely.data.flow.CoreGraphAuthoringAdapter;
 import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
+import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
+import redxax.oxy.remotely.data.flow.CustomContentCoreEditor;
 import redxax.oxy.remotely.data.flow.ReSyncGenericDescriptorProjection;
 import redxax.oxy.remotely.data.flow.ReSyncTypedInteractionProjection;
 import redxax.oxy.remotely.flow.data.FlowNode;
+import redxax.oxy.remotely.flow.data.CustomContentGraphAdapter;
+import redxax.oxy.remotely.flow.data.FlowSerializer;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import java.time.Duration;
 import redxax.oxy.remotely.data.flow.ReSyncCatalogPublicationProjection;
@@ -37,6 +44,8 @@ import restudio.resync.flow.cache.GraphResourceState;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.graph.FunctionBinding;
+import restudio.resync.flow.graph.FunctionBoundaryPins;
+import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.GraphDocumentCodec;
@@ -46,11 +55,14 @@ import restudio.resync.flow.graph.GraphPassthrough;
 import restudio.resync.flow.graph.PinValue;
 import restudio.resync.flow.command.CommandGraphContract;
 import restudio.resync.flow.function.FunctionSourceDocument;
+import restudio.resync.flow.function.FunctionParameterContract;
+import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocumentCodec;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.BranchId;
 import restudio.resync.flow.identity.ConnectionId;
+import restudio.resync.flow.identity.FunctionParameterId;
 import restudio.resync.flow.identity.NodeInstanceId;
 import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.RepeatableElementId;
@@ -66,6 +78,7 @@ import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperation;
+import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
@@ -73,6 +86,8 @@ import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ResourceKey;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -96,7 +111,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private static final int MAX_OUTPUT_BYTES = 65536;
     private static final CanonicalLimits READ_LIMITS = new CanonicalLimits(MAX_PAYLOAD, MAX_PAYLOAD, 32, 8192,
         MAX_PAYLOAD, MAX_PAYLOAD, 128, 128, 4096, 38, 18, true);
-    private static final String SCOPE = "Authoritative Graph Resources";
+    private static final String SCOPE = "Authoritative Typed Resources";
     private static final Gson JSON = new Gson();
     private final Function<String, ReSyncFlowClient> clients;
     private final ReSyncAccess access;
@@ -121,7 +136,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         List<AgentHandler> handlers = new ArrayList<>();
         for (Tool tool : Tool.values()) handlers.add(new Handler(tool));
         contribution = new AgentContribution(List.of(new AgentPack("resync", "ReSync",
-            "Create, edit and inspect ReSync graphs through their authoritative server.", AgentPack.Policy.ENABLED)), handlers);
+            "Create, edit and inspect ReSync resources through their authoritative server.", AgentPack.Policy.ENABLED)), handlers);
     }
 
     public AgentContribution contribution() {
@@ -188,24 +203,39 @@ public final class ReSyncAgentTools implements AutoCloseable {
                                        ReSyncFlowClient client, Fence before) {
         BooleanSupplier admitted = () -> {
             try {
-                return context.authority().current() && !closed && clients.apply(target.id()) == client && before.equals(fence(target, client));
+                return context.authority().current() && !closed && clients.apply(target.id()) == client
+                    && (tool == Tool.APPLY ? connectionCurrent(target, client, before) : before.equals(fence(target, client)));
             } catch (RuntimeException failure) { return false; }
         };
         Lane lane = lane(target, client);
         JsonObject args = invocation.arguments();
         if (tool == Tool.SEARCH) {
             Async<Void> hydration = Async.completed(null);
-            for (String type : text(args, "type", "").isEmpty() ? List.of("flow", "function", "command") : List.of(args.get("type").getAsString())) {
+            List<String> types = new ArrayList<>();
+            String selected = text(args, "type", "");
+            for (ReSyncResourceType type : ReSyncResourceType.values()) {
+                if (supported(type) && (selected.isEmpty() || selected.equals(type.typeId()))
+                    && client.resourceOperationAvailable(type, ResourceOperationKind.LIST)) types.add(type.typeId());
+            }
+            if (!selected.isEmpty() && types.isEmpty()) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The selected resource type does not advertise typed discovery");
+            for (String type : types) {
                 if (lane.hydrated(before, type)) continue;
                 ResourceListRequest request = new ResourceListRequest(ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(type)), null, 100, null);
-                hydration = hydration.thenCompose(ignored -> client.requestCoreResource(request, admitted).thenAccept(response -> lane.hydrate(before, type)));
+                hydration = hydration.thenCompose(ignored -> client.requestResource(request, admitted).thenAccept(response -> lane.hydrate(before, type)));
             }
             return hydration.thenApplyAsync(ignored -> perform(tool, context, target, invocation));
         }
         if (Set.of(Tool.READ, Tool.SCHEMA, Tool.REFERENCES).contains(tool)) {
             ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
-            if (client.coreGraphResourceCache().state(resource).isPresent()) return Async.supplyAsync(() -> perform(tool, context, target, invocation));
-            return client.requestCoreResource(new ResourceLoadRequest(resource), admitted).thenApplyAsync(response -> perform(tool, context, target, invocation));
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+            if (!supported(type)) throw new IllegalArgumentException("A registered ReSync resource type is required");
+            if (tool == Tool.SCHEMA && !type.isGraph()) {
+                return resourceSchema(lane, before, target, client, invocation, resource, admitted);
+            }
+            if (tool == Tool.SCHEMA && !args.has("nodeId")) throw new IllegalArgumentException("A graph node schema requires nodeId from the resource document");
+            if (tool == Tool.REFERENCES && !type.isGraph()) throw new IllegalArgumentException("Function references apply to graph resources. Use resync.resource.schema for this resource's authoring contract");
+            if (readable(client, resource)) return Async.supplyAsync(() -> perform(tool, context, target, invocation));
+            return client.requestResource(new ResourceLoadRequest(resource), admitted).thenApplyAsync(response -> perform(tool, context, target, invocation));
         }
         if (tool == Tool.CATALOG || tool == Tool.DEFINITION) {
             return Async.supplyAsync(() -> checked(target, client, before, catalog(lane, before, args, tool == Tool.DEFINITION)));
@@ -215,8 +245,8 @@ public final class ReSyncAgentTools implements AutoCloseable {
             ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
             Async<Void> loaded = Async.completed(null);
             if ((!args.has("document") || !"0".equals(args.get("expectedRevision").getAsString()))
-                && client.coreGraphResourceCache().state(resource).isEmpty()) {
-                loaded = client.requestCoreResource(new ResourceLoadRequest(resource), admitted).thenAccept(ignored -> {});
+                && !readable(client, resource)) {
+                loaded = client.requestResource(new ResourceLoadRequest(resource), admitted).thenAccept(ignored -> {});
             }
             return loaded.thenApplyAsync(ignored -> {
                 if (!admitted.getAsBoolean()) throw new Rejected(AgentResult.Status.STALE, "The draft authority changed.");
@@ -226,7 +256,25 @@ public final class ReSyncAgentTools implements AutoCloseable {
             });
         }
         if (tool == Tool.PLAN) {
-            return Async.supplyAsync(() -> checked(target, client, before, preparePlan(lane, before, context, target, args)));
+            return Async.supplyAsync(() -> preparePlan(lane, before, context, target, args)).thenCompose(result -> {
+                if (!args.has("validate") || !args.get("validate").getAsBoolean()) return Async.completed(checked(target, client, before, result));
+                Plan prepared = lane.plan(result.get("planId").getAsString());
+                requirePlan(prepared, before, context, target, lane);
+                UUID validation = lane.beginValidation(prepared);
+                ResourceAuthoringQuery query = new ResourceAuthoringQuery(prepared.create ? ResourceAuthoringQuery.Kind.CREATE : ResourceAuthoringQuery.Kind.SAVE,
+                        prepared.resource, prepared.expectedRevision, prepared.mutationId, prepared.payload, null, prepared.presentation);
+                return client.requestResourceAuthoring(query, admitted).thenApplyAsync(response -> {
+                    requirePlan(prepared, before, context, target, lane);
+                    JsonObject outcome = queryResult(response);
+                    boolean valid = outcome.get("valid").getAsBoolean();
+                    if (valid) lane.validated(prepared, validation);
+                    result.addProperty("validated", valid);
+                    result.add("validationStatus", outcome.get("status"));
+                    result.add("diagnostics", outcome.get("diagnostics"));
+                    result.addProperty("next", valid ? "Apply this exact validated plan with its original mutation identity and effects" : "Correct the reported node, pin or document fields, then prepare a fresh plan");
+                    return checked(target, client, before, result);
+                });
+            });
         }
         if (tool == Tool.STATUS) {
             ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.STATUS,
@@ -236,18 +284,24 @@ public final class ReSyncAgentTools implements AutoCloseable {
         }
         if (tool == Tool.DIAGNOSTICS) {
             ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
-            Async<?> loaded = client.coreGraphResourceCache().state(resource).isPresent() ? Async.completed(null)
-                : client.requestCoreResource(new ResourceLoadRequest(resource), admitted);
+            Async<?> loaded = readable(client, resource) ? Async.completed(null)
+                : client.requestResource(new ResourceLoadRequest(resource), admitted);
             return loaded.thenCompose(ignored -> Async.supplyAsync(() -> {
-                GraphResourceState state = client.coreGraphResourceCache().state(resource).orElseThrow();
+                ResourceStamp state = ResourceStamp.current(client, resource);
+                if (state == null) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The resource has no acknowledged server state");
                 requireCurrent(lane, before, state);
-                if (state.tombstone() || !Long.toString(state.revision()).equals(invocation.expectedRevision())) {
+                if (state.deleted() || !Long.toString(state.revision()).equals(invocation.expectedRevision())) {
                     throw new Rejected(AgentResult.Status.CONFLICT, "Read the current live resource revision before requesting diagnostics.");
                 }
-                Object document = state.functionSourceDocument() == null ? state.graphDocument() : state.functionSourceDocument();
                 UUID mutation = UUID.randomUUID();
-                var payload = ResourcePayloadCodecs.json().canonicalize(client.prepareCoreGraphPayload(
-                    ReSyncResourceType.byTypeId(resource.resourceType().value()), document, state.revision(), mutation, state.activationState()));
+                ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+                Map<String, Object> prepared;
+                if (type.isGraph()) {
+                    GraphResourceState graph = client.coreGraphResourceCache().state(resource).orElseThrow();
+                    Object document = graph.functionSourceDocument() == null ? graph.graphDocument() : graph.functionSourceDocument();
+                    prepared = client.prepareCoreGraphPayload(type, document, state.revision(), mutation, graph.activationState());
+                } else prepared = document(lane.payload(before, state));
+                var payload = ResourcePayloadCodecs.json().canonicalize(prepared);
                 return new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SAVE, resource, state.revision(), mutation, payload);
             }).thenCompose(query -> client.requestResourceAuthoring(query, admitted))
                 .thenApplyAsync(response -> checked(target, client, before, queryResult(response))));
@@ -256,11 +310,12 @@ public final class ReSyncAgentTools implements AutoCloseable {
         requirePlan(plan, before, context, target, lane);
         if (tool == Tool.VALIDATE) {
             ResourceAuthoringQuery query = new ResourceAuthoringQuery(plan.create ? ResourceAuthoringQuery.Kind.CREATE : ResourceAuthoringQuery.Kind.SAVE,
-                plan.resource, plan.expectedRevision, plan.mutationId, plan.payload);
+                plan.resource, plan.expectedRevision, plan.mutationId, plan.payload, null, plan.presentation);
+            UUID validation = lane.beginValidation(plan);
             return client.requestResourceAuthoring(query, admitted).thenApplyAsync(response -> {
                 requirePlan(plan, before, context, target, lane);
                 JsonObject result = queryResult(response);
-                if (result.has("valid") && result.get("valid").getAsBoolean()) lane.validated(plan);
+                if (result.has("valid") && result.get("valid").getAsBoolean()) lane.validated(plan, validation);
                 result.addProperty("planId", plan.id);
                 return checked(target, client, before, result);
             });
@@ -277,7 +332,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         }
         ResourceOperation operation = plan.create ? new ResourceCreateRequest<>(plan.resource, plan.payload, plan.mutationId, plan.presentation)
             : new ResourceSaveRequest<>(plan.resource, plan.expectedRevision, plan.payload, plan.mutationId);
-        return client.requestCoreResource(operation, plan.expectedRevision, admitted).thenApplyAsync(response -> {
+        return client.requestResource(operation, plan.expectedRevision, admitted).thenApplyAsync(response -> {
             JsonObject result = stamp(before);
             result.addProperty("planId", plan.id);
             result.addProperty("resourceKey", plan.resource.key().canonicalText());
@@ -287,10 +342,41 @@ public final class ReSyncAgentTools implements AutoCloseable {
             result.addProperty("status", response.status().name().toLowerCase(Locale.ROOT));
             result.addProperty("durable", response.kind() == ProtocolEnvelope.Kind.ACK
                 && (response.status() == ProtocolEnvelope.Status.OK || response.status() == ProtocolEnvelope.Status.ACCEPTED));
+            result.addProperty("recovered", false);
             if (response.kind() == ProtocolEnvelope.Kind.CONFLICT) return new AgentResult(AgentResult.Status.CONFLICT, result,
                 "The authoritative head changed. Read it and prepare a new plan.", "");
-            return checked(target, client, before, result);
-        });
+            return checked(target, client, before, result, true);
+        }).exceptionallyCompose(failure -> recoverApply(before, target, client, plan, admitted));
+    }
+
+    private Async<AgentResult> recoverApply(Fence before, AgentTarget target, ReSyncFlowClient client,
+                                             Plan plan, BooleanSupplier admitted) {
+        String uncertain = "The apply outcome is uncertain. Query resync.mutation.status with resourceKey "
+                + plan.resource.key().canonicalText() + " and original mutationId " + plan.mutationId + " before retrying";
+        if (!admitted.getAsBoolean()) return Async.failed(new Rejected(AgentResult.Status.UNAVAILABLE, uncertain));
+        ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.STATUS, plan.resource, 0L, plan.mutationId, null);
+        return client.requestResourceAuthoring(query, admitted).thenApplyAsync(response -> {
+            JsonObject receipt = queryResult(response);
+            if (!plan.resource.canonicalText().equals(receipt.get("resource").getAsString())
+                    || !plan.mutationId.toString().equals(receipt.get("mutationId").getAsString())) {
+                throw new Rejected(AgentResult.Status.STALE, "The recovery receipt does not identify the original resource mutation");
+            }
+            String status = receipt.get("status").getAsString();
+            boolean settled = receipt.get("settled").getAsBoolean();
+            if (!settled || !Set.of("applied", "rejected").contains(status)) throw new Rejected(AgentResult.Status.UNAVAILABLE,
+                    uncertain + ". Receipt status: " + status);
+            JsonObject result = stamp(before);
+            result.addProperty("planId", plan.id);
+            result.addProperty("resourceKey", plan.resource.key().canonicalText());
+            result.addProperty("mutationId", plan.mutationId.toString());
+            result.add("revision", receipt.get("revision"));
+            result.add("payloadHash", receipt.get("payloadHash"));
+            result.addProperty("status", status);
+            result.addProperty("durable", "applied".equals(status));
+            result.addProperty("recovered", true);
+            AgentResult checked = checked(target, client, before, result, true);
+            return "applied".equals(status) ? checked : new AgentResult(AgentResult.Status.INVALID, result, receipt.get("reason").getAsString(), "");
+        }).exceptionally(failure -> failure(new Rejected(AgentResult.Status.UNAVAILABLE, uncertain)));
     }
 
     private static AgentResult failure(AgentContext context, Throwable failure) {
@@ -312,7 +398,20 @@ public final class ReSyncAgentTools implements AutoCloseable {
     }
 
     private AgentResult checked(AgentTarget target, ReSyncFlowClient client, Fence before, JsonObject result) {
-        if (!before.equals(fence(target, client))) throw new Rejected(AgentResult.Status.STALE, "The ReSync authority or catalog changed during the request.");
+        return checked(target, client, before, result, false);
+    }
+
+    private boolean connectionCurrent(AgentTarget target, ReSyncFlowClient client, Fence before) {
+        var connection = client.handshakeObservation();
+        return !closed && clients.apply(target.id()) == client && target.connectionGeneration().equals(before.targetGeneration())
+            && client.isConnectedState() && connection.authenticated() && connection.activeGeneration() == before.transportGeneration()
+            && client.resourceRevisionReconciler().authorityEpoch(before.catalog().serverId().canonicalText()) == before.authorityEpoch();
+    }
+
+    private AgentResult checked(AgentTarget target, ReSyncFlowClient client, Fence before, JsonObject result, boolean receipt) {
+        if (!(receipt ? connectionCurrent(target, client, before) : before.equals(fence(target, client)))) {
+            throw new Rejected(AgentResult.Status.STALE, "The ReSync authority or catalog changed during the request.");
+        }
         if (result.toString().getBytes(StandardCharsets.UTF_8).length > MAX_OUTPUT_BYTES) {
             throw new Rejected(AgentResult.Status.UNAVAILABLE, "The result exceeds the bounded output size. Request a smaller page.");
         }
@@ -322,6 +421,53 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private static JsonObject queryResult(ProtocolEnvelope<Map<String, Object>> response) {
         if (!(response.body() instanceof ProtocolBody.ControlResponse control)) throw new Rejected(AgentResult.Status.FAILED, "The server returned no authoring result.");
         return JSON.toJsonTree(control.values()).getAsJsonObject();
+    }
+
+    private Async<AgentResult> resourceSchema(Lane lane, Fence before, AgentTarget target, ReSyncFlowClient client,
+                                               AgentInvocation invocation, ServerResourceLocator resource, BooleanSupplier admitted) {
+        if (!client.resourceSchemasAvailable()) throw new Rejected(AgentResult.Status.UNAVAILABLE, "This ReSync server needs an update to expose resource authoring schemas");
+        ResourceStamp baseline = ResourceStamp.current(client, resource);
+        long expected = invocation.expectedRevision().isEmpty() ? baseline == null ? 0L : baseline.revision()
+                : Long.parseLong(invocation.expectedRevision());
+        return documentSchema(before, client, resource, expected, admitted).thenApplyAsync(schema -> {
+            if (!Objects.equals(baseline, ResourceStamp.current(client, resource))) throw new Rejected(AgentResult.Status.STALE,
+                    "The resource changed during schema inspection");
+            JsonObject result = baseline == null ? stamp(before) : row(before, baseline);
+            if (baseline == null) {
+                result.addProperty("resourceKey", resource.key().canonicalText());
+                result.add("revision", schema.get("revision"));
+                result.addProperty("mutationId", "");
+                result.addProperty("payloadHash", "");
+                result.addProperty("deleted", false);
+            }
+            result.addProperty("exists", !schema.has("exists") || schema.get("exists").getAsBoolean());
+            result.addProperty("scope", "Resource Document");
+            result.addProperty("nodeId", "");
+            result.add("definition", schema.get("definition"));
+            result.add("definitionRevision", schema.get("definitionRevision"));
+            result.addProperty("state", "available");
+            lane.documentDescriptor(before, schema).read(invocation.arguments()).write(result);
+            return checked(target, client, before, result);
+        });
+    }
+
+    private Async<JsonObject> documentSchema(Fence before, ReSyncFlowClient client, ServerResourceLocator resource,
+                                             long revision, BooleanSupplier admitted) {
+        if (!client.resourceSchemasAvailable()) throw new Rejected(AgentResult.Status.UNAVAILABLE, "This ReSync server needs an update to expose resource authoring schemas");
+        ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SCHEMA, resource,
+                revision, UUID.randomUUID(), null);
+        return client.requestResourceAuthoring(query, admitted).thenApplyAsync(response -> {
+            if (!admitted.getAsBoolean()) throw new Rejected(AgentResult.Status.STALE, "The schema authority changed");
+            JsonObject schema = queryResult(response);
+            String status = schema.get("status").getAsString();
+            if (!"available".equals(status)) throw new Rejected("conflict".equals(status) ? AgentResult.Status.CONFLICT : AgentResult.Status.UNAVAILABLE,
+                    schema.get("reason").getAsString());
+            if (!Long.toString(revision).equals(schema.get("revision").getAsString())
+                    || !resource.type().canonicalText().equals(schema.get("definition").getAsString())) {
+                throw new Rejected(AgentResult.Status.STALE, "The server schema did not match the requested resource type and revision");
+            }
+            return schema;
+        });
     }
 
     private JsonObject catalog(Lane lane, Fence before, JsonObject args, boolean exact) {
@@ -340,7 +486,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
             JsonObject value = new JsonObject();
             value.addProperty("definition", row.key);
             value.addProperty("revision", Long.toString(row.entry.revision()));
-            if (exact) value.addProperty("descriptor", lane.descriptor(before, row.entry));
+            if (exact) lane.descriptor(before, row.entry).read(args).write(value);
             else {
                 value.addProperty("name", row.name);
                 value.addProperty("description", row.description);
@@ -358,6 +504,32 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private Async<AgentResult> template(Lane lane, Fence before, AgentTarget target, ReSyncFlowClient client,
                                         JsonObject args, BooleanSupplier admission) {
         ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (!supported(resourceType)) throw new IllegalArgumentException("A registered ReSync resource key is required");
+        if (!resourceType.isGraph()) {
+            ResourceStamp baseline = ResourceStamp.current(client, resource);
+            long revision = baseline == null ? 0L : baseline.revision();
+            return documentSchema(before, client, resource, revision, admission).thenApplyAsync(schema -> {
+                if (!Objects.equals(baseline, ResourceStamp.current(client, resource))) throw new Rejected(AgentResult.Status.STALE, "The resource changed during template preparation");
+                if (schema.has("exists") && schema.get("exists").getAsBoolean()) throw new Rejected(AgentResult.Status.CONFLICT, "This resource already exists. Read and edit its current document");
+                Descriptor descriptor = lane.documentDescriptor(before, schema);
+                JsonObject contract = descriptor.root().getAsJsonObject();
+                if (!contract.has("template") || !contract.get("template").isJsonObject()) throw new Rejected(AgentResult.Status.UNAVAILABLE,
+                        "This resource schema has no create template. Update ReSync or construct the document from its declared fields");
+                JsonObject draft = contract.getAsJsonObject("template").deepCopy();
+                draft.addProperty("id", resource.id());
+                JsonObject result = stamp(before);
+                result.addProperty("resourceKey", resource.key().canonicalText());
+                result.addProperty("defaultFolder", resourceType.defaultFolder());
+                result.addProperty("createPath", FlowManager.canonicalResourcePath(resourceType, resource.id(), resourceType.defaultFolder()));
+                result.addProperty("authoringChecksum", client.activeCatalogAuthoringChecksum().orElseThrow().canonicalText());
+                result.addProperty("document", CanonicalJson.canonicalize(document(draft.toString()), READ_LIMITS));
+                result.addProperty("format", "resource-document");
+                result.addProperty("expectedRevision", Long.toString(revision));
+                result.addProperty("next", "Edit this complete resource document using resource.schema. Replace declared template inputs such as $targetId with discovered resource IDs. Use graph.plan with operation create, expectedRevision " + revision + " and the requested path, then validate and apply");
+                return checked(target, client, before, result);
+            });
+        }
         Async<AgentResult> result = Async.pending();
         CoreGraphDocumentAuthoringAdapter[] holder = new CoreGraphDocumentAuthoringAdapter[1];
         holder[0] = new CoreGraphDocumentAuthoringAdapter((id, request, consumer) -> client.requestAuthoringTemplate(id, request, response -> {
@@ -375,6 +547,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
                 value.addProperty("authoringChecksum", accepted.authoringPublicationChecksum().canonicalText());
                 value.addProperty("document", accepted.editorSession().canonicalPayloadJson());
                 value.addProperty("format", accepted.draft().functionSourceDocument() == null ? "graph-document" : "function-source");
+                value.addProperty("expectedRevision", "0");
                 value.addProperty("next", "Use resync.catalog.search and resync.catalog.schema to choose exact definitions and pins. Pass this document to resync.graph.edit with expectedRevision 0 and semantic operations, then use its returned document in resync.graph.plan. Do not invent canonical node JSON.");
                 result.complete(checked(target, client, before, value));
             } catch (RuntimeException failure) { result.complete(failure(failure)); }
@@ -389,19 +562,29 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private JsonObject edit(Lane lane, Fence before, JsonObject args) {
         ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
         ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
-        if (type == null || !type.isGraph()) throw new IllegalArgumentException("A Flow, Function or Command key is required");
+        boolean embedded = type == ReSyncResourceType.CUSTOM_CONTENT;
+        if (type == null || !type.isGraph() && !embedded) throw new IllegalArgumentException("A Flow, Function, Command or custom content key is required");
         long expected = Long.parseLong(args.get("expectedRevision").getAsString());
-        GraphResourceState state = lane.client.coreGraphResourceCache().state(resource).orElse(null);
-        ResourceStamp baseline = state == null ? null : ResourceStamp.of(state);
-        if (state != null) {
-            requireCurrent(lane, before, state);
-            if (state.tombstone() || state.revision() != expected) throw new Rejected(AgentResult.Status.CONFLICT, "Read the current resource revision before editing its draft.");
+        if (expected < 0L || expected == Long.MAX_VALUE) throw new IllegalArgumentException("The resource revision is outside the supported range");
+        GraphResourceState state = embedded ? null : lane.client.coreGraphResourceCache().state(resource).orElse(null);
+        ResourceStamp baseline = ResourceStamp.current(lane.client, resource);
+        if (baseline != null) {
+            requireCurrent(lane, before, baseline);
+            if (baseline.deleted() || baseline.revision() != expected) throw new Rejected(AgentResult.Status.CONFLICT, "Read the current resource revision before editing its draft.");
         } else if (expected != 0L || !args.has("document")) {
             throw new Rejected(AgentResult.Status.UNAVAILABLE, "Read the saved resource first, or supply an authoritative new template with expectedRevision 0.");
         }
         DraftCatalog catalog = lane.draftCatalog(before);
         Object document;
-        if (args.has("document")) {
+        JsonObject enclosing = null;
+        CoreGraphEditorSession contentSession = null;
+        if (embedded) {
+            String payload = args.has("document") ? args.get("document").getAsString() : lane.payload(before, baseline);
+            enclosing = JsonParser.parseString(CanonicalJson.canonicalize(document(payload), READ_LIMITS)).getAsJsonObject();
+            contentSession = CustomContentCoreEditor.prepare(FlowSerializer.deserializeCustomContent(enclosing.toString()), resource,
+                expected, catalog.publication(), catalog.entries().values());
+            document = contentSession.graphDocument();
+        } else if (args.has("document")) {
             JsonValue input = CanonicalJson.parseTree(args.get("document").getAsString(), READ_LIMITS);
             document = type == ReSyncResourceType.FUNCTION ? FunctionSourceDocumentCodec.INSTANCE.decode(input) : GraphDocumentCodec.INSTANCE.decode(input);
         } else {
@@ -415,7 +598,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         if (!catalog.capabilities().containsAll(graph.requiredCapabilities())) {
             throw new Rejected(AgentResult.Status.UNAVAILABLE, "The draft requires capabilities unavailable in the acknowledged authoring catalog.");
         }
-        CoreGraphEditorSession session = document instanceof FunctionSourceDocument source
+        CoreGraphEditorSession session = contentSession != null ? contentSession : document instanceof FunctionSourceDocument source
             ? new CoreGraphEditorSession(source, graph.catalogBinding(), catalog.checksum(), catalog.capabilities(), catalog.publication().editCapabilities())
             : new CoreGraphEditorSession(graph, graph.catalogBinding(), catalog.checksum(), catalog.capabilities(), catalog.publication().editCapabilities());
         CoreGraphAuthoringAdapter adapter = new CoreGraphAuthoringAdapter();
@@ -430,7 +613,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
                     if (aliases.containsKey(ref)) throw new IllegalArgumentException("Node refs must be unique within the edit request");
                     ContractRef<NodeId> definition = ContractRef.parseCanonicalText(op.get("definition").getAsString(), NodeId::of);
                     var descriptor = catalog.definition(definition);
-                    if (protectedNode(type, catalog, definition)) throw new IllegalArgumentException("Command start and function boundary nodes are managed by their resource template");
+                    if (protectedNode(type, catalog, definition)) throw new IllegalArgumentException("Resource entry and boundary nodes are managed by their resource template");
                     Map<String, Object> values = new LinkedHashMap<>();
                     if (op.has("valuesJson")) {
                         JsonValue parsed = CanonicalJson.parseTree(op.get("valuesJson").getAsString(), READ_LIMITS);
@@ -452,20 +635,27 @@ public final class ReSyncAgentTools implements AutoCloseable {
                 }
                 case "setInput" -> {
                     GraphNode node = draftNode(session, aliases, op.get("node").getAsString());
+                    if (embedded && protectedNode(type, catalog, node.definition())) throw new IllegalArgumentException("Edit custom content properties and trigger rules in the enclosing resource document");
                     var descriptor = catalog.definition(node.definition());
                     requireVersion(node, descriptor);
                     String pin = op.get("pin").getAsString();
-                    requirePin(descriptor, pin, true);
-                    Map<String, Object> values = new LinkedHashMap<>();
-                    values.put(pin, CanonicalJson.parseTree(op.get("valueJson").getAsString(), READ_LIMITS).toJava());
-                    GraphNode material = adapter.createNode(node.instanceId(), new FlowNode(flowType(node.definition()), node.x(), node.y(), values), authoring);
+                    FunctionParameterContract parameter = parameter(session, catalog, node, pin, true);
+                    Object input = CanonicalJson.parseTree(op.get("valueJson").getAsString(), READ_LIMITS).toJava();
                     PinId identity = PinId.of(pin);
-                    PinValue value = material.values().get(identity);
-                    if (value == null) throw new IllegalArgumentException("The catalog could not author this input value");
+                    TypedValue typed;
+                    if (parameter != null) typed = literal(parameter.type(), input);
+                    else {
+                        requirePin(descriptor, pin, true);
+                        Map<String, Object> values = new LinkedHashMap<>();
+                        values.put(pin, input);
+                        GraphNode material = adapter.createNode(node.instanceId(), new FlowNode(flowType(node.definition()), node.x(), node.y(), values), authoring);
+                        PinValue value = material.values().get(identity);
+                        if (value == null) throw new IllegalArgumentException("The catalog could not author this input value");
+                        typed = value.value();
+                    }
                     PinValue previous = node.values().get(identity);
-                    TypedValue typed = value.value();
                     if (previous != null) {
-                        if (!previous.value().type().equals(typed.type())) throw new Rejected(AgentResult.Status.STALE, "The input type changed. Refresh the graph before editing it.");
+                        if (parameter == null && !previous.value().type().equals(typed.type())) throw new Rejected(AgentResult.Status.STALE, "The input type changed. Refresh the graph before editing it.");
                         typed = new TypedValue(typed.type(), typed.state(), typed.variantId(), typed.value(), typed.locator(), previous.value().unknown());
                     }
                     session.setNodeValue(node.instanceId(), identity, typed);
@@ -478,8 +668,8 @@ public final class ReSyncAgentTools implements AutoCloseable {
                 }
                 case "removeNode" -> {
                     GraphNode node = draftNode(session, aliases, op.get("node").getAsString());
-                    catalog.definition(node.definition());
-                    if (protectedNode(type, catalog, node.definition())) throw new IllegalArgumentException("Command start and function boundary nodes cannot be removed from this draft");
+                    catalog.definition(node.definition(), false);
+                    if (protectedNode(type, catalog, node.definition())) throw new IllegalArgumentException("Resource entry and boundary nodes cannot be removed from this draft");
                     session.removeNode(node.instanceId());
                 }
                 case "disconnect" -> {
@@ -489,11 +679,12 @@ public final class ReSyncAgentTools implements AutoCloseable {
                         value.connectionIds().stream().filter(connection -> !connection.equals(identity)).toList(), value.unknown())).toList());
                     session.removeConnection(identity);
                 }
+                case "addParameter", "setParameter", "removeParameter" -> editParameter(session, catalog, op);
                 default -> throw new IllegalArgumentException("Unknown semantic draft operation");
             }
             if (session.canonicalPayloadBytes().length > MAX_PAYLOAD) throw new IllegalArgumentException("The edited draft exceeds 32768 bytes. Use a smaller graph");
         }
-        if (!Objects.equals(baseline, lane.client.coreGraphResourceCache().state(resource).map(ResourceStamp::of).orElse(null))
+        if (!Objects.equals(baseline, ResourceStamp.current(lane.client, resource))
             || !catalog.checksum().equals(lane.client.activeCatalogAuthoringChecksum().orElse(null))) {
             throw new Rejected(AgentResult.Status.STALE, "The resource or authoring catalog changed while editing. Start from the current draft baseline.");
         }
@@ -501,9 +692,13 @@ public final class ReSyncAgentTools implements AutoCloseable {
         result.addProperty("resourceKey", resource.key().canonicalText());
         result.addProperty("expectedRevision", Long.toString(expected));
         result.addProperty("authoringChecksum", catalog.checksum().canonicalText());
-        result.addProperty("document", session.canonicalPayloadJson());
-        result.addProperty("format", session.isFunction() ? "function-source" : "graph-document");
+        String edited = embedded ? CanonicalJson.canonicalize(document(CustomContentCoreEditor.materializeDocument(session, enclosing,
+            catalog.publication(), catalog.entries().values()).toString()), READ_LIMITS) : session.canonicalPayloadJson();
+        if (edited.getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD) throw new IllegalArgumentException("The edited resource document exceeds 32768 bytes");
+        result.addProperty("document", edited);
+        result.addProperty("format", embedded ? "resource-document" : session.isFunction() ? "function-source" : "graph-document");
         result.add("addedNodes", added);
+        result.add("parameters", parameters(session, catalog));
         result.addProperty("next", "This edits only a draft. Keep this exact document for further resync.graph.edit calls or resync.graph.plan with the same expectedRevision. Then validate and apply the plan. Server validation remains required for connection types and runtime behavior.");
         return result;
     }
@@ -525,7 +720,97 @@ public final class ReSyncAgentTools implements AutoCloseable {
 
     private static boolean protectedNode(ReSyncResourceType type, DraftCatalog catalog, ContractRef<NodeId> definition) {
         return type == ReSyncResourceType.COMMAND && CommandGraphContract.isAnyStart(definition)
-            || type == ReSyncResourceType.FUNCTION && catalog.projection().functionBoundary(definition).isPresent();
+            || type == ReSyncResourceType.FUNCTION && catalog.projection().functionBoundary(definition).isPresent()
+            || type == ReSyncResourceType.CUSTOM_CONTENT && CustomContentGraphAdapter.typeFromNode(flowType(definition)) != null;
+    }
+
+    private static FunctionParameterContract parameter(CoreGraphEditorSession session, DraftCatalog catalog, GraphNode node,
+                                                        String pin, boolean input) {
+        if (!session.isFunction()) return null;
+        var boundary = catalog.projection().functionBoundary(node.definition()).orElse(null);
+        if (boundary == null) return null;
+        boolean outputs = boundary.role() == ReSyncTypedInteractionProjection.FunctionBoundaryRole.OUTPUTS;
+        if (outputs != input) return null;
+        FunctionSignature signature = session.functionSourceDocument().signature();
+        return (outputs ? signature.outputs() : signature.inputs()).stream()
+            .filter(value -> parameterPin(value.id(), input).canonicalText().equals(pin)).findFirst().orElse(null);
+    }
+
+    private static PinId parameterPin(FunctionParameterId parameter, boolean input) {
+        return FunctionBoundaryPins.parameterPin(parameter, input ? CatalogNodeDescriptor.Direction.INPUT : CatalogNodeDescriptor.Direction.OUTPUT);
+    }
+
+    private static TypedValue literal(TypeExpr type, Object value) {
+        return value == null ? TypedValue.nullValue(type) : TypedValue.value(type, value);
+    }
+
+    private static void editParameter(CoreGraphEditorSession session, DraftCatalog catalog, JsonObject op) {
+        if (!session.isFunction()) throw new IllegalArgumentException("Parameter operations require a function draft");
+        FunctionSignature signature = session.functionSourceDocument().signature();
+        boolean add = "addParameter".equals(op.get("op").getAsString());
+        boolean remove = "removeParameter".equals(op.get("op").getAsString());
+        FunctionParameterId id = add ? FunctionParameterId.interactive() : FunctionParameterId.parseCanonicalText(op.get("parameterId").getAsString());
+        FunctionParameterContract previous = signature.parameters().get(id);
+        if (!add && previous == null) throw new IllegalArgumentException("The function parameter is absent from this draft");
+        boolean input = add ? "input".equals(op.get("direction").getAsString()) : signature.inputs().stream().anyMatch(value -> value.id().equals(id));
+        List<FunctionParameterContract> parameters = new ArrayList<>(input ? signature.inputs() : signature.outputs());
+        if (remove) {
+            for (GraphNode node : draftGraph(session).nodes()) {
+                String pin = parameterPin(id, !input).canonicalText();
+                if (parameter(session, catalog, node, pin, !input) == null) continue;
+                if (draftGraph(session).connections().stream().anyMatch(connection ->
+                    connection.source().nodeId().equals(node.instanceId()) && connection.source().pinId().canonicalText().equals(pin)
+                        || connection.target().nodeId().equals(node.instanceId()) && connection.target().pinId().canonicalText().equals(pin))) {
+                    throw new IllegalArgumentException("Disconnect the parameter's connections before removing it");
+                }
+                if (node.values().containsKey(PinId.of(pin))) session.removeNodeValue(node.instanceId(), PinId.of(pin));
+            }
+            parameters.removeIf(value -> value.id().equals(id));
+        } else {
+            if (signature.parameters().size() >= 128 && add) throw new IllegalArgumentException("A function draft supports at most 128 parameters");
+            String name = op.get("name").getAsString();
+            if (!name.equals(name.strip()) || name.chars().anyMatch(Character::isISOControl)
+                || signature.parameters().values().stream().anyMatch(value -> !value.id().equals(id)
+                    && name.equalsIgnoreCase(String.valueOf(value.unknown().getOrDefault("name", value.id().canonicalText()))))) {
+                throw new IllegalArgumentException("Parameter names must be unique and contain no surrounding whitespace or control characters");
+            }
+            TypeExpr type = CoreGraphUiProjection.descriptorType(op.get("type").getAsString());
+            catalog.requireType(type);
+            boolean clear = op.has("clearDefault") && op.get("clearDefault").getAsBoolean();
+            if (clear && op.has("defaultJson")) throw new IllegalArgumentException("Choose defaultJson or clearDefault");
+            TypedValue value = clear || previous == null ? null : previous.defaultValue();
+            if (op.has("defaultJson")) value = literal(type, CanonicalJson.parseTree(op.get("defaultJson").getAsString(), READ_LIMITS).toJava());
+            boolean required = op.has("required") ? op.get("required").getAsBoolean() : previous != null ? previous.required() : value == null;
+            Map<String, Object> unknown = new LinkedHashMap<>(previous == null ? Map.of() : previous.unknown());
+            unknown.put("name", name);
+            FunctionParameterContract replacement = new FunctionParameterContract(id, type, required, value, unknown);
+            if (add) parameters.add(replacement);
+            else parameters.replaceAll(parameter -> parameter.id().equals(id) ? replacement : parameter);
+        }
+        if (input) session.setFunctionInputs(parameters);
+        else session.setFunctionOutputs(parameters);
+    }
+
+    private static JsonArray parameters(CoreGraphEditorSession session, DraftCatalog catalog) {
+        JsonArray result = new JsonArray();
+        if (!session.isFunction()) return result;
+        FunctionSignature signature = session.functionSourceDocument().signature();
+        for (GraphNode node : draftGraph(session).nodes()) {
+            var boundary = catalog.projection().functionBoundary(node.definition()).orElse(null);
+            if (boundary == null) continue;
+            boolean input = boundary.role() == ReSyncTypedInteractionProjection.FunctionBoundaryRole.INPUTS;
+            for (FunctionParameterContract parameter : input ? signature.inputs() : signature.outputs()) {
+                JsonObject value = new JsonObject();
+                value.addProperty("parameterId", parameter.id().canonicalText());
+                value.addProperty("name", String.valueOf(parameter.unknown().getOrDefault("name", parameter.id().canonicalText())));
+                value.addProperty("direction", input ? "input" : "output");
+                value.addProperty("typeJson", parameter.type().canonicalJson());
+                value.addProperty("nodeId", node.instanceId().canonicalText());
+                value.addProperty("pin", parameterPin(parameter.id(), !input).canonicalText());
+                result.add(value);
+            }
+        }
+        return result;
     }
 
     private static void requireVersion(GraphNode node, ReSyncGenericDescriptorProjection.Projection definition) {
@@ -540,10 +825,10 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private static GraphEndpoint draftEndpoint(CoreGraphEditorSession session, Map<String, NodeInstanceId> aliases,
                                                 DraftCatalog catalog, JsonObject args, boolean input) {
         GraphNode node = draftNode(session, aliases, args.get("node").getAsString());
-        var descriptor = catalog.definition(node.definition());
+        var descriptor = catalog.definition(node.definition(), false);
         requireVersion(node, descriptor);
         PinId pin = PinId.of(args.get("pin").getAsString());
-        requirePin(descriptor, pin.canonicalText(), input);
+        if (parameter(session, catalog, node, pin.canonicalText(), input) == null) requirePin(descriptor, pin.canonicalText(), input);
         RepeatableElementId element = args.has("elementId") ? RepeatableElementId.parseCanonicalText(args.get("elementId").getAsString()) : null;
         BranchId branch = args.has("branchId") ? BranchId.of(args.get("branchId").getAsString()) : null;
         if (element != null && node.repeatables().stream().flatMap(value -> value.elements().stream()).noneMatch(value -> value.elementId().equals(element))) throw new IllegalArgumentException("The repeatable element is absent from this node");
@@ -552,28 +837,48 @@ public final class ReSyncAgentTools implements AutoCloseable {
     }
 
     private JsonObject preparePlan(Lane lane, Fence before, AgentContext context, AgentTarget target, JsonObject args) {
-        if (!lane.client.resourceAuthoringAvailable()) throw new Rejected(AgentResult.Status.UNAVAILABLE, "This ReSync server does not advertise graph validation and durable mutation lookup.");
+        if (!lane.client.resourceAuthoringAvailable()) throw new Rejected(AgentResult.Status.UNAVAILABLE, "This ReSync server does not advertise typed resource validation and durable mutation lookup.");
         ServerResourceLocator resource = new ServerResourceLocator(before.catalog().serverId(), ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString()));
         ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
-        if (type == null || !type.isGraph()) throw new IllegalArgumentException("A Flow, Function or Command key is required");
+        if (!supported(type)) throw new IllegalArgumentException("A registered ReSync resource key is required");
         boolean create = args.get("operation").getAsString().equals("create");
         if (!create && (!args.get("displayName").getAsString().isEmpty() || !args.get("path").getAsString().isEmpty())) {
             throw new IllegalArgumentException("Saving a document requires empty displayName and path. Creation owns presentation intent");
         }
         long expected = Long.parseLong(args.get("expectedRevision").getAsString());
+        if (expected < 0L || expected == Long.MAX_VALUE) throw new IllegalArgumentException("The resource revision is outside the supported range");
         UUID mutation = args.has("mutationId") ? UUID.fromString(args.get("mutationId").getAsString()) : UUID.randomUUID();
-        JsonValue input = CanonicalJson.parseTree(args.get("document").getAsString());
-        Object document = type == ReSyncResourceType.FUNCTION ? FunctionSourceDocumentCodec.INSTANCE.decode(input) : GraphDocumentCodec.INSTANCE.decode(input);
-        GraphDocument graph = document instanceof GraphDocument value ? value : ((FunctionSourceDocument) document).graph();
-        if (!resource.equals(graph.resource()) || !before.catalog().catalogBinding().equals(graph.catalogBinding())
-            || graph.revision() != expected) throw new Rejected(AgentResult.Status.CONFLICT, "Document identity, revision and catalog must match the exact proposed baseline.");
         ResourceActivationState activation = ResourceActivationState.valueOf(args.get("activationState").getAsString().toUpperCase(Locale.ROOT));
         ResourcePresentationIntent presentation = create ? new ResourcePresentationIntent(args.get("displayName").getAsString(), args.get("path").getAsString(), 0) : null;
-        CanonicalPayload<Map<String, Object>> payload = ResourcePayloadCodecs.json().canonicalize(lane.client.prepareCoreGraphPayload(type, document, expected, mutation, activation));
-        if (CanonicalJson.canonicalBytes(payload.value()).length > ResourceAuthoringQuery.MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("The prepared graph exceeds the payload limit");
+        if (presentation != null && !presentation.path().equals(FlowManager.canonicalResourcePath(type, resource.id(), presentation.path()))) {
+            throw new IllegalArgumentException("Creation path must be beneath the resource's default folder and end with its exact ID and .json");
+        }
+        Map<String, Object> prepared;
+        if (type.isGraph()) {
+            JsonValue input = CanonicalJson.parseTree(args.get("document").getAsString());
+            Object document = type == ReSyncResourceType.FUNCTION ? FunctionSourceDocumentCodec.INSTANCE.decode(input) : GraphDocumentCodec.INSTANCE.decode(input);
+            GraphDocument graph = document instanceof GraphDocument value ? value : ((FunctionSourceDocument) document).graph();
+            if (!resource.equals(graph.resource()) || !before.catalog().catalogBinding().equals(graph.catalogBinding())
+                || graph.revision() != expected) throw new Rejected(AgentResult.Status.CONFLICT, "Document identity, revision and catalog must match the exact proposed baseline.");
+            prepared = lane.client.prepareCoreGraphPayload(type, document, expected, mutation, activation);
+        } else {
+            prepared = document(args.get("document").getAsString());
+            Object enabled = prepared.get("enabled");
+            if (enabled == null ? activation != ResourceActivationState.ACTIVE
+                : !(enabled instanceof Boolean state) || state != (activation == ResourceActivationState.ACTIVE)) {
+                throw new IllegalArgumentException("Activation intent must match the resource document's enabled value");
+            }
+            Object document = type.deserialize(CanonicalJson.canonicalize(prepared));
+            if (document == null || !resource.id().equals(type.extractId(document))) throw new IllegalArgumentException("Resource document identity must match the typed resource key");
+        }
+        CanonicalPayload<Map<String, Object>> payload = ResourcePayloadCodecs.json().canonicalize(prepared);
+        if (CanonicalJson.canonicalBytes(payload.value()).length > ResourceAuthoringQuery.MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("The prepared resource exceeds the payload limit");
         String authoring = lane.client.activeCatalogAuthoringChecksum().orElseThrow().canonicalText();
-        ResourceStamp baseline = lane.client.coreGraphResourceCache().state(resource).map(ResourceStamp::of).orElse(null);
-        if (!create && (baseline == null || baseline.revision != expected)) throw new Rejected(AgentResult.Status.CONFLICT, "Load the exact authoritative resource revision before preparing an edit.");
+        ResourceStamp baseline = ResourceStamp.current(lane.client, resource);
+        if (!create && (baseline == null || baseline.deleted() || baseline.revision != expected)) throw new Rejected(AgentResult.Status.CONFLICT, "Load the exact authoritative resource revision before preparing an edit.");
+        if (create && (baseline == null ? expected != 0L : !baseline.deleted() || baseline.revision() != expected)) {
+            throw new Rejected(AgentResult.Status.CONFLICT, "Creation requires revision 0 for an absent resource or its exact acknowledged tombstone revision");
+        }
         String id = CanonicalJson.sha256("agent.resync.plan", List.of(context.userId(), context.sessionId(), target.id(),
             target.connectionGeneration(), before.catalog().canonicalText(), Long.toString(before.catalogRevision()), authoring,
             Long.toString(before.authorityEpoch()), resource.canonicalText(), Long.toString(expected), mutation.toString(),
@@ -593,6 +898,8 @@ public final class ReSyncAgentTools implements AutoCloseable {
         result.addProperty("displayName", plan.displayName());
         result.addProperty("path", plan.path());
         result.addProperty("validated", false);
+        result.addProperty("validationStatus", "not_requested");
+        result.add("diagnostics", new JsonArray());
         result.addProperty("next", "Validate this plan, then apply the exact returned plan identity and effects with the same mutation identity and expected revision.");
         return result;
     }
@@ -601,7 +908,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         if (!context.authority().current() || !plan.authority.current() || !plan.fence.equals(before) || !plan.user.equals(context.userId())
             || !plan.session.equals(context.sessionId()) || !plan.target.equals(target.id())
             || !lane.client.activeCatalogAuthoringChecksum().map(ContentHash::canonicalText).filter(plan.authoring::equals).isPresent()
-            || !Objects.equals(plan.baseline, lane.client.coreGraphResourceCache().state(plan.resource).map(ResourceStamp::of).orElse(null))) {
+            || !Objects.equals(plan.baseline, ResourceStamp.current(lane.client, plan.resource))) {
             throw new Rejected(AgentResult.Status.STALE, "The plan baseline, authoring catalog or original authority changed. Prepare and validate a fresh plan.");
         }
     }
@@ -639,6 +946,30 @@ public final class ReSyncAgentTools implements AutoCloseable {
             } else {
                 ResourceKey key = ResourceKey.parseCanonicalText(args.get("resourceKey").getAsString());
                 ServerResourceLocator locator = new ServerResourceLocator(before.catalog().serverId(), key);
+                ReSyncResourceType type = ReSyncResourceType.byTypeId(locator.resourceType().value());
+                if (tool == Tool.READ && supported(type) && !type.isGraph()) {
+                    ResourceStamp current = ResourceStamp.current(client, locator);
+                    if (current == null) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The typed resource has no acknowledged server state");
+                    requireCurrent(lane, before, current);
+                    if (!invocation.expectedRevision().isEmpty() && !Long.toString(current.revision()).equals(invocation.expectedRevision())) {
+                        return new AgentResult(AgentResult.Status.CONFLICT, row(before, current), "The acknowledged resource revision differs from the expected revision", "");
+                    }
+                    result = row(before, current);
+                    result.addProperty("scope", SCOPE);
+                    String payload = current.deleted() ? "" : lane.payload(before, current);
+                    if (payload.length() > integer(args, "maxChars", MAX_PAYLOAD)) {
+                        throw new Rejected(AgentResult.Status.UNAVAILABLE, "The resource document exceeds the requested read limit");
+                    }
+                    result.addProperty("payload", payload);
+                    result.addProperty("format", current.deleted() ? "tombstone" : "resource-document");
+                    result.addProperty("payloadKind", current.deleted() ? "" : type.typeId());
+                    result.addProperty("defaultFolder", type.defaultFolder());
+                    result.addProperty("createPath", FlowManager.canonicalResourcePath(type, locator.id(), type.defaultFolder()));
+                    if (result.toString().getBytes(StandardCharsets.UTF_8).length > MAX_OUTPUT_BYTES) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The typed resource exceeds the requested output limit");
+                    if (!before.equals(fence(target, client))) throw new Rejected(AgentResult.Status.STALE, "The ReSync authority changed during the read");
+                    requireCurrent(lane, before, current);
+                    return AgentResult.success(result);
+                }
                 resource = lane.client.coreGraphResourceCache().state(locator).orElseThrow(() ->
                     new Rejected(AgentResult.Status.UNAVAILABLE, "The typed resource is not in the loaded acknowledged graph view. Open or refresh it in ReSync first."));
                 requireCurrent(lane, before, resource);
@@ -664,7 +995,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         } catch (Rejected failure) {
             return AgentResult.failure(failure.status, failure.getMessage());
         } catch (IllegalArgumentException failure) {
-            return AgentResult.failure(AgentResult.Status.INVALID, "The ReSync projection arguments or result exceed the supported bounds.");
+            return failure(failure);
         } catch (RuntimeException failure) {
             return AgentResult.failure(AgentResult.Status.FAILED, "The ReSync projection could not be read. Refresh the selected resource and retry.");
         }
@@ -705,7 +1036,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         if (query.equals("*")) query = "";
         String type = text(args, "type", "");
         String after = text(args, "after", "");
-        int limit = integer(args, "limit", 20);
+        int limit = integer(args, "limit", 8);
         Index index = lane.index(fence);
         String expected = text(args, "viewRevision", "");
         if (!expected.isEmpty() && !expected.equals(index.revision()) || !after.isEmpty() && expected.isEmpty()) {
@@ -714,7 +1045,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         JsonArray rows = new JsonArray();
         boolean more = false;
         String cursor = "";
-        for (GraphResourceState resource : index.resources()) {
+        for (ResourceStamp resource : index.resources()) {
             String key = resource.resource().key().canonicalText();
             if (key.compareTo(after) <= 0 || !type.isEmpty() && !resource.resource().resourceType().value().equals(type)
                 || !key.toLowerCase(Locale.ROOT).contains(query)) continue;
@@ -723,7 +1054,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
                 more = true;
                 break;
             }
-            rows.add(row(fence, resource));
+            rows.add(row(resource));
             cursor = key;
         }
         JsonObject result = stamp(fence);
@@ -746,6 +1077,9 @@ public final class ReSyncAgentTools implements AutoCloseable {
         result.addProperty("payload", payload);
         result.addProperty("format", resource.tombstone() ? "tombstone" : "asset-envelope");
         result.addProperty("payloadKind", resource.tombstone() ? "" : resource.corePayloadKind());
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resource().resourceType().value());
+        result.addProperty("defaultFolder", type.defaultFolder());
+        result.addProperty("createPath", FlowManager.canonicalResourcePath(type, resource.resource().id(), type.defaultFolder()));
         return result;
     }
 
@@ -774,17 +1108,15 @@ public final class ReSyncAgentTools implements AutoCloseable {
             || version.value().intValueExact() != selected.definitionVersion()) {
             throw new Rejected(AgentResult.Status.STALE, "The selected node definition version differs from the acknowledged schema. Refresh the graph first.");
         }
-        String descriptor = lane.descriptor(fence, definition);
-        if (descriptor.length() > integer(args, "maxChars", MAX_PAYLOAD)) {
-            throw new Rejected(AgentResult.Status.UNAVAILABLE, "The selected node descriptor exceeds the requested schema limit.");
-        }
+        SchemaPage descriptor = lane.descriptor(fence, definition).read(args);
         JsonObject result = row(fence, resource);
         result.addProperty("scope", "Selected Node Definition");
         result.addProperty("nodeId", nodeId);
         result.addProperty("definition", definition.definitionKey().canonicalText());
         result.addProperty("definitionRevision", Long.toString(definition.revision()));
         result.addProperty("state", definition.state().name());
-        result.addProperty("descriptor", descriptor);
+        result.addProperty("exists", true);
+        descriptor.write(result);
         return result;
     }
 
@@ -841,13 +1173,60 @@ public final class ReSyncAgentTools implements AutoCloseable {
     }
 
     private static JsonObject row(Fence fence, GraphResourceState resource) {
+        return row(fence, ResourceStamp.of(resource));
+    }
+
+    private static JsonObject row(Fence fence, ResourceStamp resource) {
         JsonObject result = stamp(fence);
+        row(resource).entrySet().forEach(entry -> result.add(entry.getKey(), entry.getValue()));
+        return result;
+    }
+
+    private static JsonObject row(GraphResourceState resource) {
+        return row(ResourceStamp.of(resource));
+    }
+
+    private static JsonObject row(ResourceStamp resource) {
+        JsonObject result = new JsonObject();
         result.addProperty("resourceKey", resource.resource().key().canonicalText());
         result.addProperty("revision", Long.toString(resource.revision()));
-        result.addProperty("mutationId", resource.mutationId().toString());
-        result.addProperty("payloadHash", resource.protocolHash().canonicalText());
-        result.addProperty("deleted", resource.tombstone());
+        result.addProperty("mutationId", resource.mutation().toString());
+        result.addProperty("payloadHash", resource.hash().canonicalText());
+        result.addProperty("deleted", resource.deleted());
         return result;
+    }
+
+    private static boolean supported(ReSyncResourceType type) {
+        return type != null && type.enabled() && type != ReSyncResourceType.PROJECT_METADATA;
+    }
+
+    private static boolean readable(ReSyncFlowClient client, ServerResourceLocator resource) {
+        if (ResourceStamp.current(client, resource) == null) return false;
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (!type.isGraph()) return true;
+        GraphResourceState state = client.coreGraphResourceCache().state(resource).orElse(null);
+        return state != null && (state.tombstone()
+                || client.coreGraphResourceCache().projection(resource, state.revision(), state.mutationId(), state.protocolHash()).isPresent());
+    }
+
+    private static Map<String, Object> document(String text) {
+        Object parsed = CanonicalJson.parse(text);
+        if (!(parsed instanceof Map<?, ?> values)) throw new IllegalArgumentException("The typed resource document must be a JSON object");
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : values.entrySet()) {
+            if (!(entry.getKey() instanceof String key)) throw new IllegalArgumentException("Resource document keys must be text");
+            result.put(key, entry.getValue());
+        }
+        return result;
+    }
+
+    private static void requireCurrent(Lane lane, Fence fence, ResourceStamp resource) {
+        if (!resource.equals(ResourceStamp.current(lane.client, resource.resource()))
+            || lane.client.resourceRevisionReconciler().authorityEpoch(resource.resource().serverId().canonicalText()) != fence.authorityEpoch()) {
+            throw new Rejected(AgentResult.Status.STALE, "The acknowledged typed resource changed during the operation");
+        }
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resource().resourceType().value());
+        if (type.isGraph()) requireCurrent(lane, fence, lane.client.coreGraphResourceCache().state(resource.resource()).orElseThrow());
     }
 
     private static JsonObject stamp(Fence fence) {
@@ -898,8 +1277,13 @@ public final class ReSyncAgentTools implements AutoCloseable {
 
         private Handler(Tool tool) {
             this.tool = tool;
-            capability = new AgentCapability(tool.id, "2", "resync", tool.title, tool.summary,
-                Set.of("resync", "graph", "resource", tool.name().toLowerCase(Locale.ROOT)), Set.of("server"),
+            Set<String> tags = new HashSet<>(Set.of("resync", "graph", "resource", tool.name().toLowerCase(Locale.ROOT)));
+            if (Set.of(Tool.SEARCH, Tool.READ, Tool.PLAN, Tool.VALIDATE, Tool.APPLY, Tool.DIAGNOSTICS, Tool.STATUS).contains(tool)) {
+                for (ReSyncResourceType type : ReSyncResourceType.values()) if (supported(type)) tags.add(type.typeId());
+            }
+            if (tool == Tool.EDIT) tags.add("custom_content");
+            capability = new AgentCapability(tool.id, tool == Tool.EDIT ? "4" : "3", "resync", tool.title, tool.summary,
+                Set.copyOf(tags), Set.of("server"),
                 tool == Tool.APPLY ? AgentCapability.Effect.WRITE : AgentCapability.Effect.READ,
                 tool == Tool.APPLY ? AgentCapability.Risk.MODERATE : AgentCapability.Risk.LOW,
                 tool == Tool.APPLY ? Set.of("resync.read", "resync.write") : Set.of("resync.read"), "resync.typed-catalog",
@@ -981,6 +1365,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         private final Set<String> hydrated = new HashSet<>();
         private final Map<String, Plan> plans = new LinkedHashMap<>();
         private final Set<String> validated = new HashSet<>();
+        private final Map<String, UUID> validations = new LinkedHashMap<>();
         private long change;
         private boolean closed;
 
@@ -999,6 +1384,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
             index = null;
             plans.clear();
             validated.clear();
+            validations.clear();
             change++;
         }
 
@@ -1013,9 +1399,10 @@ public final class ReSyncAgentTools implements AutoCloseable {
 
         private synchronized void store(Plan plan) {
             if (closed) throw new Rejected(AgentResult.Status.STALE, "The ReSync plan owner closed.");
-            if (plans.size() >= 16) { String first = plans.keySet().iterator().next(); plans.remove(first); validated.remove(first); }
+            if (plans.size() >= 16) { String first = plans.keySet().iterator().next(); plans.remove(first); validated.remove(first); validations.remove(first); }
             plans.put(plan.id, plan);
             validated.remove(plan.id);
+            validations.remove(plan.id);
         }
 
         private synchronized Plan plan(String id) {
@@ -1024,9 +1411,19 @@ public final class ReSyncAgentTools implements AutoCloseable {
             return plan;
         }
 
-        private synchronized void validated(Plan plan) {
-            if (plans.get(plan.id) != plan) throw new Rejected(AgentResult.Status.STALE, "The plan changed during validation.");
+        private synchronized void validated(Plan plan, UUID validation) {
+            if (plans.get(plan.id) != plan || !validation.equals(validations.get(plan.id))) {
+                throw new Rejected(AgentResult.Status.STALE, "The plan or validation request changed during validation.");
+            }
             validated.add(plan.id);
+        }
+
+        private synchronized UUID beginValidation(Plan plan) {
+            if (plans.get(plan.id) != plan) throw new Rejected(AgentResult.Status.STALE, "The plan changed before validation.");
+            UUID validation = UUID.randomUUID();
+            validated.remove(plan.id);
+            validations.put(plan.id, validation);
+            return validation;
         }
 
         private synchronized boolean isValidated(Plan plan) {
@@ -1078,7 +1475,12 @@ public final class ReSyncAgentTools implements AutoCloseable {
             }
             Set<ContractRef<CapabilityId>> capabilities = new HashSet<>();
             for (var entry : publication.capabilities()) if (entry.editable()) capabilities.add(entry.reference());
-            DraftCatalog prepared = new DraftCatalog(fence, checksum, publication, projection, snapshot.entries(), Set.copyOf(capabilities));
+            Set<TypeReference> types = new HashSet<>();
+            if (publication.types().size() > MAX_RESOURCES) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The type catalog exceeds the draft limit");
+            for (var entry : publication.types()) if (entry.selectable() && !entry.opaque()) {
+                types.add(TypeReference.of(entry.reference().owner().canonicalText(), entry.reference().id().value()));
+            }
+            DraftCatalog prepared = new DraftCatalog(fence, checksum, publication, projection, snapshot.entries(), Set.copyOf(capabilities), Set.copyOf(types));
             synchronized (this) {
                 if (closed || client.catalogPublicationProjection().active().orElse(null) != snapshot
                     || client.catalogAuthoringProjection().active().orElse(null) != authoring
@@ -1092,27 +1494,40 @@ public final class ReSyncAgentTools implements AutoCloseable {
 
         private Index index(Fence fence) {
             long generation;
+            List<ResourceIdentity> identities = client.resourceRevisionReconciler().identities(fence.catalog().serverId().canonicalText());
             synchronized (this) {
                 if (closed) throw new Rejected(AgentResult.Status.STALE, "The selected ReSync view was disposed.");
-                if (index != null && index.fence().equals(fence)) return index;
+                if (index != null && index.fence().equals(fence) && index.identities() == identities) return index;
                 generation = change;
             }
             Map<ServerResourceLocator, GraphResourceState> states = client.coreGraphResourceCache().states();
             if (states.size() > MAX_RESOURCES) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The loaded ReSync graph view exceeds the discovery limit.");
-            List<GraphResourceState> resources = states.values().stream()
+            List<ResourceStamp> resources = new ArrayList<>(states.values().stream()
                 .filter(state -> state.resource().serverId().equals(fence.catalog().serverId()))
-                .sorted(Comparator.comparing(state -> state.resource().key().canonicalText())).toList();
+                .map(ResourceStamp::of).toList());
+            for (ResourceIdentity identity : identities) {
+                ReSyncResourceType type = ReSyncResourceType.byTypeId(identity.typeId());
+                if (!supported(type) || type.isGraph() || identity.stamp().authorityEpoch() != fence.authorityEpoch()) continue;
+                ServerResourceLocator resource = new ServerResourceLocator(fence.catalog().serverId(),
+                    new ResourceKey(ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(type.typeId())), identity.resourceId()));
+                resources.add(new ResourceStamp(resource, identity.stamp().revision(), UUID.fromString(identity.stamp().mutationId()),
+                    new ContentHash(identity.stamp().payloadHash()), identity.stamp().deleted()));
+            }
+            if (resources.size() > MAX_RESOURCES) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The typed resource view exceeds the discovery limit");
+            resources.sort(Comparator.comparing(resource -> resource.resource().key().canonicalText()));
             List<Object> stamps = new ArrayList<>();
             stamps.add(List.of(fence.targetGeneration(), Integer.toString(fence.transportGeneration()),
                 Long.toString(fence.authorityEpoch()), fence.catalog().canonicalText(), Long.toString(fence.catalogRevision())));
-            for (GraphResourceState resource : resources) {
+            for (ResourceStamp resource : resources) {
                 stamps.add(List.of(resource.resource().canonicalText(), Long.toString(resource.revision()),
-                    resource.mutationId().toString(), resource.protocolHash().canonicalText(), resource.tombstone()));
+                    resource.mutation().toString(), resource.hash().canonicalText(), resource.deleted()));
             }
-            Index prepared = new Index(fence, resources, CanonicalJson.sha256("agent.resync.view", stamps));
+            Index prepared = new Index(fence, List.copyOf(resources), CanonicalJson.sha256("agent.resync.view", stamps), identities);
             synchronized (this) {
-                if (closed || generation != change) throw new Rejected(AgentResult.Status.STALE, "The acknowledged resource view changed during discovery.");
-                if (index == null || !index.fence().equals(fence)) index = prepared;
+                if (closed || generation != change || client.resourceRevisionReconciler().identities(fence.catalog().serverId().canonicalText()) != identities) {
+                    throw new Rejected(AgentResult.Status.STALE, "The acknowledged resource view changed during discovery.");
+                }
+                if (index == null || !index.fence().equals(fence) || index.identities() != identities) index = prepared;
                 return index;
             }
         }
@@ -1144,21 +1559,59 @@ public final class ReSyncAgentTools implements AutoCloseable {
             return prepared.read();
         }
 
-        private String descriptor(Fence fence, CatalogCachePublication.Entry definition) {
-            String key = definition.definitionKey().canonicalText();
+        private String payload(Fence fence, ResourceStamp stamp) {
+            synchronized (this) {
+                if (closed) throw new Rejected(AgentResult.Status.STALE, "The selected resource view was disposed");
+                Payload existing = payloads.get(stamp.resource());
+                if (existing != null && existing.fence().equals(fence) && existing.stamp().equals(stamp)) return existing.read();
+            }
+            ReSyncResourceRevisionReconciler.ResourceResult accepted = client.resourceRevisionReconciler().get(
+                stamp.resource().serverId().canonicalText(), stamp.resource().resourceType().value(), stamp.resource().id());
+            if (accepted == null || accepted.payload() == null || accepted.authorityEpoch() != fence.authorityEpoch()) {
+                throw new Rejected(AgentResult.Status.UNAVAILABLE, "The typed resource has no verified payload in the current authority epoch");
+            }
+            if (accepted.revision() != stamp.revision() || !accepted.mutationId().equals(stamp.mutation().toString())
+                || !accepted.payloadHash().equals(stamp.hash().canonicalText()) || accepted.deleted() != stamp.deleted()) {
+                throw new Rejected(AgentResult.Status.STALE, "The typed resource changed before its payload was admitted");
+            }
+            String text;
+            try {
+                Object value = CanonicalJson.parse(accepted.payload().toString());
+                boundPayload(value, 0, new int[]{8192, MAX_PAYLOAD});
+                text = CanonicalJson.canonicalize(value, READ_LIMITS);
+            } catch (IllegalArgumentException failure) { text = null; }
+            Payload prepared = new Payload(stamp, fence, text);
+            requireCurrent(this, fence, stamp);
+            synchronized (this) {
+                if (closed) throw new Rejected(AgentResult.Status.STALE, "The selected resource view was disposed");
+                if (payloads.size() >= 16) payloads.remove(payloads.keySet().iterator().next());
+                payloads.put(stamp.resource(), prepared);
+            }
+            return prepared.read();
+        }
+
+        private Descriptor documentDescriptor(Fence fence, JsonObject schema) {
+            return descriptor(fence, "resource:" + schema.get("definition").getAsString(),
+                    Long.parseLong(schema.get("definitionRevision").getAsString()), schema.get("descriptor").getAsString());
+        }
+
+        private Descriptor descriptor(Fence fence, CatalogCachePublication.Entry definition) {
+            return descriptor(fence, definition.definitionKey().canonicalText(), definition.revision(), definition.data().canonicalText());
+        }
+
+        private Descriptor descriptor(Fence fence, String key, long revision, String text) {
             synchronized (this) {
                 if (closed) throw new Rejected(AgentResult.Status.STALE, "The selected ReSync view was disposed.");
                 Descriptor resident = descriptors.get(key);
-                if (resident != null && resident.fence().equals(fence) && resident.revision() == definition.revision()) return resident.read();
+                if (resident != null && resident.fence().equals(fence) && resident.revision() == revision) return resident;
             }
-            String text = definition.data().canonicalText();
-            Descriptor prepared = new Descriptor(fence, definition.revision(), text.length() > MAX_PAYLOAD ? null : text);
+            Descriptor prepared = new Descriptor(fence, revision, text, JsonParser.parseString(text));
             synchronized (this) {
                 if (closed) throw new Rejected(AgentResult.Status.STALE, "The selected ReSync view was disposed.");
                 if (descriptors.size() >= 32) descriptors.remove(descriptors.keySet().iterator().next());
                 descriptors.put(key, prepared);
             }
-            return prepared.read();
+            return prepared;
         }
 
         @Override
@@ -1172,6 +1625,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
             descriptors.clear();
             plans.clear();
             validated.clear();
+            validations.clear();
             hydrated.clear();
             catalogRows = List.of();
             draftCatalog = null;
@@ -1181,13 +1635,35 @@ public final class ReSyncAgentTools implements AutoCloseable {
     private record DraftCatalog(Fence fence, ContentHash checksum, CatalogAuthoringPublication publication,
                                 ReSyncTypedInteractionProjection projection,
                                 Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries,
-                                Set<ContractRef<CapabilityId>> capabilities) {
+                                Set<ContractRef<CapabilityId>> capabilities, Set<TypeReference> types) {
+        private void requireType(TypeExpr type) {
+            switch (type) {
+                case TypeExpr.Named named -> {
+                    if (!types.contains(named.reference())) throw new IllegalArgumentException("The parameter type is absent from the acknowledged catalog: " + named.reference());
+                    named.arguments().forEach(this::requireType);
+                }
+                case TypeExpr.OptionalType optional -> requireType(optional.element());
+                case TypeExpr.ListType list -> requireType(list.element());
+                case TypeExpr.MapType map -> { requireType(map.key()); requireType(map.value()); }
+                case TypeExpr.TupleType tuple -> tuple.elements().forEach(this::requireType);
+                case TypeExpr.ResultType result -> { requireType(result.success()); requireType(result.failure()); }
+                case TypeExpr.UnionType union -> union.variants().forEach(variant -> requireType(variant.type()));
+                case TypeExpr.ResourceType resource -> {}
+                case TypeExpr.OpaqueType opaque -> throw new IllegalArgumentException("Opaque parameter types cannot be edited");
+            }
+        }
+
         private ReSyncGenericDescriptorProjection.Projection definition(ContractRef<NodeId> identity) {
+            return definition(identity, true);
+        }
+
+        private ReSyncGenericDescriptorProjection.Projection definition(ContractRef<NodeId> identity, boolean fields) {
             CatalogCachePublication.Entry entry = entries.get(identity);
             var descriptor = projection.descriptor(identity).orElse(null);
             if (entry == null || !entry.present() || entry.opaque() || entry.state() != CatalogCacheState.ACTIVE
                 || descriptor == null || descriptor.status() != ReSyncGenericDescriptorProjection.Status.ACTIVE
-                || descriptor.readOnly() || descriptor.revision() != entry.revision()
+                    && (fields || descriptor.status() != ReSyncGenericDescriptorProjection.Status.READ_ONLY)
+                || fields && descriptor.readOnly() || descriptor.revision() != entry.revision()
                 || !capabilities.containsAll(entry.requiredCapabilities())) {
                 throw new Rejected(AgentResult.Status.UNAVAILABLE, "This definition cannot be authored from the acknowledged catalog: " + identity.canonicalText());
             }
@@ -1199,27 +1675,94 @@ public final class ReSyncAgentTools implements AutoCloseable {
                          CatalogCacheKey catalog, long catalogRevision) {
     }
 
-    private record ResourceStamp(ServerResourceLocator resource, long revision, UUID mutation, ContentHash hash) {
+    private record ResourceStamp(ServerResourceLocator resource, long revision, UUID mutation, ContentHash hash, boolean deleted) {
         private static ResourceStamp of(GraphResourceState state) {
-            return new ResourceStamp(state.resource(), state.revision(), state.mutationId(), state.protocolHash());
+            return new ResourceStamp(state.resource(), state.revision(), state.mutationId(), state.protocolHash(), state.tombstone());
+        }
+
+        private static ResourceStamp current(ReSyncFlowClient client, ServerResourceLocator resource) {
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+            if (!supported(type) || !OwnerId.of("restudio.resync").equals(resource.owner())) return null;
+            if (type.isGraph()) return client.coreGraphResourceCache().state(resource).map(ResourceStamp::of).orElse(null);
+            ReSyncResourceRevisionReconciler.Stamp stamp = client.resourceRevisionReconciler().stamp(resource.serverId().canonicalText(), type.typeId(), resource.id());
+            return stamp == null || stamp.authorityEpoch() != client.resourceRevisionReconciler().authorityEpoch(resource.serverId().canonicalText())
+                ? null : new ResourceStamp(resource, stamp.revision(), UUID.fromString(stamp.mutationId()), new ContentHash(stamp.payloadHash()), stamp.deleted());
         }
     }
 
     private record Payload(ResourceStamp stamp, Fence fence, String text) {
         private String read() {
             if (text == null) throw new Rejected(AgentResult.Status.UNAVAILABLE,
-                "The acknowledged payload exceeds the bounded read budget of 32768 bytes, 8192 tokens, and 32 levels. Use its bounded node schema or declared references projection.");
+                "The acknowledged payload exceeds the read budget of 32768 bytes, 8192 tokens, and 32 levels");
             return text;
         }
     }
 
-    private record Index(Fence fence, List<GraphResourceState> resources, String revision) {
+    private record Index(Fence fence, List<ResourceStamp> resources, String revision, List<ResourceIdentity> identities) {
     }
 
-    private record Descriptor(Fence fence, long revision, String text) {
-        private String read() {
-            if (text == null) throw new Rejected(AgentResult.Status.UNAVAILABLE, "The acknowledged node descriptor exceeds the maximum schema size.");
-            return text;
+    private record SchemaPage(String descriptor, String pointer, boolean index, boolean complete, int nextOffset, int total) {
+        private void write(JsonObject result) {
+            result.addProperty("descriptor", descriptor);
+            result.addProperty("pointer", pointer);
+            result.addProperty("view", index ? "field-index" : "value");
+            result.addProperty("complete", complete);
+            result.addProperty("nextOffset", nextOffset);
+            result.addProperty("total", total);
+        }
+    }
+
+    private record Descriptor(Fence fence, long revision, String text, JsonElement root) {
+        private SchemaPage read(JsonObject args) {
+            String pointer = ReSyncAgentTools.text(args, "pointer", "");
+            JsonElement value = root;
+            if (!pointer.isEmpty()) {
+                if (!pointer.startsWith("/")) throw new IllegalArgumentException("Schema pointer must be a JSON pointer, such as /pins/0");
+                String[] parts = pointer.substring(1).split("/", -1);
+                if (parts.length > 32) throw new IllegalArgumentException("Schema pointer exceeds the nesting limit");
+                for (String part : parts) {
+                    if (part.matches(".*~(?:[^01]|$).*")) throw new IllegalArgumentException("Schema pointer has an invalid escape");
+                    String key = part.replace("~1", "/").replace("~0", "~");
+                    if (value.isJsonObject()) value = value.getAsJsonObject().get(key);
+                    else if (value.isJsonArray() && key.matches("0|[1-9][0-9]{0,8}")) {
+                        int position = Integer.parseInt(key);
+                        value = position < value.getAsJsonArray().size() ? value.getAsJsonArray().get(position) : null;
+                    } else value = null;
+                    if (value == null) throw new IllegalArgumentException("Schema pointer does not identify a field in this acknowledged definition");
+                }
+            }
+            int maximum = integer(args, "maxChars", MAX_PAYLOAD);
+            int offset = integer(args, "offset", 0);
+            int limit = integer(args, "limit", 20);
+            String selected = pointer.isEmpty() ? text : value.toString();
+            if (!value.isJsonArray() && offset == 0 && selected.length() <= maximum) {
+                return new SchemaPage(selected, pointer, false, true, 0, value.isJsonObject() ? value.getAsJsonObject().size() : 1);
+            }
+            JsonArray page = new JsonArray();
+            boolean index = value.isJsonObject();
+            if (!index && !value.isJsonArray()) throw new IllegalArgumentException("This schema value exceeds maxChars. Inspect its parent and select another field");
+            int total = index ? value.getAsJsonObject().size() : value.getAsJsonArray().size();
+            if (offset > total) throw new IllegalArgumentException("Schema offset exceeds the selected definition section");
+            int position = offset;
+            for (int i = 0; i < total && position < offset + limit; i++) {
+                if (i < offset) continue;
+                JsonElement entry;
+                if (index) {
+                    String key = value.getAsJsonObject().keySet().stream().skip(i).findFirst().orElseThrow();
+                    JsonElement child = value.getAsJsonObject().get(key);
+                    JsonObject field = new JsonObject();
+                    field.addProperty("name", key);
+                    field.addProperty("pointer", pointer + "/" + key.replace("~", "~0").replace("/", "~1"));
+                    field.addProperty("kind", child.isJsonArray() ? "array" : child.isJsonObject() ? "object" : "value");
+                    field.addProperty("size", child.isJsonArray() ? child.getAsJsonArray().size() : child.isJsonObject() ? child.getAsJsonObject().size() : 1);
+                    entry = field;
+                } else entry = value.getAsJsonArray().get(i);
+                page.add(entry);
+                if (page.toString().length() > maximum) { page.remove(page.size() - 1); break; }
+                position++;
+            }
+            if (position == offset && offset < total) throw new IllegalArgumentException("This schema entry exceeds maxChars. Select it by appending its index to the pointer, then inspect its fields");
+            return new SchemaPage(page.toString(), pointer, index, position == total, position, total);
         }
     }
 
@@ -1233,17 +1776,17 @@ public final class ReSyncAgentTools implements AutoCloseable {
     }
 
     private enum Tool {
-        SEARCH("resync.resources.search", "Find ReSync Resources", "Find Authoritative Flow, Function And Command Resources. Copy resourceKey Into A Resource Read. Its Numeric revision Can Pin invocation.expectedRevision. The Server Header Revision Identifies The Workspace. Keys Use owner/type/id, Such As restudio.resync/flow/<id>. An Empty Query Or * Lists Resources. The First Query Loads The Server View."),
+        SEARCH("resync.resources.search", "Find ReSync Resources", "Find registered typed resources, including flows, functions, commands, GUIs, recipes, scoreboards and custom content. Filter by type when known. Copy resourceKey and its numeric revision. Shared server and catalog identity appears once in the response header. Empty query or * lists resources."),
         CATALOG("resync.catalog.search", "Find ReSync Nodes", "Search acknowledged node definitions by identity, name and description before creating a graph."),
-        DEFINITION("resync.catalog.schema", "Read ReSync Definition", "Read the exact acknowledged node definition, pin types and editor contract."),
-        TEMPLATE("resync.graph.template", "Create ReSync Draft", "Request an authoritative empty Flow, Function or Command document. This does not persist a resource."),
-        EDIT("resync.graph.edit", "Edit ReSync Draft", "Edit a draft with catalog-backed addNode, setInput, connect, removeNode and disconnect operations. Supply resourceKey and expectedRevision. Omit document to edit a saved resource copy, or pass the exact template/previous edit document. addNode ref aliases work within this request. Use acknowledged definition and pin IDs with ordinary JSON input values. The returned canonical document preserves signatures and unknown fields. This does not save or run anything. Send it through plan, validate and apply."),
-        PLAN("resync.graph.plan", "Plan ReSync Change", "Prepare an immutable typed document for create or save. Optional arguments.mutationId selects the plan UUID. Otherwise one is generated and returned. Apply uses the returned mutationId in invocation metadata."),
+        DEFINITION("resync.catalog.schema", "Read ReSync Definition", "Read an acknowledged node definition, pin types and editor contract. Large definitions return a field index with JSON pointers. Use pointer /pins with offset and limit to page pins, or /pins/0 for one exact pin. Follow returned pointers for nested fields."),
+        TEMPLATE("resync.graph.template", "Create ReSync Draft", "Request a server-owned create template for a registered resource, including graphs, GUIs, custom content, scoreboards, dialogs and automation definitions. Supply the intended resourceKey even when no resource of that type exists. Returns a complete document and the canonical create path. Replace any declared template input placeholders before planning. This does not persist a resource."),
+        EDIT("resync.graph.edit", "Edit ReSync Draft", "Edit Flow, Function, Command or embedded custom-content graphs with addNode, setInput, connect, removeNode and disconnect. For custom_content, use its aggregate resourceKey and revision, and pass the complete resource-document or omit document for its saved copy. The returned resource-document preserves enclosing fields, ability bindings and the embedded flow ID. Entry nodes stay managed. Edit custom-content properties and trigger rules in the enclosing document. Parameter operations addParameter, setParameter and removeParameter apply only to functions. Returned parameters give exact nodeId and pin IDs. addNode aliases work within the request. Use exact acknowledged definitions and pins. This changes only a draft. Pass its complete document to plan, validate and apply."),
+        PLAN("resync.graph.plan", "Plan ReSync Change", "Prepare a registered typed resource for create or save. Set validate true to prepare and validate in one call, returning actionable node/pin diagnostics and an apply-ready plan when valid. Graphs use graph.edit documents. Resource documents use the complete JSON from template or resource.read. Preserve unknown fields and bindings. Activation must match enabled. Use the numeric resource revision. Optional mutationId selects the original mutation UUID."),
         VALIDATE("resync.graph.validate", "Validate ReSync Change", "Validate an exact prepared plan using the server's actual resource validator without saving."),
         APPLY("resync.graph.apply", "Apply ReSync Change", "Commit the exact validated plan and return the authoritative durable receipt. Use its mutation identity for recovery."),
         STATUS("resync.mutation.status", "Read ReSync Mutation", "Recover the original durable receipt for an exact resource and mutation identity under the authenticated actor."),
-        READ("resync.resource.read", "Read ReSync Resource", "Read The Current Authoritative Resource And Return Its Numeric revision For Editing. Omit invocation.expectedRevision For The First Read. To Pin A Read, Use The Resource revision From A Previous Search Or Read. Keys Use owner/type/id, Such As restudio.resync/flow/<id>."),
-        SCHEMA("resync.resource.schema", "Read ReSync Node Schema", "Inspect One Selected Node Definition. Copy resourceKey From Find ReSync Resources Or Screen Facts. Optionally Pin invocation.expectedRevision To Its Numeric Resource revision. Omit It For A Current Read. Keys Use owner/type/id, For Example restudio.resync/flow/<id>."),
+        READ("resync.resource.read", "Read ReSync Resource", "Read any registered typed resource with its numeric revision. Omit invocation.expectedRevision for the first read. For resource-document format, use resource.schema to discover supported fields, then edit the complete payload and use Plan, Validate and Apply. Use graph.edit for standalone graphs and custom_content embedded graphs. Embedded edits use the custom_content resourceKey and return a complete resource-document, preserving ability bindings. GUI Run Function actions do not require a Flow or Event Click node. Keys use owner/type/id."),
+        SCHEMA("resync.resource.schema", "Read ReSync Schema", "Inspect a registered resource's server authoring contract, fields, template and runtime binding behavior. For resource documents, omit nodeId and use an existing or intended new resourceKey. For graphs, supply nodeId to inspect that node definition. Large definitions return a field index. Follow pointer /pins to page pins or select a returned JSON pointer. Optionally pin invocation.expectedRevision to the numeric resource revision."),
         DIAGNOSTICS("resync.resource.diagnostics", "Read ReSync Diagnostics", "Read Revision Bound Resource Diagnostics. Copy resourceKey And Its Numeric revision From Find ReSync Resources Or Read ReSync Resource. Put That Resource Revision In invocation.expectedRevision. Keys Use owner/type/id, For Example restudio.resync/flow/<id>."),
         REFERENCES("resync.resource.references", "Read ReSync References", "Page Declared Outbound Function Bindings. Copy resourceKey From Find ReSync Resources Or Screen Facts. Optionally Pin invocation.expectedRevision To Its Numeric Resource revision. Omit It For A Current Read. Keys Use owner/type/id, For Example restudio.resync/flow/<id>.");
 

@@ -46,6 +46,7 @@ import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePage;
+import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
@@ -100,6 +101,35 @@ class GenericCoreGraphRequestTest {
     }
 
     @Test
+    void directResourceSaveConfirmsTheMutationWithoutADesignerSaveQueue() {
+        Probe probe = new Probe();
+        CapturingTransport transport = new CapturingTransport();
+        ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), transport, probe,
+            new ReSyncCatalogPublicationCache());
+        try {
+            authenticate(client, transport);
+            cacheCapabilities(probe.manager, genericCapabilities());
+            ServerResourceLocator resource = resource("gui", "direct-save");
+            UUID mutation = UUID.randomUUID();
+            var payload = ResourcePayloadCodecs.json().canonicalize(Map.of("id", resource.id(), "title", "Saved", "rows", 1, "elements", List.of()));
+            var pending = client.requestResource(new ResourceSaveRequest<>(resource, 1L, payload, mutation), () -> true);
+            ProtocolEnvelope<Map<String, Object>> request = transport.requestEnvelope(ResourceOperationKind.SAVE, resource.id(), null);
+            assertFalse(pending.isDone());
+            ResourceDocument<Map<String, Object>> stored = ResourceDocument.live(resource, 2L, mutation, payload, "server");
+            transport.receiveEnvelope(CODEC.encodeBytes(documentResponse(request, ResourceOperationKind.SAVE, stored,
+                ProtocolEnvelope.Kind.ACK, ProtocolEnvelope.Status.OK)));
+            await(pending::isDone);
+            assertNull(pending.failure());
+            assertEquals(ProtocolEnvelope.Kind.ACK, pending.value().kind());
+            assertEquals(mutation, pending.value().mutationId());
+            assertEquals(2L, client.resourceRevisionReconciler().stamp(SERVER.canonicalText(), "gui", resource.id()).revision());
+        } finally {
+            client.shutdown();
+            probe.close();
+        }
+    }
+
+    @Test
     void authoringQueryRejectsMismatchedMutationAndChecksumBeforeAcceptingExactResult() {
         Probe probe = new Probe();
         CapturingTransport transport = new CapturingTransport();
@@ -117,9 +147,9 @@ class GenericCoreGraphRequestTest {
             capabilities.add("flowContract", contract);
             authenticate(client, transport, capabilities);
             assertTrue(client.resourceAuthoringAvailable());
-            for (int scenario = 0; scenario < 3; scenario++) {
+            for (int scenario = 0; scenario < 4; scenario++) {
                 ResourceAuthoringQuery query = new ResourceAuthoringQuery(ResourceAuthoringQuery.Kind.SAVE,
-                    resource("flow", "authoring-response"), 1L, UUID.randomUUID(),
+                    resource(scenario < 2 ? "flow" : "gui", "authoring-response"), 1L, UUID.randomUUID(),
                     ResourcePayloadCodecs.json().canonicalize(Map.of("value", "exact")));
                 var pending = client.requestResourceAuthoring(query, () -> true);
                 await(() -> transport.frames().stream()
@@ -144,16 +174,28 @@ class GenericCoreGraphRequestTest {
                 result.put("status", "valid");
                 result.put("valid", true);
                 result.put("diagnostics", List.of());
+                Map<String, Object> unknown = Map.of();
+                if (scenario == 3) {
+                    result = new LinkedHashMap<>(Map.of("rejectionCode", "RUNTIME.AUTHORIZATION_DENIED", "rejectionMessage", "Resource authoring query is not authorized",
+                        "requestId", request.requestId().toString(), "correlationId", request.correlationId().toString(),
+                        "traceId", request.traceId().toString(), "operation", request.operation().canonicalText()));
+                    unknown = Map.of("rejectionCode", result.get("rejectionCode"), "rejectionMessage", result.get("rejectionMessage"));
+                }
                 ProtocolEnvelope<Map<String, Object>> response = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.RESPONSE,
                     request.contractVersion(), UUID.randomUUID(), request.requestId(), request.correlationId(), request.traceId(),
                     request.serverId(), null, 0L, request.authorityEpoch(), null,
                     ResourceAuthoringQuery.OPERATION, Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE,
-                    null, null, false, null, null, null, null, null, 0L, ProtocolEnvelope.Status.OK, List.of(), Map.of(),
-                    new ProtocolBody.ControlResponse("save", result));
+                    null, null, false, null, null, null, null, null, 0L,
+                    scenario == 3 ? ProtocolEnvelope.Status.REJECTED : ProtocolEnvelope.Status.OK, List.of(), unknown,
+                    new ProtocolBody.ControlResponse(scenario == 3 ? "resource.rejection" : "save", result));
                 transport.receiveEnvelope(CODEC.encodeBytes(response));
                 await(pending::isDone);
                 if (scenario < 2) assertNotNull(pending.failure(), "Mismatched validation identity must fail");
-                else {
+                else if (scenario == 3) {
+                    assertNotNull(pending.failure());
+                    assertTrue(pending.failure().getMessage().contains("AUTHORIZATION_DENIED"));
+                    assertTrue(pending.failure().getMessage().contains("Resource authoring query is not authorized"));
+                } else {
                     assertNull(pending.failure());
                     assertEquals(result, ((ProtocolBody.ControlResponse) pending.value().body()).values());
                 }

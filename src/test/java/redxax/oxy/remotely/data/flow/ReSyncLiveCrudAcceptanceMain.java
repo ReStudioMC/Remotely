@@ -169,9 +169,7 @@ public final class ReSyncLiveCrudAcceptanceMain {
                 && result.payloadHash().equals(savePayload.hash().canonicalText()));
         report.phase("genericSave", type, id, savedState.revision(), savedState.payloadHash(), "passed");
 
-        if (!client.sendSettledResourceDelete(type, id)) {
-            throw new AcceptanceFailure("generic_delete_not_admitted");
-        }
+        manager.deleteJsonResource(config.serverId(), type, id);
         ReSyncResourceRevisionReconciler.ResourceResult tombstone = awaitGenericState(client, config, type, id,
             result -> result != null && result.deleted() && result.revision() > savedState.revision());
         client.requestResourceList(type);
@@ -202,9 +200,7 @@ public final class ReSyncLiveCrudAcceptanceMain {
         if (!existing.delete()) {
             return;
         }
-        if (!client.sendSettledResourceDelete(existing.type(), existing.id())) {
-            throw new AcceptanceFailure("existing_generic_delete_not_admitted");
-        }
+        manager.deleteJsonResource(config.serverId(), existing.type(), existing.id());
         ReSyncResourceRevisionReconciler.ResourceResult tombstone = awaitGenericState(client, config,
             existing.type(), existing.id(), result -> result != null && result.deleted()
                 && result.revision() > existing.expectedRevision());
