@@ -3890,8 +3890,28 @@ public class ReSyncFlowClient {
     }
 
     private String probeJsonString(ByteBuffer frame, int payloadStart, String field) {
-        byte[] name = ('"' + field + '"').getBytes(StandardCharsets.UTF_8);
+        int cursor = probeJsonValue(frame, payloadStart, field, INBOUND_COALESCE_PROBE_BYTES);
         int limit = Math.min(frame.limit(), payloadStart + INBOUND_COALESCE_PROBE_BYTES);
+        if (cursor < 0 || frame.get(cursor++) != '"') return null;
+        byte[] value = new byte[INBOUND_COALESCE_VALUE_BYTES];
+        int length = 0;
+        while (cursor < limit && length < value.length) {
+            byte next = frame.get(cursor++);
+            if (next == '\\') return null;
+            if (next == '"') return length == 0 ? null : new String(value, 0, length, StandardCharsets.UTF_8);
+            value[length++] = next;
+        }
+        return null;
+    }
+
+    private boolean snapshotControl(ByteBuffer payload, int start) {
+        int value = probeJsonValue(payload, start, "snapshot", 65536);
+        return value >= 0 && payload.get(value) == '{';
+    }
+
+    private int probeJsonValue(ByteBuffer frame, int payloadStart, String field, int maximum) {
+        byte[] name = ('"' + field + '"').getBytes(StandardCharsets.UTF_8);
+        int limit = Math.min(frame.limit(), payloadStart + maximum);
         int depth = 0;
         boolean string = false;
         boolean escaped = false;
