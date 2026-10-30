@@ -468,6 +468,7 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
         this.flowId = flowId;
         this.contentId = initialContentId(graph, flowId);
         this.quickEditMode = quickEditMode;
+        identifyGraphViewport(ReSyncResourceType.CUSTOM_CONTENT.typeId(), this.contentId);
         this.quickEditSessionId = quickEditSessionId != null ? quickEditSessionId : "";
         this.quickEditOriginalAbilities = quickEditOriginalAbilities != null ? new ArrayList<>(quickEditOriginalAbilities) : List.of();
         this.quickEditOriginalComponents = quickEditOriginalComponents != null ? new LinkedHashMap<>(quickEditOriginalComponents) : Map.of();
@@ -1006,6 +1007,11 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
     @Override
     public void refreshNodeRegistry() {
         super.refreshNodeRegistry();
+    }
+
+    @Override
+    protected boolean graphProjectionReady() {
+        return (quickEditMode || contentCoreSession != null) && super.graphProjectionReady();
     }
 
     @Override

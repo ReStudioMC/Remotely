@@ -1,51 +1,45 @@
 package redxax.oxy.remotely.flow.ui;
 
 import org.junit.jupiter.api.Test;
+import redxax.oxy.remotely.flow.data.FlowGraph;
+import redxax.oxy.remotely.flow.ui.studio.StudioViewportState;
+import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.core.Screen;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GraphEditorViewportLifecycleStaticTest {
     @Test
-    void onlyDocumentRetirementMakesTheSameResourceEligibleForAnotherInitialFit() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/flow/ui/GraphEditorScreen.java"));
-        String request = method(source, "private void requestInitialViewportFit()", "public String getDesktopAppId()");
-        String close = method(source, "protected void studioDocumentClosed(StudioDocument document)",
-            "protected void studioDocumentRenamed(StudioDocument previous, StudioDocument renamed)");
+    void aReplacementEditorRetainsTheDocumentCameraAndANewDocumentStartsUnfitted() {
+        ThemeManager.initBrowserDefaults();
+        StudioViewportState.DocumentId identity = new StudioViewportState.DocumentId("server", "custom_content", "item");
+        StudioViewportState viewport = new StudioViewportState();
+        GraphEditorScreen first = new GraphEditorScreen(new FlowGraph(), "server", new Screen());
+        GraphEditorScreen replacement = new GraphEditorScreen(new FlowGraph(), "server", new Screen());
+        try {
+            first.bindStudioViewport(identity, viewport);
+            assertFalse(viewport.initialFitComplete());
+            first.setZoomLevel(2F / 3F);
+            first.setPan(40F, -25F);
+            first.retainStudioViewport();
+            first.removed();
 
-        assertFalse(request.contains("initialViewportFittedKeys.remove"));
-        assertTrue(close.contains("initialViewportFittedKeys.remove(document.key())"));
-    }
+            replacement.bindStudioViewport(identity, viewport);
+            replacement.retainStudioViewport();
+            assertEquals(identity, viewport.document());
+            assertTrue(viewport.initialFitComplete());
+            assertEquals(2F / 3F, viewport.targetZoomLevel);
+            assertEquals(40F, viewport.targetPanX);
+            assertEquals(-25F, viewport.targetPanY);
 
-    @Test
-    void topologyPublicationAndTabSelectionCannotRefitAnAlreadyFittedDocument() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/flow/ui/GraphEditorScreen.java"));
-        String schedule = method(source, "private void scheduleInitialViewportFit()", "private void cancelInitialViewportFit()");
-        String selection = method(source, "protected void afterStudioDocumentSelected(StudioDocument document)",
-            "protected boolean isStudioDocumentDirty(StudioDocument document)");
-
-        assertTrue(schedule.contains("if (initialViewportFittedKeys.contains(initialViewportFitKey()))"));
-        assertFalse(selection.contains("initialViewportFittedKeys.remove"));
-    }
-
-    @Test
-    void explicitContentFocusStillCancelsAutomaticFit() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/flow/ui/GraphEditorScreen.java"));
-        String focus = method(source, "public void focusContentBranch(String branchPin)",
-            "private void applyInitialViewportFitIfReady()");
-
-        assertTrue(focus.contains("cancelInitialViewportFit()"));
-    }
-
-    private static String method(String source, String start, String end) {
-        int from = source.indexOf(start);
-        int to = source.indexOf(end, from + start.length());
-        assertTrue(from >= 0);
-        assertTrue(to > from);
-        return source.substring(from, to);
+            StudioViewportState reopened = new StudioViewportState();
+            replacement.bindStudioViewport(identity, reopened);
+            assertFalse(reopened.initialFitComplete());
+        } finally {
+            first.removed();
+            replacement.removed();
+        }
     }
 }

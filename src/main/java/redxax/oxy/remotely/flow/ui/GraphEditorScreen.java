@@ -617,7 +617,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private boolean initialized;
     private boolean debugMode;
     private static final float INITIAL_VIEWPORT_MAX_ZOOM = 1.0F;
-    private static final float INITIAL_VIEWPORT_START_ZOOM = 3.0F;
     private static final int INITIAL_VIEWPORT_PADDING = 80;
     private static final int INITIAL_VIEWPORT_STABLE_FRAMES = 2;
     private static final int INITIAL_VIEWPORT_DEFINITION_GRACE_FRAMES = 30;
@@ -629,9 +628,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private long nodeCatalogRefreshQueuedAtNanos;
     private FlowGraph firstVisibleRenderedGraph;
     private long firstVisibleRenderedRevision = -1L;
-    private int initialViewportSignature;
-    private final Set<String> initialViewportFittedKeys = new HashSet<>();
-    private boolean initialViewportFallbackApplied;
+    private InitialViewportStamp initialViewportStamp;
+    private StudioViewportState standaloneViewport = new StudioViewportState();
+    private boolean studioViewportBound;
+
+    private record InitialViewportStamp(long version, long projectionGeneration, int worldSignature, WorldBounds bounds,
+                                        int left, int top, int width, int height) {
+    }
 
     private int initialWidth;
     private int initialHeight;
@@ -2574,9 +2577,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     public GraphEditorScreen(FlowGraph graph, String serverId, Screen parent, ClientServerView startupServer, String loaderHint, String serverTitle) {
         super();
         this.zoomLevel = graphZoom(INITIAL_VIEWPORT_MAX_ZOOM, false);
-        this.targetZoomLevel = graphZoom(INITIAL_VIEWPORT_START_ZOOM, false);
+        this.targetZoomLevel = this.zoomLevel;
         this.graph = graph;
         this.serverId = serverId;
+        identifyGraphViewport(graph.getResourceType() == null || graph.getResourceType().isBlank()
+            ? graph.isFunction() ? ReSyncResourceType.FUNCTION.typeId() : ReSyncResourceType.FLOW.typeId()
+            : graph.getResourceType(), graph.getId());
         this.ownerScreen = parent;
         this.startupServer = startupServer;
         this.loaderHint = safeText(loaderHint);
@@ -2658,6 +2664,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (graph != null && oldId.equals(graph.getId())) {
             graph.setId(newId);
+        }
+        StudioViewportState.DocumentId document = standaloneViewport.document();
+        if (document != null && Objects.equals(document.type(), type) && Objects.equals(document.id(), oldId)) {
+            identifyGraphViewport(type, newId);
         }
     }
 
@@ -3990,6 +4000,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (graph == null) {
             graph = unavailableCoreGraph(session);
         }
+        if (!studioMode && !studioViewportBound && session.resource() != null) {
+            identifyGraphViewport(session.resource().resourceType().value(), session.resource().id());
+        }
         requestCoreProjection(session, true);
         ReSyncFlowClient.traceLifecycle(serverId, "graph_core_session_projection_queued", "serverId", serverId, "resourceKey",
             session.resource() != null ? session.resource().resourceType().value() + ":" + session.resource().id()
@@ -4161,16 +4174,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private CoreAuthoringValidation coreAuthoringValidation(CatalogAuthoringPublication publication) {
+        ContentHash checksum = CatalogCachePublicationCodec.authoringPublicationChecksum(publication);
         CoreAuthoringValidation current = coreAuthoringValidation;
-        if (current != null && current.publication() == publication) {
+        if (current != null && current.checksum().equals(checksum)) {
             return current;
         }
         long startedAtNanos = lifecycleNowNanos();
-        ContentHash checksum = CatalogCachePublicationCodec.authoringPublicationChecksum(publication);
         Set<ContractRef<CapabilityId>> capabilities = publication.section(CatalogAuthoringPublication.Section.CAPABILITIES) == null
             ? Set.of() : publication.capabilities().stream().filter(entry -> entry != null && entry.editable())
                 .map(CatalogAuthoringPublication.Entry::reference).collect(Collectors.toUnmodifiableSet());
-        CoreAuthoringValidation next = new CoreAuthoringValidation(publication, checksum, capabilities);
+        CoreAuthoringValidation next = new CoreAuthoringValidation(checksum, capabilities);
         coreAuthoringValidation = next;
         coreAuthoringValidationBuildCount++;
         ReSyncLifecycleDiagnostics.offer(serverId, "core_authoring_validation_prepared", "publicationId", checksum.canonicalText(),
@@ -4179,8 +4192,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return next;
     }
 
-    private record CoreAuthoringValidation(CatalogAuthoringPublication publication, ContentHash checksum,
-                                           Set<ContractRef<CapabilityId>> capabilities) {
+    private record CoreAuthoringValidation(ContentHash checksum, Set<ContractRef<CapabilityId>> capabilities) {
     }
 
     private boolean coreCapabilityAllowed(String nodeId) {
@@ -7652,43 +7664,64 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void applyInitialViewportFitIfReady() {
-        String viewportFitKey = initialViewportFitKey();
-        if (!initialViewportFitPending || initialViewportFittedKeys.contains(viewportFitKey) || width <= 0 || height <= 0) {
+        if (!initialViewportFitPending || graphViewport().initialFitComplete() || width <= 0 || height <= 0) {
             return;
         }
         if (studioMode && (startupState != StudioStartupState.READY || activeStudioDocument == null)) {
             traceInitialViewportWait("studio_startup", null);
             return;
         }
+        if (!graphProjectionReady()) {
+            initialViewportStableFrames = 0;
+            initialViewportStamp = null;
+            traceInitialViewportWait("core_projection", null);
+            return;
+        }
         if (!initialViewportCatalogReady(nodeCatalogRefreshQueued, catalogRefresh != null)) {
+            initialViewportStableFrames = 0;
+            initialViewportStamp = null;
             traceInitialViewportWait("catalog_refresh", null);
+            return;
+        }
+        if (!viewportFitAllocationReady()) {
+            initialViewportStableFrames = 0;
+            initialViewportStamp = null;
+            traceInitialViewportWait("viewport_allocation", null);
             return;
         }
         GraphRenderIndex renderIndex = ensureGraphRenderIndex();
         if (renderIndex == null) {
+            initialViewportStableFrames = 0;
+            initialViewportStamp = null;
             traceInitialViewportWait("render_index", null);
-            if (!initialViewportFallbackApplied) {
-                WorldBounds fallbackBounds = fallbackViewportBounds();
-                if (fallbackBounds != null) {
-                    fitViewportToBounds(fallbackBounds);
-                    initialViewportFallbackApplied = true;
-                    ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_applied", "serverId", serverId,
-                        "resourceKey", temporaryLifecycleGraphKey(graph), "requestId", "viewport-fit", "mutationId",
-                        graphRenderMutationVersion, "generation", workspacePublicationGeneration, "authorityEpoch", 0L,
-                        "revision", graph != null ? graph.getResourceRevision() : -1L, "mode", "fallback",
-                        "bounds", fallbackBounds, "waitMicros", elapsedMicros(initialViewportRequestedAtNanos,
-                            lifecycleNowNanos()));
-                }
-            }
+            return;
+        }
+        if (renderIndex.worldBounds == null && graph != null && graph.getNodes() != null && !graph.getNodes().isEmpty()) {
+            traceInitialViewportWait("empty_bounds", renderIndex);
+            return;
+        }
+        boolean definitionsPending = renderIndex.unresolvedDefinitions > 0;
+        if (definitionsPending && initialViewportDefinitionGraceFrames++ < INITIAL_VIEWPORT_DEFINITION_GRACE_FRAMES) {
+            traceInitialViewportWait("definitions_pending", renderIndex);
+            initialViewportStableFrames = 0;
+            initialViewportStamp = null;
+            return;
+        }
+        InitialViewportStamp stamp = new InitialViewportStamp(renderIndex.version, renderIndex.projectionGeneration,
+            renderIndex.worldSignature, renderIndex.worldBounds, viewportFitLeft(), viewportFitTop(), viewportFitWidth(), viewportFitHeight());
+        if (stamp.equals(initialViewportStamp)) {
+            initialViewportStableFrames++;
+        } else {
+            initialViewportStamp = stamp;
+            initialViewportStableFrames = 1;
+        }
+        if (initialViewportStableFrames < INITIAL_VIEWPORT_STABLE_FRAMES) {
+            traceInitialViewportWait("stabilizing", renderIndex);
             return;
         }
         if (renderIndex.worldBounds == null) {
-            if (graph != null && graph.getNodes() != null && !graph.getNodes().isEmpty()) {
-                traceInitialViewportWait("empty_bounds", renderIndex);
-                return;
-            }
             initialViewportFitPending = false;
-            initialViewportFittedKeys.add(viewportFitKey);
+            graphViewport().completeInitialFit();
             zoomLevel = graphZoom(INITIAL_VIEWPORT_MAX_ZOOM, false);
             targetZoomLevel = zoomLevel;
             panX = 0.0F;
@@ -7696,53 +7729,25 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             targetPanX = 0.0F;
             targetPanY = 0.0F;
             ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_skipped", "serverId", serverId, "resourceKey",
-                temporaryLifecycleGraphKey(graph), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
+                viewportResourceKey(), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
                 "generation", workspacePublicationGeneration, "authorityEpoch", 0L, "revision",
                 graph != null ? graph.getResourceRevision() : -1L, "reason", "empty_graph", "waitMicros",
                 elapsedMicros(initialViewportRequestedAtNanos, lifecycleNowNanos()));
+            saveActiveStudioViewport();
             initialViewportWaitReason = "";
-            return;
-        }
-        boolean definitionsPending = renderIndex.unresolvedDefinitions > 0;
-        if (definitionsPending && initialViewportDefinitionGraceFrames++ < INITIAL_VIEWPORT_DEFINITION_GRACE_FRAMES) {
-            traceInitialViewportWait("definitions_pending", renderIndex);
-            initialViewportStableFrames = 0;
-            initialViewportSignature = 0;
-            return;
-        }
-        if (definitionsPending) {
-            fitViewportToBounds(renderIndex.worldBounds);
-            initialViewportFitPending = false;
-            initialViewportFittedKeys.add(viewportFitKey);
-            ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_applied", "serverId", serverId, "resourceKey",
-                temporaryLifecycleGraphKey(graph), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
-                "generation", workspacePublicationGeneration, "authorityEpoch", 0L, "revision",
-                graph != null ? graph.getResourceRevision() : -1L, "mode", "definition_grace_expired", "bounds",
-                renderIndex.worldBounds, "unresolvedDefinitions", renderIndex.unresolvedDefinitions, "waitMicros",
-                elapsedMicros(initialViewportRequestedAtNanos, lifecycleNowNanos()));
-            initialViewportWaitReason = "";
-            return;
-        }
-        int signature = renderIndex.worldSignature;
-        if (signature == initialViewportSignature) {
-            initialViewportStableFrames++;
-        } else {
-            initialViewportSignature = signature;
-            initialViewportStableFrames = 1;
-        }
-        if (initialViewportStableFrames < INITIAL_VIEWPORT_STABLE_FRAMES) {
-            traceInitialViewportWait("stabilizing", renderIndex);
             return;
         }
         fitViewportToBounds(renderIndex.worldBounds);
         initialViewportFitPending = false;
-        initialViewportFittedKeys.add(viewportFitKey);
+        graphViewport().completeInitialFit();
         ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_applied", "serverId", serverId, "resourceKey",
-            temporaryLifecycleGraphKey(graph), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
+            viewportResourceKey(), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
             "generation", workspacePublicationGeneration, "authorityEpoch", 0L, "revision",
-            graph != null ? graph.getResourceRevision() : -1L, "mode", "stable", "bounds", renderIndex.worldBounds,
+            graph != null ? graph.getResourceRevision() : -1L, "mode", definitionsPending ? "definition_grace_expired" : "stable",
+            "bounds", renderIndex.worldBounds, "unresolvedDefinitions", renderIndex.unresolvedDefinitions,
             "topologyRevision", graphRenderTopologyRevision.get(), "waitMicros",
             elapsedMicros(initialViewportRequestedAtNanos, lifecycleNowNanos()));
+        saveActiveStudioViewport();
         initialViewportWaitReason = "";
     }
 
@@ -7753,7 +7758,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         initialViewportWaitReason = nextReason;
         ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_waiting", "serverId", serverId, "resourceKey",
-            temporaryLifecycleGraphKey(graph), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
+            viewportResourceKey(), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
             "generation", workspacePublicationGeneration, "authorityEpoch", 0L, "revision",
             graph != null ? graph.getResourceRevision() : -1L, "reason", nextReason, "waitMicros",
             elapsedMicros(initialViewportRequestedAtNanos, lifecycleNowNanos()), "renderIndexReady",
@@ -7761,31 +7766,27 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             "nodeCount", renderIndex != null ? renderIndex.nodeBounds.size() : 0);
     }
 
+    private String viewportResourceKey() {
+        StudioViewportState.DocumentId document = graphViewport().document();
+        return document != null ? ReSyncProjectMetadata.resourceKey(document.type(), document.id()) : temporaryLifecycleGraphKey(graph);
+    }
+
     static boolean initialViewportCatalogReady(boolean refreshQueued, boolean refreshActive) {
         return !refreshQueued && !refreshActive;
     }
 
-    private WorldBounds fallbackViewportBounds() {
-        WorldBounds bounds = null;
-        int inspected = 0;
-        for (FlowNodeWidget widget : widgetCache.values()) {
-            if (inspected++ >= GRAPH_RENDER_FALLBACK_BOUNDS_SCAN_LIMIT) {
-                break;
-            }
-            WorldBounds nodeBounds = widgetBounds(widget);
-            if (!boundedWireCoordinates(nodeBounds)) {
+    private boolean viewportFitAllocationReady() {
+        for (SidePanel panel : getSidePanels()) {
+            if (!isSidePanelActive(panel)) {
                 continue;
             }
-            bounds = bounds == null ? nodeBounds : unionBounds(bounds, nodeBounds);
+            float current = panel.isBottomAnchored() ? panel.getAnimatedHeight() : panel.getAnimatedWidth();
+            int target = panel.isBottomAnchored() ? panel.getDesiredHeight() : panel.getDesiredWidth();
+            if (current != target) {
+                return false;
+            }
         }
-        return bounds;
-    }
-
-    private String initialViewportFitKey() {
-        if (studioMode && activeStudioDocument != null) {
-            return activeStudioDocument.key();
-        }
-        return graph != null && graph.getId() != null ? graph.getId() : "screen";
+        return true;
     }
 
     private void fitViewportToBounds(WorldBounds bounds) {
@@ -8013,11 +8014,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void requestInitialViewportFit() {
+        if (graphViewport().initialFitComplete()) {
+            initialViewportFitPending = false;
+            return;
+        }
         initialViewportFitPending = true;
         initialViewportStableFrames = 0;
         initialViewportDefinitionGraceFrames = 0;
-        initialViewportSignature = 0;
-        initialViewportFallbackApplied = false;
+        initialViewportStamp = null;
         initialViewportWaitReason = "";
         initialViewportRequestedAtNanos = lifecycleNowNanos();
     }
@@ -8077,7 +8081,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
+    protected boolean graphProjectionReady() {
+        return activeCoreGraphSession() == null || coreProjectionResult != null && coreProjectionResult.graph() == graph
+            && !coreProjectionChecksum.isBlank();
+    }
+
     private void drainNodeCatalogRefresh() {
+        if (!graphProjectionReady()) {
+            return;
+        }
         if (nodeCatalogRefreshQueued) {
             retirePreparedWidgets(catalogRefresh);
             Optional<ReSyncTypedInteractionProjection> interaction = typedInteractionProjection();
@@ -8423,25 +8435,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void scheduleInitialViewportFit() {
-        if (initialViewportFittedKeys.contains(initialViewportFitKey())) {
-            return;
-        }
-        initialViewportFitPending = true;
-        initialViewportStableFrames = 0;
-        initialViewportDefinitionGraceFrames = 0;
-        initialViewportSignature = 0;
-        initialViewportFallbackApplied = false;
-        initialViewportWaitReason = "";
-        initialViewportRequestedAtNanos = 0L;
+        requestInitialViewportFit();
     }
 
     private void cancelInitialViewportFit() {
         initialViewportFitPending = false;
         initialViewportStableFrames = 0;
         initialViewportDefinitionGraceFrames = 0;
-        initialViewportSignature = 0;
-        initialViewportFallbackApplied = false;
-        initialViewportFittedKeys.add(initialViewportFitKey());
+        initialViewportStamp = null;
+        graphViewport().completeInitialFit();
+        saveActiveStudioViewport();
     }
 
     protected FlowNodeWidget createNodeWidget(String nodeId, FlowNode node) {
@@ -9703,7 +9706,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         boolean retained = false;
         detachCoreEditor();
         selectedNodeIds.clear();
+        document.viewport().identify(new StudioViewportState.DocumentId(serverId, document.type(), document.id()));
         restoreStudioViewport(document.viewport());
+        scheduleInitialViewportFit();
         activeNodeRegistryServerId = ReSyncResourceDragPayload.WORLDGEN.equals(document.type()) ? WorldGenManager.registryServerId(serverId) : serverId;
         if (document.view() == null && document.coreSession() != null) {
             coreGraphSession = document.coreSession();
@@ -9940,7 +9945,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (retained != null) {
                 retireCoreWidgets(retained.topology().widgets());
             }
-            initialViewportFittedKeys.remove(document.key());
             graphHistories.remove(document.key());
             if (document.key().equals(coreGraphSessionDocumentKey)) {
                 coreGraphSession = null;
@@ -9959,6 +9963,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (previous == null || renamed == null) {
             return;
         }
+        renamed.viewport().identify(new StudioViewportState.DocumentId(serverId, renamed.type(), renamed.id()));
         StudioScreen.History<GraphSnapshot> history = graphHistories.remove(previous.key());
         if (history != null) {
             graphHistories.put(renamed.key(), history);
@@ -9982,11 +9987,35 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return super.activeStudioDocumentUsesFlowGraphCanvas();
     }
 
-    private void saveActiveStudioViewport() {
-        if (!studioMode || activeStudioDocument == null || activeStudioDocument.viewport() == null) {
+    protected final void identifyGraphViewport(String type, String id) {
+        standaloneViewport.identify(new StudioViewportState.DocumentId(serverId, type, id));
+    }
+
+    private StudioViewportState graphViewport() {
+        return studioMode && activeStudioDocument != null && activeStudioDocument.view() == null
+            ? activeStudioDocument.viewport() : standaloneViewport;
+    }
+
+    public final void bindStudioViewport(StudioViewportState.DocumentId document, StudioViewportState viewport) {
+        if (standaloneViewport == viewport && Objects.equals(viewport.document(), document)) {
             return;
         }
-        StudioViewportState viewport = activeStudioDocument.viewport();
+        viewport.identify(document);
+        standaloneViewport = viewport;
+        studioViewportBound = true;
+        restoreStudioViewport(viewport);
+        scheduleInitialViewportFit();
+    }
+
+    public final void retainStudioViewport() {
+        saveActiveStudioViewport();
+    }
+
+    private void saveActiveStudioViewport() {
+        if (lifecycleClosed || studioMode && (activeStudioDocument == null || activeStudioDocument.view() != null)) {
+            return;
+        }
+        StudioViewportState viewport = graphViewport();
         viewport.zoomLevel = zoomLevel;
         viewport.targetZoomLevel = graphZoom(targetZoomLevel, false);
         viewport.panX = panX;
@@ -15456,6 +15485,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     public void setZoomLevel(float zoom) {
         targetZoomLevel = graphZoom(zoom, false);
         isZoomingToMouse = false;
+        cancelInitialViewportFit();
+    }
+
+    @Override
+    public void setPan(float x, float y) {
+        super.setPan(x, y);
+        cancelInitialViewportFit();
     }
 
     @Override
@@ -15500,6 +15536,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             panX = approachGraphView(panX, targetPanX, panBlend);
             panY = approachGraphView(panY, targetPanY, panBlend);
         }
+        saveActiveStudioViewport();
     }
 
     private float approachGraphView(float current, float target, float blend) {
@@ -15639,8 +15676,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
 
-        applyInitialViewportFitIfReady();
         beginGraphRenderFrame();
+        flushGraphRenderGeometry();
+        applyInitialViewportFitIfReady();
         long workspaceFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
 
         context.getMatrices().push();
@@ -15653,7 +15691,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         IDrawContext worldContext = createWorldDrawContext(context);
 
         long visibilityStartedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
-        flushGraphRenderGeometry();
         WorldBounds renderBounds = graphViewportBounds();
         List<FlowNodeWidget> visibleNodes = visibleGraphNodes(renderBounds);
         preparedGraph = true;

@@ -3,6 +3,7 @@ package redxax.oxy.remotely.flow.ui.studio;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
+import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import redxax.oxy.remotely.flow.ui.StudioCloseHandledScreen;
 import restudio.resync.flow.contract.EditorError;
 import restudio.resync.flow.workspace.WorkspacePatch;
@@ -65,6 +66,12 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     public boolean initialized() {
         return initialized;
+    }
+
+    public void bindViewport(StudioViewportState.DocumentId document, StudioViewportState viewport) {
+        if (screen instanceof GraphEditorScreen editor) {
+            editor.bindStudioViewport(document, viewport);
+        }
     }
 
     public boolean ownsSidePanels() {
@@ -214,6 +221,9 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void deselected() {
+        if (screen instanceof GraphEditorScreen editor) {
+            editor.retainStudioViewport();
+        }
         host.unlinkPaint(this);
         clearFocus();
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
@@ -231,6 +241,9 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void closed() {
+        if (screen instanceof GraphEditorScreen editor) {
+            editor.retainStudioViewport();
+        }
         host.unlinkPaint(this);
         preparedHeaders = List.of();
         clearFocus();

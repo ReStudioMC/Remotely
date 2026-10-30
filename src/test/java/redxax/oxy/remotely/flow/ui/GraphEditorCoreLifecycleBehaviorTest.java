@@ -21,6 +21,7 @@ import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
 import redxax.oxy.remotely.flow.ui.studio.StudioDocument;
 import redxax.oxy.remotely.flow.ui.studio.StudioViewportState;
 import redxax.oxy.remotely.test.TestDrawContext;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -797,8 +798,8 @@ class GraphEditorCoreLifecycleBehaviorTest {
             return (double[]) method.invoke(this, x, y);
         }
 
-        private AtomicBoolean workerGate() throws Exception {
-            return (AtomicBoolean) field("graphRenderWorkerQueued");
+        private BrowserSafeState.BooleanValue workerGate() throws Exception {
+            return (BrowserSafeState.BooleanValue) field("graphRenderWorkerQueued");
         }
 
         private boolean booleanField(String name) throws Exception {

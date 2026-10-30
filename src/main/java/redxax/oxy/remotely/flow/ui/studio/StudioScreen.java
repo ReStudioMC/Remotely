@@ -3981,6 +3981,10 @@ public class StudioScreen extends StudioInfiniteScreen {
             selectedTab != null, "tabSelected", studioTabSelected(selected.key()), "phase",
             pendingIntent != null ? pendingIntent.phase() : "none", "activate", true);
         if (selected.view() != null) {
+            if (selected.view() instanceof ScreenBackedStudioView screenView) {
+                screenView.bindViewport(new StudioViewportState.DocumentId(studioServerId(), selected.type(), selected.id()),
+                    selected.viewport());
+            }
             selected.view().init();
             selected.view().selected();
         }
