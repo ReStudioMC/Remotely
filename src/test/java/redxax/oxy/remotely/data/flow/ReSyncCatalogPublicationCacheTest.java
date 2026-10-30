@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -18,6 +20,9 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.identity.ResourceTypeId;
+import restudio.resync.flow.protocol.ResourceOperationKind;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -28,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -49,6 +55,51 @@ class ReSyncCatalogPublicationCacheTest {
     private static final ContentHash CHECKSUM = new ContentHash("a".repeat(64));
     private static final ContentHash BINDING_HASH = new ContentHash("f".repeat(64));
     private static final CatalogCachePublicationCodec CODEC = new CatalogCachePublicationCodec();
+
+    @Test
+    void dispatchAdmissionRecoversExactBytesWithoutAPreparedWrite(@TempDir Path tempDir) throws Exception {
+        Path source = Files.createDirectory(tempDir.resolve("source"));
+        Path recovered = Files.createDirectory(tempDir.resolve("recovered"));
+        ServerResourceLocator resource = new ServerResourceLocator(SERVER,
+            ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of("command")), "recover");
+        ReSyncCatalogPublicationCache.RetainedMutation mutation = new ReSyncCatalogPublicationCache.RetainedMutation(
+            UUID.randomUUID(), UUID.randomUUID(), resource, 1L, ResourceOperationKind.SAVE, "{\"request\":\"exact é\\n\\\"\"}",
+            "client", "catalog", ReSyncCatalogPublicationCache.MutationPhase.PREPARED);
+        ReSyncCatalogPublicationCache.RetainedMutation external = new ReSyncCatalogPublicationCache.RetainedMutation(
+            UUID.randomUUID(), UUID.randomUUID(), resource, 2L, ResourceOperationKind.SAVE,
+            "{\"request\":\"" + "é".repeat(4096) + "\"}", "client", "catalog", ReSyncCatalogPublicationCache.MutationPhase.PREPARED);
+        ReSyncStorage storage = DesktopReSyncStorage.fromKey(source.resolve("cache.json"));
+        ReSyncCatalogPublicationCache cache = new ReSyncCatalogPublicationCache(storage);
+        cache.dispatchMutation(mutation).join();
+        cache.dispatchMutation(external).join();
+        JsonObject journal = JsonParser.parseString(storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY)).getAsJsonObject();
+        assertEquals(4, journal.get("version").getAsInt());
+        assertTrue(storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY).contains("\"envelope\":"));
+        assertTrue(storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY).contains("\"envelopeRef\":"));
+        assertFalse(Files.exists(source.resolve("cache.json." + ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId())));
+        Path externalBody = Path.of("cache.json." + ReSyncStorage.MUTATION_BODY_PREFIX + external.mutationId());
+        assertEquals(external.envelope(), Files.readString(source.resolve(externalBody)));
+        try (var files = Files.list(source)) {
+            for (Path file : files.toList()) Files.copy(file, recovered.resolve(file.getFileName()));
+        }
+        ReSyncCatalogPublicationCache reopened = new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(recovered.resolve("cache.json")));
+        assertEquals(mutation.withPhase(ReSyncCatalogPublicationCache.MutationPhase.DISPATCHING),
+            reopened.retainedMutation(mutation.mutationId()).join().orElseThrow());
+        assertEquals(external.withPhase(ReSyncCatalogPublicationCache.MutationPhase.DISPATCHING),
+            reopened.retainedMutation(external.mutationId()).join().orElseThrow());
+        reopened.dispatchMutation(mutation).join();
+        reopened.settleMutation(mutation).join();
+        assertTrue(Files.exists(recovered.resolve(externalBody)));
+        assertEquals(external.withPhase(ReSyncCatalogPublicationCache.MutationPhase.DISPATCHING),
+            reopened.retainedMutation(external.mutationId()).join().orElseThrow());
+        ReSyncCatalogPublicationCache.RetainedMutation changed = new ReSyncCatalogPublicationCache.RetainedMutation(
+            external.requestId(), external.mutationId(), resource, 2L, external.operation(), "{\"request\":\"changed\"}",
+            external.clientId(), external.catalogKey(), external.phase());
+        assertThrows(IllegalStateException.class, () -> reopened.dispatchMutation(changed).join());
+        reopened.settleMutation(external).join();
+        assertFalse(Files.exists(recovered.resolve(externalBody)));
+        assertTrue(reopened.retainedMutations(SERVER).join().isEmpty());
+    }
 
     @Test
     void restartHydratesTheLastValidFullAndDeltaProjection(@TempDir Path tempDir) throws Exception {
@@ -162,6 +213,36 @@ class ReSyncCatalogPublicationCacheTest {
         Files.delete(path);
 
         assertEquals(publication, second.latestAsync(SERVER).join().orElseThrow().publication());
+    }
+
+    @Test
+    void asyncReadReturnsWhileAStorageWriterIsActive(@TempDir Path tempDir) throws Exception {
+        Async.Snapshot previous = Async.snapshot();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            Async.installExecutor(executor::execute, ignored -> {});
+            try {
+                ReSyncStorage storage = DesktopReSyncStorage.fromKey(tempDir.resolve("catalog-publication-cache.json"));
+                ReSyncCatalogPublicationCache cache = ReSyncCatalogPublicationCache.deferred(storage, 4);
+                CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+                    synchronized (storage.transactionLock()) {
+                        entered.countDown();
+                        try { assertTrue(release.await(5, TimeUnit.SECONDS)); }
+                        catch (InterruptedException failure) { throw new AssertionError(failure); }
+                    }
+                }, executor);
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var read = CompletableFuture.supplyAsync(() -> cache.latestAsync(SERVER), executor).get(1, TimeUnit.SECONDS);
+                assertFalse(read.isDone());
+                release.countDown();
+                writer.get(5, TimeUnit.SECONDS);
+                assertTrue(read.join().isEmpty());
+            } finally {
+                release.countDown();
+                Async.restore(previous);
+            }
+        }
     }
 
     @Test

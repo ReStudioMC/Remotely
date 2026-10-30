@@ -8,6 +8,7 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -23,6 +24,7 @@ public final class CoreGraphResourceCache {
     private final Map<ServerResourceLocator, Long> generations = new LinkedHashMap<>();
     private long generation;
     private volatile PublishedState published;
+    private Map<ServerResourceLocator, CoreGraphResourceProjection.Projection> readOnlyHeads = Map.of();
 
     private record PublishedState(Map<ServerResourceLocator, GraphResourceState> authoritative,
                                   Map<ServerResourceLocator, GraphDraft> drafts,
@@ -276,15 +278,7 @@ public final class CoreGraphResourceCache {
 
     public synchronized Optional<CoreGraphResourceProjection.Projection> readOnly(ServerResourceLocator resource) {
         Objects.requireNonNull(resource, "resource");
-        return published.sidecar().values().stream()
-            .filter(projection -> projection.readOnly() && resource.equals(projection.resource()))
-            .max((left, right) -> {
-                int revision = Long.compare(left.revision(), right.revision());
-                if (revision != 0) {
-                    return revision;
-                }
-                return ProjectionKey.from(left).compareTo(ProjectionKey.from(right));
-            });
+        return Optional.ofNullable(readOnlyHeads.get(resource));
     }
 
     public synchronized Map<ProjectionKey, CoreGraphResourceProjection.Projection> sidecar() {
@@ -309,16 +303,29 @@ public final class CoreGraphResourceCache {
 
     public synchronized void reconcileAuthoritativeMembership(String serverId, String resourceType,
                                                                 Set<ServerResourceLocator> retained) {
+        reconcileAuthoritativeMembership(serverId, resourceType, retained, snapshot());
+    }
+
+    public synchronized void reconcileAuthoritativeMembership(String serverId, String resourceType,
+                                                                Set<ServerResourceLocator> retained, Snapshot baseline) {
+        Objects.requireNonNull(baseline, "Resource list baseline is required");
         String normalizedServer = serverId == null ? "" : serverId.trim();
         String normalizedType = resourceType == null ? "" : resourceType.trim();
         Set<ServerResourceLocator> membership = retained == null ? Set.of() : Set.copyOf(retained);
         GraphResourceCache.Snapshot current = cache.snapshot();
         Map<ProjectionKey, CoreGraphResourceProjection.Projection> currentSidecar = sidecar;
+        Set<ServerResourceLocator> advanced = new HashSet<>();
+        current.authoritative().forEach((resource, state) -> {
+            if (!Objects.equals(state, baseline.authoritative().get(resource))) advanced.add(resource);
+        });
+        currentSidecar.keySet().forEach(key -> {
+            if (!baseline.sidecar().containsKey(key)) advanced.add(key.resource());
+        });
         Map<ServerResourceLocator, GraphResourceState> authoritative = new LinkedHashMap<>(current.authoritative());
         authoritative.entrySet().removeIf(entry ->
             entry.getKey().serverId().canonicalText().equals(normalizedServer)
                 && entry.getKey().resourceType().value().equals(normalizedType)
-                && !membership.contains(entry.getKey()) && !entry.getValue().tombstone());
+                && !membership.contains(entry.getKey()) && !entry.getValue().tombstone() && !advanced.contains(entry.getKey()));
         if (authoritative.size() != current.authoritative().size()) {
             cache.replace(authoritative, current.drafts());
         }
@@ -326,7 +333,7 @@ public final class CoreGraphResourceCache {
         currentSidecar.forEach((key, projection) -> {
             boolean absentLiveMember = key.resource().serverId().canonicalText().equals(normalizedServer)
                 && key.resource().resourceType().value().equals(normalizedType)
-                && !membership.contains(key.resource()) && !projection.tombstoned();
+                && !membership.contains(key.resource()) && !projection.tombstoned() && !advanced.contains(key.resource());
             if (!absentLiveMember) {
                 next.put(key, projection);
             }
@@ -540,6 +547,7 @@ public final class CoreGraphResourceCache {
     private void publish() {
         GraphResourceCache.Snapshot cacheSnapshot = cache.snapshot();
         published = new PublishedState(cacheSnapshot.authoritative(), cacheSnapshot.drafts(), sidecar);
+        readOnlyHeads = Collections.unmodifiableMap(new LinkedHashMap<>(new SidecarBatch(sidecar).readOnly));
     }
 
     private long currentGeneration(ServerResourceLocator resource) {

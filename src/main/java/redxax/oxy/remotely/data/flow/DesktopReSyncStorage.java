@@ -73,7 +73,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     private int readers;
 
     private record Stamp(Object key, long bytes, Object modified, Object created, Object changed, Object owner) { }
-    private record ReadStamp(Stamp file, Stamp parent) { }
+    private record ReadStamp(Stamp file, ParentStamp parent, boolean trustworthy) { }
     private record Security(Object owner, Object group, Object permissions) { }
     private record ParentStamp(Object key, Object created, Object owner) { }
     private record BodyStamp(String key, Stamp stamp) { }
@@ -101,6 +101,11 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
 
     Path path() {
         return path;
+    }
+
+    @Override
+    public Object transactionLock() {
+        return this;
     }
 
     private Path file(String key) {
@@ -133,7 +138,9 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
             }
             if (documents.size() >= 512) throw new IOException("Resource Recovery Storage Is Busy");
         }
-        document = new DurableDocument(target, Math.multiplyExact(limit(key), 3));
+        document = MUTATION_RECOVERY_KEY.equals(key)
+                ? new DurableDocument(target, DurableDocument.Mode.SNAPSHOT, Math.multiplyExact(limit(key), 3))
+                : new DurableDocument(target, Math.multiplyExact(limit(key), 3));
         documents.put(target, document);
         return document;
     }
@@ -262,7 +269,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
             boolean known = target.equals(path) && legacyChecked && before.equals(legacyStamp)
                 && valueText.equals(pinnedText != null ? pinnedText : text.get());
             boolean journal = known && legacyJournal;
-            invalidateReads();
+            if (target.equals(path)) invalidateReads();
             ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(valueText));
             byte[] bytes = new byte[encoded.remaining()];
@@ -282,6 +289,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
                 throw new IOException("Resource Recovery Storage Changed During Admission");
             }
             requireAccess();
+            if (!document.settled()) invalidateReads();
             if (target.equals(path) && document.settled() && trustworthy(committed)) {
                 boolean classified = known;
                 if (!known) {
@@ -447,15 +455,11 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     }
 
     private static boolean trustworthy(ReadStamp value) {
-        return value != null && value.parent() != null && value.parent().changed() != null
-            && (value.file() == null || value.file().changed() != null);
+        return value != null && value.trustworthy();
     }
 
     private static boolean sameParent(ReadStamp before, ReadStamp after) {
-        Stamp left = before.parent();
-        Stamp right = after.parent();
-        return left != null && right != null && left.key().equals(right.key())
-            && left.created().equals(right.created()) && left.owner().equals(right.owner());
+        return before.parent() != null && before.parent().equals(after.parent());
     }
 
     private static ReadStamp readStamp(Path target) throws IOException {
@@ -465,7 +469,9 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         Stamp file = stamp(target);
         Stamp after = nativeStamp(parent, true);
         if (!Objects.equals(before, after)) throw new IOException("Resource Recovery Storage Parent Changed");
-        return new ReadStamp(file, after);
+        ParentStamp identity = after == null ? null : new ParentStamp(after.key(), after.created(), after.owner());
+        boolean trustworthy = after != null && after.changed() != null && (file == null || file.changed() != null);
+        return new ReadStamp(file, identity, trustworthy);
     }
 
     private static Object owner(Path target) throws IOException {
@@ -503,9 +509,12 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     @Override
     public synchronized void remove(String key) {
         try {
-            invalidateReads();
-            document(key).remove();
+            DurableDocument document = document(key);
+            if (file(key).equals(path) || !document.settled()) invalidateReads();
+            document.remove();
+            if (!document.settled()) invalidateReads();
         } catch (Exception ignored) {
+            invalidateReads();
             if (MUTATION_RECOVERY_KEY.equals(key)) throw new IllegalStateException("Resource Recovery Storage Could Not Be Removed", ignored);
         }
     }
@@ -517,10 +526,12 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
 
     @Override
     public synchronized void compactMutationBodies(Set<String> retained, Object expected, Set<String> observed) {
-        invalidateReads();
         requireMutationStamp(expected, observed);
         Path parent = path.getParent();
-        if (parent == null || !Files.isDirectory(parent)) return;
+        if (parent == null || !Files.isDirectory(parent)) {
+            invalidateReads();
+            return;
+        }
         String prefix = path.getFileName() + ".";
         try (DirectoryStream<Path> entries = Files.newDirectoryStream(parent, path.getFileName() + "." + MUTATION_BODY_PREFIX + "*")) {
             int scanned = 0;
@@ -537,12 +548,17 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
                             DurableFiles.cleanup(removal);
                         }
                     } else if (!retained.contains(key) && entry.equals(file(key))) {
-                        document(key).remove(() -> requireMutationStamp(expected, observed));
+                        DurableDocument document = document(key);
+                        if (!document.settled()) invalidateReads();
+                        document.remove(() -> requireMutationStamp(expected, observed));
+                        if (!document.settled()) invalidateReads();
                     }
                 } catch (Exception ignored) {
+                    invalidateReads();
                 }
             }
         } catch (Exception ignored) {
+            invalidateReads();
         }
         requireMutationStamp(expected, observed);
     }

@@ -5,6 +5,7 @@ import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskIdentities;
+import restudio.rescreen.debug.Profiler;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -468,6 +469,7 @@ public class FlowManager {
         private boolean retryScheduled;
         private volatile boolean suspended;
         private boolean reconnectResetPending;
+        private boolean requestJournal;
         private boolean journalSettled;
         private boolean journalWriteQueued;
         private long journalRevision;
@@ -2247,7 +2249,7 @@ public class FlowManager {
                         return;
                     }
                     transaction.reconnectResetPending = true;
-                    if (transaction.payloadTicket != null) {
+                    if (transaction.payloadTicket != null && !transaction.requestJournal) {
                         tickets.add(transaction.payloadTicket);
                         transaction.payloadTicket = null;
                     }
@@ -2259,7 +2261,8 @@ public class FlowManager {
                         tickets.add(transaction.commandGraphTicket);
                         transaction.commandGraphTicket = null;
                     }
-                    transaction.settling = false;
+                    transaction.settling = transaction.requestJournal && transaction.durableAdmission.isDone()
+                        && Boolean.TRUE.equals(transaction.durableAdmission.value());
                     transaction.commandFlowClient = null;
                     transaction.commandConnectionToken = null;
                     transaction.commandAuthorityEpoch = 0L;
@@ -2781,6 +2784,11 @@ public class FlowManager {
             if (!synchronizeAuthorityEpoch(serverId)) {
                 return;
             }
+            ReSyncResourceRevisionReconciler.GraphHead head = source.resourceRevisionReconciler()
+                .graphHead(transition.resource()).orElse(null);
+            if (head == null || !head.matches(transition.projection())) {
+                return;
+            }
             CoreGraphUiProjection.Snapshot authorityBefore = coreGraphUiProjection.snapshot(serverId, transition.type(),
                 transition.resource().id());
             long presentationBefore = projectMetadataStamp(serverId);
@@ -2800,7 +2808,8 @@ public class FlowManager {
                 confirmResourceDeletedNow(serverId, transition.type(), transition.resource().id());
                 return;
             }
-            if (transition.status() == GraphResourceCache.Status.DUPLICATE && stableAuthorityAndPresentation) {
+            boolean membershipChanged = recordTypedMembershipPresence(serverId, transition.type(), transition.resource().id());
+            if (transition.status() == GraphResourceCache.Status.DUPLICATE && stableAuthorityAndPresentation && !membershipChanged) {
                 return;
             }
             invalidateProjectCatalog(serverId);
@@ -4993,6 +5002,13 @@ public class FlowManager {
         if (transaction == null || transaction.suspended || closed) {
             return false;
         }
+        if (transaction.requestJournal) {
+            synchronized (transaction) {
+                transaction.journalSettled = true;
+            }
+            if (persisted != null) persisted.run();
+            return true;
+        }
         long revision;
         Runnable rejected;
         boolean coalesced;
@@ -5087,6 +5103,7 @@ public class FlowManager {
                     return false;
                 }
                 transactionSnapshot = creationTransactions.values().stream()
+                    .filter(transaction -> !transaction.requestJournal)
                     .sorted((left, right) -> Long.compare(left.sequence, right.sequence)).toList();
             }
             entries = transactionSnapshot.stream().map(this::journalEntry).toList();
@@ -5587,6 +5604,8 @@ public class FlowManager {
         if (flowClient == null || !flowClient.supportsAggregateResourceCreation(resourceType)) {
             return rejectedCreationAdmission("ReSync Resource Creation Requires Protocol v1.2");
         }
+        String recoveryBlocker = flowClient.resourceCreationBlocker(resourceType, id);
+        if (!recoveryBlocker.isBlank()) return rejectedCreationAdmission(recoveryBlocker);
         if (creationResourceExists(serverId, resourceType, id)) {
             return rejectedCreationAdmission("The resource already exists");
         }
@@ -5619,7 +5638,7 @@ public class FlowManager {
         transaction.payloadJson = payloadJson;
         transaction.phase = CreationPhase.PAYLOAD;
         return queueCreationAdmission(transaction, () -> {
-            transaction.durableAdmission.complete(true);
+            if (!transaction.requestJournal) transaction.durableAdmission.complete(true);
             ServerConnectionToken token = captureServerConnectionToken(serverId);
             if (!isCurrentServerConnection(token)) {
                 failCreation(transaction, "Core Create Not Started");
@@ -5701,7 +5720,7 @@ public class FlowManager {
             resourceType == ReSyncResourceType.COMMAND ? commandContext : null, UUID.randomUUID(), UUID.randomUUID(),
             UUID.randomUUID(), observer, creationSequence.incrementAndGet(), admissionGeneration);
         return queueCreationAdmission(transaction, () -> {
-            transaction.durableAdmission.complete(true);
+            if (!transaction.requestJournal) transaction.durableAdmission.complete(true);
             if (resourceType == null) {
                 dispatchCreationMetadata(transaction);
             } else if (!transaction.isPreparing()) {
@@ -5715,6 +5734,13 @@ public class FlowManager {
     private CreationAdmission queueCreationAdmission(CreationTransaction transaction, Runnable persisted) {
         if (transaction == null || transaction.key == null) {
             return rejectedCreationAdmission("Creation input is invalid");
+        }
+        transaction.requestJournal = transaction.resourceType != null
+            && (transaction.commandContext == null || transaction.commandContext.isBlank());
+        ReSyncFlowClient source = connectionManager.getFlowClient(transaction.key.serverId());
+        if (transaction.requestJournal && source != null) {
+            String recoveryBlocker = source.resourceCreationBlocker(transaction.resourceType, transaction.key.id());
+            if (!recoveryBlocker.isBlank()) return rejectedCreationAdmission(recoveryBlocker);
         }
         synchronized (creationTransactionLock) {
             if (closed || !creationJournalLoaded
@@ -5941,6 +5967,8 @@ public class FlowManager {
             || transaction.suspended || closed || !creationTransportReady(transaction.key.serverId())) {
             return;
         }
+        if (transaction.requestJournal && transaction.durableAdmission.isDone()
+            && Boolean.TRUE.equals(transaction.durableAdmission.value())) return;
         if (transaction.corePayload) {
             if (ensureCoreCreationSession(transaction) == null) {
                 failCreation(transaction, "Core Creation Could Not Be Restored");
@@ -6154,6 +6182,37 @@ public class FlowManager {
         enqueueCreationJournal(transaction, () -> dispatchCreationPhase(transaction),
             () -> handleCreationJournalFailure(transaction));
         return true;
+    }
+
+    void creationRequestRetained(ReSyncCatalogPublicationCache.RetainedMutation retained) {
+        if (retained == null || retained.operation() != ResourceOperationKind.CREATE) return;
+        CreationKey key = new CreationKey(retained.resource().serverId().canonicalText(),
+            retained.resource().resourceType().value(), retained.resource().id());
+        CreationTransaction transaction = creationTransactions.get(key);
+        if (transaction == null || !transaction.requestJournal) return;
+        synchronized (transaction) {
+            if (!transaction.payloadRequestId.equals(retained.requestId())
+                || !transaction.payloadMutationId.equals(retained.mutationId()) || transaction.isTerminal()) return;
+        }
+        transaction.durableAdmission.complete(true);
+    }
+
+    boolean retainsCreationRequest(ReSyncCatalogPublicationCache.RetainedMutation retained) {
+        if (retained == null || retained.operation() != ResourceOperationKind.CREATE) return false;
+        CreationTransaction transaction = creationTransactions.get(new CreationKey(
+            retained.resource().serverId().canonicalText(), retained.resource().resourceType().value(), retained.resource().id()));
+        return transaction != null && transaction.requestJournal
+            && transaction.payloadRequestId.equals(retained.requestId())
+            && transaction.payloadMutationId.equals(retained.mutationId());
+    }
+
+    void creationRequestRejected(ReSyncCatalogPublicationCache.RetainedMutation retained, String message) {
+        if (retained == null || retained.operation() != ResourceOperationKind.CREATE) return;
+        CreationTransaction transaction = creationTransactions.get(new CreationKey(
+            retained.resource().serverId().canonicalText(), retained.resource().resourceType().value(), retained.resource().id()));
+        if (transaction != null && transaction.requestJournal
+            && transaction.payloadRequestId.equals(retained.requestId())
+            && transaction.payloadMutationId.equals(retained.mutationId())) failCreation(transaction, message);
     }
 
     private void acceptCreationPayload(CreationTransaction transaction, boolean currentAtFinish) {
@@ -7047,6 +7106,11 @@ public class FlowManager {
                 || payloadRequest && transaction.payloadCommitted) {
                 return false;
             }
+            if (payloadRequest && transaction.requestJournal && transaction.durableAdmission.isDone()
+                && Boolean.TRUE.equals(transaction.durableAdmission.value())) {
+                transaction.settling = true;
+                return true;
+            }
             ticket = payloadRequest ? transaction.payloadTicket : metadataRequest
                 ? transaction.metadataTicket : transaction.commandGraphTicket;
             transaction.settling = false;
@@ -7242,7 +7306,7 @@ public class FlowManager {
             removed = creationTransactions.remove(transaction.key, transaction);
         }
         if (removed) {
-            enqueueCreationJournalCleanup();
+            if (!transaction.requestJournal) enqueueCreationJournalCleanup();
             if (transaction.resourceType != null && transaction.resourceType.isGraph()) {
                 recordTypedMembershipPresence(transaction.key.serverId(), transaction.resourceType,
                     transaction.key.id());
@@ -7374,7 +7438,7 @@ public class FlowManager {
             removed = creationTransactions.remove(transaction.key, transaction);
         }
         if (removed) {
-            enqueueCreationJournalCleanup();
+            if (!transaction.requestJournal) enqueueCreationJournalCleanup();
         }
     }
 
@@ -9033,6 +9097,20 @@ public class FlowManager {
     }
 
     private CoreGraphDocumentAuthoringAdapter.RequestResult requestCoreGraphCreation(
+        ServerResourceLocator resource, String title, String branchPin, CreationMetadataIntent metadata,
+        Consumer<CreationResult> observer) {
+        long started = Profiler.start();
+        try {
+            return prepareCoreGraphCreation(resource, title, branchPin, metadata, result -> {
+                Profiler.end("resync.studio.create", started);
+                if (observer != null) observer.accept(result);
+            });
+        } finally {
+            Profiler.end("resync.studio.create.prepare", started);
+        }
+    }
+
+    private CoreGraphDocumentAuthoringAdapter.RequestResult prepareCoreGraphCreation(
         ServerResourceLocator resource, String title, String branchPin, CreationMetadataIntent metadata,
         Consumer<CreationResult> observer) {
         CatalogAuthoringPublication publication = activeAuthoringPublication(resource).orElse(null);
@@ -13335,16 +13413,12 @@ public class FlowManager {
                     }
                 });
             ReSyncFlowClient flowClient = token.source();
-            flowClient.coreGraphResourceCache().states().values().stream()
-                .filter(state -> state != null && state.resource() != null
-                    && actualServerId.equals(state.resource().serverId().canonicalText()))
-                .sorted((left, right) -> left.resource().canonicalText().compareTo(right.resource().canonicalText()))
-                .forEach(state -> addCoreMembershipResource(resources, completeTypes, state.resource()));
+            Set<ServerResourceLocator> graphResources = new HashSet<>(flowClient.coreGraphResourceCache().states().keySet());
             flowClient.coreGraphResourceCache().readOnlyProjections().values().stream()
-                .filter(projection -> projection != null && projection.resource() != null
-                    && actualServerId.equals(projection.resource().serverId().canonicalText()))
-                .sorted((left, right) -> left.resource().canonicalText().compareTo(right.resource().canonicalText()))
-                .forEach(projection -> addCoreMembershipResource(resources, completeTypes, projection.resource()));
+                .map(CoreGraphResourceProjection.Projection::resource).forEach(graphResources::add);
+            graphResources.stream().filter(resource -> actualServerId.equals(resource.serverId().canonicalText()))
+                .sorted((left, right) -> left.canonicalText().compareTo(right.canonicalText()))
+                .forEach(resource -> addCoreMembershipResource(flowClient, resources, tombstones, resource));
             WorldGenManager worldGen = WorldGenManager.getInstance();
             WorldGenManager.ProjectListReadSnapshot worldGenSnapshot = worldGen != null
                 ? worldGen.snapshotProjectList(actualServerId) : null;
@@ -13415,14 +13489,21 @@ public class FlowManager {
             authoritativeMembershipDisplayName(serverId, type, id), authoritativeMembershipDefaultPath(serverId, type, id));
     }
 
-    private void addCoreMembershipResource(Map<String, ProjectResource> resources, Set<String> completeTypes,
+    private void addCoreMembershipResource(ReSyncFlowClient source, Map<String, ProjectResource> resources, Set<String> tombstones,
                                            ServerResourceLocator resource) {
         ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.resourceType().value()) : null;
         String key = type != null ? ReSyncProjectMetadata.resourceKey(type.typeId(), resource.id()) : "";
-        if (type != null && type.isGraph() && (!completeTypes.contains(type.typeId()) || resources.containsKey(key))) {
-            addPresentationMembershipResource(resources, type.typeId(), resource.id(), resource.id(),
-                canonicalResourcePath(type, resource.id(), type.defaultFolder()));
+        if (type == null || !type.isGraph()) return;
+        ReSyncResourceRevisionReconciler.GraphHead head = source.resourceRevisionReconciler().graphHead(resource).orElse(null);
+        if (head == null) return;
+        if (head.deleted()) {
+            resources.remove(key);
+            tombstones.add(key);
+            return;
         }
+        tombstones.remove(key);
+        addPresentationMembershipResource(resources, type.typeId(), resource.id(), resource.id(),
+            canonicalResourcePath(type, resource.id(), type.defaultFolder()));
     }
 
     private static void addPresentationMembershipResource(Map<String, ProjectResource> resources, String type,
@@ -13545,18 +13626,37 @@ public class FlowManager {
             .filter(id -> id != null && !id.isBlank()).distinct().sorted().toList();
         runIfCurrentServerConnection(token, () -> {
             TypedMembershipKey key = new TypedMembershipKey(token.serverId(), type);
-            TypedMembershipState next = new TypedMembershipState(token, normalized, Set.of(), true,
+            Set<String> members = new TreeSet<>(normalized);
+            Set<String> tombstones = new TreeSet<>();
+            if (type.isGraph()) {
+                Set<ServerResourceLocator> candidates = new HashSet<>(token.source().coreGraphResourceCache().states().keySet());
+                token.source().coreGraphResourceCache().readOnlyProjections().values().stream()
+                    .map(CoreGraphResourceProjection.Projection::resource).forEach(candidates::add);
+                for (ServerResourceLocator resource : candidates) {
+                    if (!matchesCoreResource(resource, token.serverId(), type, resource.id())) continue;
+                    ReSyncResourceRevisionReconciler.GraphHead head = token.source().resourceRevisionReconciler().graphHead(resource).orElse(null);
+                    if (head == null) continue;
+                    if (head.deleted()) {
+                        members.remove(resource.id());
+                        tombstones.add(resource.id());
+                    } else {
+                        members.add(resource.id());
+                    }
+                }
+            }
+            List<String> resolved = List.copyOf(members);
+            TypedMembershipState next = new TypedMembershipState(token, resolved, tombstones, true,
                 typedMembershipRevision.incrementAndGet());
             TypedMembershipState previous = typedMemberships.put(key, next);
             ReSyncFlowClient.traceLifecycle(token.serverId(), "authoritative_membership_applied", "serverId",
                 token.serverId(), "resourceKey", type.typeId() + ":catalog", "requestId", "list", "mutationId",
                 null, "generation", token.generation(), "authorityEpoch", coreGraphUiProjection.authorityEpoch(
-                    token.serverId()), "revision", next.revision(), "memberCount", normalized.size());
+                    token.serverId()), "revision", next.revision(), "memberCount", resolved.size());
             if (previous == null || !sameWorkspaceRefreshGeneration(previous.token(), token)
-                || !previous.complete() || !previous.ids().equals(normalized) || !previous.tombstones().isEmpty()) {
+                || !previous.complete() || !previous.ids().equals(resolved) || !previous.tombstones().equals(tombstones)) {
                 advanceProjectMembershipRevision(token.serverId());
             }
-            observeResourceDeleteAbsence(token.serverId(), type, normalized);
+            observeResourceDeleteAbsence(token.serverId(), type, resolved);
         });
     }
 

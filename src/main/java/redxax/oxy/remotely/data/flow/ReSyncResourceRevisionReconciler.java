@@ -6,14 +6,26 @@ import restudio.resync.flow.cache.GraphDraft;
 import restudio.resync.flow.cache.GraphResourceCache;
 import restudio.resync.flow.cache.GraphResourceState;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.identity.ContentHash;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 public final class ReSyncResourceRevisionReconciler {
+    public record GraphHead(ServerResourceLocator resource, long authorityEpoch, long revision, UUID mutationId,
+                            ContentHash payloadHash, boolean deleted) {
+        public boolean matches(CoreGraphResourceProjection.Projection projection) {
+            return projection != null && resource.equals(projection.resource())
+                && authorityEpoch == projection.envelope().authorityEpoch() && revision == projection.revision()
+                && mutationId.equals(projection.mutationId()) && payloadHash.equals(projection.payloadHash())
+                && deleted == projection.deleted();
+        }
+    }
+
     public enum Outcome {
         APPLIED,
         DUPLICATE,
@@ -153,6 +165,20 @@ public final class ReSyncResourceRevisionReconciler {
 
     public Optional<GraphResourceState> graphState(ServerResourceLocator resource) {
         return graphResources.state(resource);
+    }
+
+    public synchronized Optional<GraphHead> graphHead(ServerResourceLocator resource) {
+        Objects.requireNonNull(resource, "Graph resource is required");
+        GraphResourceState state = graphResources.state(resource).orElse(null);
+        CoreGraphResourceProjection.Projection readOnly = graphResources.readOnly(resource).orElse(null);
+        long epoch = authorityEpoch(resource.serverId().canonicalText());
+        if (epoch < 1L) return Optional.empty();
+        if (readOnly != null && (state == null || readOnly.revision() >= state.revision())) {
+            return Optional.of(new GraphHead(resource, epoch, readOnly.revision(), readOnly.mutationId(),
+                readOnly.payloadHash(), readOnly.deleted()));
+        }
+        return state == null ? Optional.empty() : Optional.of(new GraphHead(resource, epoch, state.revision(),
+            state.mutationId(), state.protocolHash(), state.tombstone()));
     }
 
     public Optional<CoreGraphResourceProjection.Projection> graphReadOnly(ServerResourceLocator resource) {

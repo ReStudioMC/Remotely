@@ -14,9 +14,12 @@ import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.oxy.remotely.flow.data.FlowSerializer;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
+import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmClock;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -55,8 +58,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -148,11 +155,93 @@ class FlowManagerCustomContentSaveRegressionTest {
     }
 
     @Test
+    void acknowledgedSaveCompletesBeforeRetirementWithoutClearingTheNextSave() throws Exception {
+        Probe probe = new Probe(temporaryDirectory.resolve("late-retirement"));
+        CountDownLatch retiring = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ReSyncStorage values = ReSyncStorage.memory(UUID.randomUUID().toString());
+        ReSyncStorage storage = new ReSyncStorage() {
+            @Override public String read(String key) { return values.read(key); }
+            @Override public void write(String key, String value) { values.write(key, value); }
+            @Override public void remove(String key) { values.remove(key); }
+            @Override
+            public <T> Async<T> transactionAsync(Supplier<T> work) {
+                return AsyncTools.supply(probe.scheduler, () -> {
+                    synchronized (transactionLock()) {
+                        requireAccess();
+                        return work.get();
+                    }
+                });
+            }
+            @Override
+            public Object replaceMutationJournal(String value, Object expected, Set<String> observed, Set<String> retained) {
+                if (JsonParser.parseString(value).getAsJsonObject().getAsJsonArray("mutations").isEmpty()
+                    && retiring.getCount() != 0L) {
+                    retiring.countDown();
+                    try {
+                        if (!release.await(3L, TimeUnit.SECONDS)) throw new IllegalStateException("Retirement Was Not Released");
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(failure);
+                    }
+                }
+                return ReSyncStorage.super.replaceMutationJournal(value, expected, observed, retained);
+            }
+        };
+        Harness harness = null;
+        try {
+            harness = connect(probe, new ReSyncCatalogPublicationCache(storage));
+            CustomContentDefinition original = content("custom-item", "Original");
+            JsonObject json = JsonParser.parseString(FlowSerializer.serializeCustomContent(original)).getAsJsonObject();
+            CanonicalPayload<Map<String, Object>> payload = canonical(json);
+            UUID mutation = UUID.randomUUID();
+            harness.peer.seed(payload, 1L, mutation);
+            harness.client.resourceRevisionReconciler().apply(new ReSyncResourceRevisionReconciler.ResourceResult(
+                SERVER_ID, ReSyncResourceType.CUSTOM_CONTENT.typeId(), original.getId(), 1L, mutation.toString(),
+                payload.checksum().canonicalText(), false, json, 1L));
+            probe.manager.cacheCustomContent(SERVER_ID, original);
+            DesignerSaveNotifications.SaveTicket first = ticket(original.getId());
+            AtomicInteger completions = new AtomicInteger();
+            AtomicReference<Boolean> firstSaved = new AtomicReference<>();
+            first.whenFinished((saved, ignored) -> { firstSaved.set(saved); completions.incrementAndGet(); });
+            assertTrue(probe.manager.saveCustomContent(SERVER_ID, content(original.getId(), "First"), first,
+                probe.manager.customContentAuthority(SERVER_ID, original.getId())));
+            awaitSave(harness, harness.peer, firstSaved);
+            assertTrue(retiring.await(3L, TimeUnit.SECONDS));
+            assertEquals(Boolean.TRUE, firstSaved.get());
+            ProtocolEnvelope<Map<String, Object>> firstRequest = harness.peer.lastSaveRequest();
+            ResourceDocument<Map<String, Object>> firstDocument = harness.peer.current;
+            DesignerSaveNotifications.SaveTicket second = ticket(original.getId());
+            AtomicReference<Boolean> secondSaved = new AtomicReference<>();
+            second.whenFinished((saved, ignored) -> secondSaved.set(saved));
+            assertTrue(probe.manager.saveCustomContent(SERVER_ID, content(original.getId(), "Second"), second,
+                probe.manager.customContentAuthority(SERVER_ID, original.getId())));
+            harness.transport.receiveEnvelope(harness.peer.response(firstRequest, firstDocument), harness.peer.sequence++);
+            ReSyncFlowClientTestHarness.drain(harness.client);
+            assertEquals("Second", probe.manager.getCustomContent(SERVER_ID, original.getId()).getDisplayName());
+            assertEquals(SyncedResourceState.SAVING, probe.manager.getCustomContentState(SERVER_ID, original.getId()));
+            assertTrue(DesignerSaveNotifications.isPending(second));
+            release.countDown();
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (System.nanoTime() < deadline && secondSaved.get() == null) {
+                ReSyncFlowClientTestHarness.drain(harness.client);
+                harness.peer.pump();
+                LockSupport.parkNanos(1_000_000L);
+            }
+            assertEquals(Boolean.TRUE, secondSaved.get());
+            assertEquals(3L, harness.peer.currentRevision());
+            assertEquals("Second", probe.manager.getCustomContent(SERVER_ID, original.getId()).getDisplayName());
+            assertEquals(1, completions.get());
+        } finally {
+            release.countDown();
+            if (harness != null) harness.close();
+            probe.close();
+        }
+    }
+
+    @Test
     void pendingReceiptReplaysTheSameTypedMutationAndSettlesItsOriginalTicket() throws Exception {
-        TaskScheduler previousScheduler = TaskSchedulers.current();
-        JvmTaskScheduler scheduler = new JvmTaskScheduler();
         Probe probe = new Probe(temporaryDirectory.resolve("pending-receipt"));
-        TaskSchedulers.configure(scheduler);
         Harness harness = null;
         try {
             harness = connect(probe);
@@ -195,8 +284,6 @@ class FlowManagerCustomContentSaveRegressionTest {
                 harness.close();
             }
             probe.close();
-            TaskSchedulers.configure(previousScheduler);
-            scheduler.close();
         }
     }
 
@@ -309,8 +396,11 @@ class FlowManagerCustomContentSaveRegressionTest {
     }
 
     private static Harness connect(Probe probe) throws Exception {
+        return connect(probe, new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(probe.stateRoot.resolve("catalog.json"))));
+    }
+
+    private static Harness connect(Probe probe, ReSyncCatalogPublicationCache cache) throws Exception {
         ScriptedReSyncTransport transport = new ScriptedReSyncTransport();
-        ReSyncCatalogPublicationCache cache = new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(probe.stateRoot.resolve("catalog.json")));
         ReSyncFlowClient client = new ReSyncFlowClient(SERVER_ID, transport, probe, cache);
         FlowManagerTestConnection.installCurrent(probe.manager, SERVER_ID, client, transport);
         client.connect().join();
@@ -397,11 +487,21 @@ class FlowManagerCustomContentSaveRegressionTest {
     private static final class Probe extends RemotelyClient {
         private final FlowManager manager;
         private final Path stateRoot;
+        private final TaskScheduler previousScheduler;
+        private final JvmTaskScheduler scheduler;
 
         private Probe(Path stateRoot) {
-            super(RemotelyComposition.browser(new TestHost()).build());
+            this(stateRoot, new JvmTaskScheduler());
+        }
+
+        private Probe(Path stateRoot, JvmTaskScheduler scheduler) {
+            super(RemotelyComposition.builder(new TestHost()).scheduler(scheduler).clock(new JvmClock())
+                .serverSettingsRegistryStorage(registry -> null).build());
             this.stateRoot = stateRoot;
-            manager = new FlowManager(this, null, null, redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(stateRoot));
+            this.scheduler = scheduler;
+            previousScheduler = TaskSchedulers.current();
+            TaskSchedulers.configure(scheduler);
+            manager = new FlowManager(this, null, null, DesktopReSyncStorage.fromKey(stateRoot.resolve("creation-journal.json")));
         }
 
         @Override
@@ -410,10 +510,15 @@ class FlowManagerCustomContentSaveRegressionTest {
         }
 
         private void close() {
-            manager.shutdown();
-            TestHost host = (TestHost) getHost();
-            ApplicationHostRegistry.install(host.previousHost);
-            RemotelyClient.INSTANCE = host.previousClient;
+            try {
+                manager.shutdown();
+            } finally {
+                TestHost host = (TestHost) getHost();
+                ApplicationHostRegistry.install(host.previousHost);
+                RemotelyClient.INSTANCE = host.previousClient;
+                TaskSchedulers.configure(previousScheduler);
+                scheduler.close();
+            }
         }
     }
 

@@ -4,6 +4,7 @@ import java.time.Duration;
 import redxax.oxy.remotely.util.BrowserWork;
 import java.util.Deque;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.debug.Profiler;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -14,7 +15,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.UUID;
@@ -119,6 +119,8 @@ public final class DesignerSaveNotifications {
                 pending.mutationId = mutationId.toString();
             }
         }
+        long started = Profiler.start();
+        pending.completion.whenComplete((saved, failure) -> Profiler.end("resync.studio.write." + type.typeId(), started));
         pending.resumable = resumable;
         pending.name = cleanName(name, id);
         GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);

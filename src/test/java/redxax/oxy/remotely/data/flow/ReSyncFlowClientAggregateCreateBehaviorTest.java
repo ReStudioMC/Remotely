@@ -756,6 +756,9 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
 
     private static boolean enqueueResourceSave(ReSyncFlowClient client, Object fence, String id, UUID requestId)
         throws Exception {
+        Method capturedFence = fence.getClass().getDeclaredMethod("fence");
+        capturedFence.setAccessible(true);
+        fence = capturedFence.invoke(fence);
         Class<?> keyType = Class.forName(ReSyncFlowClient.class.getName() + "$ResourceSaveKey");
         Constructor<?> keyConstructor = keyType.getDeclaredConstructor(ReSyncResourceType.class, String.class);
         keyConstructor.setAccessible(true);
@@ -1024,7 +1027,7 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         private final AtomicReference<Boolean> preflightRetryable = new AtomicReference<>();
 
         private RetryManager(RemotelyClient client, String failFirstId, Path stateRoot) {
-            super(client, null, null, stateRoot != null ? DesktopReSyncStorage.fromKey(stateRoot) : null);
+            super(client, null, null, stateRoot != null ? DesktopReSyncStorage.fromKey(stateRoot.resolve("creation-journal.json")) : null);
             this.failFirstId = failFirstId;
         }
 

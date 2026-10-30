@@ -21,7 +21,6 @@ import restudio.resync.flow.protocol.ResourceOperationKind;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import redxax.oxy.remotely.flow.data.FlowJson;
 
 import java.io.ByteArrayOutputStream;
@@ -55,6 +54,10 @@ public final class ReSyncCatalogPublicationCache {
     private static final int LEGACY_MAX_SERVERS = 64;
     private static final int LEGACY_MAX_SNAPSHOTS = 4;
     private static final int MAX_CACHE_BYTES = CanonicalLimits.catalog().inputBytes();
+    private static final int MAX_MUTATION_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_INLINE_ENVELOPE_BYTES = 8 * 1024;
+    private static final int MAX_INLINE_MUTATION_BYTES = 64 * 1024;
+    private static final String MUTATION_JOURNAL_PREFIX = "{\"version\":4,\"mutations\":[";
     private static final String STORE_REJECTED = "CATALOG_PUBLICATION.CACHE_STORE_REJECTED";
     private static final String STORE_QUEUE_FULL = "CATALOG_PUBLICATION.CACHE_STORE_QUEUE_FULL";
     private static final Map<ReSyncStorage, WeakReference<StoreState>> PATH_STATES = Collections.synchronizedMap(new WeakHashMap<>());
@@ -72,7 +75,7 @@ public final class ReSyncCatalogPublicationCache {
     private volatile Map<String, Map<String, CachedPublication>> snapshots = Map.of();
     private volatile boolean loaded;
     private final Map<String, CachedPublication> attached = new LinkedHashMap<>();
-    private final Map<String, AttachmentState> attachments = new LinkedHashMap<>();
+    private volatile Map<String, AttachmentState> attachments = Map.of();
     private long attachmentGeneration;
     private boolean storeDrainScheduled;
     private boolean residentOnly;
@@ -177,7 +180,12 @@ public final class ReSyncCatalogPublicationCache {
             if (mutation.phase() == MutationPhase.LEGACY) throw new IllegalStateException("Original Resource Change Request Was Not Retained By This Version");
             RetainedMutation dispatching = mutation.withPhase(MutationPhase.DISPATCHING);
             if (dispatching.equals(original)) return null;
-            if (!mutation.equals(original) || mutation.phase() != MutationPhase.PREPARED) throw new IllegalStateException("Retained Mutation Identity Changed");
+            if (mutation.phase() != MutationPhase.PREPARED || original != null && !mutation.equals(original)) {
+                throw new IllegalStateException("Retained Mutation Identity Changed");
+            }
+            if (original == null && current.size() >= 256) {
+                throw new IllegalStateException("Too Many Unfinished Resource Changes. Reconnect To Recover Them");
+            }
             Map<UUID, RetainedMutation> next = new LinkedHashMap<>(current);
             next.put(mutation.mutationId(), dispatching);
             writeRetained(next);
@@ -220,7 +228,11 @@ public final class ReSyncCatalogPublicationCache {
                     }
                 }).whenComplete((value, failure) -> {
                     if (failure != null) {
-                        synchronized (pathLock) { state.values = null; }
+                        synchronized (pathLock) {
+                            state.values = null;
+                            state.stamp = null;
+                            state.entries = Map.of();
+                        }
                     }
                     synchronized (state.admission) { state.pending--; }
                     if (failure == null) result.complete(value);
@@ -246,6 +258,7 @@ public final class ReSyncCatalogPublicationCache {
         if (state.values != null && Objects.equals(state.stamp, observed)) return state.values;
         state.values = null;
         state.stamp = null;
+        state.entries = Map.of();
         Object sourceStamp = storage.mutationStamp(Set.of());
         String legacy = storage.readLegacyMutationJournal();
         String saved = storage.read(ReSyncStorage.MUTATION_RECOVERY_KEY);
@@ -256,23 +269,12 @@ public final class ReSyncCatalogPublicationCache {
             if (original.version() != 1 && original.version() != 2) throw new IllegalStateException("Legacy Resource Recovery Storage Is Invalid");
             if (!original.values().equals(journal.values())) throw new IllegalStateException("Original Resource Recovery Storage Changed");
         }
-        Set<String> bodies = new LinkedHashSet<>();
-        Map<UUID, Integer> sizes = new LinkedHashMap<>();
-        for (RetainedMutation mutation : journal.values().values()) {
-            if (mutation.envelope() != null) {
-                sizes.put(mutation.mutationId(), envelopeSize(mutation.envelope()));
-                if (journal.version() == 3) bodies.add(ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId());
-            }
-        }
-        long totalSize = saved == null ? legacy == null ? 0L : legacy.length() : saved.length();
-        if (journal.version() == 3) for (int size : sizes.values()) totalSize += size;
-        if (totalSize > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
         storage.requireMutationStamp(sourceStamp, Set.of());
         storage.requireMutationStamp(journal.stamp(), journal.bodies());
         state.stamp = journal.stamp();
         state.readVersion = journal.version();
-        state.bodies = Set.copyOf(bodies);
-        state.sizes = Map.copyOf(sizes);
+        state.bodies = journal.bodies();
+        state.entries = journal.entries();
         state.values = journal.values();
         if (legacy != null) {
             try {
@@ -280,9 +282,11 @@ public final class ReSyncCatalogPublicationCache {
                 storage.retireLegacyMutationJournal(legacy, state.stamp, state.bodies);
                 state.values = null;
                 state.stamp = null;
+                state.entries = Map.of();
                 return retained(false);
             } catch (RuntimeException failure) {
                 state.values = null;
+                state.entries = Map.of();
                 throw failure;
             }
         }
@@ -291,55 +295,88 @@ public final class ReSyncCatalogPublicationCache {
         return state.values;
     }
 
-    private record MutationJournal(int version, Map<UUID, RetainedMutation> values, Set<String> bodies, Object stamp) { }
+    private record MutationJournal(int version, Map<UUID, RetainedMutation> values,
+                                   Map<UUID, EncodedMutation> entries, Set<String> bodies, Object stamp) { }
+
+    private record EncodedMutation(RetainedMutation mutation, boolean external, int envelopeBytes,
+                                   String encoded, int encodedBytes) { }
 
     private MutationJournal readRetained(String saved) {
         Map<UUID, RetainedMutation> values = new LinkedHashMap<>();
+        Map<UUID, EncodedMutation> encoded = new LinkedHashMap<>();
         int version = 0;
         Set<String> bodies = new LinkedHashSet<>();
         Object observed = storage.mutationStamp(bodies);
         if (saved != null) {
-            if (saved.length() > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+            if (saved.length() > MAX_MUTATION_BYTES) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+            long totalSize = utf8Size(saved);
+            if (totalSize > MAX_MUTATION_BYTES) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+            int inlineBytes = 0;
             checkJournalDepth(saved);
             JsonObject root = JsonTreeParser.parseStrict(saved).getAsJsonObject();
             if (!root.keySet().equals(Set.of("version", "mutations"))) throw new IllegalStateException("Resource Recovery Storage Is Invalid");
             JsonElement encodedVersion = root.get("version");
             if (!encodedVersion.isJsonPrimitive() || !encodedVersion.getAsJsonPrimitive().isNumber()
-                    || !Set.of("1", "2", "3").contains(encodedVersion.getAsString())) throw new IllegalStateException("Resource Recovery Storage Version Is Unavailable");
+                    || !Set.of("1", "2", "3", "4").contains(encodedVersion.getAsString())) throw new IllegalStateException("Resource Recovery Storage Version Is Unavailable");
             version = encodedVersion.getAsInt();
-            if (version != 1 && version != 2 && version != 3) throw new IllegalStateException("Resource Recovery Storage Version Is Unavailable");
             JsonArray entries = root.getAsJsonArray("mutations");
             if (entries == null || entries.size() > 256) throw new IllegalStateException("Resource Recovery Storage Is Invalid");
-            if (version == 3) {
+            if (version >= 3) {
                 for (JsonElement item : entries) {
-                    String body = retainedBodyKey(item.getAsJsonObject());
+                    JsonObject value = item.getAsJsonObject();
+                    if (version == 4) requireHybridMutationForm(value);
+                    String body = retainedBodyKey(value);
                     if (body != null) bodies.add(body);
                 }
             }
             observed = storage.mutationStamp(bodies);
             for (JsonElement item : entries) {
                 RetainedMutation mutation;
+                String body;
                 try {
                     JsonObject value = item.getAsJsonObject();
+                    if (version == 4) requireHybridMutationForm(value);
+                    boolean referenced = version == 3 || version == 4 && value.has("envelopeRef");
                     Set<String> fields = version == 1 ? Set.of("requestId", "mutationId", "resource", "expectedRevision", "operation")
-                        : Set.of("requestId", "mutationId", "resource", "expectedRevision", "operation", version == 3 ? "envelopeRef" : "envelope", "clientId", "catalogKey", "phase");
+                        : Set.of("requestId", "mutationId", "resource", "expectedRevision", "operation", referenced ? "envelopeRef" : "envelope", "clientId", "catalogKey", "phase");
                     if (!value.keySet().equals(fields)) throw new IllegalStateException("Retained Mutation Request Is Invalid");
+                    body = referenced ? retainedBodyKey(value) : null;
                     mutation = new RetainedMutation(journalId(value, "requestId"), journalId(value, "mutationId"),
                         ServerResourceLocator.parseCanonicalText(journalString(value, "resource", false)),
                         Long.parseLong(journalString(value, "expectedRevision", false)), ResourceOperationKind.valueOf(journalString(value, "operation", false)),
-                        version == 1 ? null : version == 3 ? retainedEnvelope(value)
+                        version == 1 ? null : referenced ? retainedEnvelope(value)
                             : journalString(value, "envelope", true),
                         version == 1 ? null : journalString(value, "clientId", true),
                         version == 1 ? null : journalString(value, "catalogKey", true),
                         version == 1 ? MutationPhase.LEGACY : MutationPhase.valueOf(journalString(value, "phase", false)));
+                    if (version == 4 && mutation.phase() == MutationPhase.LEGACY
+                        && (body != null || mutation.envelope() != null || mutation.clientId() != null
+                            || mutation.catalogKey() != null)) throw new IllegalStateException("Legacy Resource Change Request Is Invalid");
                 } catch (RuntimeException malformed) {
                     throw new IllegalStateException("Retained Mutation Request Is Invalid", malformed);
                 }
                 if (values.putIfAbsent(mutation.mutationId(), mutation) != null) throw new IllegalStateException("Retained Mutation Is Duplicated");
+                EncodedMutation entry = encodeMutation(mutation, body != null, utf8Size(mutation.envelope()));
+                if (body != null) totalSize += entry.envelopeBytes();
+                else if (version == 4) {
+                    inlineBytes += entry.envelopeBytes();
+                    if (entry.envelopeBytes() > MAX_INLINE_ENVELOPE_BYTES || inlineBytes > MAX_INLINE_MUTATION_BYTES) {
+                        throw new IllegalStateException("Inline Resource Recovery Storage Is Too Large");
+                    }
+                }
+                if (totalSize > MAX_MUTATION_BYTES) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+                encoded.put(mutation.mutationId(), entry);
             }
         }
         storage.requireMutationStamp(observed, bodies);
-        return new MutationJournal(version, Map.copyOf(values), Set.copyOf(bodies), observed);
+        return new MutationJournal(version, Map.copyOf(values), Map.copyOf(encoded), Set.copyOf(bodies), observed);
+    }
+
+    private static void requireHybridMutationForm(JsonObject value) {
+        if (value.has("envelope") == value.has("envelopeRef")
+            || value.has("envelopeRef") && value.get("envelopeRef").isJsonNull()) {
+            throw new IllegalStateException("Retained Mutation Envelope Form Is Invalid");
+        }
     }
 
     private static String journalString(JsonObject value, String key, boolean nullable) {
@@ -388,7 +425,7 @@ public final class ReSyncCatalogPublicationCache {
             state.values = null;
             state.stamp = null;
             state.bodies = Set.of();
-            state.sizes = Map.of();
+            state.entries = Map.of();
             state.readVersion = 0;
             pathState.residents.values().forEach(value -> value.encoded().clearResident());
             pathState.residents.clear();
@@ -421,47 +458,87 @@ public final class ReSyncCatalogPublicationCache {
         return body;
     }
 
-    private static int envelopeSize(String value) {
-        return FlowJson.write(new JsonPrimitive(value)).length();
+    private static int utf8Size(String value) {
+        return value == null ? 0 : value.getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    private static EncodedMutation encodeMutation(RetainedMutation mutation, boolean external, int envelopeBytes) {
+        JsonObject value = new JsonObject();
+        value.addProperty("requestId", mutation.requestId().toString());
+        value.addProperty("mutationId", mutation.mutationId().toString());
+        value.addProperty("resource", mutation.resource().canonicalText());
+        value.addProperty("expectedRevision", Long.toString(mutation.expectedRevision()));
+        value.addProperty("operation", mutation.operation().name());
+        if (external) value.addProperty("envelopeRef", ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId());
+        else value.addProperty("envelope", mutation.envelope());
+        value.addProperty("clientId", mutation.clientId());
+        value.addProperty("catalogKey", mutation.catalogKey());
+        value.addProperty("phase", mutation.phase().name());
+        String encoded = FlowJson.write(value);
+        return new EncodedMutation(mutation, external, envelopeBytes, encoded, utf8Size(encoded));
     }
 
     private void writeRetained(Map<UUID, RetainedMutation> values) {
         MutationState state = pathState.mutations();
         storage.requireMutationStamp(state.stamp, state.bodies);
-        JsonArray entries = new JsonArray();
-        Set<String> bodies = new LinkedHashSet<>();
+        if (values.size() > 256) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+        List<RetainedMutation> ordered = values.values().stream()
+            .sorted(Comparator.comparing(mutation -> mutation.mutationId().toString())).toList();
         Map<UUID, Integer> sizes = new LinkedHashMap<>();
-        long bodySize = 0;
-        for (RetainedMutation mutation : values.values()) {
-            JsonObject value = new JsonObject();
-            value.addProperty("requestId", mutation.requestId().toString());
-            value.addProperty("mutationId", mutation.mutationId().toString());
-            value.addProperty("resource", mutation.resource().canonicalText());
-            value.addProperty("expectedRevision", Long.toString(mutation.expectedRevision()));
-            value.addProperty("operation", mutation.operation().name());
-            String body = mutation.envelope() == null ? null : ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
-            value.addProperty("envelopeRef", body);
-            value.addProperty("clientId", mutation.clientId());
-            value.addProperty("catalogKey", mutation.catalogKey());
-            value.addProperty("phase", mutation.phase().name());
-            entries.add(value);
-            if (body != null) {
-                bodies.add(body);
-                int size = state.sizes.getOrDefault(mutation.mutationId(), 0);
-                if (size == 0) size = envelopeSize(mutation.envelope());
-                sizes.put(mutation.mutationId(), size);
-                bodySize += size;
+        Set<UUID> inline = new LinkedHashSet<>();
+        int inlineBytes = 0;
+        for (RetainedMutation mutation : ordered) {
+            EncodedMutation previous = state.entries.get(mutation.mutationId());
+            boolean resident = previous != null && mutation.sameRequest(previous.mutation());
+            int size = resident ? previous.envelopeBytes() : utf8Size(mutation.envelope());
+            sizes.put(mutation.mutationId(), size);
+            if (mutation.phase() == MutationPhase.LEGACY && (mutation.envelope() != null
+                || mutation.clientId() != null || mutation.catalogKey() != null)) {
+                throw new IllegalStateException("Legacy Resource Change Request Is Invalid");
+            }
+            if (resident && !previous.external() && size <= MAX_INLINE_ENVELOPE_BYTES
+                && inlineBytes + size <= MAX_INLINE_MUTATION_BYTES) {
+                inline.add(mutation.mutationId());
+                inlineBytes += size;
             }
         }
-        JsonObject root = new JsonObject();
-        root.addProperty("version", 3);
-        root.add("mutations", entries);
-        String saved = FlowJson.write(root);
-        if (saved.length() + bodySize > 16777216) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
-        boolean changedBodies = !state.bodies.equals(bodies);
-        for (RetainedMutation mutation : values.values()) {
+        for (RetainedMutation mutation : ordered) {
+            if (inline.contains(mutation.mutationId())) continue;
+            EncodedMutation previous = state.entries.get(mutation.mutationId());
+            if (previous != null && previous.external() && mutation.sameRequest(previous.mutation())) continue;
+            int size = sizes.get(mutation.mutationId());
+            if (size <= MAX_INLINE_ENVELOPE_BYTES && inlineBytes + size <= MAX_INLINE_MUTATION_BYTES) {
+                inline.add(mutation.mutationId());
+                inlineBytes += size;
+            }
+        }
+        Map<UUID, EncodedMutation> entries = new LinkedHashMap<>();
+        Set<String> bodies = new LinkedHashSet<>();
+        long bodySize = 0;
+        long journalSize = MUTATION_JOURNAL_PREFIX.length() + 2L + Math.max(0, ordered.size() - 1);
+        for (RetainedMutation mutation : ordered) {
+            EncodedMutation previous = state.entries.get(mutation.mutationId());
+            boolean external = mutation.envelope() != null && !inline.contains(mutation.mutationId());
+            EncodedMutation entry = previous != null && mutation.equals(previous.mutation())
+                && external == previous.external() ? previous : encodeMutation(mutation, external, sizes.get(mutation.mutationId()));
+            entries.put(mutation.mutationId(), entry);
+            journalSize += entry.encodedBytes();
+            if (external) {
+                bodies.add(ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId());
+                bodySize += entry.envelopeBytes();
+            }
+        }
+        if (journalSize + bodySize > MAX_MUTATION_BYTES) throw new IllegalStateException("Resource Recovery Storage Is Too Large");
+        StringBuilder journal = new StringBuilder((int) journalSize).append(MUTATION_JOURNAL_PREFIX);
+        for (EncodedMutation entry : entries.values()) {
+            if (journal.length() > MUTATION_JOURNAL_PREFIX.length()) journal.append(',');
+            journal.append(entry.encoded());
+        }
+        String saved = journal.append("]}").toString();
+        boolean removedBodies = !bodies.containsAll(state.bodies);
+        for (RetainedMutation mutation : ordered) {
             String body = ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
-            if (mutation.envelope() == null || state.bodies.contains(body)) continue;
+            if (!bodies.contains(body) || state.bodies.contains(body)) continue;
             String original = storage.read(body);
             if (original != null && !original.equals(mutation.envelope())) throw new IllegalStateException("Retained Mutation Identity Changed");
             if (original == null) storage.write(body, mutation.envelope());
@@ -470,9 +547,9 @@ public final class ReSyncCatalogPublicationCache {
         Set<String> observedBodies = new LinkedHashSet<>(state.bodies);
         observedBodies.addAll(bodies);
         Object preparedStamp = storage.mutationStamp(observedBodies);
-        for (RetainedMutation mutation : values.values()) {
+        for (RetainedMutation mutation : ordered) {
             String body = ReSyncStorage.MUTATION_BODY_PREFIX + mutation.mutationId();
-            if (mutation.envelope() != null && !state.bodies.contains(body)
+            if (bodies.contains(body) && !state.bodies.contains(body)
                     && !mutation.envelope().equals(storage.read(body))) {
                 throw new IllegalStateException("Original Resource Change Request Could Not Be Confirmed");
             }
@@ -483,8 +560,8 @@ public final class ReSyncCatalogPublicationCache {
         storage.requireMutationStamp(committedStamp, bodies);
         Map<UUID, RetainedMutation> committed = Map.copyOf(values);
         Set<String> committedBodies = Set.copyOf(bodies);
-        if (changedBodies) storage.compactMutationBodies(committedBodies, committedStamp, committedBodies);
-        Map<UUID, Integer> committedSizes = Map.copyOf(sizes);
+        if (removedBodies) storage.compactMutationBodies(committedBodies, committedStamp, committedBodies);
+        Map<UUID, EncodedMutation> committedEntries = Map.copyOf(entries);
         long generation = storage.generation();
         storage.afterCommit(() -> {
             synchronized (pathLock) {
@@ -494,8 +571,8 @@ public final class ReSyncCatalogPublicationCache {
                 state.stamp = committedStamp;
                 state.values = committed;
                 state.bodies = committedBodies;
-                state.sizes = committedSizes;
-                state.readVersion = 3;
+                state.entries = committedEntries;
+                state.readVersion = 4;
             }
         });
     }
@@ -527,8 +604,10 @@ public final class ReSyncCatalogPublicationCache {
         synchronized (pathLock) {
             storage.retainReadResidency();
             AttachmentState state = attachments.get(server);
-            attachments.put(server, state == null ? new AttachmentState(1, ++attachmentGeneration)
+            Map<String, AttachmentState> next = new LinkedHashMap<>(attachments);
+            next.put(server, state == null ? new AttachmentState(1, ++attachmentGeneration)
                 : new AttachmentState(state.count() + 1, state.generation()));
+            attachments = Map.copyOf(next);
         }
         return new Attachment(this, server);
     }
@@ -539,12 +618,14 @@ public final class ReSyncCatalogPublicationCache {
             if (state == null) {
                 return;
             }
+            Map<String, AttachmentState> next = new LinkedHashMap<>(attachments);
             if (state.count() > 1) {
-                attachments.put(server, new AttachmentState(state.count() - 1, state.generation()));
+                next.put(server, new AttachmentState(state.count() - 1, state.generation()));
             } else {
-                attachments.remove(server);
+                next.remove(server);
                 attached.remove(server);
             }
+            attachments = Map.copyOf(next);
             try {
                 refreshResidency();
             } finally {
@@ -569,12 +650,8 @@ public final class ReSyncCatalogPublicationCache {
 
     Async<Optional<CachedPublication>> latestAsync(ServerId serverId) {
         Objects.requireNonNull(serverId, "Server ID is required");
-        long generation;
-        long storageGeneration;
-        synchronized (pathLock) {
-            generation = loadGeneration(serverId);
-            storageGeneration = storage.generation();
-        }
+        long generation = loadGeneration(serverId);
+        long storageGeneration = storage.generation();
         Async<Optional<CachedPublication>> result = Async.pending();
         storage.ready().whenComplete((ignored, readinessFailure) -> {
             try {
@@ -2129,7 +2206,7 @@ public final class ReSyncCatalogPublicationCache {
         private Map<UUID, RetainedMutation> values;
         private Object stamp;
         private Set<String> bodies = Set.of();
-        private Map<UUID, Integer> sizes = Map.of();
+        private Map<UUID, EncodedMutation> entries = Map.of();
         private int readVersion;
         private int pending;
         private Async<Void> tail = Async.completed(null);

@@ -254,6 +254,7 @@ public final class ReSyncCatalogAuthoringProjection {
             }
             ContentHash checksum = new ContentHash(CanonicalHash.sha256(
                 CatalogCachePublicationCodec.AUTHORING_PUBLICATION_HASH_DOMAIN, canonicalBytes));
+            if (!checksum.equals(CatalogCachePublicationCodec.authoringPublicationChecksum(publication))) return null;
             return new Snapshot(key, revision, publication, canonicalBytes, checksum, true);
         } catch (RuntimeException exception) {
             return null;

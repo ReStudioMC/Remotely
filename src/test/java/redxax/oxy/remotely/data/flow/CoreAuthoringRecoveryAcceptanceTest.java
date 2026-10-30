@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.ui.FlowNodeWidget;
@@ -15,9 +16,16 @@ import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import redxax.oxy.remotely.flow.ui.NodeWidget;
 import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
 import redxax.oxy.remotely.flow.ui.studio.StudioDocument;
+import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.test.TestDrawContext;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
+import restudio.rebase.platform.jvm.JvmClock;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReKeyLocation;
@@ -466,7 +474,7 @@ class CoreAuthoringRecoveryAcceptanceTest {
     }
 
     private ReSyncCatalogPublicationCache cache(String name) {
-        return new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(name + "-catalog.json")));
+        return new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(name + "-catalog.json")));
     }
 
     private static AcceptanceHarness connect(Probe probe, ReSyncCatalogPublicationCache cache,
@@ -1295,12 +1303,22 @@ class CoreAuthoringRecoveryAcceptanceTest {
         boolean test() throws Exception;
     }
 
-    private static final class Probe extends RemotelyClient {
+    private final class Probe extends RemotelyClient {
         private final AcceptanceManager manager;
+        private final TaskScheduler previousScheduler;
+        private final JvmTaskScheduler scheduler;
 
         private Probe() {
-            super(null);
-            manager = new AcceptanceManager(this);
+            this(new JvmTaskScheduler());
+        }
+
+        private Probe(JvmTaskScheduler scheduler) {
+            super(RemotelyComposition.builder(new TestHost()).scheduler(scheduler).clock(new JvmClock())
+                .serverSettingsRegistryStorage(registry -> null).build());
+            this.scheduler = scheduler;
+            previousScheduler = TaskSchedulers.current();
+            TaskSchedulers.configure(scheduler);
+            manager = new AcceptanceManager(this, temporaryDirectory.resolve("creation-journal.json"));
         }
 
         @Override
@@ -1309,15 +1327,40 @@ class CoreAuthoringRecoveryAcceptanceTest {
         }
 
         private void close() {
-            manager.shutdown();
+            try {
+                manager.shutdown();
+            } finally {
+                TestHost host = (TestHost) getHost();
+                ApplicationHostRegistry.install(host.previousHost);
+                RemotelyClient.INSTANCE = host.previousClient;
+                TaskSchedulers.configure(previousScheduler);
+                scheduler.close();
+            }
         }
+    }
+
+    private static final class TestHost implements ApplicationHost {
+        private final ApplicationHost previousHost = ApplicationHostRegistry.current();
+        private final RemotelyClient previousClient = RemotelyClient.INSTANCE;
+
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
     }
 
     private static final class AcceptanceManager extends FlowManager {
         private ReSyncFlowClient client;
 
-        private AcceptanceManager(RemotelyClient owner) {
-            super(owner, null);
+        private AcceptanceManager(RemotelyClient owner, Path creationJournal) {
+            super(owner, null, null, DesktopReSyncStorage.fromKey(creationJournal));
         }
 
         private void useClient(ReSyncFlowClient client) {

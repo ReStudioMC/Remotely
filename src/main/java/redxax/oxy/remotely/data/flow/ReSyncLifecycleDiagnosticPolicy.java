@@ -3,6 +3,7 @@ package redxax.oxy.remotely.data.flow;
 import restudio.resync.diagnostics.DiagnosticEvent;
 import restudio.resync.diagnostics.DiagnosticSink;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -128,7 +129,26 @@ final class ReSyncLifecycleDiagnosticPolicy {
         return key.toString();
     }
 
+    private static final Map<String, Boolean> fieldClasses = new LinkedHashMap<>();
+
     static boolean sensitiveField(String field) {
+        if (field == null || field.isBlank()) return true;
+        if (field.length() > MAX_VALUE_CHARS) return classifyField(field);
+        synchronized (fieldClasses) {
+            Boolean known = fieldClasses.get(field);
+            if (known != null) return known;
+        }
+        boolean classified = classifyField(field);
+        synchronized (fieldClasses) {
+            if (fieldClasses.size() >= 128 && !fieldClasses.containsKey(field)) {
+                fieldClasses.remove(fieldClasses.keySet().iterator().next());
+            }
+            fieldClasses.put(field, classified);
+        }
+        return classified;
+    }
+
+    private static boolean classifyField(String field) {
         if (field == null || field.isBlank()) {
             return true;
         }
