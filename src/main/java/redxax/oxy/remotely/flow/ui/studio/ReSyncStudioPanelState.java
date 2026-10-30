@@ -138,6 +138,10 @@ public class ReSyncStudioPanelState {
         if (widget instanceof AnimatedWidget animated) {
             animated.entranceAnimationEnabled = false;
         }
+        if (widget instanceof TitledRowWidget row) {
+            row.setEnableHoverColors(true);
+            for (Widget child : row.getChildWidgets()) disableEntrance(child);
+        }
     }
 
     public static void identify(Widget widget, String key) {

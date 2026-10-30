@@ -496,6 +496,7 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
             rebuildEditorFields();
         };
         return new TitledRowWidget.Builder()
+            .enableHoverColors(true)
             .title(label)
             .description(jsonResourceDescription(field, label))
             .size(rowWidth, 34)

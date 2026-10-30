@@ -14,6 +14,7 @@ import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.data.FlowWorkspaceDocument;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncCollaborativeView;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncContentBrowserWidget;
+import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioHeaderProvider;
 import redxax.oxy.remotely.flow.ui.studio.StudioSaveProvider;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
@@ -828,7 +829,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private void addCardRow(Setting card, String id, AnimatedWidget widget) {
-        widget.entranceAnimationEnabled = false;
+        ReSyncStudioPanelState.disableEntrance(widget);
         widget.setAnimateLayout(false);
         card.addRow(new PopupWidget.PopupRow.Builder("", widget).id(id).build());
         if (!card.isCollapsed) card.fitContentHeight();
@@ -1068,7 +1069,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private void addDetailWidget(AnimatedWidget widget) {
-        widget.entranceAnimationEnabled = false;
+        ReSyncStudioPanelState.disableEntrance(widget);
         widget.setAnimateLayout(false);
         groupWidgets.add(widget);
         fittedWidth = -1;
