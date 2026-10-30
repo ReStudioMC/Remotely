@@ -61,6 +61,11 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         glyphPreviewRenderer = new GlyphPreviewRenderer(access, null, null);
         terminal.setTextDecoration(new TerminalTextDecoration() {
             @Override
+            public Stamp stamp() {
+                return glyphPreviewRenderer.terminalStamp(RemotelyPackContentIntegration.mode());
+            }
+
+            @Override
             public Prepared prepare(String text) {
                 return glyphPreviewRenderer.prepareTerminal(text, RemotelyPackContentIntegration.mode());
             }

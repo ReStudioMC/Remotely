@@ -48,7 +48,7 @@ public class GlyphPreviewRenderer {
     private static final long HOVER_TARGET_TTL_MS = 1200L;
     private static final long REFRESH_INTERVAL_MS = 2500L;
     private static final int ABSENT_TERMINAL_GLYPHS_LIMIT = 512;
-    private static final TerminalTextDecoration.Prepared PLAIN_TERMINAL = new TerminalTextDecoration.Prepared(false, context -> false);
+    private static final TerminalTextDecoration.Prepared PLAIN_TERMINAL = TerminalTextDecoration.Prepared.PLAIN;
     private static final Pattern YAML_GLYPH_ID = Pattern.compile("^([A-Za-z0-9_.-]+):\\s*$");
     private final GlyphPreviewAccess access;
     private final String filePath;
@@ -65,6 +65,7 @@ public class GlyphPreviewRenderer {
         }
     };
     private long absentTerminalGlyphsRevision = -1;
+    private TerminalTextDecoration.Stamp terminalStamp;
     private final GlyphHoverWidget hoverWidget = new GlyphHoverWidget();
     private HoverTarget hoverTarget;
     private PendingHover pendingHover;
@@ -114,6 +115,18 @@ public class GlyphPreviewRenderer {
         return prepareTerminal(context.text(), mode).draw().apply(context);
     }
 
+    public TerminalTextDecoration.Stamp terminalStamp(GlyphPreviewMode mode) {
+        refreshIfDue();
+        expireHoverTarget();
+        long revision = access.catalogRevision();
+        if (revision < 0) return null;
+        int variant = mode == null ? -1 : mode.ordinal();
+        if (terminalStamp == null || terminalStamp.revision() != revision || terminalStamp.mode() != variant) {
+            terminalStamp = new TerminalTextDecoration.Stamp(revision, variant);
+        }
+        return terminalStamp;
+    }
+
     public TerminalTextDecoration.Prepared prepareTerminal(String text, GlyphPreviewMode mode) {
         refreshIfDue();
         expireHoverTarget();
@@ -128,7 +141,7 @@ public class GlyphPreviewRenderer {
         if (revision >= 0 && absentTerminalGlyphs.containsKey(text)) {
             return PLAIN_TERMINAL;
         }
-        List<GlyphPreviewAccess.Preview> previews = access.resolveGlyphs(text);
+        List<GlyphPreviewAccess.Preview> previews = List.copyOf(access.resolveGlyphs(text));
         if (previews.isEmpty() && revision >= 0 && revision == access.catalogRevision()) absentTerminalGlyphs.put(text, true);
         if (previews.isEmpty()) return PLAIN_TERMINAL;
         return new TerminalTextDecoration.Prepared(mode.inline(), context -> drawTerminal(context, mode, previews));
