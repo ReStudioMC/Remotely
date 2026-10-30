@@ -3297,6 +3297,21 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         for (TabContext context : tabContexts.values()) layoutView(context);
     }
 
+    @Override
+    public Size contentSize(Widget widget, Size screenSize) {
+        if (!(widget instanceof TerminalWidget)) return null;
+        for (TabContext context : tabContexts.values()) {
+            if (context.mainContainer == null || context.selectedViewIndex < 0 || context.selectedViewIndex >= context.views.size()
+                    || context.views.get(context.selectedViewIndex).widget() != widget) continue;
+            Container container = context.mainContainer;
+            Size size = getGroupManager().sizeAt(container, screenSize);
+            if (size == null) size = new Size(screenSize.width() - 10, screenSize.height() - 65 - (context.instance == null ? 0 : 15));
+            return new Size(Math.max(1, size.width() - container.getWidth() + container.getEffectiveWidth()),
+                    Math.max(1, size.height() - container.getHeight() + container.getContentHeight()));
+        }
+        return null;
+    }
+
     private void layoutView(TabContext context) {
         if (context.mainContainer == null || context.selectedViewIndex < 0 || context.selectedViewIndex >= context.views.size()) return;
         AnimatedWidget widget = context.views.get(context.selectedViewIndex).widget();
