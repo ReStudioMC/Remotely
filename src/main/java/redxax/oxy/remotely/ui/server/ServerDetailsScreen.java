@@ -16,6 +16,7 @@ import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkRuntimeSnapshot;
 import redxax.oxy.remotely.session.TerminalSession;
 import redxax.oxy.remotely.session.TerminalObservation;
+import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
 import redxax.oxy.remotely.session.TerminalSessionManager.ViewId;
 import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.servers.ReProxyManager;
@@ -106,7 +107,17 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private List<DevelopmentRestoreState> pendingDevelopment = List.of();
     private int pendingActiveTab = -1;
     private final Consumer<ServerScreenHost.ServerState> stateListener = this::onStateChanged;
-    private final Runnable terminalSourcesChanged = () -> screenHost().application().execute(() -> refreshTerminalViews(true));
+    private final Runnable terminalSourcesChanged = () -> screenHost().application().execute(() -> {
+        if (this.closed) return;
+        for (TabContext context : tabContexts.values()) {
+            context.proxyGeneration++;
+            context.proxyDirty = true;
+            context.proxyPending = false;
+        }
+        refreshTerminalViews(true);
+        TabContext active = getActiveContext();
+        if (active != null && !active.views.isEmpty()) onViewChanged(active, active.views.get(Math.clamp(active.selectedViewIndex, 0, active.views.size() - 1)));
+    });
     private boolean openDevelopmentOnStart;
     private boolean clearBrowserDetailStateOnRemove;
     private LifecycleButtonWidget startIconButton;
@@ -1260,16 +1271,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         header().setButtonVisible("edit.png", serverView != null && serverActionAvailable(serverView, ServerScreenHost.Action.SERVER_CONFIGURATION));
         header().setButtonVisible("merge.png", !panel && developmentAvailable && serverActionAvailable(serverView, ServerScreenHost.Action.DEVELOPMENT));
         if (context != null) bindCapabilityListener(context, serverView);
-        ReProxyTarget reProxyTarget = server ? screenHost().reProxyTarget(context.instance) : null;
-        boolean reProxyAvailable = reProxyTarget != null && screenHost().supportsReProxy(context.instance);
-        refreshReProxyButtons(context, reProxyAvailable);
-        if (reProxyAvailable && !reProxyConnecting.contains(reProxyTarget.key())) {
-            screenHost().refreshReProxy(context.instance, () -> screenHost().application().execute(() -> {
-                if (closed || getActiveContext() != context || !tabContexts.containsValue(context)) return;
-                ReProxyTarget currentTarget = screenHost().reProxyTarget(context.instance);
-                refreshReProxyButtons(context, currentTarget != null && screenHost().supportsReProxy(context.instance));
-            }));
-        }
+        if (server) showProxy(context, info);
+        else applyProxyButtons(null);
         if (developmentModeToggle != null) {
             developmentModeToggle.setVisible(developmentTabs.containsKey(context));
             if (development != null) updateDevelopmentModeToggle(development.localActive);
@@ -1300,10 +1303,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (header().searchBox != null) resources.search(header().searchBox.getText());
             resources.setSelectorsVisible(true);
             resources.loadResources();
-        } else if (activeView.widget() instanceof TerminalWidget terminal) {
+        } else if (activeView.widget() instanceof TerminalWidget) {
             String query = header().searchBox == null ? "" : header().searchBox.getText();
-            terminal.setFocused(true);
-            setFocusedWidget(terminal);
             setHeaderSearch(headerSearchMode);
             headerSearchMode.search(query);
         } else if (info.getPlayersContainer() != null && info.getPlayersContainer() == activeView.widget()) {
@@ -1698,8 +1699,70 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     private void refreshReProxyButtons(TabContext context, boolean available) {
         ReProxyTarget target = available ? screenHost().reProxyTarget(context.instance) : null;
-        boolean busy = target != null && reProxyConnecting.contains(target.key());
         boolean forwarded = available && screenHost().isReProxyForwarded(context.instance);
+        ProxyView view = new ProxyView(target, available, forwarded);
+        if (context.proxyTarget == context.instance) {
+            context.proxyGeneration++;
+            context.proxyPending = false;
+            context.proxyDirty = false;
+            context.proxyView = view;
+        }
+        applyProxyButtons(view);
+    }
+
+    private record ProxyView(ReProxyTarget target, boolean available, boolean forwarded) { }
+
+    private void showProxy(TabContext context, TerminalSession session) {
+        TargetStamp stamp = session.lease().observation().stamp();
+        if (context.proxyTarget != context.instance || context.proxySession != session || !Objects.equals(context.proxyStamp, stamp)) {
+            context.proxyTarget = context.instance;
+            context.proxySession = session;
+            context.proxyStamp = stamp;
+            context.proxyView = null;
+            context.proxyPending = false;
+            context.proxyGeneration++;
+        }
+        applyProxyButtons(context.proxyView);
+        if ((context.proxyView == null || context.proxyDirty) && !context.proxyPending) loadProxy(context, session, true);
+    }
+
+    private void loadProxy(TabContext context, TerminalSession session, boolean refresh) {
+        Object target = context.instance;
+        TargetStamp stamp = session.lease().observation().stamp();
+        long screenGeneration = terminalViewGeneration;
+        long generation = ++context.proxyGeneration;
+        context.proxyPending = true;
+        ServerScreenHost host = screenHost();
+        Async.supplyAsync(() -> {
+            ReProxyTarget proxy = host.reProxyTarget(target);
+            boolean available = proxy != null && host.supportsReProxy(target);
+            return new ProxyView(proxy, available, available && host.isReProxyForwarded(target));
+        }).whenComplete((view, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || terminalViewGeneration != screenGeneration || context.proxyGeneration != generation
+                    || context.instance != target || contextInfos.get(context) != session || !tabContexts.containsValue(context)
+                    || !stamp.equals(session.lease().observation().stamp()) || !session.current()) return;
+            context.proxyPending = false;
+            context.proxyDirty = false;
+            context.proxyView = failure == null ? view : null;
+            if (getActiveContext() == context) applyProxyButtons(context.proxyView);
+            if (refresh && view != null && view.available() && !reProxyConnecting.contains(view.target().key())) {
+                Async.supplyAsync(() -> {
+                    host.refreshReProxy(target, () -> ScreenManager.getInstance().execute(() -> {
+                        if (closed || terminalViewGeneration != screenGeneration || context.proxyGeneration != generation
+                                || context.instance != target || contextInfos.get(context) != session || !session.current()) return;
+                        loadProxy(context, session, false);
+                    }));
+                    return null;
+                });
+            }
+        }));
+    }
+
+    private void applyProxyButtons(ProxyView view) {
+        ReProxyTarget target = view == null ? null : view.target();
+        boolean available = view != null && view.available();
+        boolean forwarded = available && view.forwarded();
+        boolean busy = target != null && reProxyConnecting.contains(target.key());
         boolean startVisible = available && (busy || !forwarded);
         if (reProxyStartButton.visible != startVisible) {
             reProxyStartButton.setVisible(startVisible);
@@ -3868,6 +3931,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             }
         }
         onViewChanged(context, active);
+        if (active.widget() instanceof TerminalWidget terminal) {
+            terminal.setFocused(true);
+            setFocusedWidget(terminal);
+        }
         updatePositions();
         persistBrowserViewContext(context);
         finishCollaborationInitialView(context);
@@ -3882,6 +3949,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private ServerScreenHost.ServerMetrics metrics;
         private ServerUiCapabilityProvider capabilityProvider;
         private Runnable capabilityListener;
+        private Object proxyTarget;
+        private TerminalSession proxySession;
+        private TargetStamp proxyStamp;
+        private ProxyView proxyView;
+        private long proxyGeneration;
+        private boolean proxyPending;
+        private boolean proxyDirty;
 
         private TabContext(Object instance, Object id) {
             this.instance = instance;
