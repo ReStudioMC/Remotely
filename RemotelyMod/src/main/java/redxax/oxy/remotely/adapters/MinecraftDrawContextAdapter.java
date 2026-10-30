@@ -10,6 +10,8 @@ import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import restudio.rescreen.platform.ClipRect;
 import restudio.rescreen.platform.FadeMask;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.assets.DrawImageOptions;
+import restudio.rescreen.platform.ImageOpacity;
 import restudio.rescreen.platform.IMatrixStack;
 import restudio.rescreen.platform.TextDraw;
 import restudio.rescreen.render.PaintFragment;
@@ -27,6 +29,19 @@ import java.util.List;
 import static redxax.oxy.remotely.rematrix.mc.RematrixContext.restoreAfter;
 
 public class MinecraftDrawContextAdapter implements IDrawContext {
+    private final ImageOpacity imageOpacity = new ImageOpacity();
+
+    @Override public boolean imageReady(Identifier id) {
+        ResourceManager resources = ResourceManager.getInstance();
+        resources.resolveImage(id);
+        return resources.hasImage(id) || id == null || id.type() != Identifier.Type.GENERATED_IMAGE;
+    }
+
+    @Override public float imageOpacity() { return imageOpacity.value(); }
+    @Override public int imageOpacityDepth() { return imageOpacity.depth(); }
+    @Override public void pushImageOpacity(float alpha) { imageOpacity.push(alpha); }
+    @Override public void popImageOpacity() { imageOpacity.pop(); }
+
     private final ReContext ctx;
     private final IMatrixStack matrices;
     private final Deque<TransformState> transforms = new ArrayDeque<>();
@@ -439,12 +454,21 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     @Override
     public void drawBufferedImage(Identifier identifier, float x, float y, float width, float height) {
         flushText();
-        drawBufferedImage(ResourceManager.getInstance().resolveImage(identifier), x, y, width, height);
+        if (imageOpacity.value() < 1f) drawImage(identifier, new DrawImageOptions(x, y, width, height, false, 1f));
+        else drawBufferedImage(ResourceManager.getInstance().resolveImage(identifier), x, y, width, height);
     }
 
     @Override
     public void drawPixelArt(Identifier identifier, float x, float y, float width, float height) {
         drawBufferedImage(identifier, x, y, width, height);
+    }
+
+    @Override
+    public void drawImage(Identifier identifier, DrawImageOptions options) {
+        BufferedImage image = ResourceManager.getInstance().resolveImage(identifier);
+        if (image == null) return;
+        drawImageRegion(identifier, options.x(), options.y(), options.width(), options.height(), 0, 0,
+                image.getWidth(), image.getHeight(), options.pixelated(), options.alpha());
     }
 
     @Override
@@ -457,7 +481,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
         flushText();
         BufferedImage image = ResourceManager.getInstance().resolveImage(identifier);
         if (image == null) return;
-        int color = Math.round(Math.clamp(alpha, 0f, 1f) * 255f) << 24 | tint & 0xFFFFFF;
+        int color = Math.round(imageOpacity.apply(alpha) * 255f) << 24 | tint & 0xFFFFFF;
         int sx = Math.max(0, Math.min(image.getWidth() - 1, Math.round(sourceX)));
         int sy = Math.max(0, Math.min(image.getHeight() - 1, Math.round(sourceY)));
         int sw = Math.max(1, Math.min(image.getWidth() - sx, Math.round(sourceWidth)));
@@ -474,11 +498,12 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     @Override
     public boolean drawNativeTexture(Object texture, float x, float y, float width, float height, float u, float v, float regionWidth, float regionHeight, float textureWidth, float textureHeight, int color) {
         flushText();
-        return ctx instanceof RematrixContext mc && mc.drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, color);
+        return ctx instanceof RematrixContext mc && mc.drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, imageOpacity.apply(color));
     }
 
     @Override
     public boolean drawNativeTexture(Object texture, float x, float y, float width, float height, float u, float v, float regionWidth, float regionHeight, float textureWidth, float textureHeight) {
+        if (imageOpacity.value() < 1f) return drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, 0xFFFFFFFF);
         flushText();
         if (ctx instanceof RematrixContext mc) {
             return mc.drawNativeTexture(texture, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
