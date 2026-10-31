@@ -22,6 +22,7 @@ import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
 import redxax.oxy.remotely.flow.ui.AsyncTaskWorker;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.ContentDesignerScreen;
+import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import redxax.oxy.remotely.flow.ui.OptionCatalogSelector;
 import redxax.oxy.remotely.ui.collaboration.CollaborationVisuals;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
@@ -53,6 +54,7 @@ import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.ImageWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
@@ -2184,33 +2186,55 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         String[] selectedType = {"item"};
         String[] selectedProvider = {"vanilla"};
         String[] selectedAsset = {defaultContentMaterial(selectedType[0])};
+        PopupWidget[] popupRef = new PopupWidget[1];
         requestContentAssetCatalogs(selectedType[0], selectedProvider[0]);
-        AnimatedButton assetButton = new AnimatedButton.Builder()
-            .label(selectedAsset[0])
+        IconButton assetButton = new IconButton.Builder()
+            .label("")
             .size(220, 20)
             .entranceAnimation(false)
             .build();
+        updateContentAssetButton(assetButton, selectedAsset[0], selectedProvider[0]);
         DropDownWidget<String> typeDropdown = createContentDropdown(List.of("item", "armor", "block", "projectile"), selectedType[0], value -> {
             selectedType[0] = value;
             selectedAsset[0] = "vanilla".equalsIgnoreCase(selectedProvider[0]) ? defaultContentMaterial(value) : "";
-            assetButton.setMessage(assetButtonLabel(selectedAsset[0], selectedProvider[0]));
+            updateContentAssetButton(assetButton, selectedAsset[0], selectedProvider[0]);
             requestContentAssetCatalogs(selectedType[0], selectedProvider[0]);
         });
         DropDownWidget<String> providerDropdown = createContentDropdown(providerOptions(), selectedProvider[0], value -> {
             selectedProvider[0] = value;
             selectedAsset[0] = "vanilla".equalsIgnoreCase(value) ? defaultContentMaterial(selectedType[0]) : "";
-            assetButton.setMessage(assetButtonLabel(selectedAsset[0], value));
+            updateContentAssetButton(assetButton, selectedAsset[0], value);
             requestContentAssetCatalogs(selectedType[0], selectedProvider[0]);
         });
-        assetButton.setAction(() -> {
+        Runnable chooseAsset = () -> {
             List<String> options = contentAssetOptions(selectedType[0], selectedProvider[0]);
             showCreateContentSearchSelector(options, selectedAsset[0], value -> {
                 if (!isRealContentOption(value)) {
                     return;
                 }
                 selectedAsset[0] = "vanilla".equalsIgnoreCase(selectedProvider[0]) ? value.toUpperCase(Locale.ROOT) : value;
-                assetButton.setMessage(assetButtonLabel(selectedAsset[0], selectedProvider[0]));
+                updateContentAssetButton(assetButton, selectedAsset[0], selectedProvider[0]);
+                if (popupRef[0] != null) popupRef[0].setFocusedWidget(popupRef[0].getTitleActions().getFirst());
             }, assetButton.getX(), assetButton.getY() + assetButton.getHeight(), selectedType[0], selectedProvider[0]);
+        };
+        assetButton.setOnClick(chooseAsset);
+        assetButton.addOnEnter(widget -> chooseAsset.run());
+        nameInput.onEnter = () -> {
+            if (nameInput.getText().isBlank()) {
+                popupRef[0].setFocusedWidget(null);
+                popupRef[0].setFocusedWidget(nameInput);
+                return;
+            }
+            popupRef[0].setFocusedWidget(typeDropdown);
+            typeDropdown.showDropTargets();
+        };
+        typeDropdown.addOnEnter(widget -> {
+            popupRef[0].setFocusedWidget(providerDropdown);
+            providerDropdown.showDropTargets();
+        });
+        providerDropdown.addOnEnter(widget -> {
+            popupRef[0].setFocusedWidget(assetButton);
+            chooseAsset.run();
         });
         builder.addRow("Name", nameInput);
         builder.addRow("ID", idInput);
@@ -2218,7 +2242,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         builder.addRow("Provider", providerDropdown);
         builder.addRow("Asset", assetButton);
 
-        PopupWidget[] popupRef = new PopupWidget[1];
         Runnable create = () -> {
                 String id = idInput.getText() != null ? idInput.getText().trim() : "";
                 String name = nameInput.getText() != null ? nameInput.getText().trim() : "";
@@ -2244,6 +2267,20 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         popupRef[0] = builder.build();
         screen.addDrawableChild(popupRef[0]);
         popupRef[0].show();
+        popupRef[0].setFocusedWidget(nameInput);
+    }
+
+    private void updateContentAssetButton(IconButton button, String asset, String provider) {
+        if (asset == null || asset.isBlank()) {
+            button.setMessage(assetButtonLabel(asset, provider));
+            button.setItemIcon(null);
+            return;
+        }
+        String reference = "vanilla".equalsIgnoreCase(provider) || asset.startsWith("provider:")
+            ? asset : "provider:" + provider.toLowerCase(Locale.ROOT) + ":" + asset;
+        ItemIconPreview.Projection preview = ItemIconPreview.project(screen.studioServerId(), reference);
+        button.setMessage(preview.label());
+        button.setMinecraftItem(preview.toRenderItem());
     }
 
     private DropDownWidget<String> createContentDropdown(List<String> options, String selected, Consumer<String> onSelected) {

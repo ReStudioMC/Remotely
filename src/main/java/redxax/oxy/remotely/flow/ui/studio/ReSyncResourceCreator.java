@@ -60,7 +60,6 @@ public final class ReSyncResourceCreator {
         long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         PopupWidget.Builder builder = new PopupWidget.Builder(createPopupTitle(type)).setResizable(false);
         TextInputWidget idInput = new TextInputWidget.Builder()
-            .text(ReSyncResourceDragPayload.FOLDER.equals(type) ? "" : suggestedId(serverId, type, folder))
             .placeholder(createIdPlaceholder(type))
             .size(220, 22)
             .build();
@@ -85,6 +84,7 @@ public final class ReSyncResourceCreator {
         popupRef[0] = builder.build();
         screen.addDrawableChild(popupRef[0]);
         popupRef[0].show();
+        popupRef[0].setFocusedWidget(idInput);
         traceUiCreation(serverId, type, null, "create_popup_shown", "ready", startedAt);
     }
 

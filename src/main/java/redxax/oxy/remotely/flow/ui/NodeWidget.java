@@ -1331,12 +1331,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (isRealCatalogOption(selected)) {
             searchableSelectorValues.put(pinId(input), selected);
         }
-        AnimatedButton button = new AnimatedButton.Builder()
-            .label(selectorButtonLabel(initialItems, selected))
-            .size(INPUT_WIDGET_WIDTH, INPUT_WIDGET_HEIGHT)
-            .entranceAnimation(false)
-            .build();
-        button.setAction(() -> {
+        AnimatedWidget button = itemInput(input) ? new ItemValueButton()
+            : new AnimatedButton.Builder().size(INPUT_WIDGET_WIDTH, INPUT_WIDGET_HEIGHT).entranceAnimation(false).build();
+        updateSelectorButton(button, initialItems, selected);
+        Runnable open = () -> {
             var screen = ScreenManager.getInstance().getCurrentScreen();
             if (screen == null) return;
             String catalogFailure = catalogFailure(input);
@@ -1355,7 +1353,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                     return;
                 }
                 searchableSelectorValues.put(pinId(input), option);
-                button.setMessage(selectorButtonLabel(resolveCatalogItems(input, resolveOptions(input)), option));
+                updateSelectorButton(button, resolveCatalogItems(input, resolveOptions(input)), option);
                 handleInputValueChanged(input);
             };
             int selectorX = hasLastScreenMouse ? lastScreenX : button.getX();
@@ -1389,14 +1387,18 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             selector.get().setSelectedItem(selectorButtonLabel(richItems, selectedValue));
             screen.addDrawableChild(selector.get());
             selector.get().show(selectorX, selectorY);
-        });
+        };
+        if (button instanceof IconButton itemButton) {
+            itemButton.setOnClick(open);
+            itemButton.addOnEnter(widget -> open.run());
+        } else if (button instanceof AnimatedButton textButton) {
+            textButton.setAction(open);
+        }
         return button;
     }
 
     private Widget buildCoreSearchableSelector(NodeDefinition.PinDefinition input) {
-        AnimatedWidget button = input.getDataType() == FlowDataType.ITEMSTACK
-            ? new IconButton.Builder().label(typedValueLabel(corePinValue(input)))
-                .size(INPUT_WIDGET_WIDTH, INPUT_WIDGET_HEIGHT).entranceAnimation(false).build()
+        AnimatedWidget button = itemInput(input) ? new ItemValueButton()
             : new AnimatedButton.Builder().label(typedValueLabel(corePinValue(input)))
                 .size(INPUT_WIDGET_WIDTH, INPUT_WIDGET_HEIGHT).entranceAnimation(false).build();
         updateCoreSelectorButton(button, input, corePinValue(input));
@@ -1430,6 +1432,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         };
         if (button instanceof IconButton itemButton) {
             itemButton.setOnClick(open);
+            itemButton.addOnEnter(widget -> open.run());
         } else if (button instanceof AnimatedButton textButton) {
             textButton.setAction(open);
         }
@@ -1438,6 +1441,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
     private void updateCoreSelectorButton(AnimatedWidget button, NodeDefinition.PinDefinition input, TypedValue value) {
         OptionCatalogLoader.CoreSnapshot snapshot = coreOptionCatalog(input.getOptionSourceRef());
+        if (button instanceof ItemValueButton itemButton && !itemButton.admit(snapshot, value)) return;
         OptionItem option = snapshot != null && snapshot.catalog() != null
             ? snapshot.catalog().items().stream().filter(item -> item.value().equals(value)).findFirst().orElse(null) : null;
         button.setMessage(option != null ? option.label() : typedValueLabel(value));
@@ -1455,10 +1459,59 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             ItemIconPreview.Preview item = ItemIconPreview.fromMetadata(preview);
             if (item != null) {
                 itemButton.setMinecraftItem(item.toRenderItem(option.label()));
+                return;
             }
-        } else if (value != null && value.value() instanceof Map<?, ?> item && "paper-item-v1".equals(item.get("format"))) {
-            itemButton.setMinecraftItem(new ItemIconPreview.Preview(String.valueOf(item.get("material")), null, Map.of())
+        }
+        if (value != null && value.value() instanceof Map<?, ?> item && item.get("material") instanceof String material) {
+            itemButton.setMinecraftItem(new ItemIconPreview.Preview(material, null, Map.of())
                 .toRenderItem(button.getMessage()));
+        } else if (value != null && value.value() instanceof String material && !material.isBlank()) {
+            itemButton.setMinecraftItem(ItemIconPreview.project(catalogServerId(), material).toRenderItem());
+        }
+    }
+
+    private static boolean itemInput(NodeDefinition.PinDefinition input) {
+        FlowDataType type = input.getDataType();
+        return type == FlowDataType.MATERIAL || type == FlowDataType.ITEM || type == FlowDataType.ITEMSTACK || type == FlowDataType.BLOCK;
+    }
+
+    private void updateSelectorButton(AnimatedWidget button, List<OptionCatalogItem> items, String value) {
+        button.setMessage(selectorButtonLabel(items, value));
+        if (button instanceof ItemValueButton itemButton) {
+            ItemIconPreview.Projection preview = isRealCatalogOption(value) && value != null && !value.isBlank()
+                ? ItemIconPreview.project(catalogServerId(), value) : null;
+            if (!Objects.equals(itemButton.preview, preview)) {
+                itemButton.preview = preview;
+                itemButton.setMinecraftItem(preview != null ? preview.toRenderItem() : null);
+            }
+        }
+    }
+
+    private static final class ItemValueButton extends IconButton {
+        private ItemIconPreview.Projection preview;
+        private OptionCatalogCache.CoreKey key;
+        private long revision = Long.MIN_VALUE;
+        private String invalidation;
+        private TypedValue value;
+
+        private ItemValueButton() {
+            super(0, 0, INPUT_WIDGET_WIDTH, INPUT_WIDGET_HEIGHT, "", null);
+            retainContentPaint();
+            entranceAnimationEnabled = false;
+        }
+
+        private boolean admit(OptionCatalogLoader.CoreSnapshot snapshot, TypedValue selected) {
+            OptionCatalogCache.CoreKey nextKey = snapshot != null && snapshot.request() != null ? snapshot.request().key() : null;
+            OptionCatalogCache.CompletedCoreCatalog catalog = snapshot != null ? snapshot.catalog() : null;
+            long nextRevision = catalog != null ? catalog.revision() : -1L;
+            String nextInvalidation = catalog != null ? catalog.invalidationKey() : "";
+            if (revision == nextRevision && Objects.equals(key, nextKey) && Objects.equals(invalidation, nextInvalidation)
+                && Objects.equals(value, selected)) return false;
+            key = nextKey;
+            revision = nextRevision;
+            invalidation = nextInvalidation;
+            value = selected;
+            return true;
         }
     }
 
@@ -1967,7 +2020,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (widget instanceof ToggleWidget toggle) {
             return InputValueProposal.value(toggle.getValue());
         }
-        if (widget instanceof AnimatedButton button) {
+        if (widget instanceof AnimatedWidget button && (button instanceof AnimatedButton || button instanceof ItemValueButton)) {
             String value = searchableSelectorValues.getOrDefault(pinId(input), button.getMessage());
             if (value == null || value.isBlank() || "Loading".equals(value)) {
                 return null;
@@ -2412,14 +2465,14 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 reconcileDropdown(input, dropdown, value);
             } else if (widget instanceof IconButton button && input.getOptionSourceRef() != null) {
                 updateCoreSelectorButton(button, input, corePinValue(input));
-            } else if (widget instanceof AnimatedButton button && (resourceReferenceInput(input)
-                || resolveWidgetType(input) == NodeDefinition.WidgetType.SEARCHABLE_LIST)) {
+            } else if (widget instanceof AnimatedWidget button && (button instanceof AnimatedButton || button instanceof ItemValueButton)
+                && (resourceReferenceInput(input) || resolveWidgetType(input) == NodeDefinition.WidgetType.SEARCHABLE_LIST)) {
                 if (input.getOptionSourceRef() != null) {
                     updateCoreSelectorButton(button, input, corePinValue(input));
                 } else {
                     String selected = resourceId(value);
                     searchableSelectorValues.put(pin, selected);
-                    button.setMessage(selectorButtonLabel(resolveCatalogItems(input, resolveOptions(input)), selected));
+                    updateSelectorButton(button, resolveCatalogItems(input, resolveOptions(input)), selected);
                 }
             }
         } finally {
@@ -2670,10 +2723,11 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                     options.addFirst(selected);
                 }
                 dropdown.setItems(options, selected);
-            } else if (widget instanceof AnimatedButton button && resolveWidgetType(input) == NodeDefinition.WidgetType.SEARCHABLE_LIST) {
+            } else if (widget instanceof AnimatedWidget button && (button instanceof AnimatedButton || button instanceof ItemValueButton)
+                && resolveWidgetType(input) == NodeDefinition.WidgetType.SEARCHABLE_LIST) {
                 String selected = searchableSelectorValues.getOrDefault(pinId(input), resourceId(presentationInputValue(pinId(input))));
                 List<String> options = resolveOptions(input);
-                button.setMessage(selectorButtonLabel(resolveCatalogItems(input, options), selected));
+                updateSelectorButton(button, resolveCatalogItems(input, options), selected);
             } else if (widget instanceof TextInputWidget && resolveWidgetType(input) != NodeDefinition.WidgetType.TEXT && !resolveOptions(input).isEmpty()) {
                 inputWidgets.remove(pinId(input));
                 Widget replacement = buildWidgetForPin(input);
@@ -4848,7 +4902,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 typedValue = convertLiteralValue(value, def);
             } else if (widget instanceof ToggleWidget toggle) {
                 typedValue = toggle.getValue();
-            } else if (widget instanceof AnimatedButton button) {
+            } else if (widget instanceof AnimatedWidget button && (button instanceof AnimatedButton || button instanceof ItemValueButton)) {
                 String value = searchableSelectorValues.getOrDefault(entry.getKey(), button.getMessage());
                 if (value == null || value.isBlank() || "Loading".equals(value)) {
                     continue;
