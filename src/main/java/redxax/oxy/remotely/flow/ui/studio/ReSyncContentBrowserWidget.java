@@ -2178,11 +2178,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             .placeholder("Content Name")
             .size(240, 22)
             .build();
-        TextInputWidget idInput = new TextInputWidget.Builder()
-            .text(ReSyncResourceCreator.suggestedId(screen.studioServerId(), ReSyncResourceDragPayload.CUSTOM_CONTENT, targetFolder))
-            .placeholder("fireSword")
-            .size(240, 22)
-            .build();
         String[] selectedType = {"item"};
         String[] selectedProvider = {"vanilla"};
         String[] selectedAsset = {defaultContentMaterial(selectedType[0])};
@@ -2237,21 +2232,17 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             chooseAsset.run();
         });
         builder.addRow("Name", nameInput);
-        builder.addRow("ID", idInput);
         builder.addRow("Type", typeDropdown);
         builder.addRow("Provider", providerDropdown);
         builder.addRow("Asset", assetButton);
 
         Runnable create = () -> {
-                String id = idInput.getText() != null ? idInput.getText().trim() : "";
                 String name = nameInput.getText() != null ? nameInput.getText().trim() : "";
-                if (!id.matches("^[a-zA-Z0-9_]+$")) {
-                    new Notification("Error", "Invalid ID. Alphanumeric only.", Notification.Type.ERROR);
+                if (!ReSyncResourceCreator.validName(name)) {
+                    new Notification("Create", "Invalid Name", Notification.Type.ERROR);
                     return;
                 }
-                if (name.isBlank()) {
-                    name = id;
-                }
+                String id = FlowManager.newResourceId();
                 String folder = explicitFolder ? targetFolder : defaultContentFolder(selectedType[0]);
                 if (createContentResource(id, name, selectedType[0], selectedProvider[0], selectedAsset[0], folder,
                     () -> {
@@ -2474,7 +2465,9 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         Object resource = result.resource();
         switch (type) {
             case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION,
-                 ReSyncResourceDragPayload.COMMAND -> screen.openWorkspaceResource(type, id);
+                 ReSyncResourceDragPayload.COMMAND -> {
+                if (!result.editorOpened()) screen.openWorkspaceResource(type, id);
+            }
             case ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD, ReSyncResourceDragPayload.TAB, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
                  ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> screen.openStudioDesigner(type, id);
@@ -2526,8 +2519,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             return false;
         }
         String normalizedTargetFolder = ReSyncProjectMetadata.normalizePath(targetFolder);
-        if (manager.getProjectResource(screen.studioServerId(), ReSyncResourceDragPayload.CUSTOM_CONTENT, id) != null || resourceExists(manager, ReSyncResourceDragPayload.CUSTOM_CONTENT, id)) {
-            new Notification("Error", "Content ID already exists", Notification.Type.ERROR);
+        if (ReSyncResourceCreator.exists(manager, screen.studioServerId(), ReSyncResourceDragPayload.CUSTOM_CONTENT, name, normalizedTargetFolder)) {
+            new Notification("Error", "Content Name Already Exists", Notification.Type.ERROR);
             return false;
         }
         String requestedType = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
@@ -2539,7 +2532,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
         FlowManager.ProjectResource existing = metadata.resource(ReSyncResourceDragPayload.CUSTOM_CONTENT, id);
         FlowManager.CreationMetadataIntent intent = new FlowManager.CreationMetadataIntent(
-            ReSyncResourceDragPayload.CUSTOM_CONTENT, id, name, canonicalResourcePath(normalizedTargetFolder, id), "",
+            ReSyncResourceDragPayload.CUSTOM_CONTENT, id, name, canonicalResourcePath(normalizedTargetFolder, name), "",
             existing != null ? existing.sortOrder() : metadata.nextResourceSortOrder(), false);
         JsonObject template = new JsonObject();
         template.addProperty("type", normalizedType);
@@ -2639,7 +2632,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         if (selection.selectedCount() != 1 || selection.size() != 1) return false;
         if (!selection.folders().isEmpty()) return true;
         ReSyncProjectMetadata.ResourceEntry resource = selection.resources().getFirst();
-        if (coreRenameBlocked(resource) || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(resource.getType())) return false;
+
         return switch (resource.getType()) {
             case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION, ReSyncResourceDragPayload.COMMAND,
                  ReSyncResourceDragPayload.CUSTOM_CONTENT, ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD,
@@ -2649,17 +2642,9 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE,
                  ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
                  ReSyncResourceDragPayload.VARIABLE_DEFINITION, ReSyncResourceDragPayload.TIMER_DEFINITION,
-                 ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> true;
+                 ReSyncResourceDragPayload.SCHEDULE_DEFINITION, ReSyncResourceDragPayload.WORLDGEN -> true;
             default -> false;
         };
-    }
-
-    private boolean coreRenameBlocked(ReSyncProjectMetadata.ResourceEntry resource) {
-        if (resource == null) return false;
-        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.getType());
-        FlowManager manager = FlowManager.getInstance();
-        return manager != null && type != null && type.isGraph()
-            && manager.isCoreGraphAuthorityEnabled(screen.studioServerId(), type);
     }
 
     private boolean canDelete(BrowserSelection selection) {
@@ -2797,7 +2782,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                 new Notification("Copy", "Resource Missing", Notification.Type.ERROR);
                 continue;
             }
-            String targetId = nextWorldGenCopyId(manager, source.id(), destination, reserved);
+            String targetId = FlowManager.newResourceId();
+            String copyName = nextCopyName(manager, ReSyncResourceDragPayload.WORLDGEN, source.displayName(), destination);
             reserved.add(ReSyncProjectMetadata.resourceKey(ReSyncResourceDragPayload.WORLDGEN, targetId));
             BrowserEditStart edit = beginBrowserEdit("Paste", List.of());
             if (edit == null) {
@@ -2805,7 +2791,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                 continue;
             }
             requests.add(new WorldGenCopyRequest(serverId, source.id(), targetId, destination,
-                new WorldGenManager.WorldGenMetadataIntent(targetId, canonicalResourcePath(destination, targetId), -1), edit));
+                new WorldGenManager.WorldGenMetadataIntent(copyName, canonicalResourcePath(destination, copyName), -1), edit));
         }
         WeakReference<ReSyncContentBrowserWidget> widgetReference = new WeakReference<>(this);
         for (WorldGenCopyRequest request : requests) {
@@ -2873,17 +2859,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         }
     }
 
-    private String nextWorldGenCopyId(FlowManager manager, String sourceId, String folder, Set<String> reserved) {
-        String base = ReSyncNaming.copyId(sourceId);
-        String candidate = base;
-        int suffix = 2;
-        while (reserved.contains(ReSyncProjectMetadata.resourceKey(ReSyncResourceDragPayload.WORLDGEN, candidate))
-            || ReSyncResourceCreator.exists(manager, screen.studioServerId(), ReSyncResourceDragPayload.WORLDGEN, candidate, folder)) {
-            candidate = base + suffix++;
-        }
-        return candidate;
-    }
-
     private boolean pasteResource(FlowManager manager, FlowManager.ProjectMetadataEdit metadata, ClipboardResource source, String destination,
                                   boolean cut, Set<String> affectedKeys) {
         FlowManager.ProjectResource entry = metadata.resource(source.type(), source.id());
@@ -2893,23 +2868,24 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         }
         String targetFolder = ReSyncProjectMetadata.normalizePath(destination);
         if (cut) {
-            String targetPath = canonicalResourcePath(targetFolder, entry.id());
+            String targetPath = resourcePathInFolder(targetFolder, entry.path(), entry.displayName());
             if (entry.path().equals(targetPath)) {
                 return true;
             }
-            if (folderContainsId(metadata, targetFolder, entry.id(), entry.key())) {
-                new Notification("Move", "ID Exists In Folder", Notification.Type.ERROR);
+            if (metadata.resources().stream().anyMatch(resource -> !resource.key().equals(entry.key()) && targetPath.equals(resource.path()))) {
+                new Notification("Move", "Name Already Exists In Folder", Notification.Type.ERROR);
                 return false;
             }
             metadata.putResource(entry.type(), entry.id(), entry.displayName(), targetPath, entry.sortOrder());
             return true;
         }
         String copyId = nextCopyId(manager, entry.type(), entry.id(), targetFolder);
-        if (!duplicateResource(manager, entry.type(), entry.id(), copyId)) {
+        String copyName = nextCopyName(manager, entry.type(), entry.displayName(), targetFolder);
+        if (!duplicateResource(manager, entry.type(), entry.id(), copyId, copyName, canonicalResourcePath(targetFolder, copyName), Map.of(entry.key(), copyId))) {
             new Notification("Copy", "Resource Cannot Be Copied", Notification.Type.ERROR);
             return false;
         }
-        metadata.putResource(entry.type(), copyId, copyId, canonicalResourcePath(targetFolder, copyId), metadata.nextResourceSortOrder());
+        metadata.putResource(entry.type(), copyId, copyName, canonicalResourcePath(targetFolder, copyName), metadata.nextResourceSortOrder());
         affectedKeys.add(ReSyncProjectMetadata.resourceKey(entry.type(), copyId));
         return true;
     }
@@ -2954,8 +2930,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             }
             return true;
         }
-        copyFolder(manager, metadata, source, targetParent, affectedKeys);
-        return true;
+        return copyFolder(manager, metadata, source, targetParent, affectedKeys);
     }
 
     private void relocateFolder(FlowManager.ProjectMetadataEdit metadata, String oldPath, String newPath, String newParent) {
@@ -2978,12 +2953,12 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             if (resourceWithinFolder(resource.path(), resource.id(), oldPath)) {
                 String relocatedFolder = newPath + resourceFolder.substring(oldPath.length());
                 metadata.putResource(resource.type(), resource.id(), resource.displayName(),
-                    canonicalResourcePath(relocatedFolder, resource.id()), resource.sortOrder());
+                    resourcePathInFolder(relocatedFolder, resource.path(), resource.displayName()), resource.sortOrder());
             }
         }
     }
 
-    private void copyFolder(FlowManager manager, FlowManager.ProjectMetadataEdit metadata, FlowManager.ProjectFolder source,
+    private boolean copyFolder(FlowManager manager, FlowManager.ProjectMetadataEdit metadata, FlowManager.ProjectFolder source,
                             String targetParent, Set<String> affectedKeys) {
         String copyName = nextFolderCopyName(metadata, targetParent, source.name());
         String copyRoot = targetParent.isBlank() ? copyName : targetParent + "/" + copyName;
@@ -2992,23 +2967,69 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             .filter(folder -> folder.path().equals(sourceRoot) || folder.path().startsWith(sourceRoot + "/"))
             .sorted((left, right) -> Integer.compare(left.path().length(), right.path().length()))
             .toList();
+        List<FlowManager.ProjectResource> resources = metadata.resources().stream()
+            .filter(resource -> resourceWithinFolder(resource.path(), resource.id(), sourceRoot))
+            .toList();
+        Map<String, String> copies = new LinkedHashMap<>();
+        resources.forEach(resource -> copies.put(resource.key(), ReSyncResourceDragPayload.WORLD.equals(resource.type())
+            ? nextCopyName(manager, resource.type(), resource.id(), copyRoot) : FlowManager.newResourceId()));
+        Map<String, FlowManager.CreationMetadataIntent> presentations = new LinkedHashMap<>();
+        for (FlowManager.ProjectResource resource : resources) {
+            String resourceFolder = resourceFolderPath(resource.path(), resource.id());
+            String folder = copyRoot + resourceFolder.substring(sourceRoot.length());
+            String path = resourcePathInFolder(folder, resource.path(), resource.displayName());
+            presentations.put(resource.key(), new FlowManager.CreationMetadataIntent(resource.type(), copies.get(resource.key()),
+                resource.displayName(), path, "", metadata.nextResourceSortOrder() + presentations.size(), false));
+        }
+        String copyServer = screen.studioServerId();
+        FlowManager.ServerConnectionToken copyToken = manager.captureServerConnectionToken(copyServer);
+        List<FlowManager.ProjectResource> typed = resources.stream()
+            .filter(resource -> !ReSyncResourceDragPayload.WORLD.equals(resource.type())).toList();
+        Map<String, String> typedCopies = new LinkedHashMap<>();
+        Map<String, FlowManager.CreationMetadataIntent> typedPresentations = new LinkedHashMap<>();
+        typed.forEach(resource -> {
+            typedCopies.put(resource.key(), copies.get(resource.key()));
+            typedPresentations.put(resource.key(), presentations.get(resource.key()));
+        });
+        Async<Boolean> completion = typed.isEmpty() ? Async.completed(true)
+            : manager.duplicateResourceSet(copyServer, typed, typedCopies, typedPresentations);
+        if (completion.isDone() && !Boolean.TRUE.equals(completion.getNow(false))) {
+            new Notification("Copy", "Resource Dependencies Could Not Be Copied", Notification.Type.ERROR);
+            return false;
+        }
+        for (FlowManager.ProjectResource resource : resources) {
+            if (!ReSyncResourceDragPayload.WORLD.equals(resource.type())) continue;
+            String id = copies.get(resource.key());
+            if (!duplicateResource(manager, resource.type(), resource.id(), id)) return false;
+            FlowManager.CreationMetadataIntent presentation = presentations.get(resource.key());
+            metadata.putResource(resource.type(), id, id, presentation.path(), presentation.sortOrder());
+        }
         for (FlowManager.ProjectFolder folder : folders) {
             String path = copyRoot + folder.path().substring(sourceRoot.length());
             String parent = path.equals(copyRoot) ? targetParent : parentFolder(path);
             metadata.putFolder(path, parent, folder.name(), metadata.nextFolderSortOrder(), false);
         }
-        List<FlowManager.ProjectResource> resources = metadata.resources().stream()
-            .filter(resource -> resourceWithinFolder(resource.path(), resource.id(), sourceRoot))
-            .toList();
-        for (FlowManager.ProjectResource resource : resources) {
-            String resourceFolder = resourceFolderPath(resource.path(), resource.id());
-            String folder = copyRoot + resourceFolder.substring(sourceRoot.length());
-            String copyId = nextCopyId(manager, resource.type(), resource.id(), folder);
-            if (duplicateResource(manager, resource.type(), resource.id(), copyId)) {
-                metadata.putResource(resource.type(), copyId, copyId, canonicalResourcePath(folder, copyId), metadata.nextResourceSortOrder());
-                affectedKeys.add(ReSyncProjectMetadata.resourceKey(resource.type(), copyId));
-            }
+        resources.forEach(resource -> affectedKeys.add(ReSyncProjectMetadata.resourceKey(resource.type(), copies.get(resource.key()))));
+        completion.whenComplete((saved, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (!manager.isCurrentServerConnection(copyToken) || !copyServer.equals(screen.studioServerId())) return;
+            if (failure != null || !Boolean.TRUE.equals(saved)) new Notification("Copy", "Folder Copy Did Not Complete", Notification.Type.ERROR);
+            lastAssetBrowserSnapshot = null;
+            rebuild();
+            screen.refreshStudioResourcePanel();
+        }));
+        return true;
+    }
+
+    private boolean duplicateResource(FlowManager manager, String type, String id, String copyId, String name,
+                                      String path, Map<String, String> copies) {
+        if (ReSyncResourceDragPayload.WORLD.equals(type)) {
+            return duplicateResource(manager, type, id, copyId);
         }
+        FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
+        FlowManager.CreationMetadataIntent presentation = new FlowManager.CreationMetadataIntent(type, copyId, name,
+            ReSyncProjectMetadata.normalizePath(path), "", metadata.nextResourceSortOrder(), false);
+        return DesignerSaveNotifications.withoutAutomaticNotifications(() -> manager.duplicateResource(screen.studioServerId(),
+            type, id, copyId, presentation, copies));
     }
 
     private boolean duplicateResource(FlowManager manager, String type, String id, String copyId) {
@@ -3024,13 +3045,25 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     private String nextCopyId(FlowManager manager, String type, String sourceId, String folder) {
-        String base = ReSyncNaming.copyId(sourceId);
+        return ReSyncResourceDragPayload.WORLD.equals(type) ? nextCopyName(manager, type, sourceId, folder) : FlowManager.newResourceId();
+    }
+
+    private String nextCopyName(FlowManager manager, String type, String sourceName, String folder) {
+        String base = sourceName + " Copy";
         String candidate = base;
         int suffix = 2;
         while (ReSyncResourceCreator.exists(manager, screen.studioServerId(), type, candidate, folder)) {
-            candidate = base + suffix++;
+            candidate = base + " " + suffix++;
         }
         return candidate;
+    }
+
+    private static String resourcePathInFolder(String folder, String path, String name) {
+        String normalized = ReSyncProjectMetadata.normalizePath(path);
+        String file = normalized.toLowerCase(Locale.ROOT).endsWith(".json")
+            ? normalized.substring(normalized.lastIndexOf('/') + 1) : name + ".json";
+        String parent = ReSyncProjectMetadata.normalizePath(folder);
+        return parent.isBlank() ? file : parent + "/" + file;
     }
 
     private String nextFolderCopyName(FlowManager.ProjectMetadataEdit metadata, String parent, String sourceName) {
@@ -3041,11 +3074,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             candidate = base + " " + suffix++;
         }
         return candidate;
-    }
-
-    private boolean folderContainsId(FlowManager.ProjectMetadataEdit metadata, String folder, String id, String ignoredKey) {
-        return metadata.resources().stream().anyMatch(resource -> resourceFolderPath(resource.path(), resource.id()).equals(folder)
-            && resource.id().equals(id) && !resource.key().equals(ignoredKey));
     }
 
     private boolean resourceExists(FlowManager manager, String type, String id) {
@@ -3064,11 +3092,11 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         selectedProjectRoot = false;
         PopupWidget.Builder builder = new PopupWidget.Builder(selectedFolder != null ? "Rename Folder" : "Rename " + resourceTypeName(selectedResource.getType())).setResizable(false);
         TextInputWidget idInput = new TextInputWidget.Builder()
-            .text(selectedFolder != null ? selectedFolder.getName() : selectedResource.getId())
-            .placeholder(selectedFolder != null ? "Folder Name" : resourceTypeName(selectedResource.getType()) + " ID")
+            .text(selectedFolder != null ? selectedFolder.getName() : selectedResource.getDisplayName())
+            .placeholder(selectedFolder != null ? "Folder Name" : resourceTypeName(selectedResource.getType()) + " Name")
             .size(220, 22)
             .build();
-        builder.addRow(selectedFolder != null ? "Name" : "ID", idInput);
+        builder.addRow("Name", idInput);
 
         PopupWidget[] popupRef = new PopupWidget[1];
         Runnable save = () -> {
@@ -3078,8 +3106,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                         new Notification("Explorer", "Invalid Name", Notification.Type.ERROR);
                         return;
                     }
-                } else if (!value.matches("^[a-zA-Z0-9_]+$")) {
-                    new Notification("Error", "Invalid ID. Alphanumeric only.", Notification.Type.ERROR);
+                } else if (!ReSyncResourceCreator.validName(value)) {
+                    new Notification("Error", "Invalid Name", Notification.Type.ERROR);
                     return;
                 }
                 if (renameSelectedTo(value)) {
@@ -3094,72 +3122,37 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         popupRef[0].show();
     }
 
-    private boolean renameSelectedTo(String newId) {
+    private boolean renameSelectedTo(String name) {
         FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
             return false;
         }
-        if (selectedResource != null && ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(selectedResource.getType())) {
-            new Notification("History Type", "Edit The Name In The History Type Designer", Notification.Type.INFO);
-            return false;
-        }
         if (selectedFolder != null) {
-            return renameSelectedFolder(manager, newId);
+            return renameSelectedFolder(manager, name);
         }
-        if (selectedResource != null && ReSyncResourceDragPayload.WORLD.equals(selectedResource.getType())) {
-            new Notification("World", "World Rename Unsupported", Notification.Type.ERROR);
+        if (selectedResource == null || !ReSyncResourceCreator.validName(name)) {
             return false;
         }
-        if (selectedResource == null || newId.isBlank() || selectedResource.getId().equals(newId)) {
-            return true;
-        }
-        String resourceFolder = resourceFolderPath(selectedResource.getPath(), selectedResource.getId());
-        if (ReSyncResourceCreator.exists(manager, screen.studioServerId(), selectedResource.getType(), newId, resourceFolder)) {
-            new Notification("Error", resourceTypeName(selectedResource.getType()) + " ID already exists", Notification.Type.ERROR);
-            return false;
-        }
-        String oldType = selectedResource.getType();
-        String oldId = selectedResource.getId();
-        if (coreRenameBlocked(selectedResource)) {
-            new Notification("Explorer", "Core Rename Unsupported", Notification.Type.ERROR);
-            return false;
-        }
+        String type = selectedResource.getType();
+        String id = selectedResource.getId();
+        String folder = resourceFolderPath(selectedResource.getPath(), id);
+        String path = canonicalResourcePath(folder, name);
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
-        FlowManager.ProjectResource entry = metadata.resource(oldType, oldId);
-        String oldDisplayName = entry != null ? entry.displayName() : oldId;
-        if (entry != null) {
-            metadata.renameResource(entry.key(), oldType, newId, newId, canonicalResourcePath(resourceFolder, newId), entry.sortOrder());
-            manager.saveProjectMetadata(metadata, false);
-        }
-        boolean renamed = switch (selectedResource.getType()) {
-            case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION -> manager.renameFlow(screen.studioServerId(), oldId, newId);
-            case ReSyncResourceDragPayload.CUSTOM_CONTENT -> manager.renameCustomContent(screen.studioServerId(), oldId, newId);
-            case ReSyncResourceDragPayload.COMMAND -> renameCommandResource(manager, oldId, newId);
-            case ReSyncResourceDragPayload.GUI -> manager.renameGui(screen.studioServerId(), oldId, newId);
-            case ReSyncResourceDragPayload.SCOREBOARD -> manager.renameScoreboard(screen.studioServerId(), oldId, newId);
-            case ReSyncResourceDragPayload.TAB -> manager.renameTab(screen.studioServerId(), oldId, newId);
-            case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
-                 ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
-                 ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE, ReSyncResourceDragPayload.VARIABLE_DEFINITION,
-                 ReSyncResourceDragPayload.TIMER_DEFINITION, ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> {
-                ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(selectedResource.getType());
-                yield resourceType != null && manager.renameJsonResource(screen.studioServerId(), resourceType, oldId, newId);
-            }
-            default -> false;
-        };
-        if (!renamed) {
-            if (entry != null) {
-                FlowManager.ProjectMetadataEdit rollback = manager.editProjectMetadata(screen.studioServerId());
-                rollback.renameResource(ReSyncProjectMetadata.resourceKey(oldType, newId), oldType, oldId, oldDisplayName,
-                    entry.path(), entry.sortOrder());
-                manager.saveProjectMetadata(rollback, false);
-            }
-            new Notification("Explorer", "Rename Failed", Notification.Type.ERROR);
+        FlowManager.ProjectResource entry = metadata.resource(type, id);
+        if (entry == null) {
             return false;
         }
-        screen.renameStudioDocument(oldType, oldId, newId);
-        rebuild();
+        if (metadata.resources().stream().anyMatch(resource -> !resource.key().equals(entry.key()) && path.equals(resource.path()))) {
+            new Notification("Rename", "Name Already Exists In Folder", Notification.Type.ERROR);
+            return false;
+        }
+        metadata.putResource(type, id, name, path, entry.sortOrder());
+        manager.saveProjectMetadataSettled(metadata, false).thenAccept(saved -> {
+            if (saved) {
+                rebuild();
+                screen.refreshStudioResourcePanel();
+            }
+        });
         return true;
     }
 
@@ -3419,9 +3412,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         return manager.deleteResourceSettled(screen.studioServerId(), type, resource.getId());
     }
 
-    private boolean renameCommandResource(FlowManager manager, String oldId, String newId) {
-        return manager.renameFlow(screen.studioServerId(), oldId, newId);
-    }
 
     private CommandBindingContext parseCommandContext(String context) {
         CommandBindingContext parsed = new CommandBindingContext();
@@ -3598,7 +3588,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             resources.put(path, resource);
             resourcePaths.put(resource.key(), path);
             RemotePath parent = folder.isBlank() ? projectRoot : pathForFolder(projectRoot, folder);
-            String label = !resource.id().isBlank() ? resource.id() : resource.displayName();
+            String label = resource.displayName() != null && !resource.displayName().isBlank() ? resource.displayName() : resource.id();
             RemoteFileSystemProvider.FileEntry entry = new RemoteFileSystemProvider.FileEntry(path, false, "", "", label);
             entry.metadata.put("icon", resource.iconPath());
             if (!resource.enabled()) {
@@ -3796,7 +3786,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         }
         int separator = normalized.lastIndexOf('/');
         String name = separator >= 0 ? normalized.substring(separator + 1) : normalized;
-        if (!name.equals(resourceId + ".json")) {
+        if (!name.toLowerCase(Locale.ROOT).endsWith(".json")) {
             return normalized;
         }
         return separator >= 0 ? normalized.substring(0, separator) : "";

@@ -13,6 +13,8 @@ import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Notification;
@@ -26,7 +28,8 @@ public final class ReSyncResourceCreator {
     private ReSyncResourceCreator() {
     }
 
-    public record Result(String type, String id, Object resource) {
+    public record Result(String type, String id, Object resource, boolean editorOpened) {
+        public Result(String type, String id, Object resource) { this(type, id, resource, false); }
     }
 
     public record Submission(boolean admitted, String message, Async<Boolean> durable) {
@@ -57,13 +60,20 @@ public final class ReSyncResourceCreator {
             new Notification("Create", "ReSync Studio Is Unavailable", Notification.Type.ERROR);
             return;
         }
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        if (manager != null && resourceType != null && resourceType.isGraph()
+            && manager.coreGraphCreationRequired(serverId, resourceType)) {
+            showCoreCreatePopup(screen, manager, serverId, resourceType, folder, onCreated);
+            return;
+        }
         long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         PopupWidget.Builder builder = new PopupWidget.Builder(createPopupTitle(type)).setResizable(false);
         TextInputWidget idInput = new TextInputWidget.Builder()
             .placeholder(createIdPlaceholder(type))
             .size(220, 22)
             .build();
-        builder.addRow(ReSyncResourceDragPayload.FOLDER.equals(type) ? "Name" : "ID", idInput);
+        builder.addRow("Name", idInput);
         PopupWidget[] popupRef = new PopupWidget[1];
         Consumer<Result> popupObserver = result -> {
             if (result == null) {
@@ -88,6 +98,74 @@ public final class ReSyncResourceCreator {
         traceUiCreation(serverId, type, null, "create_popup_shown", "ready", startedAt);
     }
 
+    private static void showCoreCreatePopup(Screen screen, FlowManager manager, String serverId,
+                                            ReSyncResourceType type, String folder, Consumer<Result> completion) {
+        FlowManager.CoreCreationPreparation preparation = manager.prepareCoreGraphCreation(serverId, type);
+        boolean[] submitted = {false};
+        Runnable[] release = {null};
+        Runnable retire = () -> {
+            if (!submitted[0]) manager.cancelCoreGraphPreparation(preparation);
+            Runnable cleanup = release[0];
+            release[0] = null;
+            if (cleanup != null) cleanup.run();
+        };
+        PopupWidget popup = new PopupWidget(0, 0, 400, 300, createPopupTitle(type.typeId())) {
+            @Override
+            public void hide() { retire.run(); super.hide(); }
+            @Override
+            public void hideImmediately() { retire.run(); super.hideImmediately(); }
+        };
+        TextInputWidget name = new TextInputWidget.Builder().placeholder(createIdPlaceholder(type.typeId())).size(220, 22).build();
+        PopupWidget.Builder builder = new PopupWidget.Builder(popup).setResizable(false).onClose(retire);
+        builder.addRow("Name", name);
+        builder.addTitleAction("Create", () -> {
+            if (submitted[0]) return;
+            String displayName = name.getText() == null ? "" : name.getText().trim();
+            String destination = normalizedFolder(folder);
+            if (!validName(displayName)) {
+                new Notification("Create", "Invalid Name", Notification.Type.ERROR);
+                return;
+            }
+            if (exists(manager, serverId, type.typeId(), displayName, destination)) {
+                new Notification("Create", type.displayName() + " Name Already Exists", Notification.Type.ERROR);
+                return;
+            }
+            String id = preparation.resource() != null ? preparation.resource().id() : "";
+            FlowManager.CreationMetadataIntent metadata = new FlowManager.CreationMetadataIntent(type.typeId(), id,
+                displayName, FlowManager.canonicalResourcePath(type, id, filePath(destination, displayName)), "",
+                manager.editProjectMetadata(serverId).nextResourceSortOrder(), false);
+            FlowManager.CreationAdmission admission = manager.submitCoreGraphPreparation(preparation, metadata, session -> {
+                if (screen instanceof StudioScreen studio) studio.openWorkspaceCoreEditor(session, displayName, null);
+                else manager.openStudioDocument(serverId, type.typeId() + ":" + id,
+                    studio -> studio.openWorkspaceCoreEditor(session, displayName, null));
+            }, result -> {
+                if (result == null) {
+                    new Notification("Create", "Creation Failed. Draft Kept If Opened", Notification.Type.ERROR);
+                    return;
+                }
+                if (completion != null && FlowManager.getInstance() == manager) {
+                    completion.accept(new Result(result.type(), result.id(), result.resource(), true));
+                }
+            });
+            if (admission.rejected()) {
+                new Notification("Create", admission.message(), Notification.Type.ERROR);
+                return;
+            }
+            submitted[0] = true;
+            popup.hide();
+        }, PopupWidget.TitleActionRole.PRIMARY);
+        builder.build();
+        release[0] = ScreenManager.getInstance().addScreenLayer(new ScreenManager.ScreenLayer() {
+            @Override
+            public void render(Screen owner, IDrawContext context, int mouseX, int mouseY, float delta) { }
+            @Override
+            public void removed(Screen owner) { if (owner == screen) { retire.run(); popup.hideImmediately(); } }
+        });
+        screen.addDrawableChild(popup);
+        popup.show();
+        popup.setFocusedWidget(name);
+    }
+
     private static ReSyncValueTypeCatalog.Snapshot currentTypeCatalog(String serverId) {
         FlowManager manager = FlowManager.getInstance();
         if (manager == null || serverId == null || serverId.isBlank()) {
@@ -102,10 +180,11 @@ public final class ReSyncResourceCreator {
             && ReSyncValueTypeCatalog.current(manager.existingFlowClient(serverId), catalog);
     }
 
-    public static Submission createPreparedAutomation(String serverId, String type, String id, String folder,
+    public static Submission createPreparedAutomation(String serverId, String type, String name, String folder,
                                                        AutomationDefinitionDraft.Prepared prepared,
                                                        ReSyncValueTypeCatalog.Snapshot expectedTypeCatalog,
                                                        Consumer<Result> completion) {
+        String id = FlowManager.newResourceId();
         FlowManager manager = FlowManager.getInstance();
         long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         if (manager == null || serverId == null || serverId.isBlank()) {
@@ -113,7 +192,7 @@ public final class ReSyncResourceCreator {
             new Notification("Create", "No Server Connection", Notification.Type.ERROR);
             return rejectedSubmission("No Server Connection");
         }
-        if (!AutomationDefinitionDraft.supports(type) || id == null || !id.matches("^[a-zA-Z0-9_]+$")
+        if (!AutomationDefinitionDraft.supports(type) || !validName(name)
             || prepared == null || !type.equals(prepared.type())) {
             traceUiCreation(serverId, type, id, "create_rejected", "automation_input_invalid", startedAt);
             new Notification("Create", "Invalid Automation Definition", Notification.Type.ERROR);
@@ -151,8 +230,8 @@ public final class ReSyncResourceCreator {
             return rejectedSubmission(message);
         }
         String targetFolder = normalizedFolder(folder);
-        if (exists(manager, serverId, type, id, targetFolder)) {
-            String message = resourceTypeName(type) + " ID Already Exists";
+        if (exists(manager, serverId, type, name, targetFolder)) {
+            String message = resourceTypeName(type) + " Name Already Exists";
             traceUiCreation(serverId, type, id, "create_rejected", "resource_exists", startedAt);
             new Notification("Create", message, Notification.Type.ERROR);
             return rejectedSubmission(message);
@@ -161,7 +240,7 @@ public final class ReSyncResourceCreator {
         FlowManager.ProjectResource existing = metadata.resource(type, id);
         String displayName = AutomationDefinitionDraft.text(type, exact.document(), "name");
         FlowManager.CreationMetadataIntent intent = new FlowManager.CreationMetadataIntent(type, id, displayName,
-            FlowManager.canonicalResourcePath(resourceType, id, targetFolder), "",
+            FlowManager.canonicalResourcePath(resourceType, id, filePath(targetFolder, name)), "",
             existing != null ? existing.sortOrder() : metadata.nextResourceSortOrder(), false);
         FlowManager.CreationAdmission admission = manager.beginResourceCreation(serverId, resourceType, id,
             exact.document().toString(), intent, null, result -> {
@@ -192,8 +271,14 @@ public final class ReSyncResourceCreator {
         create(serverId, type, id, folder, template, null, completion);
     }
 
-    private static void create(String serverId, String type, String id, String folder, String template,
+    private static void create(String serverId, String type, String name, String folder, String template,
                                ReSyncValueTypeCatalog.Snapshot expectedTypeCatalog, Consumer<Result> completion) {
+        String id = ReSyncResourceDragPayload.FOLDER.equals(type) || AutomationDefinitionDraft.supports(type)
+            ? name : FlowManager.newResourceId();
+        if (!validName(name)) {
+            new Notification("Create", "Invalid Name", Notification.Type.ERROR);
+            return;
+        }
         FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
             traceUiCreation(serverId, type, id, "create_rejected", "manager_missing", 0L);
@@ -257,39 +342,19 @@ public final class ReSyncResourceCreator {
             }
             return;
         }
-        if (ReSyncResourceDragPayload.ADVANCEMENT_TREE.equals(type)
-            && (id == null || !id.matches("^[a-z0-9._-]+$"))) {
-            traceUiCreation(serverId, type, id, "create_rejected", "minecraft_advancement_id_invalid", startedAt);
-            new Notification("Advancement ID", "Minecraft requires lowercase advancement IDs. Use a-z, 0-9, dots, dashes, or underscores.", Notification.Type.ERROR);
-            return;
-        }
-        if (id == null || !id.matches(ReSyncResourceDragPayload.ADVANCEMENT_TREE.equals(type)
-            ? "^[a-z0-9._-]+$" : "^[a-zA-Z0-9_]+$")) {
-            traceUiCreation(serverId, type, id, "create_rejected", "resource_id_invalid", startedAt);
-            new Notification("Error", "Invalid ID. Alphanumeric only.", Notification.Type.ERROR);
-            return;
-        }
         String targetFolder = normalizedFolder(folder);
-        String graphOwner = graphIdOwner(manager, serverId, type, id);
-        if (graphOwner != null) {
-            ReSyncFlowClient.traceLifecycle(serverId, "create_rejected", "serverId", serverId, "resourceKey",
-                type + ":" + id, "requestId", "ui", "mutationId", null, "generation", -1L, "authorityEpoch", 0L,
-                "revision", 0L, "reason", "graph_id_owned", "elapsedMs", elapsedMillis(startedAt));
-            new Notification("Error", "ID Used By " + resourceTypeName(graphOwner), Notification.Type.ERROR);
-            return;
-        }
-        if (exists(manager, serverId, type, id, targetFolder)) {
+        if (exists(manager, serverId, type, name, targetFolder)) {
             ReSyncFlowClient.traceLifecycle(serverId, "create_rejected", "serverId", serverId, "resourceKey",
                 type + ":" + id, "requestId", "ui", "mutationId", null, "generation", -1L, "authorityEpoch", 0L,
                 "revision", 0L, "reason", "resource_exists", "elapsedMs", elapsedMillis(startedAt));
-            new Notification("Error", resourceTypeName(type) + " ID already exists", Notification.Type.ERROR);
+            new Notification("Error", resourceTypeName(type) + " Name Already Exists", Notification.Type.ERROR);
             return;
         }
         if (ReSyncResourceDragPayload.WORLDGEN.equals(type)) {
             WorldGenManager worldGen = WorldGenManager.getInstance();
             WorldGenManager.ProjectSaveSubmission submission = worldGen.submitWorldGenTemplateSave(serverId,
                 WorldGenGenerationMode.HYBRID.displayName(), "Continental", id, true,
-                new WorldGenManager.WorldGenMetadataIntent(id, targetFolder, -1), settlement -> {
+                new WorldGenManager.WorldGenMetadataIntent(name, filePath(targetFolder, name), -1), settlement -> {
                     String payloadReason = worldGenSettlementReason(serverId, id, settlement);
                     ReSyncFlowClient.traceLifecycle(serverId,
                         "settled".equals(payloadReason) ? "create_payload_durable_settled"
@@ -307,7 +372,7 @@ public final class ReSyncResourceCreator {
                         return;
                     }
                     String operationId = settlement.submission().operationId();
-                    boolean admitted = worldGen.reconcileWorldGenProjectMetadata(settlement, id, targetFolder, -1,
+                    boolean admitted = worldGen.reconcileWorldGenProjectMetadata(settlement, name, filePath(targetFolder, name), -1,
                         result -> {
                             FlowManager currentManager = FlowManager.getInstance();
                             WorldGenManager currentWorldGen = WorldGenManager.getInstance();
@@ -360,11 +425,11 @@ public final class ReSyncResourceCreator {
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
         FlowManager.ProjectResource existing = metadata.resource(type, id);
         FlowManager.CreationMetadataIntent intent = new FlowManager.CreationMetadataIntent(
-            type, id, id, FlowManager.canonicalResourcePath(resourceType, id, targetFolder), "",
+            type, id, name, FlowManager.canonicalResourcePath(resourceType, id, filePath(targetFolder, name)), "",
             existing != null ? existing.sortOrder() : metadata.nextResourceSortOrder(), false);
         if (manager.coreGraphCreationRequired(serverId, resourceType)) {
             CoreGraphDocumentAuthoringAdapter.RequestResult request = manager.requestCoreGraphCreation(
-                serverId, resourceType, id, id, null, intent, result -> {
+                serverId, resourceType, id, name, null, intent, result -> {
                     traceCreationProjection(manager, serverId, resourceType, id, result,
                         result != null ? "create_observer_complete" : "create_observer_rejected", startedAt);
                     if (result == null || !resourceType.typeId().equals(result.type()) || !id.equals(result.id())) {
@@ -386,7 +451,7 @@ public final class ReSyncResourceCreator {
         }
         FlowManager.CreationAdmission admission = manager.beginResourceCreation(serverId, resourceType, id,
             ReSyncResourceDragPayload.FLOW.equals(type) ? template : null, intent,
-            ReSyncResourceDragPayload.COMMAND.equals(type) ? id : null,
+            ReSyncResourceDragPayload.COMMAND.equals(type) ? name : null,
             result -> {
                 traceCreationProjection(manager, serverId, resourceType, id, result,
                     result != null ? "create_observer_complete" : "create_observer_rejected", startedAt);
@@ -405,6 +470,19 @@ public final class ReSyncResourceCreator {
         if (admission.rejected()) {
             new Notification("Create", admission.message(), Notification.Type.ERROR);
         }
+    }
+
+    public static boolean validName(String name) {
+        return name != null && !name.isBlank() && name.equals(name.trim()) && !name.equals(".") && !name.contains("..")
+            && name.length() <= 128 && name.chars().noneMatch(value -> Character.isISOControl(value) || "/\\:*?\"<>|".indexOf(value) >= 0);
+    }
+
+    public static String filePath(String folder, String name) {
+        if (!validName(name)) {
+            throw new IllegalArgumentException("Invalid Resource Name");
+        }
+        String root = ReSyncProjectMetadata.normalizePath(folder);
+        return root.isBlank() ? name + ".json" : root + "/" + name + ".json";
     }
 
     private static String coreCreationFailure(String reason) {
@@ -428,6 +506,11 @@ public final class ReSyncResourceCreator {
     public static boolean exists(FlowManager manager, String serverId, String type, String id, String folder) {
         if (manager == null || serverId == null || type == null || id == null) {
             return false;
+        }
+        if (folder != null && !ReSyncResourceDragPayload.WORLD.equals(type)) {
+            String target = filePath(normalizedFolder(folder), id);
+            return manager.getProjectResources(serverId).stream().anyMatch(resource -> target.equals(
+                FlowManager.canonicalResourcePath(ReSyncResourceType.byTypeId(resource.getType()), resource.getId(), resource.getPath())));
         }
         if (graphIdOwner(manager, serverId, type, id) != null) {
             return true;

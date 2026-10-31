@@ -47,6 +47,7 @@ import restudio.resync.flow.resource.ResourcePayloadCodecs;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -68,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class ReSyncFlowClientAggregateCreateBehaviorTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("91b91b91-b91b-491b-891b-91b91b91b91b"));
@@ -202,7 +204,7 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
     }
 
     @Test
-    void coreGraphAssetReplacesStaleEnvelopeFieldsWithTheExactMutation() throws Exception {
+    void coreGraphAssetRejectsEnvelopeFieldsInsideTheCorePayload() throws Exception {
         Probe probe = new Probe("never", tempDir);
         ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), new ScriptedReSyncTransport(), probe,
             new ReSyncCatalogPublicationCache());
@@ -222,14 +224,11 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
                 UUID.class, ResourceActivationState.class);
             method.setAccessible(true);
 
-            @SuppressWarnings("unchecked")
-            Map<String, Object> asset = (Map<String, Object>) method.invoke(client, ReSyncResourceType.FLOW, resource,
-                graph, null, 3L, mutation, ResourceActivationState.ACTIVE);
-
-            assertEquals(ReSyncResourceType.FLOW.typeId(), asset.get(CoreGraphResourceProjection.RESOURCE_TYPE));
-            assertEquals(3L, ((Number) asset.get(CoreGraphResourceProjection.ASSET_REVISION)).longValue());
-            assertEquals(mutation.toString(), asset.get(CoreGraphResourceProjection.ASSET_MUTATION_ID));
-            assertFalse("c".repeat(64).equals(asset.get(CoreGraphResourceProjection.ASSET_HASH)));
+            InvocationTargetException failure = assertThrows(InvocationTargetException.class,
+                () -> method.invoke(client, ReSyncResourceType.FLOW, resource, graph, null, 3L, mutation,
+                    ResourceActivationState.ACTIVE));
+            assertTrue(failure.getCause() instanceof IllegalArgumentException);
+            assertTrue(failure.getCause().getMessage().contains("asset envelope field"));
         } finally {
             client.shutdown();
             probe.close();

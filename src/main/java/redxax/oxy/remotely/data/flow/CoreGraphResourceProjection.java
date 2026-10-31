@@ -1,18 +1,14 @@
 package redxax.oxy.remotely.data.flow;
 
-import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.function.FunctionSourceDocument;
-import restudio.resync.flow.function.FunctionSourceDocumentCodec;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
-import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
@@ -21,11 +17,11 @@ import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePage;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -35,32 +31,25 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class CoreGraphResourceProjection {
-    public static final String RESOURCE_TYPE = "resourceType";
-    public static final String ASSET_FORMAT_VERSION = "assetFormatVersion";
-    public static final String ASSET_REVISION = "assetRevision";
-    public static final String ASSET_MUTATION_ID = "assetMutationId";
-    public static final String ASSET_ACTIVATION_STATE = "assetActivationState";
-    public static final String ASSET_HASH = "assetHash";
-    public static final String CORE_PAYLOAD_KIND = "corePayloadKind";
-    public static final String CORE_PAYLOAD_VERSION = "corePayloadVersion";
-    public static final int LEGACY_ASSET_FORMAT_VERSION = 3;
-    public static final int CURRENT_ASSET_FORMAT_VERSION = 4;
-    public static final int CURRENT_CORE_PAYLOAD_VERSION = 1;
-    public static final String GRAPH_DOCUMENT_KIND = "graph-document";
-    public static final String FUNCTION_SOURCE_KIND = "function-source";
-    public static final String ASSET_HASH_DOMAIN = "asset-envelope";
+    public static final String ASSET_ID = CoreGraphAssetCodec.ASSET_ID;
+    public static final String RESOURCE_TYPE = CoreGraphAssetCodec.RESOURCE_TYPE;
+    public static final String ASSET_FORMAT_VERSION = CoreGraphAssetCodec.ASSET_FORMAT_VERSION;
+    public static final String ASSET_REVISION = CoreGraphAssetCodec.ASSET_REVISION;
+    public static final String ASSET_MUTATION_ID = CoreGraphAssetCodec.ASSET_MUTATION_ID;
+    public static final String ASSET_ACTIVATION_STATE = CoreGraphAssetCodec.ASSET_ACTIVATION_STATE;
+    public static final String ASSET_HASH = CoreGraphAssetCodec.ASSET_HASH;
+    public static final String CORE_PAYLOAD_KIND = CoreGraphAssetCodec.CORE_PAYLOAD_KIND;
+    public static final String CORE_PAYLOAD_VERSION = CoreGraphAssetCodec.CORE_PAYLOAD_VERSION;
+    public static final int LEGACY_ASSET_FORMAT_VERSION = CoreGraphAssetCodec.LEGACY_ASSET_FORMAT_VERSION;
+    public static final int PREVIOUS_ASSET_FORMAT_VERSION = CoreGraphAssetCodec.PREVIOUS_ASSET_FORMAT_VERSION;
+    public static final int CURRENT_ASSET_FORMAT_VERSION = CoreGraphAssetCodec.CURRENT_ASSET_FORMAT_VERSION;
+    public static final int CURRENT_CORE_PAYLOAD_VERSION = CoreGraphAssetCodec.CURRENT_CORE_PAYLOAD_VERSION;
+    public static final String GRAPH_DOCUMENT_KIND = CoreGraphAssetCodec.GRAPH_DOCUMENT_KIND;
+    public static final String FUNCTION_SOURCE_KIND = CoreGraphAssetCodec.FUNCTION_SOURCE_KIND;
+    public static final String ASSET_HASH_DOMAIN = CoreGraphAssetCodec.ASSET_HASH_DOMAIN;
 
     private static final String CORE_OWNER = "restudio.resync";
-    private static final Set<String> ENVELOPE_FIELDS = Set.of(
-        RESOURCE_TYPE, ASSET_FORMAT_VERSION, ASSET_REVISION, ASSET_MUTATION_ID, ASSET_ACTIVATION_STATE,
-        ASSET_HASH, CORE_PAYLOAD_KIND, CORE_PAYLOAD_VERSION);
-    private static final Set<String> LEGACY_ENVELOPE_FIELDS = Set.of(
-        "contentHash", "formatVersion", "hash", "mutationId", "payloadHash", "payloadKind", "payloadVersion",
-        "resourceHash", "resourceMutationId", "resourceRevision", "type", "id");
-    private static final Set<String> GRAPH_ROOT_FIELDS = Set.of(
-        "schemaVersion", "resource", "revision", "catalogBinding", "requiredCapabilities", "nodes", "connections",
-        "variables", "functions");
-    private static final Set<String> FUNCTION_ROOT_FIELDS = Set.of("signature", "graph");
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
 
     private CoreGraphResourceProjection() {
     }
@@ -192,11 +181,9 @@ public final class CoreGraphResourceProjection {
             if (document.deleted()) {
                 return tombstone(envelopeProjection, document);
             }
-            ParsedEnvelope parsed = parseEnvelope(document.payload());
+            ParsedEnvelope parsed = parseEnvelope(document.payload(), document.resource());
             validateAssetBoundary(document, parsed);
             DecodedPayload decoded = decodePayload(parsed);
-            validateDecodedIdentity(document.resource(), parsed, decoded);
-            validateCanonicalEnvelope(parsed, decoded);
             CatalogBinding decodedBinding = decoded.graphDocument() != null
                 ? decoded.graphDocument().catalogBinding() : decoded.functionSourceDocument().graph().catalogBinding();
             if (bindingRequired && (expectedBinding == null || !expectedBinding.equals(decodedBinding))) {
@@ -348,39 +335,26 @@ public final class CoreGraphResourceProjection {
         }
     }
 
-    private static ParsedEnvelope parseEnvelope(Map<String, Object> payload) {
+    private static ParsedEnvelope parseEnvelope(Map<String, Object> payload, ServerResourceLocator resource) {
         JsonValue value = JsonValue.fromJava(Objects.requireNonNull(payload, "The resource payload is required"));
-        JsonValue.JsonObject object = CanonicalCodec.requireObject(value);
-        int assetFormatVersion = exactInt(object, ASSET_FORMAT_VERSION);
-        if (assetFormatVersion != CURRENT_ASSET_FORMAT_VERSION) {
-            if (assetFormatVersion == LEGACY_ASSET_FORMAT_VERSION) {
-                throw new IllegalArgumentException("Core live asset format version 3 requires server migration to version 4.");
-            }
-            throw new IllegalArgumentException("Unsupported Core asset format version: " + assetFormatVersion);
+        CoreGraphAssetCodec.Asset asset = ASSET_CODEC.decode(value, resource);
+        CoreGraphAssetCodec.Envelope envelope = asset.envelope();
+        if (envelope.assetFormatVersion() == LEGACY_ASSET_FORMAT_VERSION) {
+            throw new IllegalArgumentException("Core live asset format version 3 requires server upgrade to version "
+                + CURRENT_ASSET_FORMAT_VERSION + ".");
         }
-        String resourceType = text(object, RESOURCE_TYPE);
-        long assetRevision = exactLong(object, ASSET_REVISION);
-        if (assetRevision < 1L) {
-            throw new IllegalArgumentException("Core asset revision must be positive.");
-        }
-        UUID assetMutationId = canonicalUuid(text(object, ASSET_MUTATION_ID), ASSET_MUTATION_ID);
-        ResourceActivationState activationState = ResourceActivationState.fromWireName(text(object, ASSET_ACTIVATION_STATE));
-        ContentHash assetHash = new ContentHash(text(object, ASSET_HASH));
-        String corePayloadKind = text(object, CORE_PAYLOAD_KIND);
-        int corePayloadVersion = exactInt(object, CORE_PAYLOAD_VERSION);
-        if (corePayloadVersion != CURRENT_CORE_PAYLOAD_VERSION) {
-            throw new IllegalArgumentException("Unsupported Core payload version: " + corePayloadVersion);
-        }
-        Map<String, JsonValue> coreFields = new LinkedHashMap<>(object.fields());
-        ENVELOPE_FIELDS.forEach(coreFields::remove);
-        JsonValue.JsonObject core = JsonValue.object(coreFields);
-        rejectCoreEnvelopeFields(core, corePayloadKind);
-        return new ParsedEnvelope(object, core, resourceType, assetFormatVersion, assetRevision, assetMutationId,
-            activationState, assetHash, corePayloadKind, corePayloadVersion);
+        return new ParsedEnvelope(asset, envelope.resourceType(), envelope.assetFormatVersion(), envelope.assetRevision(),
+            UUID.fromString(envelope.assetMutationId()), envelope.assetActivationState(), envelope.assetHash(),
+            envelope.corePayloadKind(), envelope.corePayloadVersion());
     }
 
     private static void validateAssetBoundary(ResourceDocument<Map<String, Object>> document, ParsedEnvelope parsed) {
         ServerResourceLocator resource = document.resource();
+        ServerResourceLocator payloadResource = parsed.asset().graphDocument() != null
+            ? parsed.asset().graphDocument().resource() : parsed.asset().functionSourceDocument().graph().resource();
+        if (!exactLocator(resource, payloadResource)) {
+            throw new IllegalArgumentException("The Core payload locator does not match the typed resource locator.");
+        }
         if (!resource.resourceType().value().equals(parsed.resourceType())) {
             throw new IllegalArgumentException("The asset resource type does not match the typed locator.");
         }
@@ -400,84 +374,12 @@ public final class CoreGraphResourceProjection {
         if (document.activationState() != parsed.assetActivationState()) {
             throw new IllegalArgumentException("The asset activation state does not match the resource document.");
         }
-        ContentHash expectedAssetHash = assetIntegrityHash(parsed.original());
-        if (!expectedAssetHash.equals(parsed.assetHash())) {
-            throw new IllegalArgumentException("The Core asset integrity hash does not match its canonical envelope.");
-        }
     }
 
     private static DecodedPayload decodePayload(ParsedEnvelope parsed) {
-        if (GRAPH_DOCUMENT_KIND.equals(parsed.corePayloadKind())) {
-            GraphDocument graph = GraphDocumentCodec.INSTANCE.decode(parsed.core());
-            return new DecodedPayload(graph, null, graph.requiredCapabilities());
-        }
-        FunctionSourceDocument source = FunctionSourceDocumentCodec.INSTANCE.decode(parsed.core());
-        return new DecodedPayload(null, source, source.graph().requiredCapabilities());
-    }
-
-    private static void validateDecodedIdentity(ServerResourceLocator resource, ParsedEnvelope parsed,
-                                                DecodedPayload decoded) {
-        ServerResourceLocator payloadResource = decoded.graphDocument() != null
-            ? decoded.graphDocument().resource() : decoded.functionSourceDocument().graph().resource();
-        if (!exactLocator(resource, payloadResource)) {
-            throw new IllegalArgumentException("The Core payload locator does not match the typed resource locator.");
-        }
-        long payloadRevision = decoded.graphDocument() != null
-            ? decoded.graphDocument().revision() : decoded.functionSourceDocument().graph().revision();
-        if (payloadRevision != parsed.assetRevision()) {
-            throw new IllegalArgumentException("The Core payload revision does not match the asset revision.");
-        }
-        if (decoded.functionSourceDocument() != null
-            && decoded.functionSourceDocument().signature().revision().value() != parsed.assetRevision()) {
-            throw new IllegalArgumentException("The Function source revision does not match the asset revision.");
-        }
-    }
-
-    private static void validateCanonicalEnvelope(ParsedEnvelope parsed, DecodedPayload decoded) {
-        JsonValue.JsonObject core = decoded.graphDocument() != null
-            ? GraphDocumentCodec.INSTANCE.encode(decoded.graphDocument())
-            : FunctionSourceDocumentCodec.INSTANCE.encode(decoded.functionSourceDocument());
-        Map<String, JsonValue> fields = new LinkedHashMap<>();
-        fields.put(RESOURCE_TYPE, JsonValue.of(parsed.resourceType()));
-        fields.put(ASSET_FORMAT_VERSION, JsonValue.of(parsed.assetFormatVersion()));
-        fields.put(ASSET_REVISION, JsonValue.of(parsed.assetRevision()));
-        fields.put(ASSET_MUTATION_ID, JsonValue.of(parsed.assetMutationId().toString()));
-        fields.put(ASSET_ACTIVATION_STATE, JsonValue.of(parsed.assetActivationState().wireName()));
-        fields.put(CORE_PAYLOAD_KIND, JsonValue.of(parsed.corePayloadKind()));
-        fields.put(CORE_PAYLOAD_VERSION, JsonValue.of(parsed.corePayloadVersion()));
-        core.fields().forEach((key, value) -> {
-            if (fields.put(key, value) != null) {
-                throw new IllegalArgumentException("Core payload field collides with an asset envelope field: " + key);
-            }
-        });
-        JsonValue.JsonObject withoutHash = JsonValue.object(fields);
-        ContentHash expectedHash = new ContentHash(CanonicalJson.sha256Canonical(ASSET_HASH_DOMAIN,
-            withoutHash.canonicalBytes()));
-        fields.put(ASSET_HASH, JsonValue.of(expectedHash.canonicalText()));
-        JsonValue.JsonObject canonical = JsonValue.object(fields);
-        if (!canonical.canonicalText().equals(parsed.original().canonicalText())) {
-            throw new IllegalArgumentException("The Core asset envelope is not in the exact canonical shape.");
-        }
-    }
-
-    private static void rejectCoreEnvelopeFields(JsonValue.JsonObject core, String kind) {
-        Set<String> known = GRAPH_DOCUMENT_KIND.equals(kind) ? GRAPH_ROOT_FIELDS : FUNCTION_ROOT_FIELDS;
-        for (String field : core.fields().keySet()) {
-            if (ENVELOPE_FIELDS.contains(field) || field.startsWith("asset") || field.startsWith("corePayload")) {
-                throw new IllegalArgumentException("Core payload collides with an asset envelope field: " + field);
-            }
-            if (!known.contains(field) && LEGACY_ENVELOPE_FIELDS.contains(field)) {
-                throw new IllegalArgumentException("Legacy asset envelope field is not accepted: " + field);
-            }
-        }
-    }
-
-    private static ContentHash assetIntegrityHash(JsonValue.JsonObject object) {
-        Map<String, JsonValue> fields = new LinkedHashMap<>(object.fields());
-        if (fields.remove(ASSET_HASH) == null) {
-            throw new IllegalArgumentException("The Core asset hash field is required.");
-        }
-        return new ContentHash(CanonicalJson.sha256Canonical(ASSET_HASH_DOMAIN, JsonValue.object(fields).canonicalBytes()));
+        GraphDocument graph = parsed.asset().graphDocument();
+        FunctionSourceDocument source = parsed.asset().functionSourceDocument();
+        return new DecodedPayload(graph, source, graph != null ? graph.requiredCapabilities() : source.graph().requiredCapabilities());
     }
 
     private static boolean exactLocator(ServerResourceLocator first, ServerResourceLocator second) {
@@ -515,65 +417,12 @@ public final class CoreGraphResourceProjection {
         return Collections.unmodifiableSet(normalized);
     }
 
-    private static int exactInt(JsonValue.JsonObject object, String field) {
-        JsonValue value = required(object, field);
-        if (!(value instanceof JsonValue.JsonNumber number)) {
-            throw new IllegalArgumentException("Core asset field must be an integer: " + field);
-        }
-        try {
-            return number.value().intValueExact();
-        } catch (ArithmeticException exception) {
-            throw new IllegalArgumentException("Core asset field must be an integer: " + field, exception);
-        }
-    }
-
-    private static long exactLong(JsonValue.JsonObject object, String field) {
-        JsonValue value = required(object, field);
-        if (!(value instanceof JsonValue.JsonNumber number)) {
-            throw new IllegalArgumentException("Core asset field must be an integer: " + field);
-        }
-        try {
-            return number.value().longValueExact();
-        } catch (ArithmeticException exception) {
-            throw new IllegalArgumentException("Core asset field must be an integer: " + field, exception);
-        }
-    }
-
-    private static String text(JsonValue.JsonObject object, String field) {
-        JsonValue value = required(object, field);
-        if (!(value instanceof JsonValue.JsonString text) || text.value().isBlank()) {
-            throw new IllegalArgumentException("Core asset field must be non-blank text: " + field);
-        }
-        return text.value();
-    }
-
-    private static UUID canonicalUuid(String value, String field) {
-        UUID parsed;
-        try {
-            parsed = UUID.fromString(value);
-        } catch (IllegalArgumentException exception) {
-            throw new IllegalArgumentException("Core asset field must be a UUID: " + field, exception);
-        }
-        if (!parsed.toString().equals(value)) {
-            throw new IllegalArgumentException("Core asset field must be a canonical UUID: " + field);
-        }
-        return parsed;
-    }
-
-    private static JsonValue required(JsonValue.JsonObject object, String field) {
-        JsonValue value = object.value(field);
-        if (value == null) {
-            throw new IllegalArgumentException("Required Core asset field is missing: " + field);
-        }
-        return value;
-    }
-
     private static String reason(RuntimeException exception) {
         String message = exception.getMessage();
         return message == null || message.isBlank() ? "The Core graph resource could not be interpreted." : message;
     }
 
-    private record ParsedEnvelope(JsonValue.JsonObject original, JsonValue.JsonObject core, String resourceType,
+    private record ParsedEnvelope(CoreGraphAssetCodec.Asset asset, String resourceType,
                                   int assetFormatVersion, long assetRevision, UUID assetMutationId,
                                   ResourceActivationState assetActivationState, ContentHash assetHash,
                                   String corePayloadKind, int corePayloadVersion) {

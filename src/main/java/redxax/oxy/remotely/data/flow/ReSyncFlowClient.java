@@ -886,6 +886,18 @@ public class ReSyncFlowClient {
     private final Set<UUID> aggregatePrimarySettlements = BrowserSafeState.set();
     private final Map<UUID, PendingAggregateCreateReplay> pendingAggregateCreateReplays = BrowserSafeState.map();
     private volatile int mutationReservationGeneration = -1;
+    private volatile RecoveryAdmission mutationRecoveryAdmission;
+
+    private static final class RecoveryAdmission {
+        private final int generation;
+        private final long authorityEpoch;
+        private final Async<Void> result = Async.pending();
+
+        private RecoveryAdmission(int generation, long authorityEpoch) {
+            this.generation = generation;
+            this.authorityEpoch = authorityEpoch;
+        }
+    }
     private final ThreadLocal<Boolean> aggregateMetadataProjection = ThreadLocal.withInitial(() -> false);
     private final Map<UUID, PendingTypedPageReplay> pendingTypedPageReplays = BrowserSafeState.map();
     private final Map<UUID, PendingTypedDocumentReplay> pendingTypedDocumentReplays = BrowserSafeState.map();
@@ -6719,7 +6731,8 @@ public class ReSyncFlowClient {
         if (!(payload instanceof Map<?, ?> values)) {
             return false;
         }
-        return values.containsKey(CoreGraphResourceProjection.ASSET_FORMAT_VERSION)
+        return values.containsKey(CoreGraphResourceProjection.ASSET_ID)
+            || values.containsKey(CoreGraphResourceProjection.ASSET_FORMAT_VERSION)
             || values.containsKey(CoreGraphResourceProjection.ASSET_REVISION)
             || values.containsKey(CoreGraphResourceProjection.ASSET_MUTATION_ID)
             || values.containsKey(CoreGraphResourceProjection.ASSET_HASH)
@@ -7292,6 +7305,10 @@ public class ReSyncFlowClient {
         if (authoritativeCoreGraphDeleteAck(envelope, pending, projection, document, result)) {
             settleDeleteReceipt(pending.resource(), pending.requestId(), pending.mutationId(), pending.expectedRevision(),
                 document.revision(), document.payloadHash(), document.deleted(), generation, envelope.authorityEpoch());
+        }
+        if (result.accepted() && pending.operation() == ResourceOperationKind.DUPLICATE
+            && isConnectionReadyGeneration(generation)) {
+            requestProjectMetadata(serverId);
         }
         for (CoreGraphMutationListener listener : coreGraphMutationListeners) {
             submitCurrentConnectionCallback(() -> listener.onResult(result));
@@ -9518,6 +9535,7 @@ public class ReSyncFlowClient {
             retirement = new ConnectionRetirement(true, socket, source);
         }
         if (retirement.retired()) {
+            retireRecoveryAdmission(generation);
             subscriptions.disconnected(generation);
             retireStoredMutationQueries(generation);
             retireResourceSavesWithoutDispatch();
@@ -16597,14 +16615,22 @@ public class ReSyncFlowClient {
         return sendCoreGraphDelete(type, id);
     }
 
-    boolean sendCoreGraphDuplicate(ReSyncResourceType type, String sourceId, String targetId) {
+    boolean sendCoreGraphDuplicate(ReSyncResourceType type, String sourceId, String targetId,
+                                   FlowManager.CreationMetadataIntent metadata,
+                                   Map<ServerResourceLocator, ServerResourceLocator> copies) {
+        return sendCoreGraphDuplicate(type, sourceId, targetId, metadata, copies, null);
+    }
+
+    boolean sendCoreGraphDuplicate(ReSyncResourceType type, String sourceId, String targetId,
+                                   FlowManager.CreationMetadataIntent metadata,
+                                   Map<ServerResourceLocator, ServerResourceLocator> copies, Consumer<Boolean> completed) {
         if (shutdownRequested) {
             return false;
         }
         if (!validCoreGraphTarget(type, sourceId) || !validCoreGraphTarget(type, targetId) || sourceId.equals(targetId)) {
             return false;
         }
-        if (!supportsGenericCoreResource(type, ResourceOperationKind.DUPLICATE, true)) {
+        if (!supportsCoreResourceCopy(type)) {
             return false;
         }
         ServerResourceLocator source = coreResource(type, sourceId);
@@ -16613,11 +16639,27 @@ public class ReSyncFlowClient {
         if (expectedRevision <= 0L) {
             return false;
         }
+        ResourcePresentationIntent presentation = createPresentation(type, targetId, metadata);
+        if (presentation == null) {
+            return false;
+        }
         UUID mutationId = UUID.randomUUID();
-        PendingCoreGraphRequest pending = coreRequest(type, ResourceOperationKind.DUPLICATE, target, expectedRevision,
-            mutationId, null, null, null, null, null);
-        return dispatchCoreGraphRequest(pending, new ResourceDuplicateRequest(source, target, expectedRevision, mutationId),
-            null, true);
+        CoreResourceCall call = completed == null ? null : new CoreResourceCall(UUID.randomUUID(), UUID.randomUUID(),
+            UUID.randomUUID(), target, activeTransportGeneration, authorityEpochForTypedEnvelope(), () -> supportsCoreResourceCopy(type));
+        if (call != null) {
+            call.mutationId = mutationId;
+            call.result.whenComplete((reply, failure) -> completed.accept(failure == null && reply != null
+                && reply.kind() == ProtocolEnvelope.Kind.ACK));
+            if (!admitCoreResourceCall(call)) return false;
+        }
+        PendingCoreGraphRequest pending = call == null
+            ? coreRequest(type, ResourceOperationKind.DUPLICATE, target, expectedRevision, mutationId, null, null, null, null, null)
+            : coreRequest(call.requestId, type, ResourceOperationKind.DUPLICATE, target, expectedRevision, mutationId,
+                null, null, call.correlationId, call.traceId, null, null);
+        boolean admitted = dispatchCoreGraphRequest(pending,
+            new ResourceDuplicateRequest(source, target, expectedRevision, mutationId, presentation, copies), null, true);
+        if (!admitted && call != null) finishCoreResourceCall(call, null, new IllegalStateException("The Resource Copy Was Not Admitted"));
+        return admitted;
     }
 
     private boolean dispatchCoreGraphRequest(PendingCoreGraphRequest pending, ResourceOperation operation,
@@ -16924,6 +16966,12 @@ public class ReSyncFlowClient {
             ? RESOURCE_ACTIVATION_CAPABILITIES : pending.mutationId() != null
             && pendingCreatePresentations.containsKey(pending.mutationId())
             ? aggregateResourceEnvelopeCapabilities() : genericResourceEnvelopeCapabilities();
+        if (operation instanceof ResourceDuplicateRequest duplicate && (duplicate.presentation() != null || !duplicate.copies().isEmpty())) {
+            LinkedHashSet<ContractRef<CapabilityId>> copied = new LinkedHashSet<>(capabilities);
+            copied.add(ResourceDuplicateRequest.COPY_CAPABILITY);
+            copied.add(ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
+            capabilities = Set.copyOf(copied);
+        }
         return new ProtocolEnvelope<>(
             ProtocolEnvelope.Kind.REQUEST,
             pending.contractVersion(),
@@ -17158,7 +17206,9 @@ public class ReSyncFlowClient {
             return state.resource().id();
         }
         if (item instanceof Map<?, ?> values) {
-            Object resourceValue = values.get("resource");
+            Map<?, ?> graph = type == ReSyncResourceType.FUNCTION && values.get("graph") instanceof Map<?, ?> nested
+                ? nested : values;
+            Object resourceValue = graph.get("resource");
             if (resourceValue instanceof Map<?, ?> resourceMap && resourceMap.get("id") instanceof String resourceId) {
                 return resourceId;
             }
@@ -17215,61 +17265,27 @@ public class ReSyncFlowClient {
     private Map<String, Object> coreGraphAsset(ReSyncResourceType type, ServerResourceLocator resource,
                                                GraphDocument graph, FunctionSourceDocument source, long revision,
                                                UUID mutationId, ResourceActivationState activationState) {
-        JsonValue.JsonObject core;
-        String kind;
-        if (graph != null) {
-            core = GraphDocumentCodec.INSTANCE.encode(withRevision(graph, revision));
-            kind = CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND;
-        } else if (source != null) {
-            core = FunctionSourceDocumentCodec.INSTANCE.encode(withRevision(source, revision));
-            kind = CoreGraphResourceProjection.FUNCTION_SOURCE_KIND;
-        } else {
+        String kind = graph != null ? CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND
+            : source != null ? CoreGraphResourceProjection.FUNCTION_SOURCE_KIND : null;
+        if (kind == null || !type.acceptsCorePayloadKind(kind)) {
             return null;
         }
-        if (!type.acceptsCorePayloadKind(kind)) {
-            return null;
-        }
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        core.fields().forEach((key, value) -> fields.put(key, value.toJava()));
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, type.typeId());
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION, CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, revision);
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE,
-            (activationState == null ? ResourceActivationState.ACTIVE : activationState).wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, kind);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION, CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        fields.remove(CoreGraphResourceProjection.ASSET_HASH);
-        ContentHash assetHash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH, assetHash.canonicalText());
+        CoreGraphAssetCodec codec = new CoreGraphAssetCodec();
+        CoreGraphAssetCodec.Metadata metadata = new CoreGraphAssetCodec.Metadata(type.typeId(), revision, mutationId,
+            activationState == null ? ResourceActivationState.ACTIVE : activationState);
+        JsonValue.JsonObject encoded = graph != null
+            ? codec.encodeValue(withRevision(graph, revision), metadata, resource)
+            : codec.encodeValue(withRevision(source, revision), metadata, resource);
         @SuppressWarnings("unchecked")
-        Map<String, Object> value = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
+        Map<String, Object> value = (Map<String, Object>) encoded.toJava();
         return new LinkedHashMap<>(value);
     }
 
     private Map<String, Object> normalizeCoreGraphAsset(ReSyncResourceType type, ServerResourceLocator resource,
                                                         Map<?, ?> source, long revision, UUID mutationId) {
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        for (Map.Entry<?, ?> entry : source.entrySet()) {
-            if (!(entry.getKey() instanceof String key)) {
-                return null;
-            }
-            fields.put(key, entry.getValue());
-        }
-        Object kindValue = fields.get(CoreGraphResourceProjection.CORE_PAYLOAD_KIND);
-        if (!(kindValue instanceof String kind) || !type.acceptsCorePayloadKind(kind)) {
-            return null;
-        }
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, type.typeId());
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION, CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, revision);
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        fields.putIfAbsent(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, ResourceActivationState.ACTIVE.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION, CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        fields.remove(CoreGraphResourceProjection.ASSET_HASH);
-        ContentHash assetHash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH, assetHash.canonicalText());
-        return new LinkedHashMap<>(fields);
+        CoreGraphAssetCodec.Asset asset = new CoreGraphAssetCodec().decode(JsonValue.fromJava(source), resource);
+        return coreGraphAsset(type, resource, asset.graphDocument(), asset.functionSourceDocument(), revision,
+            mutationId, asset.envelope().assetActivationState());
     }
 
     private GraphDocument withRevision(GraphDocument graph, long revision) {
@@ -19765,6 +19781,17 @@ public class ReSyncFlowClient {
         return !advertised.isBlank() && hasResourceOperation(protocol, mutation, advertised);
     }
 
+    boolean supportsCoreResourceCopy(ReSyncResourceType type) {
+        if (!supportsGenericCoreResource(type, ResourceOperationKind.DUPLICATE, true) || !supportsAggregateResourceCreation(type)) {
+            return false;
+        }
+        JsonObject protocol = resourceProtocolCapabilities();
+        JsonObject contract = protocol != null && protocol.has("genericResourceContract")
+            && protocol.get("genericResourceContract").isJsonObject() ? protocol.getAsJsonObject("genericResourceContract") : null;
+        String capability = ResourceDuplicateRequest.COPY_CAPABILITY.id().value();
+        return contract != null && hasCapability(contract, capability) || protocol != null && hasCapability(protocol, capability);
+    }
+
     boolean supportsAggregateResourceCreation(ReSyncResourceType type) {
         if (!supportsGenericResource(type, ResourceOperationKind.CREATE, true) || !typedMutationAuthorityReady()) {
             return false;
@@ -20389,7 +20416,8 @@ public class ReSyncFlowClient {
         }
         if (document != null && !reconcileStoredDocument(envelope.body() instanceof ProtocolBody.ResourceCreateResponse
             ? aggregatePrimaryEnvelope(envelope, document) : envelope, document, generation,
-                envelope.kind() == ProtocolEnvelope.Kind.ACK ? typed : null)) return;
+                envelope.kind() == ProtocolEnvelope.Kind.ACK ? typed : null,
+                envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DUPLICATE)) return;
         if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.ACTIVATE
             && !completeStoredActivation(retained, document, generation)) return;
         if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DELETE
@@ -20547,6 +20575,12 @@ public class ReSyncFlowClient {
 
     private boolean reconcileStoredDocument(ProtocolEnvelope<Map<String, Object>> envelope,
         ResourceDocument<Map<String, Object>> document, int generation, PendingTypedResourceRequest pending) {
+        return reconcileStoredDocument(envelope, document, generation, pending, false);
+    }
+
+    private boolean reconcileStoredDocument(ProtocolEnvelope<Map<String, Object>> envelope,
+        ResourceDocument<Map<String, Object>> document, int generation, PendingTypedResourceRequest pending,
+        boolean allowReadOnly) {
         if (document == null || !typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch())) return false;
         ReSyncResourceType type = ReSyncResourceType.byTypeId(document.resource().resourceType().value());
         if (type == null || !isProtocolResourceType(type)) return false;
@@ -20561,11 +20595,18 @@ public class ReSyncFlowClient {
             if (snapshot == null) return false;
             CoreGraphResourceProjection.Projection projection = CoreGraphResourceProjection.project(envelope,
                 coreResourceCapabilities(snapshot.publication()), snapshot.publication().binding());
-            if (!projection.accepted() || !projection.live() && !projection.tombstoned()) return false;
+            if (!projection.accepted() || !projection.live() && !projection.tombstoned()
+                && !(allowReadOnly && projection.readOnly())) return false;
             synchronized (catalogLifecycleLock) {
                 if (!currentCoreAuthoringSnapshot(snapshot)
                     || !typedResourceDocumentFenceCurrent(generation, envelope.authorityEpoch())) return false;
                 applyCoreProjection(projection, false);
+            }
+            if (allowReadOnly && projection.readOnly()) {
+                return resourceRevisionReconciler.graphHead(document.resource()).filter(head ->
+                    head.authorityEpoch() == envelope.authorityEpoch() && (head.revision() > document.revision()
+                        || head.revision() == document.revision() && head.mutationId().equals(document.mutationId())
+                            && head.payloadHash().equals(document.payloadHash()) && head.deleted() == document.deleted())).isPresent();
             }
             current = resourceRevisionReconciler.graphState(document.resource()).orElse(null);
             return current != null && current.revision() >= document.revision()
@@ -20854,29 +20895,82 @@ public class ReSyncFlowClient {
         cancelPendingSend(retained.requestId().toString());
     }
 
-    private void recoverStoredMutations(int generation) {
-        if (!isConnectionReadyGeneration(generation) || !resourceAuthoringAvailable() || !typedMutationAuthorityReady()) return;
-        catalogPublicationCache.retainedMutations(protocolServerId()).whenComplete((retained, failure) -> {
-            if (failure != null) {
-                notifyError("Unfinished Resource Changes Could Not Be Loaded. Reconnect To Retry");
-                return;
+    private Async<Void> recoverStoredMutations(int generation) {
+        RecoveryAdmission admission;
+        RecoveryAdmission retired;
+        synchronized (transportMutationRetentionLock) {
+            RecoveryAdmission existing = mutationRecoveryAdmission;
+            if (existing != null && existing.generation == generation
+                && existing.authorityEpoch == handshakeAuthorityEpoch) return existing.result;
+            if (!isConnectionReadyGeneration(generation) || !resourceAuthoringAvailable() || !typedMutationAuthorityReady()) {
+                return Async.failed(new IllegalStateException("Resource Recovery Authority Is Unavailable"));
             }
-            if (!isConnectionReadyGeneration(generation)) return;
-            for (ReSyncCatalogPublicationCache.RetainedMutation mutation : retained) {
-                ReSyncCatalogPublicationCache.RetainedMutation previous = storedMutationIntents.putIfAbsent(
-                    mutation.mutationId(), mutation);
-                if (previous != null && !previous.sameRequest(mutation)) {
-                    notifyError("An Unfinished Resource Change Has Conflicting Recovery Evidence");
-                    return;
+            admission = new RecoveryAdmission(generation, handshakeAuthorityEpoch);
+            retired = existing;
+            mutationRecoveryAdmission = admission;
+            mutationReservationGeneration = -1;
+        }
+        if (retired != null) retired.result.fail(new IllegalStateException("Resource Recovery Authority Changed"));
+        Async<List<ReSyncCatalogPublicationCache.RetainedMutation>> loading;
+        try {
+            loading = catalogPublicationCache.retainedMutations(protocolServerId());
+        } catch (RuntimeException failure) {
+            admission.result.fail(failure);
+            return admission.result;
+        }
+        loading.whenComplete((retained, failure) -> {
+            Throwable rejected = failure;
+            synchronized (transportMutationRetentionLock) {
+                if (mutationRecoveryAdmission != admission || !isConnectionReadyGeneration(generation)
+                    || admission.authorityEpoch != handshakeAuthorityEpoch) {
+                    rejected = new IllegalStateException("Resource Recovery Connection Changed");
+                } else if (rejected == null) {
+                    for (ReSyncCatalogPublicationCache.RetainedMutation mutation : retained) {
+                        ReSyncCatalogPublicationCache.RetainedMutation previous = storedMutationIntents.get(mutation.mutationId());
+                        if (previous != null && !previous.sameRequest(mutation)) {
+                            rejected = new IllegalStateException("An Unfinished Resource Change Has Conflicting Recovery Evidence");
+                            break;
+                        }
+                    }
+                    if (rejected == null) {
+                        retained.forEach(mutation -> storedMutationIntents.putIfAbsent(mutation.mutationId(), mutation));
+                        mutationReservationGeneration = generation;
+                    }
                 }
             }
-            mutationReservationGeneration = generation;
-            recoverStoredBatch(retained, 0, generation);
+            if (rejected != null) {
+                admission.result.fail(rejected);
+            } else {
+                admission.result.complete(null);
+                recoverStoredBatch(retained, 0, generation);
+            }
         });
+        return admission.result;
+    }
+
+    public Async<Void> resourceCreationAdmission() {
+        return recoverStoredMutations(activeTransportGeneration);
+    }
+
+    private void retireRecoveryAdmission(int generation) {
+        RecoveryAdmission retired;
+        synchronized (transportMutationRetentionLock) {
+            retired = mutationRecoveryAdmission;
+            if (retired == null || retired.generation != generation) return;
+            mutationRecoveryAdmission = null;
+            mutationReservationGeneration = -1;
+        }
+        retired.result.fail(new IllegalStateException("Resource Recovery Connection Changed"));
     }
 
     public String resourceCreationBlocker(ReSyncResourceType type, String id) {
-        if (mutationReservationGeneration != activeTransportGeneration
+        RecoveryAdmission admission = mutationRecoveryAdmission;
+        if (admission != null && admission.generation == activeTransportGeneration
+            && admission.result.isDone() && admission.result.failure() != null) {
+            return "Unfinished Resource Changes Could Not Be Loaded. Reconnect To Retry";
+        }
+        if (admission == null || admission.authorityEpoch != handshakeAuthorityEpoch
+            || mutationReservationGeneration != activeTransportGeneration
             || !isConnectionReadyGeneration(mutationReservationGeneration)) return "Unfinished Resource Changes Are Loading";
         for (ReSyncCatalogPublicationCache.RetainedMutation mutation : storedMutationIntents.values()) {
             if (mutation.operation() == ResourceOperationKind.CREATE

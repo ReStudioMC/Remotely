@@ -615,9 +615,8 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             notify("Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR);
             return;
         }
-        boolean applied = manager.installMarketplaceBundle(serverId, update.listing, update.version, payload);
-        executeOnHost(() -> {
-            if (!applied) {
+        manager.installMarketplaceBundle(serverId, update.listing, update.version, payload).whenComplete((applied, failure) -> executeOnHost(() -> {
+            if (failure != null || !Boolean.TRUE.equals(applied)) {
                 notify("Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR);
                 return;
             }
@@ -626,7 +625,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             installedBundleUpdateChecked.remove(bundle.key());
             rebuildInstalled();
             notify("Bundle Updated", update.listing.title, ReSyncNotificationLevel.SUCCESS);
-        });
+        }));
     }
 
     private MarketplaceModels.Version latestApprovedVersion(List<MarketplaceModels.Version> versions) {

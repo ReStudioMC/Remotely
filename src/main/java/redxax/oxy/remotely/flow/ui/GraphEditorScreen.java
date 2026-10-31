@@ -26,6 +26,7 @@ import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
 import redxax.oxy.remotely.data.flow.CoreGraphLiveWorkspace;
 import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
 import restudio.resync.flow.workspace.CoreGraphWorkspacePatch;
+import restudio.resync.flow.workspace.CoreFunctionSourcePatch;
 import redxax.oxy.remotely.data.flow.CoreRepeatableUiProjection;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
 import redxax.oxy.remotely.data.flow.FlowManager;
@@ -88,6 +89,7 @@ import restudio.resync.flow.cache.CatalogCacheState;
 import restudio.resync.flow.command.CommandGraphContract;
 import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.function.FunctionSignature;
+import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.GraphConnection;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
@@ -397,7 +399,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             service = client.workspacePresentation(type, id);
             service.addSnapshotListener(listener);
             publication = new CollaborationPublication(service, new CollaborationService.Target(type, id, "workspace"), client.scheduler(),
-                ScreenManager.getInstance()::execute, Set.of("designer", "graphPointer", "selectedNodeIds", "nodePositions", "wire", "slotSelection"));
+                ScreenManager.getInstance()::execute, Set.of("designer", "graphPointer", "selectedNodeIds", "nodePositions", "wire", "slotSelection", "camera"));
         }
 
         private boolean matches(ReSyncFlowClient client, long lifecycle, String type, String id) {
@@ -408,7 +410,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             Map<String, Object> stamps = new HashMap<>();
             Map<String, JsonElement> fields = new HashMap<>();
             JsonObject state = new JsonObject();
-            for (String field : List.of("scope", "scopeKey", "designer", "pointer", "graphPointer", "x", "y", "selectedNodeIds", "nodePositions", "wire", "slotSelection")) {
+            for (String field : List.of("scope", "scopeKey", "designer", "pointer", "graphPointer", "x", "y", "selectedNodeIds", "nodePositions", "wire", "slotSelection", "camera")) {
                 Object stamp = frame.fieldStamp(field);
                 if (stamp == null) continue;
                 JsonElement value = previous != null && previous.stamps().get(field) == stamp ? previous.fields().get(field) : frame.field(field);
@@ -618,22 +620,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private boolean debugMode;
     private static final float INITIAL_VIEWPORT_MAX_ZOOM = 1.0F;
     private static final int INITIAL_VIEWPORT_PADDING = 80;
-    private static final int INITIAL_VIEWPORT_STABLE_FRAMES = 2;
-    private static final int INITIAL_VIEWPORT_DEFINITION_GRACE_FRAMES = 30;
     private boolean initialViewportFitPending = true;
-    private int initialViewportStableFrames;
-    private int initialViewportDefinitionGraceFrames;
     private String initialViewportWaitReason = "";
     private long initialViewportRequestedAtNanos;
     private long nodeCatalogRefreshQueuedAtNanos;
     private FlowGraph firstVisibleRenderedGraph;
     private long firstVisibleRenderedRevision = -1L;
-    private InitialViewportStamp initialViewportStamp;
     private StudioViewportState standaloneViewport = new StudioViewportState();
     private boolean studioViewportBound;
 
-    private record InitialViewportStamp(long version, long projectionGeneration, int worldSignature, WorldBounds bounds,
-                                        int left, int top, int width, int height) {
+    private record GraphFitRect(int left, int top, int width, int height) {
     }
 
     private int initialWidth;
@@ -2606,8 +2602,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private ReSyncFlowClient collaborationSource() {
         FlowManager manager = FlowManager.getInstance();
         ReSyncFlowClient source = manager == null || lifecycleClosed ? null : manager.existingFlowClient(serverId);
-        return source != null && source.isConnectedState() && source.handshakeObservation().authenticated()
-            && source.collaboration().current(serverId, source.collaborationGeneration()) ? source : null;
+        if (source == null || !source.isConnectedState() || !source.handshakeObservation().authenticated()
+                || !source.collaboration().current(serverId, source.collaborationGeneration())) return null;
+        RemotelyClient client = manager.getClient();
+        if (startupServer != null && client != null && client.collaboration() != null) {
+            Object target = client.getHost().serverScreenHost(client).iconTarget(startupServer);
+            client.collaboration().bindReSyncTarget(source, target == null ? startupServer : target);
+        }
+        return source;
     }
 
     private List<CollaborationCursors.Channel> collaborationChannels() {
@@ -2645,7 +2647,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (source != null && studioMode && "home".equals(state)) { openStudioHome(); return true; }
         ReSyncCollaborationClient.Resource resource = source == null ? null : source.collaboration().resource(state);
         if (resource == null) return false;
-        openWorkspaceDesigner(resource.type(), resource.id(), false);
+        openWorkspaceResource(resource.type(), resource.id());
         return true;
     }
 
@@ -3966,6 +3968,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (manager == null || type == null || serverId == null || serverId.isBlank() || id == null || id.isBlank()) {
             return true;
         }
+        if (manager.isPendingCoreGraphCreationSession(session)) return session.dirty();
         if (manager.isCoreGraphEditorSessionStale(serverId, type, id, session)
             || !manager.isCurrentCoreGraphEditorSession(serverId, type, id, session)) {
             return true;
@@ -4054,7 +4057,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         ReSyncResourceType type = session != null && session.resource() != null
             ? ReSyncResourceType.byTypeId(session.resource().resourceType().value()) : null;
         if (currentSession && manager != null && type != null && !ownsCoreGraphSession(session)) {
-            currentSession = manager.isCurrentCoreGraphEditorSession(serverId, type, session.resource().id(), session);
+            currentSession = manager.isPendingCoreGraphCreationSession(session)
+                || manager.isCurrentCoreGraphEditorSession(serverId, type, session.resource().id(), session);
         }
         boolean projectionAvailable = coreProjectionResult != null && coreProjectionResult.complete()
             && graph == coreProjectionResult.graph();
@@ -4167,7 +4171,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (manager == null || type == null || serverId == null || serverId.isBlank() || id == null || id.isBlank()) {
             return "editorIdentity=invalid";
         }
-        if (!ownsCoreGraphSession(session) && !manager.isCurrentCoreGraphEditorSession(serverId, type, id, session)) {
+        if (!ownsCoreGraphSession(session) && !manager.isPendingCoreGraphCreationSession(session)
+            && !manager.isCurrentCoreGraphEditorSession(serverId, type, id, session)) {
             return "editorSession=stale,type=" + type.typeId() + ",id=" + id + ",revision=" + session.revision();
         }
         return "ready";
@@ -4384,6 +4389,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 if (!request.snapshot().currentFor(mutation.candidate())
                     || !mutation.baseline().currentFor(mutation.session())) {
                     traceCoreProjectionDropped(request, build, "mutation_fence_changed");
+                    if (request.snapshot().currentFor(mutation.candidate()) && retryCoreCreationMutation(mutation)) continue;
                     settleCoreMutation(false, mutation, null);
                     continue;
                 }
@@ -4403,6 +4409,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     continue;
                 }
                 if (!commitProjectedCoreMutation(mutation)) {
+                    if (retryCoreCreationMutation(mutation)) continue;
                     settleCoreMutation(false, mutation, null);
                     continue;
                 }
@@ -4429,6 +4436,28 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             coreProjectionSnapshot = request.snapshot();
             applyCoreProjection(session, build.projection());
         }
+    }
+
+    private boolean retryCoreCreationMutation(CoreMutationCommit mutation) {
+        CoreGraphEditorSession session = mutation.session();
+        CoreMutationCommand command = mutation.command();
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null || !manager.claimCoreCreationProjectionHandoff(session, mutation.baseline())) return false;
+        GraphDocument before = mutation.baseline().graphDocument();
+        GraphDocument desired = mutation.candidate().isGraph() ? mutation.candidate().graphDocument() : null;
+        FunctionSourceDocument beforeFunction = mutation.baseline().functionSourceDocument();
+        FunctionSourceDocument desiredFunction = mutation.candidate().isFunction() ? mutation.candidate().functionSourceDocument() : null;
+        CoreMutationCommand rebased = new CoreMutationCommand(command.operation(), session, command.type(), command.resourceId(), target -> {
+            if (target.isGraph() && before != null && desired != null) target.replaceGraph(CoreGraphWorkspacePatch.rebase(before, desired, target.graphDocument()));
+            else if (target.isFunction() && beforeFunction != null && desiredFunction != null) {
+                target.replaceFunctionSource(CoreFunctionSourcePatch.rebase(beforeFunction, desiredFunction, target.functionSourceDocument()));
+            } else return false;
+            return true;
+        }, command.access(), command.nodeIds(), command.coalesceKey(), CoreHistoryTransition.NONE,
+            command.selectionNodeIds(), command.mutationId(), command.valuePreview());
+        restoreCoreStructuralPreview(mutation, false);
+        coreMutationCommitPending = null;
+        return startCoreMutation(rebased);
     }
 
     private void settleCoreMutation(boolean committed, CoreMutationCommit mutation,
@@ -7672,51 +7701,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         if (!graphProjectionReady()) {
-            initialViewportStableFrames = 0;
-            initialViewportStamp = null;
             traceInitialViewportWait("core_projection", null);
             return;
         }
         if (!initialViewportCatalogReady(nodeCatalogRefreshQueued, catalogRefresh != null)) {
-            initialViewportStableFrames = 0;
-            initialViewportStamp = null;
             traceInitialViewportWait("catalog_refresh", null);
             return;
         }
-        if (!viewportFitAllocationReady()) {
-            initialViewportStableFrames = 0;
-            initialViewportStamp = null;
-            traceInitialViewportWait("viewport_allocation", null);
-            return;
-        }
         GraphRenderIndex renderIndex = ensureGraphRenderIndex();
-        if (renderIndex == null) {
-            initialViewportStableFrames = 0;
-            initialViewportStamp = null;
+        if (!currentGraphRenderIndex(renderIndex)) {
             traceInitialViewportWait("render_index", null);
             return;
         }
         if (renderIndex.worldBounds == null && graph != null && graph.getNodes() != null && !graph.getNodes().isEmpty()) {
             traceInitialViewportWait("empty_bounds", renderIndex);
-            return;
-        }
-        boolean definitionsPending = renderIndex.unresolvedDefinitions > 0;
-        if (definitionsPending && initialViewportDefinitionGraceFrames++ < INITIAL_VIEWPORT_DEFINITION_GRACE_FRAMES) {
-            traceInitialViewportWait("definitions_pending", renderIndex);
-            initialViewportStableFrames = 0;
-            initialViewportStamp = null;
-            return;
-        }
-        InitialViewportStamp stamp = new InitialViewportStamp(renderIndex.version, renderIndex.projectionGeneration,
-            renderIndex.worldSignature, renderIndex.worldBounds, viewportFitLeft(), viewportFitTop(), viewportFitWidth(), viewportFitHeight());
-        if (stamp.equals(initialViewportStamp)) {
-            initialViewportStableFrames++;
-        } else {
-            initialViewportStamp = stamp;
-            initialViewportStableFrames = 1;
-        }
-        if (initialViewportStableFrames < INITIAL_VIEWPORT_STABLE_FRAMES) {
-            traceInitialViewportWait("stabilizing", renderIndex);
             return;
         }
         if (renderIndex.worldBounds == null) {
@@ -7737,13 +7735,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             initialViewportWaitReason = "";
             return;
         }
-        fitViewportToBounds(renderIndex.worldBounds);
+        fitViewportToBounds(renderIndex.worldBounds, graphFitRect());
         initialViewportFitPending = false;
         graphViewport().completeInitialFit();
         ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_applied", "serverId", serverId, "resourceKey",
             viewportResourceKey(), "requestId", "viewport-fit", "mutationId", graphRenderMutationVersion,
             "generation", workspacePublicationGeneration, "authorityEpoch", 0L, "revision",
-            graph != null ? graph.getResourceRevision() : -1L, "mode", definitionsPending ? "definition_grace_expired" : "stable",
+            graph != null ? graph.getResourceRevision() : -1L, "mode", "current_bounds",
             "bounds", renderIndex.worldBounds, "unresolvedDefinitions", renderIndex.unresolvedDefinitions,
             "topologyRevision", graphRenderTopologyRevision.get(), "waitMicros",
             elapsedMicros(initialViewportRequestedAtNanos, lifecycleNowNanos()));
@@ -7775,21 +7773,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return !refreshQueued && !refreshActive;
     }
 
-    private boolean viewportFitAllocationReady() {
-        for (SidePanel panel : getSidePanels()) {
-            if (!isSidePanelActive(panel)) {
-                continue;
-            }
-            float current = panel.isBottomAnchored() ? panel.getAnimatedHeight() : panel.getAnimatedWidth();
-            int target = panel.isBottomAnchored() ? panel.getDesiredHeight() : panel.getDesiredWidth();
-            if (current != target) {
-                return false;
-            }
-        }
-        return true;
+    private GraphFitRect graphFitRect() {
+        int top = viewportFitTop();
+        return new GraphFitRect(0, top, Math.max(1, width), Math.max(1, height - top));
     }
 
-    private void fitViewportToBounds(WorldBounds bounds) {
+    private void fitViewportToBounds(WorldBounds bounds, GraphFitRect viewport) {
         if (bounds == null) {
             return;
         }
@@ -7797,19 +7786,22 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         int minY = (int) Math.floor(bounds.minY());
         int maxX = (int) Math.ceil(bounds.maxX());
         int maxY = (int) Math.ceil(bounds.maxY());
-        int viewportWidth = Math.max(1, viewportFitWidth() - INITIAL_VIEWPORT_PADDING * 2);
-        int viewportHeight = Math.max(1, viewportFitHeight() - INITIAL_VIEWPORT_PADDING * 2);
+        int viewportWidth = Math.max(1, viewport.width() - INITIAL_VIEWPORT_PADDING * 2);
+        int viewportHeight = Math.max(1, viewport.height() - INITIAL_VIEWPORT_PADDING * 2);
         int contentWidth = Math.max(1, maxX - minX);
         int contentHeight = Math.max(1, maxY - minY);
         float fitZoom = Math.min(viewportWidth / (float) contentWidth, viewportHeight / (float) contentHeight);
         fitZoom = graphZoom(Math.min(fitZoom, INITIAL_VIEWPORT_MAX_ZOOM), true);
         float centerX = (minX + maxX) / 2.0F;
         float centerY = (minY + maxY) / 2.0F;
-        float viewportCenterX = viewportFitLeft() + viewportFitWidth() / 2.0F;
-        float viewportCenterY = viewportFitTop() + viewportFitHeight() / 2.0F;
+        float viewportCenterX = viewport.left() + viewport.width() / 2.0F;
+        float viewportCenterY = viewport.top() + viewport.height() / 2.0F;
         targetZoomLevel = fitZoom;
         targetPanX = (viewportCenterX - width / 2.0F) / fitZoom - centerX + width / 2.0F;
         targetPanY = (viewportCenterY - height / 2.0F) / fitZoom - centerY + height / 2.0F;
+        zoomLevel = targetZoomLevel;
+        panX = targetPanX;
+        panY = targetPanY;
         isZoomingToMouse = false;
     }
 
@@ -8007,9 +7999,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         initialViewportFitPending = true;
-        initialViewportStableFrames = 0;
-        initialViewportDefinitionGraceFrames = 0;
-        initialViewportStamp = null;
         initialViewportWaitReason = "";
         initialViewportRequestedAtNanos = lifecycleNowNanos();
     }
@@ -8428,9 +8417,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void cancelInitialViewportFit() {
         initialViewportFitPending = false;
-        initialViewportStableFrames = 0;
-        initialViewportDefinitionGraceFrames = 0;
-        initialViewportStamp = null;
         graphViewport().completeInitialFit();
         saveActiveStudioViewport();
     }
@@ -11692,6 +11678,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         lifecycleClosed = true;
+        FlowManager creationManager = FlowManager.getInstance();
+        coreDeferredSaves.removeIf(save -> {
+            if (creationManager == null || creationManager.coreGraphCreationStatus(save.session()).isBlank()) return false;
+            DesignerSaveNotifications.failExact(save.ticket(), "Editor Closed. Draft Kept");
+            return true;
+        });
         lifecycleTaskGeneration++;
         OPEN_SCREENS.remove(this);
         if (studioMode) {
@@ -11744,6 +11736,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (session == null || client == null || !isWorkspaceLifecycleActive()) {
             closeCoreLiveWorkspace();
             return session != null;
+        }
+        if (session.baselineRevision() == 0L && !manager.coreGraphCreationStatus(session).isBlank()) {
+            closeCoreLiveWorkspace();
+            return true;
         }
         if (coreLiveWorkspace != null && (coreLiveWorkspace.session() != session || coreLiveWorkspace.client() != client)) {
             closeCoreLiveWorkspace();
@@ -13826,6 +13822,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             || next.projectionGeneration() == current.projectionGeneration() && next.version() == current.version()
                 && next.revision() >= current.revision() ? next : current);
         boolean published = selected == result && !result.failed() && result.index() != null;
+        if (published) FrameSchedule.request();
         GraphRenderIndex index = result.index();
         String stage = published ? "render_index_published" : "render_index_rejected";
         if (!result.failed() && !claimGraphRenderTrace(serverId, temporaryLifecycleGraphKey(result.graph()), stage,
@@ -13912,6 +13909,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void addGraphWorkspaceAwareness(JsonObject state, GraphEditorScreen editor, int mouseX, int mouseY, boolean graphPointer) {
+        double[] center = editor.targetScreenToWorld(editor.width / 2.0, editor.height / 2.0);
+        JsonArray camera = new JsonArray();
+        camera.add(center[0]);
+        camera.add(center[1]);
+        camera.add(editor.targetZoomLevel);
+        state.add("camera", camera);
         JsonArray selected = new JsonArray();
         editor.selectedNodeIds.stream().sorted().forEach(selected::add);
         state.add("selectedNodeIds", selected);
@@ -15524,6 +15527,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             panX = approachGraphView(panX, targetPanX, panBlend);
             panY = approachGraphView(panY, targetPanY, panBlend);
         }
+        if (zoomLevel != targetZoomLevel || panX != targetPanX || panY != targetPanY) FrameSchedule.animate();
         saveActiveStudioViewport();
     }
 
@@ -15752,6 +15756,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         renderDebugNodeOverlay(worldContext);
         long nodesFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         context.getMatrices().pop();
+        renderCoreCreationStatus(context);
         renderCoreWidgetPublicationFailure(context);
         renderWireCompatibilityPreview(context, worldMouseX, worldMouseY);
         renderSelectionBox(context);
@@ -15838,6 +15843,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             GRAPH_RENDER_TRACES.put(key, nowNanos);
             return true;
         }
+    }
+
+    private void renderCoreCreationStatus(IDrawContext context) {
+        FlowManager manager = FlowManager.getInstance();
+        String status = manager != null ? manager.coreGraphCreationStatus(activeCoreGraphSession()) : "";
+        if (!status.isBlank()) context.drawText(status, (width - tr.getWidth(status)) / 2,
+            viewportFitTop() + 8, ThemeManager.getColor(ThemeColor.text), shadow);
     }
 
     protected void renderCoreWidgetPublicationFailure(IDrawContext context) {
@@ -15934,6 +15946,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         List<CollaborationPresentation.RemoteFrame> frames = new ArrayList<>();
         List<CollaborativeSlotView.RemoteSlotSelection> slotSelections = new ArrayList<>();
         Set<String> active = new HashSet<>();
+        FlowManager manager = FlowManager.getInstance();
+        RemotelyClient client = manager == null ? null : manager.getClient();
+        String followed = client == null || client.collaboration() == null ? "" : client.collaboration().followingReSyncSession(collaborationSource());
         for (ReSyncWorkspaceClient.Awareness awareness : workspaceAwarenessValues()) {
             String participant = awareness.authorSessionId();
             active.add(participant);
@@ -15945,6 +15960,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (retained != null && retained.publication() == awareness && retained.snapshots() == revision && retained.frame() != null) frames.add(new CollaborationPresentation.RemoteFrame(participant, color, awareness.updatedAt(), retained.frame()));
             if (!sharesWorkspaceScope(awareness)) continue;
             JsonObject state = workspaceState(awareness);
+            if (participant.equals(followed) && isWorkspaceGraphView()) followWorkspaceCamera(workspaceEditor(), state);
             JsonArray slots = state != null && state.has("slotSelection") && state.get("slotSelection").isJsonArray()
                 ? state.getAsJsonArray("slotSelection") : null;
             if (slots != null) {
@@ -15960,6 +15976,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         });
         GraphEditorScreen editor = workspaceEditor();
         if (editor != this && workspacePresentationEditor != editor) editor.clearWorkspacePresentation();
+        CollaborationPresentation.follow(screen, workspacePresentationChannel, followed);
         CollaborationPresentation.submit(screen, workspacePresentationChannel, frames, selector -> {
             if (!selector.has("graphX") || !selector.has("graphY") || !isWorkspaceGraphView()) return null;
             double[] position = editor.worldToScreen(numberValue(selector.get("graphX"), 0.0), numberValue(selector.get("graphY"), 0.0));
@@ -15976,6 +15993,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             });
             editor.delegatedWorkspaceAwareness = delegated;
         }
+    }
+
+    private void followWorkspaceCamera(GraphEditorScreen editor, JsonObject state) {
+        JsonElement value = state == null ? null : state.get("camera");
+        if (value == null || !value.isJsonArray() || value.getAsJsonArray().size() != 3) return;
+        JsonArray camera = value.getAsJsonArray();
+        double x = numberValue(camera.get(0), Double.NaN);
+        double y = numberValue(camera.get(1), Double.NaN);
+        double zoom = numberValue(camera.get(2), Double.NaN);
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(zoom) || Math.abs(x) > 1_000_000_000 || Math.abs(y) > 1_000_000_000 || zoom <= 0 || zoom > editor.maxZoom) return;
+        editor.setZoomLevel((float) zoom);
+        editor.setPan((float) (editor.width / 2.0 - x), (float) (editor.height / 2.0 - y));
     }
 
     private double numberValue(JsonElement value, double fallback) {
@@ -20383,6 +20412,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 queueDeferredCoreSave(save);
                 return;
             }
+            FlowManager creationManager = FlowManager.getInstance();
+            if (creationManager != null && !creationManager.coreGraphCreationStatus(coreSession).isBlank()) {
+                if (coreEditorReadiness.widgetTopologyAvailable()) syncNodePositions();
+                if (hasPendingCoreMutation(coreSession)) queueDeferredCoreSave(save);
+                else saveCoreSession(save);
+                return;
+            }
             if (!coreSaveProjectionReady(coreSession)) {
                 DesignerSaveNotifications.failExact(save.ticket(), "Editor Projection Unavailable");
                 coreOperationUnavailable("Editor Loading");
@@ -20495,6 +20531,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         DesignerSaveNotifications.SaveTicket ticket = save.ticket();
         FlowManager manager = FlowManager.getInstance();
         try {
+            if (manager != null && !manager.coreGraphCreationStatus(session).isBlank()) {
+                manager.saveCoreGraph(serverId, type, session, ticket);
+                return;
+            }
             GraphSaveAuthorityToken authority = captureGraphSaveAuthority(manager, type, resourceId, session);
             if (authority == null) {
                 DesignerSaveNotifications.failExact(ticket, "Save Authority Unavailable");

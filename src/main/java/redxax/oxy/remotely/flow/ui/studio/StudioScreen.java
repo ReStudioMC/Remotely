@@ -615,6 +615,8 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     private boolean routeCoreGraphOpen(FlowManager manager, ReSyncResourceType type, String id, String title) {
+        CoreGraphEditorSession pending = manager != null ? manager.pendingCoreGraphCreationSession(studioServerId(), type, id).orElse(null) : null;
+        if (pending != null) return bindStudioCoreDocument(type.typeId(), id, title, pending, true);
         CoreStudioOwnership ownership = coreStudioOwnership(manager, type, id);
         String key = ReSyncProjectMetadata.resourceKey(type != null ? type.typeId() : "unknown", id);
         ReSyncFlowClient.CoreGraphActivationOutcome outcome = coreGraphActivation(manager, type, id);
@@ -1257,8 +1259,9 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         FlowManager manager = FlowManager.getInstance();
         ReSyncResourceType type = ReSyncResourceType.byTypeId(document.type());
-        return manager != null && type != null && manager.peekCoreGraphEditorSession(
-            studioServerId(), type, document.id()).orElse(null) == document.coreSession();
+        return manager != null && type != null && (manager.peekCoreGraphEditorSession(
+            studioServerId(), type, document.id()).orElse(null) == document.coreSession()
+            || manager.pendingCoreGraphCreationSession(studioServerId(), type, document.id()).orElse(null) == document.coreSession());
     }
 
     protected StudioDocument rebindCoreStudioDocument(StudioDocument document) {
@@ -1267,6 +1270,8 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         FlowManager manager = FlowManager.getInstance();
         ReSyncResourceType type = ReSyncResourceType.byTypeId(document.type());
+        if (manager != null && document.coreSession() != null
+            && manager.isPendingCoreGraphCreationSession(document.coreSession())) return document;
         CoreStudioOwnership ownership = coreStudioOwnership(manager, type, document.id());
         boolean legacyUpgrade = document.coreSession() == null
             && ownership != CoreStudioOwnership.NOT_GRAPH && ownership != CoreStudioOwnership.TERMINAL_LEGACY;
@@ -2145,7 +2150,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         CoreGraphEditorSession currentSession = manager.peekCoreGraphEditorSession(
             studioServerId(), resourceType, id).orElse(null);
-        if (currentSession != session) {
+        if (currentSession != session && manager.pendingCoreGraphCreationSession(studioServerId(), resourceType, id).orElse(null) != session) {
             ReSyncFlowClient.traceLifecycle(studioServerId(), "studio_core_session_rejected", "serverId",
                 studioServerId(), "resourceKey", type + ":" + id, "requestId", "open", "mutationId", null,
                 "generation", -1L, "authorityEpoch", 0L, "revision", session.revision(), "reason",

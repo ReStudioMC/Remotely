@@ -27,6 +27,7 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.flow.protocol.ResourcePage;
 
 import java.util.LinkedHashMap;
@@ -132,7 +133,7 @@ class CoreGraphResourceProjectionTest {
     }
 
     @Test
-    void rejectsLegacyV3LiveAssetsUntilServerMigrationEmitsV4() {
+    void rejectsLegacyV3LiveAssetsUntilServerUpgrade() {
         GraphDocument graph = graph("flow", "legacy", 13, OpaqueData.empty(), Set.of());
         Map<String, Object> payload = assetPayload(GraphDocumentCodec.INSTANCE.encode(graph),
             graph.resource().resourceType().value(), CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND,
@@ -144,7 +145,7 @@ class CoreGraphResourceProjectionTest {
             envelope(graph.resource(), document, ResourceOperationKind.LOAD), Set.of("resources"));
 
         assertTrue(projection.rejected());
-        assertTrue(projection.rejectionReason().contains("version 4"));
+        assertTrue(projection.rejectionReason().contains("version " + CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION));
     }
 
     @Test
@@ -253,7 +254,7 @@ class CoreGraphResourceProjectionTest {
         fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION, assetFormatVersion);
         fields.put(CoreGraphResourceProjection.ASSET_REVISION, assetRevision);
         fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        if (assetFormatVersion >= CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION) {
+        if (assetFormatVersion >= CoreGraphResourceProjection.PREVIOUS_ASSET_FORMAT_VERSION) {
             fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, activationState.wireName());
         }
         fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, kind);
@@ -262,6 +263,12 @@ class CoreGraphResourceProjectionTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> coreFields = (Map<String, Object>) core.toJava();
         fields.putAll(coreFields);
+        if (assetFormatVersion >= CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION) {
+            ServerResourceLocator resource = CoreGraphResourceProjection.FUNCTION_SOURCE_KIND.equals(kind)
+                ? FunctionSourceDocumentCodec.INSTANCE.decode(core).graph().resource()
+                : GraphDocumentCodec.INSTANCE.decode(core).resource();
+            fields.put("assetId", resource.id());
+        }
         ContentHash hash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
         fields.put(CoreGraphResourceProjection.ASSET_HASH, hash.canonicalText());
         @SuppressWarnings("unchecked")
@@ -282,7 +289,7 @@ class CoreGraphResourceProjectionTest {
         boolean activationSupported = !document.deleted() && document.activationState() == ResourceActivationState.INACTIVE;
         Set<ContractRef<CapabilityId>> capabilities = activationSupported || operation == ResourceOperationKind.ACTIVATE
             ? Set.of(ContractRef.of(OWNER, CapabilityId.of("resources")),
-                restudio.resync.protocol.ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY)
+                ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY)
             : Set.of(ContractRef.of(OWNER, CapabilityId.of("resources")));
         CatalogVersion version = activationSupported || operation == ResourceOperationKind.ACTIVATE
             ? new CatalogVersion(1, 1) : new CatalogVersion(1, 0);

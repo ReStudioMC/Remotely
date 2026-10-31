@@ -156,7 +156,8 @@ public final class ReSyncCatalogPublicationCache {
     }
 
     public Async<List<RetainedMutation>> retainedMutations(ServerId server) {
-        return mutationWork(() -> retained().values().stream().filter(value -> value.resource().serverId().equals(server)).toList());
+        return storage.ready().thenCompose(ignored -> mutationWork(() -> retained().values().stream()
+            .filter(value -> value.resource().serverId().equals(server)).toList()));
     }
 
     public Async<Void> retainMutation(RetainedMutation mutation) {

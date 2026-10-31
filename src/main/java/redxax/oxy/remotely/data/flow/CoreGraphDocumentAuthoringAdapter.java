@@ -43,6 +43,7 @@ public final class CoreGraphDocumentAuthoringAdapter {
     private final Map<UUID, DraftResult> completed = new LinkedHashMap<>();
     private final Map<UUID, ServerResourceLocator> completedResources = new LinkedHashMap<>();
     private final Map<Identity, GraphDraft> drafts = new LinkedHashMap<>();
+    private final Map<UUID, CoreGraphEditorSession> sessions = new LinkedHashMap<>();
 
     public CoreGraphDocumentAuthoringAdapter() {
         this(null, resource -> Optional.empty());
@@ -210,6 +211,7 @@ public final class CoreGraphDocumentAuthoringAdapter {
         drafts.entrySet().removeIf(entry -> serverId.equals(entry.getValue().resource().serverId().canonicalText()));
         completedResources.entrySet().removeIf(entry -> serverId.equals(entry.getValue().serverId().canonicalText()));
         completed.keySet().removeIf(requestId -> !completedResources.containsKey(requestId));
+        sessions.keySet().removeIf(requestId -> !completedResources.containsKey(requestId));
     }
 
     public synchronized Optional<AuthoringTemplateRequest> pending(UUID requestId) {
@@ -233,12 +235,16 @@ public final class CoreGraphDocumentAuthoringAdapter {
                 CatalogCachePublicationCodec.authoringPublicationChecksum(currentPublication))) {
             return Optional.empty();
         }
-        return Optional.of(result.editorSession());
+        return Optional.of(sessions.computeIfAbsent(requestId, ignored -> result.editorSession()));
     }
 
     public synchronized void discard(ServerResourceLocator resource) {
         if (resource != null) {
             drafts.remove(Identity.from(resource));
+            pending.entrySet().removeIf(entry -> resource.equals(entry.getValue().resource()));
+            completedResources.entrySet().removeIf(entry -> resource.equals(entry.getValue()));
+            completed.keySet().removeIf(requestId -> !completedResources.containsKey(requestId));
+            sessions.keySet().removeIf(requestId -> !completedResources.containsKey(requestId));
         }
     }
 
@@ -247,6 +253,7 @@ public final class CoreGraphDocumentAuthoringAdapter {
         completed.clear();
         completedResources.clear();
         drafts.clear();
+        sessions.clear();
     }
 
     private DraftResult validateAndCreate(PendingRequest request, AuthoringTemplateResponse response) {
@@ -407,6 +414,7 @@ public final class CoreGraphDocumentAuthoringAdapter {
             UUID removed = completed.keySet().iterator().next();
             completed.remove(removed);
             completedResources.remove(removed);
+            sessions.remove(removed);
         }
     }
 

@@ -75,6 +75,7 @@ import restudio.rescreen.config.Config;
 import restudio.rescreen.util.Notification;
 import restudio.resync.nametag.NametagDefinition;
 import restudio.resync.contract.canonical.CanonicalCodec;
+import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.contract.canonical.CanonicalUuids;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -84,10 +85,13 @@ import restudio.resync.flow.cache.GraphResourceCache;
 import restudio.resync.flow.cache.GraphResourceState;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.command.CommandGraphContract;
+import restudio.resync.flow.command.CommandGraphMetadata;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.function.FunctionSourceDocumentCodec;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphDocumentCodec;
+import restudio.resync.flow.graph.CoreResourceCopies;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContractRef;
@@ -109,6 +113,7 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -437,6 +442,12 @@ public class FlowManager {
         private long debugPhaseStartedAtNanos;
         private CreationPhase debugObservedPhase;
         private CoreGraphEditorSession coreSession;
+        private Consumer<CoreGraphEditorSession> opened;
+        private boolean optimisticCoreCreation;
+        private ServerConnectionToken coreCreationToken;
+        private long coreCreationEpoch;
+        private String coreCreationFailure = "";
+        private final ArrayDeque<DesignerSaveNotifications.SaveTicket> pendingCoreSaves = new ArrayDeque<>();
         private String corePayloadKind;
         private boolean corePayload;
         private Object resource;
@@ -780,7 +791,10 @@ public class FlowManager {
     private final Map<CoreGraphSessionKey, CoreGraphSessionState> coreGraphEditorSessions = BrowserSafeState.map();
     private final Set<CoreGraphSessionKey> pendingCoreSessionPreparations = BrowserSafeState.set();
     private final CoreGraphHydrationTracker<CoreGraphSessionKey> coreGraphHydrations = new CoreGraphHydrationTracker<>();
+    private final Map<ServerResourceLocator, CoreCreationPreparation> coreCreationPreparations = BrowserSafeState.map();
+    private final Map<CreationKey, CreationTransaction> coreCreationDrafts = BrowserSafeState.map();
     private final Map<UUID, CoreTemplateIntent> pendingCoreTemplateIntents = BrowserSafeState.map();
+    private final Map<UUID, Async<Void>> pendingCoreTemplateAdmissions = BrowserSafeState.map();
     private final Map<ServerResourceLocator, CoreTemplateIntent> preparingCoreTemplateIntents = BrowserSafeState.map();
     private final Map<ServerResourceLocator, CoreTemplateIntent> deferredCoreTemplateIntents = BrowserSafeState.map();
     private final Map<UUID, AuthoringTemplateResponse> coreTemplateResponses = BrowserSafeState.map();
@@ -1613,7 +1627,13 @@ public class FlowManager {
         failure = attemptShutdownCleanup(failure, coreGraphDocumentAuthoring::clear);
         failure = attemptShutdownCleanup(failure, coreGraphEditorSessions::clear);
         failure = attemptShutdownCleanup(failure, pendingCoreSessionPreparations::clear);
+        failure = attemptShutdownCleanup(failure, () -> refreshCorePreparations(null, true));
+        failure = attemptShutdownCleanup(failure, () -> {
+            coreCreationDrafts.values().forEach(transaction -> failCoreCreationDraft(transaction, "ReSync Closed"));
+            coreCreationDrafts.clear();
+        });
         failure = attemptShutdownCleanup(failure, pendingCoreTemplateIntents::clear);
+        failure = attemptShutdownCleanup(failure, pendingCoreTemplateAdmissions::clear);
         failure = attemptShutdownCleanup(failure, preparingCoreTemplateIntents::clear);
         failure = attemptShutdownCleanup(failure, deferredCoreTemplateIntents::clear);
         failure = attemptShutdownCleanup(failure, coreTemplateResponses::clear);
@@ -4287,6 +4307,9 @@ public class FlowManager {
             creationJournalScheduler.execute(() -> {
                 try {
                     loadCreationJournalFromDisk();
+                } catch (RuntimeException exception) {
+                    refreshCorePreparations(null, true);
+                    scheduleCreationJournalLoadRetry();
                 } finally {
                     creationJournalLoadQueued.set(0);
                 }
@@ -4306,6 +4329,7 @@ public class FlowManager {
         CreationJournalCandidate evidence = null;
         if (canonical == null && evidence == null && !canonicalExists && !evidenceExists) {
             creationJournalLoaded = true;
+            refreshCorePreparations(null, false);
             creationJournalLoadAttempts.set(0);
             creationJournalRetryNotBeforeMillis.set(0L);
             ReSyncFlowClient.traceLifecycle(null, "create_journal_loaded", "serverId", "unresolved", "resourceKey",
@@ -4363,6 +4387,7 @@ public class FlowManager {
                 });
             }
             creationJournalLoaded = true;
+            refreshCorePreparations(null, false);
             creationJournalGeneration.accumulateAndGet(Math.max(0L, journal.generation()), Math::max);
             creationJournalLoadAttempts.set(0);
             creationJournalRetryNotBeforeMillis.set(0L);
@@ -4381,6 +4406,7 @@ public class FlowManager {
                 "evidencePresent", evidenceExists, "outcome", "loaded");
         } catch (RuntimeException exception) {
             creationJournalLoaded = false;
+            refreshCorePreparations(null, true);
             ReSyncFlowClient.traceLifecycle(null, "create_journal_load_failed", "serverId", "unresolved",
                 "resourceKey", "creation-journal", "operation", "journal", "requestId", null,
                 "mutationId", null, "generation", creationJournalGeneration.get(), "authorityEpoch", 0L,
@@ -5580,6 +5606,11 @@ public class FlowManager {
     }
 
     private CreationAdmission beginCoreGraphCreation(CoreTemplateIntent intent, CoreGraphEditorSession session) {
+        return beginCoreGraphCreation(intent, session, null);
+    }
+
+    private CreationAdmission beginCoreGraphCreation(CoreTemplateIntent intent, CoreGraphEditorSession session,
+                                                     CoreCreationPreparation prepared) {
         if (intent == null || intent.resource() == null || session == null || closed) {
             return rejectedCreationAdmission("Core creation input is invalid");
         }
@@ -5613,14 +5644,14 @@ public class FlowManager {
         ContentHash payloadHash;
         String payloadKind = corePayloadKind(resourceType, session.payload());
         try {
-            payloadJson = session.canonicalPayloadJson();
-            payloadHash = session.checksum();
+            payloadJson = prepared != null ? prepared.initialJson : session.canonicalPayloadJson();
+            payloadHash = prepared != null ? prepared.initialHash : session.checksum();
         } catch (RuntimeException exception) {
             return rejectedCreationAdmission("Core creation payload is invalid");
         }
         if (!isCorePayloadKind(payloadKind) || payloadJson == null || payloadJson.isBlank()
             || payloadHash == null || !creationPayloadFieldWithinLimit(payloadJson)
-            || !payloadHash.equals(corePayloadChecksum(payloadKind, payloadJson))) {
+            || prepared == null && !payloadHash.equals(corePayloadChecksum(payloadKind, payloadJson))) {
             return rejectedCreationAdmission("Core creation payload is invalid");
         }
         CreationKey key = new CreationKey(serverId, resourceType.typeId(), id);
@@ -5628,13 +5659,18 @@ public class FlowManager {
         if (locator == null || !locator.equals(intent.resource())) {
             return rejectedCreationAdmission("The resource locator is invalid");
         }
-        CreationTransaction transaction = new CreationTransaction(key, resourceType, session.payload(), null,
+        Object initialPayload = prepared != null ? prepared.initialPayload : session.payload();
+        CreationTransaction transaction = new CreationTransaction(key, resourceType, initialPayload, null,
             intent.title(), locator, payloadHash, UUID.randomUUID(), UUID.randomUUID(), metadata, null,
             UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), intent.observer(), creationSequence.incrementAndGet(),
             creationResourceGeneration(serverId, resourceType, id));
         transaction.corePayload = true;
         transaction.corePayloadKind = payloadKind;
         transaction.coreSession = session;
+        transaction.optimisticCoreCreation = prepared != null;
+        transaction.opened = prepared != null ? prepared.opened : null;
+        transaction.coreCreationToken = prepared != null ? prepared.token : captureServerConnectionToken(serverId);
+        transaction.coreCreationEpoch = prepared != null ? prepared.authorityEpoch : 0L;
         transaction.payloadJson = payloadJson;
         transaction.phase = CreationPhase.PAYLOAD;
         return queueCreationAdmission(transaction, () -> {
@@ -5749,7 +5785,20 @@ public class FlowManager {
                 || creationAdmissionReservations.containsKey(transaction.key)) {
                 return rejectedCreationAdmission("Creation limit reached or resource already pending");
             }
+            if (transaction.optimisticCoreCreation && coreCreationDrafts.size() >= MAX_PENDING_CREATION_TRANSACTIONS) {
+                return rejectedCreationAdmission("Too Many Open Creation Drafts");
+            }
             creationAdmissionReservations.put(transaction.key, transaction);
+            if (transaction.optimisticCoreCreation) coreCreationDrafts.put(transaction.key, transaction);
+        }
+        if (transaction.optimisticCoreCreation) {
+            if (!isCurrentServerConnection(transaction.coreCreationToken)
+                || !registerCoreGraphEditorSession(transaction.coreSession, transaction.coreCreationToken)) {
+                synchronized (creationTransactionLock) { creationAdmissionReservations.remove(transaction.key, transaction); }
+                coreCreationDrafts.remove(transaction.key, transaction);
+                return rejectedCreationAdmission("Core Creation Changed Before Opening");
+            }
+            if (transaction.opened != null) ScreenManager.getInstance().execute(() -> transaction.opened.accept(transaction.coreSession));
         }
         try {
             creationJournalScheduler.execute(() -> {
@@ -5770,7 +5819,9 @@ public class FlowManager {
                     synchronized (creationTransactionLock) {
                         creationAdmissionReservations.remove(transaction.key, transaction);
                     }
+                    synchronized (transaction) { transaction.phase = CreationPhase.FAILED; }
                     transaction.durableAdmission.complete(false);
+                    failCoreCreationDraft(transaction, "Creation Admission Failed");
                     if (!closed) {
                         ScreenManager.getInstance().execute(() -> new Notification("Create",
                             "Creation limit reached or resource already pending", Notification.Type.ERROR));
@@ -5786,7 +5837,9 @@ public class FlowManager {
             synchronized (creationTransactionLock) {
                 creationAdmissionReservations.remove(transaction.key, transaction);
             }
+            synchronized (transaction) { transaction.phase = CreationPhase.FAILED; }
             transaction.durableAdmission.complete(false);
+            failCoreCreationDraft(transaction, "Creation Journal Is Unavailable");
             return rejectedCreationAdmission("Creation journal is unavailable");
         }
         return new CreationAdmission(CreationAdmissionStatus.QUEUED, "Creation queued", transaction.durableAdmission);
@@ -5846,6 +5899,7 @@ public class FlowManager {
             transaction.journalSettled = false;
             transaction.settling = false;
         }
+        failCoreCreationDraft(transaction, message);
         synchronized (creationTransactionLock) {
             removed = creationTransactions.remove(transaction.key, transaction);
         }
@@ -5888,6 +5942,7 @@ public class FlowManager {
                             invalidState = true;
                         } else {
                             transaction.phase = resumePhase;
+                            transaction.coreCreationFailure = "";
                             transaction.pausedResumePhase = null;
                             transaction.journalSettled = false;
                         }
@@ -6040,7 +6095,7 @@ public class FlowManager {
                 deferCreationPayload(transaction, ticket, "Aggregate Create Connection Unavailable");
                 return;
             }
-            if (!flowClient.sendCoreGraphCreate(type, session.payload(), transaction.metadata, ticket)
+            if (!flowClient.sendCoreGraphCreate(type, transaction.resource, transaction.metadata, ticket)
                 && DesignerSaveNotifications.isPending(ticket)) {
                 deferCreationPayload(transaction, ticket, "Aggregate Create Not Started");
             }
@@ -7258,6 +7313,7 @@ public class FlowManager {
         if (!notify) {
             return;
         }
+        failCoreCreationDraft(transaction, message == null || message.isBlank() ? "Creation Paused. Save To Retry" : message);
         traceCreationLifecycle(transaction, "create_paused", message);
         String notificationMessage = message == null || message.isBlank() ? "Creation Pending" : message;
         boolean queued = enqueueCreationJournal(transaction,
@@ -7313,7 +7369,14 @@ public class FlowManager {
             }
             if (transaction.corePayload && transaction.resourceType != null && transaction.resourceType.isGraph()) {
                 refreshFlowWorkspace(transaction.key.serverId(), transaction.key.id(), true);
-                bindCompletedCoreCreationSession(transaction);
+                if (transaction.optimisticCoreCreation) {
+                    CoreGraphEditorSession settled = coreGraphEditorSession(transaction.key.serverId(), transaction.resourceType,
+                        transaction.key.id()).orElse(null);
+                    if (settled == transaction.coreSession && settled.baselineRevision() > 0L) {
+                        coreCreationDrafts.remove(transaction.key, transaction);
+                        dispatchCoreCreationSaves(transaction);
+                    } else failCoreCreationDraft(transaction, "Created Resource Needs Reconnection Before Saving");
+                } else bindCompletedCoreCreationSession(transaction);
             }
             refreshStudioWorkspace(transaction.key.serverId(), true);
             ScreenManager.getInstance().execute(() -> new Notification(transaction.resourceType != null
@@ -7401,6 +7464,7 @@ public class FlowManager {
             pauseCreationPhase(transaction, message);
             return;
         }
+        failCoreCreationDraft(transaction, message);
         ReSyncFlowClient.traceLifecycle(transaction.key.serverId(), "create_settlement_failed", "serverId",
             transaction.key.serverId(), "resourceKey", transaction.key.type() + ":" + transaction.key.id(),
             "requestId", transaction.payloadRequestId, "mutationId", transaction.payloadMutationId, "generation",
@@ -7685,14 +7749,14 @@ public class FlowManager {
         if (session == null) {
             return null;
         }
-        if (isCurrentCoreGraphEditorSession(transaction.key.serverId(), transaction.resourceType,
+        if (isPendingCoreGraphCreationSession(session) || isCurrentCoreGraphEditorSession(transaction.key.serverId(), transaction.resourceType,
             transaction.key.id(), session)) {
             return session;
         }
         if (registerCoreGraphSession(transaction.locator, session, "create") == null) {
             return null;
         }
-        return isCurrentCoreGraphEditorSession(transaction.key.serverId(), transaction.resourceType,
+        return isPendingCoreGraphCreationSession(session) || isCurrentCoreGraphEditorSession(transaction.key.serverId(), transaction.resourceType,
             transaction.key.id(), session) ? session : null;
     }
 
@@ -8905,6 +8969,8 @@ public class FlowManager {
                             Notification.Type.ERROR));
                     }
                 }
+                CoreCreationPreparation preparation = response.resource() != null ? coreCreationPreparations.get(response.resource()) : null;
+                if (preparation != null) failCorePreparation(preparation, "Core Template Rejected");
                 return result;
             }
         }
@@ -8924,6 +8990,10 @@ public class FlowManager {
                     Notification.Type.ERROR));
             }
         }
+        CoreCreationPreparation preparation = response != null ? coreCreationPreparations.get(response.resource()) : null;
+        if (preparation == null && requestId != null) preparation = coreCreationPreparations.values().stream()
+            .filter(value -> requestId.equals(value.requestId)).findFirst().orElse(null);
+        if (preparation != null) completeCorePreparation(preparation);
         return result;
     }
 
@@ -8932,7 +9002,7 @@ public class FlowManager {
         ProjectMetadataEdit edit = editProjectMetadata(serverId);
         ProjectResource existing = edit.resource(type != null ? type.typeId() : "", id);
         CreationMetadataIntent metadata = type == null ? null : new CreationMetadataIntent(type.typeId(), id,
-            title == null || title.isBlank() ? id : title, canonicalResourcePath(type, id, type.defaultFolder()), "",
+            title == null || title.isBlank() ? id : title, canonicalResourcePath(type, id, type.defaultFolder() + "/" + safeFolderName(title == null || title.isBlank() ? id : title) + ".json"), "",
             existing != null ? existing.sortOrder() : edit.nextResourceSortOrder(), false);
         return requestCoreGraphCreation(serverId, type, id, title, branchPin, metadata, null);
     }
@@ -8956,7 +9026,7 @@ public class FlowManager {
         ProjectResource existing = edit != null && type != null ? edit.resource(type.typeId(), resource.id()) : null;
         CreationMetadataIntent metadata = resource == null || type == null ? null : new CreationMetadataIntent(
             type.typeId(), resource.id(), title == null || title.isBlank() ? resource.id() : title,
-            canonicalResourcePath(type, resource.id(), type.defaultFolder()), "",
+            canonicalResourcePath(type, resource.id(), type.defaultFolder() + "/" + safeFolderName(title == null || title.isBlank() ? resource.id() : title) + ".json"), "",
             existing != null ? existing.sortOrder() : edit.nextResourceSortOrder(), false);
         return requestCoreGraphCreation(resource, title, branchPin, metadata, null);
     }
@@ -9096,6 +9166,247 @@ public class FlowManager {
             "revision", 0L, "attempt", attempt, "reason", reason);
     }
 
+    public static final class CoreCreationPreparation {
+        private final ServerResourceLocator resource;
+        private final ServerConnectionToken token;
+        private final int transportGeneration;
+        private final long authorityEpoch;
+        private final CatalogAuthoringPublication publication;
+        private final ContentHash authoringChecksum;
+        private final Async<CoreGraphEditorSession> ready = Async.pending();
+        private final Async<Boolean> durable = Async.pending();
+        private volatile UUID requestId;
+        private boolean recoveryReady;
+        private volatile boolean submitted;
+        private boolean consumed;
+        private volatile boolean cancelled;
+        private boolean settledDelivered;
+        private CoreGraphEditorSession session;
+        private Object initialPayload;
+        private String initialJson;
+        private ContentHash initialHash;
+        private String commandLabel;
+        private CreationMetadataIntent metadata;
+        private Consumer<CoreGraphEditorSession> opened;
+        private Consumer<CreationResult> settled;
+
+        private CoreCreationPreparation(ServerResourceLocator resource, ServerConnectionToken token,
+                                        CatalogAuthoringPublication publication) {
+            this.resource = resource;
+            this.token = token;
+            this.publication = publication;
+            authoringChecksum = publication != null ? CatalogCachePublicationCodec.authoringPublicationChecksum(publication) : null;
+            transportGeneration = token != null && token.source() != null ? token.source().activeTransportGeneration() : -1;
+            authorityEpoch = token != null && token.source() != null ? token.source().authorityEpoch() : 0L;
+        }
+
+        public ServerResourceLocator resource() { return resource; }
+        public Async<CoreGraphEditorSession> ready() { return ready; }
+    }
+
+    public CoreCreationPreparation prepareCoreGraphCreation(String serverId, ReSyncResourceType type) {
+        ServerResourceLocator resource = coreGraphResource(serverId, type, newResourceId());
+        ServerConnectionToken token = captureServerConnectionToken(serverId);
+        CatalogAuthoringPublication publication = resource != null ? activeAuthoringPublication(resource).orElse(null) : null;
+        CoreCreationPreparation preparation = new CoreCreationPreparation(resource, token, publication);
+        synchronized (coreCreationPreparations) {
+            if (resource == null || closed || !isCurrentServerConnection(token) || publication == null
+                || coreCreationPreparations.size() >= CoreGraphDocumentAuthoringAdapter.MAX_PENDING_REQUESTS) {
+                preparation.cancelled = true;
+            } else coreCreationPreparations.put(resource, preparation);
+        }
+        if (preparation.cancelled) {
+            preparation.ready.fail(new IllegalStateException("Core Creation Is Unavailable"));
+            preparation.durable.complete(false);
+            return preparation;
+        }
+        loadCreationJournal();
+        token.source().resourceCreationAdmission().whenComplete((ignored, failure) -> {
+            if (failure != null) failCorePreparation(preparation, "Unfinished Resource Changes Could Not Be Loaded");
+            else {
+                synchronized (preparation) { preparation.recoveryReady = true; }
+                completeCorePreparation(preparation);
+            }
+        });
+        synchronized (preparation) { if (preparation.cancelled) return preparation; }
+        CoreGraphDocumentAuthoringAdapter.RequestResult request = requestCoreGraphTemplate(resource, publication);
+        synchronized (preparation) {
+            preparation.requestId = request.requestId();
+            if (preparation.cancelled) {
+                coreGraphDocumentAuthoring.discard(resource);
+                if (request.requestId() != null) coreTemplateResponses.remove(request.requestId());
+                return preparation;
+            }
+        }
+        if (!request.admitted() || request.requestId() == null) failCorePreparation(preparation, request.reason());
+        else completeCorePreparation(preparation);
+        return preparation;
+    }
+
+    private boolean currentCorePreparation(CoreCreationPreparation preparation) {
+        if (preparation == null || closed || preparation.resource == null || preparation.token == null
+            || !isCurrentServerConnection(preparation.token)
+            || preparation.token.source().activeTransportGeneration() != preparation.transportGeneration
+            || preparation.token.source().authorityEpoch() != preparation.authorityEpoch) return false;
+        CatalogAuthoringPublication active = activeAuthoringPublication(preparation.resource).orElse(null);
+        ReSyncCatalogAuthoringProjection.Snapshot snapshot = preparation.token.source().catalogAuthoringProjection().active().orElse(null);
+        return active != null && snapshot != null && snapshot.publication() == active && preparation.publication != null
+            && active.binding().equals(preparation.publication.binding())
+            && active.projectionVersion().equals(preparation.publication.projectionVersion())
+            && snapshot.checksum().equals(preparation.authoringChecksum);
+    }
+
+    public boolean cancelCoreGraphPreparation(CoreCreationPreparation preparation) {
+        if (preparation == null) return false;
+        synchronized (preparation) {
+            if (preparation.submitted || preparation.cancelled || preparation.consumed) return false;
+            preparation.cancelled = true;
+        }
+        retireCorePreparation(preparation, "Creation Cancelled");
+        return true;
+    }
+
+    private void failCorePreparation(CoreCreationPreparation preparation, String reason) {
+        synchronized (preparation) {
+            if (preparation.cancelled || preparation.consumed) return;
+            preparation.cancelled = true;
+        }
+        retireCorePreparation(preparation, reason);
+    }
+
+    private void retireCorePreparation(CoreCreationPreparation preparation, String reason) {
+        coreCreationPreparations.remove(preparation.resource, preparation);
+        coreGraphDocumentAuthoring.discard(preparation.resource);
+        if (preparation.requestId != null) coreTemplateResponses.remove(preparation.requestId);
+        preparation.ready.fail(new IllegalStateException(reason == null || reason.isBlank() ? "Creation Unavailable" : reason));
+        preparation.durable.complete(false);
+        if (preparation.submitted && preparation.settled != null) {
+            ScreenManager.getInstance().execute(() -> preparation.settled.accept(null));
+        }
+    }
+
+    private void refreshCorePreparations(String serverId, boolean invalidate) {
+        for (CoreCreationPreparation preparation : List.copyOf(coreCreationPreparations.values())) {
+            if (serverId != null && !serverId.equals(preparation.resource.serverId().canonicalText())) continue;
+            if (invalidate || !currentCorePreparation(preparation)) failCorePreparation(preparation, "Core Creation Changed. Open Create Again");
+            else completeCorePreparation(preparation);
+        }
+    }
+
+    private void completeCorePreparation(CoreCreationPreparation preparation) {
+        if (!currentCorePreparation(preparation)) {
+            failCorePreparation(preparation, "Core Creation Changed. Open Create Again");
+            return;
+        }
+        CoreGraphEditorSession readySession;
+        synchronized (preparation) {
+            if (preparation.cancelled || preparation.consumed || preparation.requestId == null) return;
+            CoreGraphDocumentAuthoringAdapter.DraftResult draft = coreGraphDocumentAuthoring.completed(preparation.requestId).orElse(null);
+            if (draft == null) return;
+            if (!draft.accepted()) {
+                failCorePreparation(preparation, draft.reason());
+                return;
+            }
+            if (preparation.session == null) {
+                CoreGraphEditorSession session = coreGraphDocumentAuthoring.editorSession(preparation.requestId).orElse(null);
+                if (session == null || !session.isRevisionZeroBaseline() || !matchesCurrentCorePublication(session, activeAuthoringPublication(preparation.resource).orElse(null))) {
+                    failCorePreparation(preparation, "Core Template Is Unavailable");
+                    return;
+                }
+                preparation.session = session;
+                if (!ReSyncResourceType.COMMAND.typeId().equals(preparation.resource.resourceType().value())) {
+                    preparation.initialPayload = session.payload();
+                    preparation.initialJson = session.canonicalPayloadJson();
+                    preparation.initialHash = session.checksum();
+                }
+            }
+            if (!preparation.recoveryReady || !creationJournalLoaded) return;
+            readySession = preparation.session;
+        }
+        preparation.ready.complete(readySession);
+        consumeCorePreparation(preparation);
+    }
+
+    public CreationAdmission submitCoreGraphPreparation(CoreCreationPreparation preparation,
+                                                        CreationMetadataIntent metadata,
+                                                        Consumer<CoreGraphEditorSession> opened,
+                                                        Consumer<CreationResult> settled) {
+        if (preparation == null || metadata == null || preparation.resource == null
+            || !metadata.type().equals(preparation.resource.resourceType().value())
+            || !metadata.id().equals(preparation.resource.id()) || !creationMetadataWithinLimits(metadata)
+            || !currentCorePreparation(preparation)) return rejectedCreationAdmission("Core Creation Changed. Open Create Again");
+        String commandLabel = null;
+        if (ReSyncResourceType.COMMAND.typeId().equals(preparation.resource.resourceType().value())) {
+            try {
+                commandLabel = new CommandGraphMetadata(metadata.name(), false, List.of()).commandLabel();
+            } catch (RuntimeException exception) {
+                return rejectedCreationAdmission("Command Name Must Be A Single Nonempty Token");
+            }
+        }
+        synchronized (preparation) {
+            if (preparation.cancelled || preparation.submitted || preparation.consumed
+                || coreCreationPreparations.get(preparation.resource) != preparation) return rejectedCreationAdmission("Creation Already Submitted Or Cancelled");
+            preparation.submitted = true;
+            preparation.metadata = metadata;
+            preparation.commandLabel = commandLabel;
+            preparation.opened = opened;
+            preparation.settled = result -> {
+                synchronized (preparation) {
+                    if (preparation.settledDelivered) return;
+                    preparation.settledDelivered = true;
+                }
+                if (settled != null) settled.accept(result);
+            };
+        }
+        consumeCorePreparation(preparation);
+        return new CreationAdmission(CreationAdmissionStatus.QUEUED, "Creating", preparation.durable);
+    }
+
+    private void consumeCorePreparation(CoreCreationPreparation preparation) {
+        CoreTemplateIntent intent;
+        synchronized (preparation) {
+            if (preparation.cancelled || preparation.consumed || !preparation.submitted || !preparation.ready.isDone()) return;
+            if (!currentCorePreparation(preparation)) {
+                failCorePreparation(preparation, "Core Creation Changed. Open Create Again");
+                return;
+            }
+            if (preparation.commandLabel != null) {
+                try {
+                    synchronized (preparation.session) {
+                        if (!preparation.session.isRevisionZeroBaseline() || preparation.session.revision() != 0L
+                            || coreGraphEditorSessions.containsKey(new CoreGraphSessionKey(preparation.token.serverId(),
+                                ReSyncResourceType.COMMAND, preparation.resource.id()))) {
+                            failCorePreparation(preparation, "Command Template Is Already In Use");
+                            return;
+                        }
+                        CommandGraphMetadata template = preparation.session.commandMetadata();
+                        preparation.session.setCommandMetadata(new CommandGraphMetadata(preparation.commandLabel,
+                            template.structured(), template.commandPaths()));
+                        preparation.session.markSaved();
+                        preparation.initialPayload = preparation.session.payload();
+                        preparation.initialJson = preparation.session.canonicalPayloadJson();
+                        preparation.initialHash = preparation.session.checksum();
+                    }
+                } catch (RuntimeException exception) {
+                    failCorePreparation(preparation, "Command Template Is Unavailable");
+                    return;
+                }
+            }
+            preparation.consumed = true;
+            intent = new CoreTemplateIntent(preparation.resource, preparation.metadata.name(), null,
+                preparation.metadata, preparation.settled);
+        }
+        coreCreationPreparations.remove(preparation.resource, preparation);
+        if (preparation.requestId != null) coreTemplateResponses.remove(preparation.requestId);
+        CreationAdmission admission = beginCoreGraphCreation(intent, preparation.session, preparation);
+        admission.durable().whenComplete((durable, failure) -> preparation.durable.complete(failure == null && Boolean.TRUE.equals(durable)));
+        if (admission.rejected()) {
+            coreGraphDocumentAuthoring.discard(preparation.resource);
+            if (preparation.settled != null) ScreenManager.getInstance().execute(() -> preparation.settled.accept(null));
+            ScreenManager.getInstance().execute(() -> new Notification("Create", admission.message(), Notification.Type.ERROR));
+        }
+    }
+
     private CoreGraphDocumentAuthoringAdapter.RequestResult requestCoreGraphCreation(
         ServerResourceLocator resource, String title, String branchPin, CreationMetadataIntent metadata,
         Consumer<CreationResult> observer) {
@@ -9178,6 +9489,7 @@ public class FlowManager {
             || flowClient.activeAuthoringPublication().isEmpty()) {
             return;
         }
+        refreshCorePreparations(serverId, false);
         resumeCreationTransactions(serverId);
         List<CoreTemplateIntent> intents;
         synchronized (deferredCoreTemplateIntents) {
@@ -9214,15 +9526,12 @@ public class FlowManager {
         }
         CoreGraphDocumentAuthoringAdapter.DraftResult result = completed.orElseThrow();
         if (!result.accepted()) {
-            pendingCoreTemplateIntents.remove(requestId, intent);
-            coreTemplateResponses.remove(requestId);
+            failCoreTemplateIntent(requestId, intent, "Core Template Rejected");
             ReSyncFlowClient.traceLifecycle(intent.resource().serverId().canonicalText(), "create_template_rejected",
                 "serverId", intent.resource().serverId().canonicalText(), "resourceKey",
                 intent.resource().resourceType().value() + ":" + intent.resource().id(), "requestId", requestId,
                 "mutationId", null, "generation", -1L, "authorityEpoch", coreGraphUiProjection.authorityEpoch(
                     intent.resource().serverId().canonicalText()), "revision", 0L, "reason", result.reason());
-            ScreenManager.getInstance().execute(() -> new Notification("Create", "Core Template Rejected",
-                Notification.Type.ERROR));
             return;
         }
         AuthoringTemplateResponse response = coreTemplateResponses.get(requestId);
@@ -9232,24 +9541,65 @@ public class FlowManager {
                 CoreGraphDocumentAuthoringAdapter.AUTHORING_CATALOG_UNAVAILABLE, true)) {
                 return;
             }
-            pendingCoreTemplateIntents.remove(requestId, intent);
-            coreTemplateResponses.remove(requestId);
+            failCoreTemplateIntent(requestId, intent, "Core Template Is Unavailable");
             return;
         }
         if (!session.orElseThrow().isRevisionZeroBaseline()) {
-            pendingCoreTemplateIntents.remove(requestId, intent);
-            coreTemplateResponses.remove(requestId);
+            failCoreTemplateIntent(requestId, intent, "Core Template Baseline Changed");
             return;
         }
         CoreGraphEditorSession editorSession = session.orElseThrow();
-        pendingCoreTemplateIntents.remove(requestId, intent);
+        String serverId = intent.resource().serverId().canonicalText();
+        ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
+        ServerConnectionToken token = captureServerConnectionToken(serverId, flowClient);
+        if (closed || flowClient == null || !isCurrentServerConnection(token)) {
+            failCoreTemplateIntent(requestId, intent, "ReSync Connection Changed Before Creation");
+            return;
+        }
+        Async<Void> recovery = flowClient.resourceCreationAdmission();
+        if (!recovery.isDone()) {
+            if (pendingCoreTemplateAdmissions.putIfAbsent(requestId, recovery) == null) {
+                recovery.whenComplete((ignored, failure) -> {
+                    if (!pendingCoreTemplateAdmissions.remove(requestId, recovery)
+                        || pendingCoreTemplateIntents.get(requestId) != intent) return;
+                    if (failure != null || !isCurrentServerConnection(token)) {
+                        failCoreTemplateIntent(requestId, intent, failure != null
+                            ? "Unfinished Resource Changes Could Not Be Loaded. Reconnect To Retry"
+                            : "ReSync Connection Changed Before Creation");
+                    } else completeCoreTemplateIntent(requestId);
+                });
+            }
+            return;
+        }
+        if (recovery.failure() != null) {
+            failCoreTemplateIntent(requestId, intent, "Unfinished Resource Changes Could Not Be Loaded. Reconnect To Retry");
+            return;
+        }
+        CatalogAuthoringPublication publication = activeAuthoringPublication(intent.resource()).orElse(null);
+        if (!matchesCurrentCorePublication(editorSession, publication)) {
+            if (deferCoreTemplateRollover(requestId, intent, null, response,
+                CoreGraphDocumentAuthoringAdapter.AUTHORING_CATALOG_UNAVAILABLE, true)) return;
+            failCoreTemplateIntent(requestId, intent, "Core Catalog Changed Before Creation");
+            return;
+        }
+        if (!pendingCoreTemplateIntents.remove(requestId, intent)) return;
+        pendingCoreTemplateAdmissions.remove(requestId);
         coreTemplateResponses.remove(requestId);
         CreationAdmission admission = beginCoreGraphCreation(intent, editorSession);
         if (admission.rejected()) {
             coreGraphDocumentAuthoring.discard(intent.resource());
-            ScreenManager.getInstance().execute(() -> new Notification("Create", admission.message(),
-                Notification.Type.ERROR));
+            if (intent.observer() != null) intent.observer().accept(null);
+            ScreenManager.getInstance().execute(() -> new Notification("Create", admission.message(), Notification.Type.ERROR));
         }
+    }
+
+    private void failCoreTemplateIntent(UUID requestId, CoreTemplateIntent intent, String reason) {
+        if (!pendingCoreTemplateIntents.remove(requestId, intent)) return;
+        pendingCoreTemplateAdmissions.remove(requestId);
+        coreTemplateResponses.remove(requestId);
+        coreGraphDocumentAuthoring.discard(intent.resource());
+        if (intent.observer() != null) intent.observer().accept(null);
+        ScreenManager.getInstance().execute(() -> new Notification("Create", reason, Notification.Type.ERROR));
     }
 
     private ServerResourceLocator coreGraphResource(String serverId, ReSyncResourceType type, String id) {
@@ -9277,6 +9627,10 @@ public class FlowManager {
         }
         ServerConnectionToken token = captureServerConnectionToken(serverId, flowClient);
         if (!isCurrentServerConnection(token)) {
+            return Optional.empty();
+        }
+        CreationTransaction pendingCreation = coreCreationDrafts.get(new CreationKey(serverId, type.typeId(), id));
+        if (pendingCreation != null && pendingCreation.coreSession != null && pendingCreation.coreSession.baselineRevision() == 0L) {
             return Optional.empty();
         }
         CoreGraphSessionKey key = new CoreGraphSessionKey(serverId, type, id);
@@ -9343,6 +9697,68 @@ public class FlowManager {
         return coreGraphEditorSession(serverId, type, id);
     }
 
+    private CreationTransaction coreCreationDraft(CoreGraphEditorSession session) {
+        if (session == null || session.resource() == null) return null;
+        ServerResourceLocator resource = session.resource();
+        CreationTransaction transaction = coreCreationDrafts.get(new CreationKey(resource.serverId().canonicalText(),
+            resource.resourceType().value(), resource.id()));
+        return transaction != null && transaction.coreSession == session ? transaction : null;
+    }
+
+    public Optional<CoreGraphEditorSession> pendingCoreGraphCreationSession(String serverId, ReSyncResourceType type, String id) {
+        if (serverId == null || type == null || id == null) return Optional.empty();
+        CreationTransaction transaction = coreCreationDrafts.get(new CreationKey(serverId, type.typeId(), id));
+        if (transaction == null || transaction.coreSession == null || !isCurrentServerConnection(transaction.coreCreationToken)
+            || transaction.coreCreationToken.source().authorityEpoch() != transaction.coreCreationEpoch
+            || !matchesActiveCorePublication(transaction.coreSession)) return Optional.empty();
+        return Optional.of(transaction.coreSession);
+    }
+
+    public boolean isPendingCoreGraphCreationSession(CoreGraphEditorSession session) {
+        if (session == null || session.resource() == null) return false;
+        ServerResourceLocator resource = session.resource();
+        return pendingCoreGraphCreationSession(resource.serverId().canonicalText(),
+            ReSyncResourceType.byTypeId(resource.resourceType().value()), resource.id()).orElse(null) == session;
+    }
+
+    public String coreGraphCreationStatus(CoreGraphEditorSession session) {
+        CreationTransaction transaction = coreCreationDraft(session);
+        if (transaction == null) return "";
+        synchronized (transaction) {
+            if (transaction.phase == CreationPhase.PAUSED || transaction.suspended) return "Creation Paused. Save To Retry";
+            if (!transaction.coreCreationFailure.isBlank()) return transaction.coreCreationFailure;
+            if (transaction.phase == CreationPhase.FAILED) return "Creation Failed. Draft Kept";
+            return "Creating";
+        }
+    }
+
+    private void failCoreCreationDraft(CreationTransaction transaction, String message) {
+        if (!transaction.optimisticCoreCreation) return;
+        List<DesignerSaveNotifications.SaveTicket> tickets;
+        synchronized (transaction) {
+            transaction.coreCreationFailure = message == null || message.isBlank() ? "Creation Failed. Draft Kept" : message + ". Draft Kept";
+            tickets = new ArrayList<>(transaction.pendingCoreSaves);
+            transaction.pendingCoreSaves.clear();
+        }
+        tickets.forEach(ticket -> failSaveTicket(ticket, transaction.coreCreationFailure));
+        if (transaction.phase == CreationPhase.FAILED && transaction.observer != null) {
+            ScreenManager.getInstance().execute(() -> transaction.observer.accept(null));
+        }
+    }
+
+    private void dispatchCoreCreationSaves(CreationTransaction transaction) {
+        DesignerSaveNotifications.SaveTicket ticket;
+        synchronized (transaction) {
+            ticket = transaction.pendingCoreSaves.pollFirst();
+        }
+        if (ticket == null) return;
+        ticket.whenFinished((saved, current) -> {
+            if (saved) dispatchCoreCreationSaves(transaction);
+            else failCoreCreationDraft(transaction, "Queued Save Failed");
+        });
+        saveCoreGraph(transaction.key.serverId(), transaction.resourceType, transaction.coreSession, ticket);
+    }
+
     public Optional<CoreGraphEditorSession> peekCoreGraphEditorSession(
         String serverId, ReSyncResourceType type, String id) {
         if (serverId == null || serverId.isBlank() || type == null || !type.isGraph()
@@ -9372,6 +9788,7 @@ public class FlowManager {
             || id == null || id.isBlank() || !sessionResourceMatches(session, serverId, type, id)) {
             return false;
         }
+        if (session.baselineRevision() == 0L && coreCreationDraft(session) != null) return false;
         ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
         if (flowClient == null) {
             return false;
@@ -10015,6 +10432,26 @@ public class FlowManager {
         }
         String id = session.resource().id();
         if (!acceptSaveTicket(ticket, serverId, type, id)) return false;
+        CreationTransaction creation = coreCreationDraft(session);
+        if (creation != null) {
+            synchronized (creation) {
+                if (creation.phase == CreationPhase.FAILED || !creation.coreCreationFailure.isBlank() && creation.phase != CreationPhase.PAUSED) {
+                    failSaveTicket(ticket, creation.coreCreationFailure.isBlank() ? "Creation Failed. Draft Kept" : creation.coreCreationFailure);
+                    return false;
+                }
+                if (!isPendingCoreGraphCreationSession(session) || creation.pendingCoreSaves.size() >= MAX_PENDING_CREATION_TRANSACTIONS) {
+                    failSaveTicket(ticket, "Creation Changed Or Save Queue Full");
+                    return false;
+                }
+                DesignerSaveNotifications.SaveTicket queued = ticket != null ? ticket : DesignerSaveNotifications.startResumableExact(
+                    serverId, type, id, creation.metadata.name(), UUID.randomUUID(), UUID.randomUUID());
+                if (queued == null) return false;
+                creation.pendingCoreSaves.addLast(queued);
+                creation.coreCreationFailure = "";
+            }
+            if (creation.phase == CreationPhase.PAUSED) resumeCreationTransactions(serverId);
+            return true;
+        }
         if (!isCurrentCoreGraphEditorSession(serverId, type, session.resource().id(), session)) {
             ReSyncFlowClient.traceLifecycle(serverId, "save_rejected", "serverId", serverId, "resourceKey",
                 type.typeId() + ":" + id, "requestId", ticket != null ? ticket.requestId() : "save", "mutationId",
@@ -10350,11 +10787,61 @@ public class FlowManager {
             return rejectCoreGraphSaveSettlement(saveToken, result, type,
                 CoreGraphSaveRejection.AUTHORITATIVE_PAYLOAD_KIND_MISMATCH);
         }
-        return settleCoreGraphEditorSessionSaveAuthoritative(saveToken,
+        CoreGraphSaveSettlement settlement = settleCoreGraphEditorSessionSaveAuthoritative(saveToken,
             result.resource().serverId().canonicalText(), type,
             result.resource().id(), result.requestId(), result.mutationId(),
             result.operation() == ResourceOperationKind.CREATE ? 0L : result.expectedRevision(),
             authoritativePayload, result.revision(), result.payloadHash(), submittedPayloadHash);
+        if (result.operation() == ResourceOperationKind.CREATE && result.revision() == 1L && settlement.settled()) {
+            CoreGraphSessionKey key = new CoreGraphSessionKey(saveToken.serverId(), type, result.resource().id());
+            synchronized (serverConnectionGenerationLock) {
+                synchronized (coreGraphEditorSessions) {
+                    CoreGraphSessionState state = coreGraphEditorSessions.get(key);
+                    CreationTransaction creation = state != null ? coreCreationDraft(state.session()) : null;
+                    if (creation != null && creation.payloadRequestId.equals(result.requestId())
+                        && creation.payloadMutationId.equals(result.mutationId())
+                        && creation.payloadHash.equals(submittedPayloadHash)
+                        && Objects.equals(creation.coreCreationToken, saveToken)
+                        && isCurrentServerConnection(saveToken) && saveToken.source().authorityEpoch() == creation.coreCreationEpoch
+                        && state.session().baselineRevision() == 1L && sameCoreSessionBaseline(state.session(), authoritativePayload)
+                        && matchesActiveCorePublication(state.session())) {
+                        CoreCreationAcknowledgement acknowledgement = new CoreCreationAcknowledgement(result.resource(), saveToken,
+                            creation.coreCreationEpoch, result.requestId(), result.mutationId(), result.payloadHash(),
+                            catalogBindingOf(creation.resource), state.session().activeAuthoringChecksum(), authoritativePayload);
+                        coreGraphEditorSessions.put(key, new CoreGraphSessionState(state.session(), state.token(), state.stale(),
+                            state.baselineProof(), acknowledgement));
+                    }
+                }
+            }
+        }
+        return settlement;
+    }
+
+    public boolean claimCoreCreationProjectionHandoff(CoreGraphEditorSession session, CoreGraphUiProjection.EditorSnapshot before) {
+        if (session == null || before == null || before.owner() != session || before.document().revision() != 0L) return false;
+        ServerResourceLocator resource = session.resource();
+        if (!resource.equals(before.document().resource())) return false;
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        CoreGraphSessionKey key = new CoreGraphSessionKey(resource.serverId().canonicalText(), type, resource.id());
+        synchronized (serverConnectionGenerationLock) {
+            synchronized (coreGraphEditorSessions) {
+                CoreGraphSessionState state = coreGraphEditorSessions.get(key);
+                CoreCreationAcknowledgement proof = state != null ? state.creationAcknowledgement() : null;
+                if (state == null || state.session() != session || state.stale() || proof == null
+                    || !Objects.equals(state.token(), proof.token()) || !isCurrentServerConnection(proof.token())
+                    || proof.token().source().authorityEpoch() != proof.authorityEpoch()
+                    || session.baselineRevision() != 1L || !proof.resource().equals(resource)
+                    || !before.document().catalogBinding().equals(proof.initialBinding())
+                    || !session.catalogBinding().equals(proof.initialBinding())
+                    || !session.activeAuthoringChecksum().equals(proof.authoringChecksum())
+                    || !matchesActiveCorePublication(session) || !sameCoreSessionBaseline(session, proof.payload())) return false;
+                GraphResourceState head = proof.token().source().resourceRevisionReconciler().graphState(resource).orElse(null);
+                if (head == null || head.deleted() || head.revision() != 1L || !head.mutationId().equals(proof.mutationId())
+                    || !head.protocolHash().equals(proof.protocolHash())) return false;
+                coreGraphEditorSessions.put(key, new CoreGraphSessionState(session, state.token(), false, state.baselineProof(), null));
+                return true;
+            }
+        }
     }
 
     private CoreGraphSaveSettlement rejectCoreGraphSaveSettlement(ServerConnectionToken saveToken,
@@ -10415,7 +10902,10 @@ public class FlowManager {
         if (state == null || state.session() == null) {
             return false;
         }
+        CreationTransaction creation = coreCreationDraft(state.session());
+        if (creation != null && !creation.isTerminal()) return true;
         if (state.session().baselineRevision() == 0L) {
+            if (creation != null) coreCreationDrafts.remove(creation.key, creation);
             if (!coreGraphEditorSessions.remove(key, state)) {
                 return false;
             }
@@ -10438,6 +10928,7 @@ public class FlowManager {
     }
 
     private void clearCoreGraphEditorSessions(String serverId) {
+        refreshCorePreparations(serverId, true);
         if (serverId == null || serverId.isBlank()) {
             return;
         }
@@ -10459,6 +10950,7 @@ public class FlowManager {
     }
 
     private void markCoreGraphEditorSessionsStale(String serverId) {
+        refreshCorePreparations(serverId, true);
         if (serverId == null || serverId.isBlank()) {
             return;
         }
@@ -10798,18 +11290,53 @@ public class FlowManager {
                 return;
             }
             try {
-                if (installMarketplaceBundle(serverId, listing, version, payloadJson)) {
-                    result.complete(true);
+                JsonElement candidate = JsonParser.parseString(payloadJson);
+                if (candidate.isJsonObject() && candidate.getAsJsonObject().has("assets")) {
+                    installMarketplaceBundle(serverId, listing, version, payloadJson)
+                        .whenComplete((saved, failure) -> result.complete(failure == null && Boolean.TRUE.equals(saved)));
                     return;
                 }
-                Async<Boolean> save = switch (listing.type) {
-                    case "FLOW" -> saveMarketplaceFlow(serverId, FlowJson.graph(FlowJson.parse(payloadJson).getAsJsonObject()));
-                    case "UI" -> saveMarketplaceGui(serverId, (GuiDefinition) ReSyncResourceType.GUI.deserialize(payloadJson));
-                    case "TAB_LIST" -> saveMarketplaceTab(serverId, (TabDefinition) ReSyncResourceType.TAB.deserialize(payloadJson));
-                    case "SCOREBOARD" -> saveMarketplaceScoreboard(serverId, (ScoreboardDefinition) ReSyncResourceType.SCOREBOARD.deserialize(payloadJson));
-                    case "CUSTOM_CONTENT", "RESYNC_CONTENT" -> saveMarketplaceFlow(serverId, FlowJson.graph(FlowJson.parse(payloadJson).getAsJsonObject()));
-                    default -> Async.completed(false);
+                ReSyncResourceType resourceType = switch (listing.type) {
+                    case "FLOW" -> ReSyncResourceType.FLOW;
+                    case "UI" -> ReSyncResourceType.GUI;
+                    case "TAB_LIST" -> ReSyncResourceType.TAB;
+                    case "SCOREBOARD" -> ReSyncResourceType.SCOREBOARD;
+                    case "CUSTOM_CONTENT", "RESYNC_CONTENT" -> ReSyncResourceType.CUSTOM_CONTENT;
+                    default -> null;
                 };
+                if (resourceType == null) {
+                    result.complete(false);
+                    return;
+                }
+                JsonObject source = JsonParser.parseString(payloadJson).getAsJsonObject();
+                if (resourceType == ReSyncResourceType.CUSTOM_CONTENT && source.has("nodes")) {
+                    CustomContentDefinition content = CustomContentGraphAdapter.toDefinition(FlowJson.graph(source));
+                    if (content == null) {
+                        result.complete(false);
+                        return;
+                    }
+                    source = JsonParser.parseString(resourceType.serialize(content)).getAsJsonObject();
+                }
+                if (resourceType.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+                    JsonObject graph = source.has("graph") ? source.getAsJsonObject("graph") : source;
+                    if (!graph.has("resource")) {
+                        result.complete(false);
+                        return;
+                    }
+                    ServerResourceLocator declared = IdentityCodec.decodeLocator(CanonicalCodec.decodePermissive(graph.get("resource").toString()));
+                    resourceType = ReSyncResourceType.byTypeId(declared.resourceType().value());
+                    if (resourceType == null || !resourceType.isGraph()) {
+                        result.complete(false);
+                        return;
+                    }
+                }
+                String sourceId = resourceType.isGraph() && coreGraphAuthorityEnabled(serverId)
+                    ? locatorOf(importedCorePayload(resourceType, source)).id() : text(source, "id");
+                String id = newResourceId();
+                String name = listing.title == null || listing.title.isBlank() ? sourceId : listing.title;
+                Async<Boolean> save = importResource(serverId, resourceType.typeId(), id, name,
+                    canonicalResourcePath(resourceType, id, "Marketplace/" + safeFolderName(name) + ".json"), source,
+                    Map.of(ReSyncProjectMetadata.resourceKey(resourceType.typeId(), sourceId), id));
                 save.whenComplete((saved, failure) -> result.complete(failure == null && Boolean.TRUE.equals(saved)));
             } catch (Exception e) {
                 result.complete(false);
@@ -10821,62 +11348,14 @@ public class FlowManager {
         return result;
     }
 
-    private Async<Boolean> saveMarketplaceFlow(String serverId, FlowGraph graph) {
-        if (graph == null || graph.getId() == null || graph.getId().isBlank()) {
-            return Async.completed(false);
-        }
-        CustomContentDefinition content = CustomContentGraphAdapter.toDefinition(graph);
-        ReSyncResourceType graphType = ReSyncResourceType.byTypeId(graph.getResourceType());
-        ReSyncResourceType type = content != null ? ReSyncResourceType.CUSTOM_CONTENT : graphType != null && graphType.isGraph() ? graphType : ReSyncResourceType.FLOW;
-        String id = content != null ? content.getId() : graph.getId();
-        String name = content != null ? content.getDisplayName() : graph.getId();
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, type, id, name);
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        ReSyncResourceType saveType = graphType != null && graphType.isGraph() ? graphType
-            : graph.isFunction() ? ReSyncResourceType.FUNCTION : ReSyncResourceType.FLOW;
-        saveGraph(serverId, saveType, graph, ticket);
-        return completion;
-    }
-
-    private Async<Boolean> saveMarketplaceGui(String serverId, GuiDefinition gui) {
-        if (gui == null || gui.getId() == null || gui.getId().isBlank()) {
-            return Async.completed(false);
-        }
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, ReSyncResourceType.GUI, gui.getId(), gui.getTitle());
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        saveGui(serverId, gui, ticket);
-        return completion;
-    }
-
-    private Async<Boolean> saveMarketplaceTab(String serverId, TabDefinition tab) {
-        if (tab == null || tab.getId() == null || tab.getId().isBlank()) {
-            return Async.completed(false);
-        }
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, ReSyncResourceType.TAB, tab.getId(), tab.getId());
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        saveTab(serverId, tab, ticket);
-        return completion;
-    }
-
-    private Async<Boolean> saveMarketplaceScoreboard(String serverId, ScoreboardDefinition scoreboard) {
-        if (scoreboard == null || scoreboard.getId() == null || scoreboard.getId().isBlank()) {
-            return Async.completed(false);
-        }
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, ReSyncResourceType.SCOREBOARD,
-            scoreboard.getId(), scoreboard.getTitle());
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        saveScoreboard(serverId, scoreboard, ticket);
-        return completion;
-    }
-
-    public boolean installMarketplaceBundle(String serverId, MarketplaceModels.Listing listing, MarketplaceModels.Version version, String payloadJson) {
+    public Async<Boolean> installMarketplaceBundle(String serverId, MarketplaceModels.Listing listing, MarketplaceModels.Version version, String payloadJson) {
         JsonElement parsed = JsonParser.parseString(payloadJson);
         if (!parsed.isJsonObject()) {
-            return false;
+            return Async.completed(false);
         }
         JsonObject bundle = parsed.getAsJsonObject();
         if (!bundle.has("assets") || !bundle.get("assets").isJsonArray()) {
-            return false;
+            return Async.completed(false);
         }
         String folderName = text(bundle, "folderName");
         if (folderName.isBlank()) {
@@ -10890,11 +11369,53 @@ public class FlowManager {
         Set<String> previousKeys = installed == null ? new HashSet<>() : new HashSet<>(installed.resourceKeys());
         JsonArray assets = bundle.getAsJsonArray("assets");
         List<String> resourceKeys = new ArrayList<>();
-        List<Async<Boolean>> assetImports = new ArrayList<>();
+        if (assets.isEmpty() || assets.size() > CoreResourceCopies.MAX_RESOURCES) return Async.completed(false);
+        Map<ServerResourceLocator, GraphDocument> graphs = new LinkedHashMap<>();
+        Map<ServerResourceLocator, JsonElement> graphAssets = new LinkedHashMap<>();
+        List<JsonElement> orderedAssets = new ArrayList<>();
         for (JsonElement element : assets) {
-            if (element == null || !element.isJsonObject()) {
-                continue;
+            if (!element.isJsonObject()) throw new IllegalArgumentException("Bundle Resource Is Invalid");
+            JsonObject asset = element.getAsJsonObject();
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(text(asset, "type"));
+            if (type == null || text(asset, "id").isBlank() || !asset.has("payload") || !asset.get("payload").isJsonObject()) {
+                throw new IllegalArgumentException("Bundle Resource Is Invalid");
             }
+            if (type.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+                Object payload = importedCorePayload(type, asset.getAsJsonObject("payload"));
+                GraphDocument graph = payload instanceof GraphDocument value ? value : ((FunctionSourceDocument) payload).graph();
+                CatalogAuthoringPublication publication = activeAuthoringPublication(creationLocator(serverId, type, text(asset, "id"))).orElseThrow();
+                if (!graph.resource().id().equals(text(asset, "id"))
+                    || !graph.catalogBinding().catalogChecksum().equals(publication.binding().catalogChecksum())
+                    || !graph.catalogBinding().bindingManifestHash().equals(publication.binding().bindingManifestHash())
+                    || graphs.putIfAbsent(graph.resource(), graph) != null) {
+                    throw new IllegalArgumentException("Imported Graph Requires A Matching Catalog");
+                }
+                graphAssets.put(graph.resource(), element);
+            } else orderedAssets.add(element);
+        }
+        if (!graphs.isEmpty()) {
+            ServerResourceLocator first = graphs.keySet().iterator().next();
+            if (graphs.keySet().stream().anyMatch(resource -> !resource.serverId().equals(first.serverId()))) {
+                throw new IllegalArgumentException("Imported Copy Set Must Have One Source Server");
+            }
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(first.resourceType().value());
+            CatalogAuthoringPublication publication = activeAuthoringPublication(creationLocator(serverId, type, first.id())).orElseThrow();
+            List<JsonElement> graphOrder = CoreResourceCopies.order(graphs, copyCallables(serverId, publication, Map.of())).stream()
+                .map(graphAssets::get).toList();
+            orderedAssets.addAll(0, graphOrder);
+        }
+        Async<Boolean> assetImports = Async.completed(true);
+        Map<String, String> imported = new LinkedHashMap<>();
+        for (JsonElement element : assets) {
+            if (element != null && element.isJsonObject()) {
+                JsonObject asset = element.getAsJsonObject();
+                String key = ReSyncProjectMetadata.resourceKey(text(asset, "type"), text(asset, "id"));
+                if (imported.putIfAbsent(key, newResourceId()) != null) {
+                    throw new IllegalArgumentException("Bundle Contains A Duplicate Resource Identity");
+                }
+            }
+        }
+        for (JsonElement element : orderedAssets) {
             JsonObject asset = element.getAsJsonObject();
             String type = text(asset, "type");
             String id = text(asset, "id");
@@ -10902,42 +11423,38 @@ public class FlowManager {
             if (type.isBlank() || id.isBlank() || !asset.has("payload")) {
                 continue;
             }
-            assetImports.add(importMarketplaceBundleAsset(serverId, type, id, displayName, asset.get("payload")));
+            String sourceId = id;
+            id = imported.get(ReSyncProjectMetadata.resourceKey(type, sourceId));
+            String name = displayName.isBlank() ? sourceId : displayName;
             String folder = rootFolder + "/" + marketplaceBundleFolder(type);
             ensureMarketplaceFolder(metadata, folder);
-            metadata.putResource(type, id, displayName.isBlank() ? id : displayName, folder, metadata.nextResourceSortOrder());
+            String path = canonicalResourcePath(ReSyncResourceType.byTypeId(type), id, folder + "/" + safeFolderName(name) + ".json");
+            String targetId = id;
+            assetImports = assetImports.thenCompose(saved -> Boolean.TRUE.equals(saved)
+                ? importResource(serverId, type, targetId, name, path, asset.getAsJsonObject("payload"), imported)
+                : Async.completed(false));
+            metadata.putResource(type, id, name, path, metadata.nextResourceSortOrder());
             resourceKeys.add(ReSyncProjectMetadata.resourceKey(type, id));
         }
-        if (!assetImports.isEmpty()) {
-            Async.allOf(assetImports.toArray(Async[]::new)).join();
-        }
-        boolean assetsSaved = !assetImports.isEmpty() && assetImports.stream().map(Async::join).allMatch(Boolean::booleanValue);
-        if (!assetsSaved) {
-            for (String key : resourceKeys) {
-                ProjectResource resource = metadata.editor.resourceByKey(key) != null ? projectResource(metadata.editor.resourceByKey(key)) : null;
+        String bundleName = folderName;
+        return assetImports.thenCompose(assetsSaved -> {
+            if (!Boolean.TRUE.equals(assetsSaved)) return Async.completed(false);
+            ProjectMetadataEdit latest = editProjectMetadata(serverId);
+            metadata.folders().forEach(folder -> latest.putFolder(folder.path(), folder.parentPath(), folder.name(), folder.sortOrder(), folder.collapsed()));
+            previousKeys.removeAll(resourceKeys);
+            for (String key : previousKeys) {
+                ProjectResource resource = latest.editor.resourceByKey(key) != null ? projectResource(latest.editor.resourceByKey(key)) : null;
                 if (resource != null) {
                     deleteMarketplaceBundleResource(serverId, resource);
                 }
             }
-            resourceKeys.forEach(metadata::removeResource);
-            metadata.folders().stream().filter(folder -> folder.path().equals(rootFolder) || folder.path().startsWith(rootFolder + "/"))
-                .map(ProjectFolder::path).forEach(metadata::removeFolder);
-            throw new IllegalStateException("Marketplace bundle resources failed to save");
-        }
-        previousKeys.removeAll(resourceKeys);
-        for (String key : previousKeys) {
-            ProjectResource resource = metadata.editor.resourceByKey(key) != null ? projectResource(metadata.editor.resourceByKey(key)) : null;
-            if (resource != null) {
-                deleteMarketplaceBundleResource(serverId, resource);
-            }
-        }
-        previousKeys.forEach(metadata::removeResource);
-        metadata.putBundle(new ProjectBundle(listing.marketplaceSlug, listing.slug,
-            listing.title != null && !listing.title.isBlank() ? listing.title : folderName,
-            version != null ? version.id : "", version != null ? version.version : "", rootFolder,
-            listing.iconMediaId, true, resourceKeys));
-        saveProjectMetadata(metadata, true);
-        return true;
+            previousKeys.forEach(latest::removeResource);
+            latest.putBundle(new ProjectBundle(listing.marketplaceSlug, listing.slug,
+                listing.title != null && !listing.title.isBlank() ? listing.title : bundleName,
+                version != null ? version.id : "", version != null ? version.version : "", rootFolder,
+                listing.iconMediaId, true, resourceKeys));
+            return saveProjectMetadataSettled(latest, true);
+        });
     }
 
     public void deleteMarketplaceBundle(String serverId, ReSyncProjectMetadata.InstalledBundleEntry bundle) {
@@ -11023,97 +11540,253 @@ public class FlowManager {
         }
     }
 
-    private Async<Boolean> importMarketplaceBundleAsset(String serverId, String type, String id, String displayName, JsonElement payload) {
-        return switch (type) {
-            case ReSyncResourceDragPayload.COMMAND -> {
-                FlowGraph graph = FlowJson.graph(payload.getAsJsonObject());
-                if (graph != null) {
-                    graph.setId(id);
-                    yield saveMarketplaceFlow(serverId, graph).thenApply(saved -> {
-                        if (saved) {
-                            setCommandBinding(serverId, id, displayName.isBlank() ? id : displayName);
-                        }
-                        return saved;
+    private CoreResourceCopies.Callables copyCallables(String serverId, CatalogAuthoringPublication publication,
+                                                       Map<ServerResourceLocator, ServerResourceLocator> copies) {
+        NodeRegistry.CanonicalCatalogAuthority catalog = nodeRegistry.getCanonicalCatalogAuthority(serverId)
+            .orElseThrow(() -> new IllegalStateException("Copy Requires The Current Callable Catalog"));
+        if (publication == null || catalog.generation() != publication.binding().generation()
+            || !catalog.checksum().equals(publication.binding().catalogChecksum().canonicalText())) {
+            throw new IllegalStateException("Copy Catalog Publication Changed");
+        }
+        ReSyncFlowClient client = connectionManager.getFlowClient(serverId);
+        if (client == null) throw new IllegalStateException("Copy Connection Is Unavailable");
+        Map<ServerResourceLocator, Long> revisions = new LinkedHashMap<>();
+        copies.values().stream().filter(resource -> "function".equals(resource.resourceType().value())).forEach(resource ->
+            client.resourceRevisionReconciler().graphHead(resource).filter(state -> !state.deleted())
+                .ifPresent(state -> revisions.put(resource, state.revision())));
+        CoreResourceCopies.Callables result = CoreResourceCopies.callables(publication.binding(), catalog.content(), revisions);
+        if (nodeRegistry.getCanonicalCatalogAuthority(serverId).orElse(null) != catalog
+            || client.activeAuthoringPublication().orElse(null) != publication) {
+            throw new IllegalStateException("Copy Catalog Changed During Preparation");
+        }
+        return result;
+    }
+
+    private Async<Boolean> awaitCopiedFunction(ServerConnectionToken token, ServerResourceLocator function,
+                                               CatalogBinding previousBinding) {
+        Async<Boolean> result = Async.pending();
+        awaitCopiedFunction(token, function, previousBinding, null, Clock.system().millis() + 15_000L, result);
+        return result;
+    }
+
+    private void awaitCopiedFunction(ServerConnectionToken token, ServerResourceLocator function,
+                                      CatalogBinding previousBinding, CatalogBinding inspectedBinding,
+                                      long deadline, Async<Boolean> result) {
+        if (result.isDone()) return;
+        if (!isCurrentServerConnection(token) || Clock.system().millis() >= deadline) {
+            result.complete(false);
+            return;
+        }
+        CatalogAuthoringPublication publication = activeAuthoringPublication(function).orElse(null);
+        CatalogBinding checked = inspectedBinding;
+        if (publication != null && !publication.binding().equals(previousBinding)
+            && !publication.binding().equals(inspectedBinding)) {
+            NodeRegistry.CanonicalCatalogAuthority catalog = nodeRegistry.getCanonicalCatalogAuthority(token.serverId()).orElse(null);
+            if (catalog != null && catalog.generation() == publication.binding().generation()
+                && catalog.checksum().equals(publication.binding().catalogChecksum().canonicalText())
+                && token.source().resourceRevisionReconciler().graphHead(function).filter(state -> !state.deleted()).isPresent()) {
+                try {
+                    copyCallables(token.serverId(), publication, Map.of(function, function)).require(function);
+                    result.complete(true);
+                    return;
+                } catch (IllegalArgumentException unavailable) {
+                    checked = publication.binding();
+                } catch (IllegalStateException unavailable) {
+                    if (!isCurrentServerConnection(token)) {
+                        result.complete(false);
+                        return;
+                    }
+                }
+            }
+        }
+        CatalogBinding next = checked;
+        try {
+            TaskSchedulers.current().schedule(() -> awaitCopiedFunction(token, function, previousBinding, next, deadline, result),
+                Duration.ofMillis(100L));
+        } catch (RuntimeException unavailable) {
+            result.complete(false);
+        }
+    }
+
+    public Async<Boolean> duplicateResourceSet(String serverId, List<ProjectResource> resources,
+                                                Map<String, String> identities,
+                                                Map<String, CreationMetadataIntent> presentations) {
+        try {
+            if (resources.isEmpty() || resources.size() > CoreResourceCopies.MAX_RESOURCES
+                || resources.size() != identities.size() || resources.size() != presentations.size()) {
+                throw new IllegalArgumentException("Copy Set Is Invalid");
+            }
+            ReSyncFlowClient client = ensureSubscribedFlowClient(serverId);
+            ServerConnectionToken token = captureServerConnectionToken(serverId, client);
+            if (client == null || !isCurrentServerConnection(token)) return Async.completed(false);
+            Map<ServerResourceLocator, GraphDocument> graphs = new LinkedHashMap<>();
+            Map<String, GraphResourceState> baselines = new LinkedHashMap<>();
+            Map<ServerResourceLocator, ProjectResource> indexed = new LinkedHashMap<>();
+            for (ProjectResource resource : resources) {
+                ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.type());
+                if (type == null || !identities.containsKey(resource.key()) || !presentations.containsKey(resource.key())) {
+                    throw new IllegalArgumentException("Copy Resource Is Invalid");
+                }
+                if (type.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+                    ServerResourceLocator origin = creationLocator(serverId, type, resource.id());
+                    GraphResourceState state = client.resourceRevisionReconciler().graphState(origin).filter(GraphResourceState::live)
+                        .orElseThrow(() -> new IllegalStateException("Load The Graph Before Copying Its Folder"));
+                    GraphDocument graph = state.graphDocument() != null ? state.graphDocument() : state.functionSourceDocument().graph();
+                    graphs.put(origin, graph);
+                    baselines.put(resource.key(), state);
+                    indexed.put(origin, resource);
+                }
+            }
+            CatalogAuthoringPublication publication = graphs.isEmpty() ? null : activeAuthoringPublication(graphs.keySet().iterator().next()).orElseThrow();
+            List<ProjectResource> ordered = new ArrayList<>();
+            if (!graphs.isEmpty()) CoreResourceCopies.order(graphs, copyCallables(serverId, publication, Map.of()))
+                .forEach(resource -> ordered.add(indexed.get(resource)));
+            resources.stream().filter(resource -> !baselines.containsKey(resource.key())).forEach(ordered::add);
+            Async<Boolean> result = Async.completed(true);
+            for (ProjectResource resource : ordered) {
+                result = result.thenCompose(saved -> {
+                    if (!saved || !isCurrentServerConnection(token)) return Async.completed(false);
+                    GraphResourceState baseline = baselines.get(resource.key());
+                    if (baseline != null && client.resourceRevisionReconciler().graphState(baseline.resource())
+                        .filter(GraphResourceState::live).isEmpty()) return Async.completed(false);
+                    CatalogBinding before = client.activeAuthoringPublication().map(CatalogAuthoringPublication::binding).orElse(null);
+                    return duplicateResourceSettled(serverId, resource, identities, presentations.get(resource.key())).thenCompose(committed -> {
+                        if (!committed || !"function".equals(resource.type()) || baseline == null) return Async.completed(committed);
+                        return awaitCopiedFunction(token, creationLocator(serverId, ReSyncResourceType.FUNCTION,
+                            identities.get(resource.key())), before);
                     });
-                }
-                yield Async.completed(false);
+                });
             }
-            case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION -> {
-                FlowGraph graph = FlowJson.graph(payload.getAsJsonObject());
-                if (graph != null) {
-                    graph.setId(id);
-                    yield saveMarketplaceFlow(serverId, graph);
-                }
-                yield Async.completed(false);
-            }
-            case ReSyncResourceDragPayload.CUSTOM_CONTENT -> {
-                CustomContentDefinition content = (CustomContentDefinition) ReSyncResourceType.CUSTOM_CONTENT.deserialize(FlowJson.write(payload));
-                if (content != null) {
-                    content.setId(id);
-                    yield saveMarketplaceCustomContent(serverId, content);
-                }
-                yield Async.completed(false);
-            }
-            case ReSyncResourceDragPayload.GUI -> {
-                GuiDefinition gui = (GuiDefinition) ReSyncResourceType.GUI.deserialize(FlowJson.write(payload));
-                if (gui != null) {
-                    gui.setId(id);
-                    yield saveMarketplaceGui(serverId, gui);
-                }
-                yield Async.completed(false);
-            }
-            case ReSyncResourceDragPayload.SCOREBOARD -> {
-                ScoreboardDefinition scoreboard = (ScoreboardDefinition) ReSyncResourceType.SCOREBOARD.deserialize(FlowJson.write(payload));
-                if (scoreboard != null) {
-                    scoreboard.setId(id);
-                    yield saveMarketplaceScoreboard(serverId, scoreboard);
-                }
-                yield Async.completed(false);
-            }
-            case ReSyncResourceDragPayload.TAB -> {
-                TabDefinition tab = (TabDefinition) ReSyncResourceType.TAB.deserialize(FlowJson.write(payload));
-                if (tab != null) {
-                    tab.setId(id);
-                    yield saveMarketplaceTab(serverId, tab);
-                }
-                yield Async.completed(false);
-            }
-            case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
-                 ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
-                 ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
-                ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
-                JsonObject resource = payload != null && payload.isJsonObject() ? payload.getAsJsonObject() : null;
-                if (resourceType != null && resource != null) {
-                    resource.addProperty("id", id);
-                    yield saveMarketplaceJsonResource(serverId, resourceType, resource, displayName);
-                }
-                yield Async.completed(false);
-            }
-            default -> Async.completed(false);
+            return result;
+        } catch (RuntimeException invalid) {
+            return Async.failed(invalid);
+        }
+    }
+
+    private Async<Boolean> duplicateResourceSettled(String serverId, ProjectResource resource,
+                                                     Map<String, String> identities, CreationMetadataIntent presentation) {
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.type());
+        Async<Boolean> result = Async.pending();
+        if (type.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+            Map<ServerResourceLocator, ServerResourceLocator> copies = new LinkedHashMap<>();
+            identities.forEach((key, id) -> {
+                int separator = key.indexOf(':');
+                ReSyncResourceType copied = separator > 0 ? ReSyncResourceType.byTypeId(key.substring(0, separator)) : null;
+                if (copied == null) throw new IllegalArgumentException("Copied Resource Identity Is Invalid");
+                copies.put(creationLocator(serverId, copied, key.substring(separator + 1)), creationLocator(serverId, copied, id));
+            });
+            ReSyncFlowClient client = connectionManager.getFlowClient(serverId);
+            if (client == null || !client.sendCoreGraphDuplicate(type, resource.id(), identities.get(resource.key()), presentation,
+                copies, result::complete)) result.complete(false);
+            return result;
+        }
+        Object source = switch (type) {
+            case FLOW, FUNCTION, COMMAND -> getGraph(serverId, type, resource.id());
+            case CUSTOM_CONTENT -> getCustomContent(serverId, resource.id());
+            case GUI -> getGui(serverId, resource.id());
+            case SCOREBOARD -> getScoreboard(serverId, resource.id());
+            case TAB -> getTab(serverId, resource.id());
+            default -> getJsonResource(serverId, type, resource.id());
         };
+        if (source == null) return Async.completed(false);
+        JsonObject payload = ResourceCopies.copy(JsonParser.parseString(type.serialize(source)).getAsJsonObject(),
+            resource.type(), presentation.id(), identities);
+        payload.addProperty("displayName", presentation.name());
+        CreationAdmission admission = beginResourceCreation(serverId, type, presentation.id(), payload.toString(), presentation,
+            null, committed -> result.complete(committed != null));
+        if (admission.rejected()) result.complete(false);
+        return result;
     }
 
-    private Async<Boolean> saveMarketplaceCustomContent(String serverId, CustomContentDefinition content) {
-        if (content == null || content.getId() == null || content.getId().isBlank()) {
+    private Async<Boolean> importResource(String serverId, String type, String id, String name, String path,
+                                           JsonObject payload, Map<String, String> identities) {
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        if (resourceType == null || identities.size() > CoreResourceCopies.MAX_RESOURCES) {
             return Async.completed(false);
         }
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, ReSyncResourceType.CUSTOM_CONTENT,
-            content.getId(), content.getDisplayName());
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        saveCustomContent(serverId, content, ticket);
+        ServerConnectionToken copyToken = captureServerConnectionToken(serverId);
+        CatalogBinding copyBinding = resourceType == ReSyncResourceType.FUNCTION && coreGraphAuthorityEnabled(serverId)
+            ? activeAuthoringPublication(creationLocator(serverId, resourceType, id)).map(CatalogAuthoringPublication::binding).orElse(null) : null;
+        Async<Boolean> completion = Async.pending();
+        CreationMetadataIntent metadata = new CreationMetadataIntent(type, id, name, path, "",
+            editProjectMetadata(serverId).nextResourceSortOrder(), false);
+        Consumer<CreationResult> observer = result -> completion.complete(result != null);
+        CreationAdmission admission;
+        if (resourceType.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+            admission = importCoreResource(serverId, resourceType, id, payload, metadata, identities, observer);
+        } else {
+            JsonObject copied = ResourceCopies.copy(payload, type, id, serverId, identities);
+            copied.addProperty("displayName", name);
+            admission = beginResourceCreation(serverId, resourceType, id, copied.toString(), metadata, null, observer);
+        }
+        if (admission.rejected()) {
+            completion.complete(false);
+        }
+        if (resourceType == ReSyncResourceType.FUNCTION && coreGraphAuthorityEnabled(serverId)) {
+            return completion.thenCompose(saved -> saved
+                ? awaitCopiedFunction(copyToken, creationLocator(serverId, resourceType, id), copyBinding) : Async.completed(false));
+        }
         return completion;
     }
 
-    private Async<Boolean> saveMarketplaceJsonResource(String serverId, ReSyncResourceType type, JsonObject resource, String displayName) {
-        String id = type.extractId(resource);
-        if (id == null || id.isBlank()) {
-            return Async.completed(false);
+    private Object importedCorePayload(ReSyncResourceType type, JsonObject payload) {
+        Object decoded;
+        if (payload.has(CoreGraphAssetCodec.CORE_PAYLOAD_KIND)) {
+            CoreGraphAssetCodec.Asset asset = new CoreGraphAssetCodec().decode(CanonicalCodec.decodePermissive(payload.toString()));
+            decoded = asset.graphDocument() != null ? asset.graphDocument() : asset.functionSourceDocument();
+        } else {
+            decoded = type == ReSyncResourceType.FUNCTION
+                ? FunctionSourceDocumentCodec.INSTANCE.decode(CanonicalCodec.decodePermissive(payload.toString()))
+                : GraphDocumentCodec.INSTANCE.decode(CanonicalCodec.decodePermissive(payload.toString()));
         }
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, type, id, displayName.isBlank() ? id : displayName);
-        Async<Boolean> completion = saveTicketCompletion(ticket);
-        saveJsonResource(serverId, type, resource, ticket);
-        return completion;
+        ServerResourceLocator resource = locatorOf(decoded);
+        if (resource == null || !type.typeId().equals(resource.resourceType().value())
+            || !OwnerId.of("restudio.resync").equals(resource.owner())) {
+            throw new IllegalArgumentException("Imported Core Resource Has A Different Typed Identity");
+        }
+        return decoded;
+    }
+
+    private CreationAdmission importCoreResource(String serverId, ReSyncResourceType type, String id, JsonObject payload,
+                                                  CreationMetadataIntent metadata, Map<String, String> identities,
+                                                  Consumer<CreationResult> observer) {
+        try {
+            Object source = importedCorePayload(type, payload);
+            GraphDocument graph = source instanceof GraphDocument document ? document : ((FunctionSourceDocument) source).graph();
+            ServerResourceLocator origin = graph.resource();
+            ServerResourceLocator target = creationLocator(serverId, type, id);
+            CatalogAuthoringPublication publication = activeAuthoringPublication(target).orElse(null);
+            if (publication == null || publication.binding() == null) {
+                return rejectedCreationAdmission("Imported Graph Requires A Matching Catalog");
+            }
+            Map<ServerResourceLocator, ServerResourceLocator> copies = new LinkedHashMap<>();
+            identities.forEach((key, destination) -> {
+                int separator = key.indexOf(':');
+                ReSyncResourceType copiedType = separator > 0
+                    ? ReSyncResourceType.byTypeId(key.substring(0, separator).toLowerCase(Locale.ROOT)) : null;
+                if (copiedType == null || separator == key.length() - 1) {
+                    throw new IllegalArgumentException("Imported Resource Identity Is Invalid");
+                }
+                ServerResourceLocator from = new ServerResourceLocator(origin.serverId(),
+                    ContractRef.of(origin.owner(), ResourceTypeId.of(copiedType.typeId())), key.substring(separator + 1));
+                copies.put(from, creationLocator(serverId, copiedType, destination));
+            });
+            if (!target.equals(copies.get(origin))) {
+                return rejectedCreationAdmission("Imported Resource Does Not Match Its Copied Set");
+            }
+            CoreResourceCopies.Callables callables = copyCallables(serverId, publication, copies);
+            Object copied = source instanceof GraphDocument document
+                ? CoreResourceCopies.graph(document, target, 0L, publication.binding(), copies, callables)
+                : CoreResourceCopies.function((FunctionSourceDocument) source, target, 0L, publication.binding(), copies, callables);
+            ContentHash checksum = CatalogCachePublicationCodec.authoringPublicationChecksum(publication);
+            CoreGraphEditorSession session = copied instanceof GraphDocument document
+                ? new CoreGraphEditorSession(document, publication.binding(), checksum, catalogCapabilities(publication), publication.advertisedEditCapabilities())
+                : new CoreGraphEditorSession((FunctionSourceDocument) copied, publication.binding(), checksum,
+                    catalogCapabilities(publication), publication.advertisedEditCapabilities());
+            return beginCoreGraphCreation(new CoreTemplateIntent(target, metadata.name(), null, metadata, observer), session);
+        } catch (RuntimeException invalid) {
+            return rejectedCreationAdmission("Imported Core Resource Is Invalid");
+        }
     }
 
     private Async<Boolean> saveTicketCompletion(DesignerSaveNotifications.SaveTicket ticket) {
@@ -12746,10 +13419,21 @@ public class FlowManager {
         }
     }
 
+    private record CoreCreationAcknowledgement(ServerResourceLocator resource, ServerConnectionToken token,
+                                                long authorityEpoch, UUID requestId, UUID mutationId,
+                                                ContentHash protocolHash, CatalogBinding initialBinding,
+                                                ContentHash authoringChecksum, Object payload) {
+    }
+
     private record CoreGraphSessionState(CoreGraphEditorSession session, ServerConnectionToken token, boolean stale,
-                                         CoreBaselineProof baselineProof) {
+                                         CoreBaselineProof baselineProof, CoreCreationAcknowledgement creationAcknowledgement) {
+        private CoreGraphSessionState(CoreGraphEditorSession session, ServerConnectionToken token, boolean stale,
+                                      CoreBaselineProof baselineProof) {
+            this(session, token, stale, baselineProof, null);
+        }
+
         private CoreGraphSessionState(CoreGraphEditorSession session, ServerConnectionToken token, boolean stale) {
-            this(session, token, stale, null);
+            this(session, token, stale, null, null);
         }
 
         private CoreGraphSessionState(CoreGraphEditorSession session, ServerConnectionToken token) {
@@ -12761,7 +13445,7 @@ public class FlowManager {
                 return this;
             }
             return new CoreGraphSessionState(session, token, stale, new CoreBaselineProof(baseline,
-                session.baselineGraphDocument(), session.baselineFunctionSourceDocument()));
+                session.baselineGraphDocument(), session.baselineFunctionSourceDocument()), creationAcknowledgement);
         }
 
         private CoreGraphSessionState staleState() {
@@ -12965,7 +13649,8 @@ public class FlowManager {
                 if (baseline == null || !baseline.canSave()) {
                     return;
                 }
-                CoreGraphSessionState candidate = new CoreGraphSessionState(state.session(), token, false);
+                CoreGraphSessionState candidate = !state.stale() && Objects.equals(state.token(), token)
+                    ? state : new CoreGraphSessionState(state.session(), token, false);
                 CoreGraphSessionState reconciled = reconcileCoreGraphSession(key, candidate, token);
                 coreGraphEditorSessions.put(key, reconciled);
             }
@@ -13716,24 +14401,21 @@ public class FlowManager {
         return changed[0];
     }
 
+    public static String newResourceId() {
+        return "r_" + UUID.randomUUID().toString().replace("-", "");
+    }
+
     public static String canonicalResourcePath(ReSyncResourceType type, String id, String path) {
         String normalizedId = id == null ? "" : id.trim();
         String normalizedPath = ReSyncProjectMetadata.normalizePath(path);
-        if (normalizedId.isBlank()) {
+        if (normalizedPath.toLowerCase(Locale.ROOT).endsWith(".json")) {
             return normalizedPath;
         }
         String folder = normalizedPath;
-        if (folder.toLowerCase(Locale.ROOT).endsWith(".json")) {
-            int separator = folder.lastIndexOf('/');
-            folder = separator < 0 ? "" : folder.substring(0, separator);
+        if (folder.isBlank() && type != null) {
+            folder = ReSyncProjectMetadata.normalizePath(type.defaultFolder());
         }
-        if (type != null) {
-            String root = ReSyncProjectMetadata.normalizePath(type.defaultFolder());
-            if (folder.isBlank() || !folder.equals(root) && !folder.startsWith(root + "/")) {
-                folder = root;
-            }
-        }
-        return ReSyncProjectMetadata.normalizePath(folder.isBlank()
+        return normalizedId.isBlank() ? folder : ReSyncProjectMetadata.normalizePath(folder.isBlank()
             ? normalizedId + ".json" : folder + "/" + normalizedId + ".json");
     }
 
@@ -14304,7 +14986,7 @@ public class FlowManager {
             }
         }
         if (coreGraphAuthorityEnabled(serverId)) {
-            String requestedId = flowId == null || flowId.isBlank() ? UUID.randomUUID().toString() : flowId;
+            String requestedId = flowId == null || flowId.isBlank() ? newResourceId() : flowId;
             CoreGraphDocumentAuthoringAdapter.RequestResult result = requestCoreGraphCreation(
                 serverId, type, requestedId, requestedId, null);
             if (!result.admitted()) {
@@ -14341,7 +15023,7 @@ public class FlowManager {
             }
         }
         if (coreGraphAuthorityEnabled(serverId)) {
-            String requestedId = commandId == null || commandId.isBlank() ? UUID.randomUUID().toString() : commandId;
+            String requestedId = commandId == null || commandId.isBlank() ? newResourceId() : commandId;
             CoreGraphDocumentAuthoringAdapter.RequestResult result = requestCoreGraphCreation(
                 serverId, type, requestedId, requestedId, null);
             if (!result.admitted()) {
@@ -14407,6 +15089,18 @@ public class FlowManager {
         if (type == null || !type.enabled() || id == null || id.isBlank()) {
             return null;
         }
+        if (templateName != null && templateName.stripLeading().startsWith("{")) {
+            JsonObject payload = JsonParser.parseString(templateName).getAsJsonObject();
+            if (id.equals(text(payload, "id"))) {
+                Object value = type.deserialize(payload.toString());
+                if (value instanceof CustomContentDefinition content) {
+                    applyCustomContentIdentity(content, id);
+                }
+                return value;
+            }
+        }
+        String name = folder != null && folder.endsWith(".json")
+            ? folder.substring(folder.lastIndexOf('/') + 1, folder.length() - 5) : id;
         return switch (type) {
             case FLOW, FUNCTION -> {
                 FlowGraph graph = createDefaultFlow(serverId, type == ReSyncResourceType.FUNCTION,
@@ -14421,7 +15115,7 @@ public class FlowManager {
                     graph.setFunctionOwner("server");
                     graph.setFunctionNamespace(serverId != null && !serverId.isBlank() ? serverId : "local");
                     graph.setFunctionVersion(1);
-                    graph.setFunctionDescription("Run " + id + ".");
+                    graph.setFunctionDescription("Run " + name + ".");
                 }
                 yield graph;
             }
@@ -14441,7 +15135,11 @@ public class FlowManager {
             case CUSTOM_CONTENT -> buildCustomContentForCreation(id, templateName);
             case VARIABLE_DEFINITION, TIMER_DEFINITION, SCHEDULE_DEFINITION, COMPONENT_BUILDER, HISTORY_TYPE_DEFINITION ->
                 buildAutomationResourceForCreation(type, id, templateName);
-            default -> defaultJsonResource(type, id, folder);
+            default -> {
+                JsonObject value = defaultJsonResource(type, id, folder);
+                value.addProperty("displayName", name);
+                yield value;
+            }
         };
     }
 
@@ -14933,44 +15631,9 @@ public class FlowManager {
         return content;
     }
 
-    public boolean renameFlow(String serverId, String flowId, String newFlowId) {
+    public boolean renameFlow(String serverId, String flowId, String name) {
         ReSyncResourceType type = getGraphType(serverId, flowId);
-        if (type != null) {
-            hydrateCoreGraphProjection(serverId, type, flowId);
-            if (coreGraphUiProjection.authoritative(serverId, type, flowId)) {
-                return false;
-            }
-        }
-        if (type == ReSyncResourceType.FUNCTION) {
-            return renameFunction(serverId, flowId, newFlowId);
-        }
-        if (type == ReSyncResourceType.COMMAND) {
-            FlowGraph graph = flowStore.get(serverId, type, flowId);
-            FlowNode start = commandStartNode(graph);
-            Object previousCommand = start != null && start.getInputValues() != null ? start.getInputValues().get("command") : null;
-            if (start != null && start.getInputValues() != null && normalizedCommandLabel(String.valueOf(previousCommand)).equals(normalizedCommandLabel(flowId))) {
-                start.getInputValues().put("command", normalizedCommandLabel(newFlowId));
-            }
-            boolean renamed = renameResource(flowStore, serverId, flowId, newFlowId, type, () -> {
-                if (start == null || start.getInputValues() == null) {
-                    return;
-                }
-                if (previousCommand != null) {
-                    start.getInputValues().put("command", previousCommand);
-                } else {
-                    start.getInputValues().remove("command");
-                }
-            });
-            if (!renamed && start != null && start.getInputValues() != null) {
-                if (previousCommand != null) {
-                    start.getInputValues().put("command", previousCommand);
-                } else {
-                    start.getInputValues().remove("command");
-                }
-            }
-            return renamed;
-        }
-        return type != null ? renameResource(flowStore, serverId, flowId, newFlowId, type) : false;
+        return type != null && renamePresentation(serverId, type, flowId, name);
     }
 
     public List<FunctionReference> analyzeFunctionReferences(String serverId, String functionId) {
@@ -15010,150 +15673,114 @@ public class FlowManager {
     }
 
     public boolean renameGui(String serverId, String guiId, String newGuiId) {
-        return renameResource(guiStore, serverId, guiId, newGuiId, ReSyncResourceType.GUI);
+        return renamePresentation(serverId, ReSyncResourceType.GUI, guiId, newGuiId);
     }
 
     public boolean renameScoreboard(String serverId, String scoreboardId, String newScoreboardId) {
-        return renameResource(scoreboardStore, serverId, scoreboardId, newScoreboardId, ReSyncResourceType.SCOREBOARD);
+        return renamePresentation(serverId, ReSyncResourceType.SCOREBOARD, scoreboardId, newScoreboardId);
     }
 
     public boolean renameTab(String serverId, String tabId, String newTabId) {
-        return renameResource(tabStore, serverId, tabId, newTabId, ReSyncResourceType.TAB);
+        return renamePresentation(serverId, ReSyncResourceType.TAB, tabId, newTabId);
     }
 
-    public boolean renameCustomContent(String serverId, String contentId, String newContentId) {
-        if (newContentId == null || newContentId.isBlank()) {
+    public boolean renameCustomContent(String serverId, String contentId, String name) {
+        return renamePresentation(serverId, ReSyncResourceType.CUSTOM_CONTENT, contentId, name);
+    }
+
+    public boolean renameJsonResource(String serverId, ReSyncResourceType type, String id, String name) {
+        return type != null && renamePresentation(serverId, type, id, name);
+    }
+
+    private boolean renamePresentation(String serverId, ReSyncResourceType type, String id, String name) {
+        if (name == null || name.isBlank() || name.contains("/") || name.contains("\\") || name.contains("..")
+            || name.chars().anyMatch(Character::isISOControl)) {
             return false;
         }
-        CustomContentDefinition content = customContentStore.get(serverId, contentId);
-        ReSyncFlowClient flowClient = ensureSubscribedFlowClient(serverId);
-        if (content == null || flowClient == null) return false;
-        String oldFlowId = content.getFlowId();
-        if (!customContentStore.rename(serverId, contentId, newContentId, this::applyCustomContentIdentity)) return false;
-        CustomContentDefinition renamed = customContentStore.get(serverId, newContentId);
-        if (renamed == null) {
-            customContentStore.restoreRename(serverId, newContentId, contentId, this::applyCustomContentIdentity);
+        ProjectMetadataEdit edit = editProjectMetadata(serverId);
+        ProjectResource resource = edit.resource(type.typeId(), id);
+        if (resource == null) {
             return false;
         }
-        String newFlowId = renamed.getFlowId();
-        if (oldFlowId != null && newFlowId != null && !oldFlowId.equals(newFlowId)) {
-            flowStore.rename(serverId, ReSyncResourceType.FLOW, oldFlowId, newFlowId, FlowGraph::setId);
+        String existing = resource.path();
+        int separator = existing.lastIndexOf('/');
+        String folder = existing.endsWith(".json") ? separator < 0 ? "" : existing.substring(0, separator) : existing;
+        String path = canonicalResourcePath(type, id, folder.isBlank() ? name + ".json" : folder + "/" + name + ".json");
+        if (edit.resources().stream().anyMatch(value -> !resource.key().equals(value.key()) && path.equals(value.path()))) {
+            return false;
         }
-        customContentStore.resolveDisplayName(serverId, contentId, newContentId);
-        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, ReSyncResourceType.CUSTOM_CONTENT,
-            newContentId, renamed.getDisplayName());
-        Async<SaveTicketSettlement> completion = saveTicketSettlement(ticket);
-        ServerConnectionToken token = captureServerConnectionToken(serverId, flowClient);
-        saveCustomContent(serverId, renamed, ticket);
-        SyncedResourceCache.SaveLease<CustomContentDefinition> lease = customContentStore.getDraftLease(serverId, newContentId);
-        completion.thenAccept(settlement -> ScreenManager.getInstance().execute(() -> runIfCurrentServerConnection(token, () -> {
-            if (settlement.saved()) {
-                flowClient.sendResourceDelete(ReSyncResourceType.CUSTOM_CONTENT, contentId);
-            } else if (settlement.currentAtFinish() && lease != null && lease.isCurrent()) {
-                customContentStore.restoreRename(serverId, newContentId, contentId, this::applyCustomContentIdentity);
-                if (oldFlowId != null && newFlowId != null && !oldFlowId.equals(newFlowId)) {
-                    restoreGraphRename(flowStore, serverId, ReSyncResourceType.FLOW, newFlowId, oldFlowId);
-                }
-            }
-            invalidateCustomContentOptionCatalogs(serverId);
-            refreshStudioWorkspace(serverId);
-        })));
-        invalidateCustomContentOptionCatalogs(serverId);
-        refreshStudioWorkspace(serverId);
+        edit.putResource(type.typeId(), id, name, path, resource.sortOrder());
+        saveProjectMetadataSettled(edit, true);
         return true;
     }
 
-    public boolean renameJsonResource(String serverId, ReSyncResourceType type, String oldId, String newId) {
-        if (type == ReSyncResourceType.HISTORY_TYPE_DEFINITION) return false;
-        SyncedResourceCache<JsonObject> store = jsonResourceStores.get(type);
-        return store != null && renameResource(store, serverId, oldId, newId, type);
-    }
-
     public boolean duplicateResource(String serverId, String type, String sourceId, String targetId) {
-        if (serverId == null || type == null || sourceId == null || targetId == null || targetId.isBlank()) {
+        ReSyncProjectMetadata.ResourceEntry source = getProjectResource(serverId, type, sourceId);
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        if (source == null || resourceType == null) {
             return false;
         }
-        return switch (type) {
-            case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION, ReSyncResourceDragPayload.COMMAND -> {
-                ReSyncResourceType graphType = ReSyncResourceType.byTypeId(type);
-                hydrateCoreGraphProjection(serverId, graphType, sourceId);
-                if (coreGraphUiProjection.authoritative(serverId, graphType, sourceId) || coreGraphAuthorityEnabled(serverId)) {
-                    yield duplicateCoreGraphResource(serverId, graphType, sourceId, targetId);
-                }
-                FlowGraph source = flowStore.get(serverId, graphType, sourceId);
-                if (source == null) {
-                    yield false;
-                }
-                FlowGraph copy = FlowSerializer.deserialize(FlowSerializer.serialize(source));
-                copy.setId(targetId);
-                copy.setResourceType(graphType.typeId());
-                copy.setFunction(graphType == ReSyncResourceType.FUNCTION);
-                flowStore.putInDraft(serverId, copy);
-                flowStore.putName(serverId, graphType, targetId, targetId);
-                saveGraph(serverId, graphType, copy);
-                yield true;
-            }
-            case ReSyncResourceDragPayload.CUSTOM_CONTENT -> {
-                CustomContentDefinition source = customContentStore.get(serverId, sourceId);
-                if (source == null) {
-                    yield false;
-                }
-                CustomContentDefinition copy = (CustomContentDefinition) ReSyncResourceType.CUSTOM_CONTENT.deserialize(ReSyncResourceType.CUSTOM_CONTENT.serialize(source));
-                applyCustomContentIdentity(copy, targetId);
-                saveCustomContent(serverId, copy);
-                yield true;
-            }
-            case ReSyncResourceDragPayload.GUI -> {
-                GuiDefinition source = guiStore.get(serverId, sourceId);
-                if (source == null) {
-                    yield false;
-                }
-                GuiDefinition copy = (GuiDefinition) ReSyncResourceType.GUI.deserialize(ReSyncResourceType.GUI.serialize(source));
-                ReSyncResourceType.GUI.applyRename(copy, targetId);
-                saveGui(serverId, copy);
-                yield true;
-            }
-            case ReSyncResourceDragPayload.SCOREBOARD -> {
-                ScoreboardDefinition source = scoreboardStore.get(serverId, sourceId);
-                if (source == null) {
-                    yield false;
-                }
-                ScoreboardDefinition copy = (ScoreboardDefinition) ReSyncResourceType.SCOREBOARD.deserialize(ReSyncResourceType.SCOREBOARD.serialize(source));
-                ReSyncResourceType.SCOREBOARD.applyRename(copy, targetId);
-                saveScoreboard(serverId, copy);
-                yield true;
-            }
-            case ReSyncResourceDragPayload.TAB -> {
-                TabDefinition source = tabStore.get(serverId, sourceId);
-                if (source == null) {
-                    yield false;
-                }
-                TabDefinition copy = source.copy();
-                ReSyncResourceType.TAB.applyRename(copy, targetId);
-                saveTab(serverId, copy);
-                yield true;
-            }
-            default -> {
-                ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
-                JsonObject source = resourceType != null ? getJsonResource(serverId, resourceType, sourceId) : null;
-                if (resourceType == null || source == null) {
-                    yield false;
-                }
-                JsonObject copy = source.deepCopy();
-                resourceType.applyRename(copy, targetId);
-                saveJsonResource(serverId, resourceType, copy);
-                yield true;
-            }
-        };
+        String name = source.getDisplayName() + " Copy";
+        String path = source.getPath();
+        int separator = path.lastIndexOf('/');
+        String folder = path.endsWith(".json") ? separator < 0 ? "" : path.substring(0, separator) : path;
+        CreationMetadataIntent metadata = new CreationMetadataIntent(type, targetId, name,
+            canonicalResourcePath(resourceType, targetId, folder + "/" + name + ".json"), "",
+            editProjectMetadata(serverId).nextResourceSortOrder(), false);
+        return duplicateResource(serverId, type, sourceId, targetId, metadata,
+            Map.of(ReSyncProjectMetadata.resourceKey(type, sourceId), targetId));
     }
 
-    private boolean duplicateCoreGraphResource(String serverId, ReSyncResourceType type, String sourceId, String targetId) {
+    public boolean duplicateResource(String serverId, String type, String sourceId, String targetId,
+                                     CreationMetadataIntent metadata, Map<String, String> identities) {
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        if (serverId == null || resourceType == null || sourceId == null || targetId == null || targetId.isBlank()
+            || sourceId.equals(targetId) || identities == null || identities.size() > CoreResourceCopies.MAX_RESOURCES
+            || hasAuthoritativeResource(serverId, resourceType, targetId)) {
+            return false;
+        }
+        if (resourceType.isGraph() && coreGraphAuthorityEnabled(serverId)) {
+            return duplicateCoreGraphResource(serverId, resourceType, sourceId, targetId, metadata, identities);
+        }
+        Object source = switch (resourceType) {
+            case FLOW, FUNCTION, COMMAND -> getGraph(serverId, resourceType, sourceId);
+            case CUSTOM_CONTENT -> getCustomContent(serverId, sourceId);
+            case GUI -> getGui(serverId, sourceId);
+            case SCOREBOARD -> getScoreboard(serverId, sourceId);
+            case TAB -> getTab(serverId, sourceId);
+            default -> getJsonResource(serverId, resourceType, sourceId);
+        };
+        if (source == null) {
+            return false;
+        }
+        JsonObject payload = ResourceCopies.copy(JsonParser.parseString(resourceType.serialize(source)).getAsJsonObject(),
+            type, targetId, identities);
+        payload.addProperty("displayName", metadata.name());
+        CreationAdmission admission = beginResourceCreation(serverId, resourceType, targetId, payload.toString(), metadata,
+            null, result -> { });
+        return admission.queued();
+    }
+
+    private boolean duplicateCoreGraphResource(String serverId, ReSyncResourceType type, String sourceId, String targetId,
+                                               CreationMetadataIntent metadata, Map<String, String> identities) {
         if (type == null || !type.isGraph() || sourceId == null || sourceId.isBlank() || targetId == null
             || targetId.isBlank() || sourceId.equals(targetId)) {
             return false;
         }
         ReSyncFlowClient flowClient = ensureSubscribedFlowClient(serverId);
-        return flowClient != null && flowClient.sendCoreGraphDuplicate(type, sourceId, targetId);
+        if (flowClient == null || !flowClient.supportsCoreResourceCopy(type)) {
+            return false;
+        }
+        Map<ServerResourceLocator, ServerResourceLocator> copies = new LinkedHashMap<>();
+        identities.forEach((key, id) -> {
+            int separator = key.indexOf(':');
+            ReSyncResourceType copiedType = separator > 0 ? ReSyncResourceType.byTypeId(key.substring(0, separator).toLowerCase(Locale.ROOT)) : null;
+            if (copiedType == null || separator == key.length() - 1) {
+                throw new IllegalArgumentException("Copied Resource Identity Is Invalid");
+            }
+            copies.put(creationLocator(serverId, copiedType, key.substring(separator + 1)), creationLocator(serverId, copiedType, id));
+        });
+        return flowClient.sendCoreGraphDuplicate(type, sourceId, targetId, metadata, copies);
     }
 
     private void applyCustomContentIdentity(CustomContentDefinition content, String targetId) {
@@ -17420,7 +18047,7 @@ public class FlowManager {
     private ScoreboardDefinition createDefaultScoreboard(String id) {
         ScoreboardDefinition scoreboard = new ScoreboardDefinition();
         scoreboard.setId(id);
-        scoreboard.setObjectiveId(id);
+        scoreboard.setObjectiveId("sb_" + id.substring(Math.max(0, id.length() - 12)));
         scoreboard.setTitle("Server");
         scoreboard.setDisplaySlot("sidebar");
         scoreboard.getLines().add("<gray>Online: <white>%server_online%</white>");

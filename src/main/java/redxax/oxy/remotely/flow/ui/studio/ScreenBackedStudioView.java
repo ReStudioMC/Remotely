@@ -28,6 +28,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     private final Screen screen;
     private final boolean fullEditor;
     private boolean initialized;
+    private boolean initializing;
     private boolean exposingHeaderButtons;
     private List<AnimatedWidget> preparedHeaders = List.of();
     private int appliedWidth = Integer.MIN_VALUE;
@@ -200,15 +201,20 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void init() {
-        if (initialized) {
+        if (initialized || initializing) {
             return;
         }
-        resizeScreen(host.width, host.height);
-        screen.init();
-        if (screen instanceof ReScreen reScreen) {
-            reScreen.header().visible(false);
+        initializing = true;
+        try {
+            resizeScreen(host.width, host.height);
+            screen.init();
+            if (screen instanceof ReScreen reScreen) {
+                reScreen.header().visible(false);
+            }
+            initialized = true;
+        } finally {
+            initializing = false;
         }
-        initialized = true;
     }
 
     @Override
