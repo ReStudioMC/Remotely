@@ -2,12 +2,15 @@ package redxax.oxy.remotely.session;
 
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
+import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.api.unified.internal.StandardOutputStateParser;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.ui.core.ScreenManager;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -46,6 +49,8 @@ public final class TerminalObservation implements AutoCloseable {
 
     public record View(long revision, int lineNumber, String line, ServerScreenHost.ServerState state, String failure) { }
     public record Status(String currentState, boolean suspended, boolean installing) { }
+    private record LogLine(int number, String text, long lifecycle, String operation, ServerScreenHost.ServerState state) { }
+    private record Prepared(StandardOutputStateParser parser, ServerScreenHost.TerminalDataStream stream, boolean local) { }
 
     private final TargetStamp stamp;
     private final Object target;
@@ -55,8 +60,16 @@ public final class TerminalObservation implements AutoCloseable {
     private ServerScreenHost host;
     private RemotelyServerApi api;
     private StandardOutputStateParser parser;
+    private boolean localParser;
     private BiConsumer<Integer, String> listener;
+    private long lifecycleGeneration;
+    private final Consumer<ServerScreenHost.ServerState> stateListener = ignored -> {
+        synchronized (this) { lifecycleGeneration++; }
+    };
     private boolean listenerAttached;
+    private final ArrayDeque<LogLine> pendingLines = new ArrayDeque<>();
+    private boolean prepared;
+    private boolean draining;
     private ServerScreenHost.TerminalDataStream stream;
     private boolean dataSource;
     private boolean dataOpening;
@@ -94,11 +107,15 @@ public final class TerminalObservation implements AutoCloseable {
     public long generation() { return generation; }
     public View latest() { return latest; }
 
-    public void bind(ServerScreenHost host, RemotelyServerApi api, Admission admission) {
+    public void bind(ServerScreenHost host, RemotelyServerApi api, Admission admission, ViewLease lease) {
+        if (register(host, api, admission)) prepare(lease);
+    }
+
+    private boolean register(ServerScreenHost host, RemotelyServerApi api, Admission admission) {
         synchronized (this) {
-            if (closed) return;
+            if (closed) return false;
             if (!stamp.equals(admission.stamp()) || !admission.available()) throw new SecurityException("Terminal Target Authority Changed");
-            if (bound) return;
+            if (bound) return false;
             bound = true;
             this.host = host;
             this.api = api;
@@ -112,55 +129,185 @@ public final class TerminalObservation implements AutoCloseable {
             retired = closed;
             if (!retired) invalidation = registration;
         }
-        if (retired) { closeOwned(registration); return; }
-        if (!current()) { retire.accept(this); return; }
-        StandardOutputStateParser preparedParser = target == null ? null : host.standardParser(target);
-        BiConsumer<Integer, String> preparedListener;
+        if (retired) { closeOwned(registration); return false; }
+        if (!current()) { retire.accept(this); return false; }
+        BiConsumer<Integer, String> receiving;
         synchronized (this) {
-            if (!current()) return;
+            if (!current()) return false;
             long expected = generation;
-            parser = preparedParser;
-            preparedListener = (number, line) -> {
-                synchronized (TerminalObservation.this) {
-                    if (!current() || generation != expected || line == null) return;
-                    outputRevision++;
-                    latest = new View(latest.revision() + 1, number == null ? 0 : number, line, host.state(target), "");
-                }
-                if (preparedParser != null) synchronized (preparedParser) {
-                    if (current() && generation == expected) preparedParser.accept(number, line);
-                }
-            };
-            listener = preparedListener;
+            listener = receiving = (number, line) -> receive(expected, number, line);
         }
-        var server = target == null ? null : host.serverView(target);
-        ServerScreenHost.TerminalDataStream opened = server == null ? null : host.terminalDataStream(api, server);
-        if (opened == null && target != null) opened = host.dataStream(target, preparedListener);
-        if (opened == null) {
+        if (target != null) {
+            host.addStateListener(target, stateListener);
+            host.attachOutputParser(target, receiving);
             synchronized (this) {
-                if (current() && target != null) {
-                    host.attachOutputParser(target, preparedListener);
-                    listenerAttached = true;
+                retired = closed;
+                if (!retired) listenerAttached = true;
+            }
+            if (retired) {
+                host.removeStateListener(target, stateListener);
+                host.detachOutputParser(target, receiving);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void prepare(ViewLease lease) {
+        long expected = generation;
+        BiConsumer<Integer, String> receiving = listener;
+        Async.supplyAsync(() -> {
+            if (!lease.current() || generation != expected) throw new SecurityException("Terminal View Is No Longer Current");
+            StandardOutputStateParser parser = target == null ? null : host.standardParser(target);
+            boolean local = parser != null && host.isLocal(target);
+            var server = target == null ? null : host.serverView(target);
+            ServerScreenHost.TerminalDataStream stream = server == null ? null : host.terminalDataStream(api, server);
+            try {
+                if (stream == null && target != null) stream = host.dataStream(target, receiving);
+                if (stream != null && !stream.ownedSubscription()) throw new UnsupportedOperationException("Owned Terminal Data Subscription Is Unavailable");
+                if (target != null) retainedOutput();
+                if (!lease.current() || generation != expected) throw new SecurityException("Terminal View Is No Longer Current");
+                return new Prepared(parser, stream, local);
+            } catch (RuntimeException failure) {
+                if (stream != null) stream.stop();
+                throw failure;
+            }
+        }).whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (closed || generation != expected || !current()) {
+                if (value != null && value.stream() != null) value.stream().stop();
+                return;
+            }
+            if (!lease.current()) {
+                if (value != null && value.stream() != null) value.stream().stop();
+                ViewLease replacement;
+                synchronized (this) {
+                    replacement = sessions.stream().map(TerminalSession::lease).filter(Objects::nonNull)
+                            .filter(ViewLease::current).findFirst().orElse(null);
+                }
+                if (replacement != null) prepare(replacement);
+                return;
+            }
+            synchronized (this) {
+                if (failure != null) recordDataFailure(failure);
+                parser = value == null ? null : value.parser();
+                localParser = value != null && value.local();
+                prepared = true;
+                dataSource = value != null && value.stream() != null;
+            }
+            if (dataSource) {
+                if (listenerAttached) {
+                    host.detachOutputParser(target, listener);
+                    listenerAttached = false;
+                }
+                refreshOutput();
+                startData(value.stream());
+            }
+            drain();
+        }));
+    }
+
+    private void receive(long expected, Integer number, String line) {
+        if (line == null) return;
+        synchronized (this) {
+            if (closed || generation != expected) return;
+            pendingLines.addLast(new LogLine(number == null ? 0 : number, line, lifecycleGeneration, host.activeOperationId(target), host.state(target)));
+            outputRevision++;
+        }
+        drain();
+    }
+
+    private void drain() {
+        long expected;
+        synchronized (this) {
+            if (closed || !prepared || draining || pendingLines.isEmpty()) return;
+            draining = true;
+            expected = generation;
+        }
+        Async.supplyAsync(() -> {
+            while (true) {
+                LogLine line;
+                StandardOutputStateParser selected;
+                if (!current()) {
+                    synchronized (this) { draining = false; }
+                    return null;
+                }
+                synchronized (this) {
+                    if (closed || generation != expected) {
+                        draining = false;
+                        return null;
+                    }
+                    line = pendingLines.pollFirst();
+                    if (line == null) {
+                        draining = false;
+                        return null;
+                    }
+                    selected = parser;
+                }
+                ServerScreenHost.ServerState state;
+                try { state = host.state(target); }
+                catch (RuntimeException failure) { state = latest.state(); }
+                if (!current()) {
+                    synchronized (this) { draining = false; }
+                    return null;
+                }
+                synchronized (this) {
+                    if (closed || generation != expected) {
+                        draining = false;
+                        return null;
+                    }
+                    latest = new View(latest.revision() + 1, line.number(), line.text(), state, "");
+                }
+                if (selected != null) synchronized (selected) {
+                    synchronized (this) {
+                        if (current() && generation == expected && lifecycleGeneration == line.lifecycle()
+                                && Objects.equals(line.operation(), host.activeOperationId(target)) && line.state() == host.state(target)
+                                && (!localParser || line.state() == ServerScreenHost.ServerState.STARTING || line.state() == ServerScreenHost.ServerState.RUNNING)) {
+                            selected.accept(line.number(), line.text());
+                        }
+                    }
                 }
             }
-            return;
-        }
-        if (!opened.ownedSubscription()) throw new UnsupportedOperationException("Owned Terminal Data Subscription Is Unavailable");
-        synchronized (this) { dataSource = true; }
-        startData(opened);
+        }).whenComplete((ignored, failure) -> {
+            if (failure == null) return;
+            synchronized (this) {
+                draining = false;
+                if (!closed && generation == expected) recordDataFailure(failure);
+            }
+            drain();
+        });
     }
 
     public void tick(long now) {
+        long expected;
+        long request;
         synchronized (this) {
             if (!dataSource || !current() || stream != null || dataOpening || now < nextData || sessions.isEmpty()) return;
             dataOpening = true;
+            expected = generation;
+            request = ++dataGeneration;
         }
-        try {
+        Async.supplyAsync(() -> {
             ServerScreenHost.TerminalDataStream opened = host.terminalDataStream(api, host.serverView(target));
-            if (opened == null || !opened.ownedSubscription()) throw new IllegalStateException("Server Data Subscription Is Unavailable");
+            if (opened == null) throw new IllegalStateException("Server Data Subscription Is Unavailable");
+            if (!opened.ownedSubscription()) {
+                opened.stop();
+                throw new IllegalStateException("Server Data Subscription Is Unavailable");
+            }
+            return opened;
+        }).whenComplete((opened, failure) -> ScreenManager.getInstance().execute(() -> {
+            synchronized (this) {
+                if (closed || generation != expected || dataGeneration != request || !current()) {
+                    if (opened != null) opened.stop();
+                    return;
+                }
+                if (failure != null) {
+                    dataOpening = false;
+                    recordDataFailure(failure);
+                    return;
+                }
+            }
             startData(opened);
-        } catch (RuntimeException failure) {
-            synchronized (this) { dataOpening = false; recordDataFailure(failure); }
-        }
+        }));
     }
 
     private void startData(ServerScreenHost.TerminalDataStream opened) {
@@ -176,13 +323,13 @@ public final class TerminalObservation implements AutoCloseable {
         Async<Void> lifetime;
         try {
             lifetime = opened.stream((number, line) -> {
-                BiConsumer<Integer, String> receiving;
                 synchronized (TerminalObservation.this) {
-                    if (!current() || stream != opened || dataGeneration != expected) return;
+                    if (closed || stream != opened || dataGeneration != expected || line == null) return;
                     dataDelay = 1_000;
-                    receiving = listener;
+                    pendingLines.addLast(new LogLine(number == null ? 0 : number, line, lifecycleGeneration, host.activeOperationId(target), host.state(target)));
+                    outputRevision++;
                 }
-                if (receiving != null) receiving.accept(number, line);
+                drain();
             });
         } catch (RuntimeException failure) { lifetime = Async.failed(failure); }
         lifetime.whenComplete((ignored, failure) -> {
@@ -314,9 +461,13 @@ public final class TerminalObservation implements AutoCloseable {
             if (closed) return;
             closed = true;
             generation++;
+            pendingLines.clear();
         }
         try {
-            try { closeOwned(output); }
+            try {
+                try { if (target != null && host != null) host.removeStateListener(target, stateListener); }
+                finally { closeOwned(output); }
+            }
             finally {
                 try { if (listenerAttached && target != null && listener != null && host != null) host.detachOutputParser(target, listener); }
                 finally {

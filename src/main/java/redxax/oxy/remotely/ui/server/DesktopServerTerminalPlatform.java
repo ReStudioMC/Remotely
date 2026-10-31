@@ -9,6 +9,7 @@ import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import restudio.rebase.api.unified.InstanceApi;
 import restudio.rebase.api.unified.adapter.UnifiedFileSystemProvider;
+import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.feature.ResourceUsageFeature;
 import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.backend.impl.ReStudioBackend;
@@ -20,11 +21,13 @@ import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.localcontrol.LocalServerControllerModels;
 import restudio.rebase.ui.widgets.TerminalTextDecoration;
 import restudio.rescreen.platform.input.ReMouseEvent;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
 
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -52,12 +55,23 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         this.instance = instance;
     }
 
-    @Override
-    public void configure(ServerTerminal terminal) {
-        if (instance == null || instance.getPath() == null) return;
-        Path root = Path.of(instance.getPath());
-        UnifiedFileSystemProvider provider = new UnifiedFileSystemProvider(InstanceApi.of(instance).files());
-        GlyphPreviewAccess access = new DesktopGlyphPreviewAccess(instance, provider, root);
+    private void prepareGlyphs(ServerTerminal terminal) {
+        String path = instance.getPath();
+        ServerBackend backend = instance.currentBackend();
+        if (path == null || backend == null) return;
+        long generation = attachment;
+        Async.supplyAsync(() -> {
+            if (instance.currentBackend() != backend || !Objects.equals(instance.getPath(), path)) return null;
+            UnifiedFileSystemProvider provider = new UnifiedFileSystemProvider(InstanceApi.of(instance).files());
+            return new DesktopGlyphPreviewAccess(instance, provider, Path.of(path));
+        }).whenComplete((access, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (failure != null || access == null || !attached || attachment != generation || view != terminal
+                    || !terminal.current() || instance.currentBackend() != backend || !Objects.equals(instance.getPath(), path)) return;
+            applyGlyphs(terminal, access);
+        }));
+    }
+
+    private void applyGlyphs(ServerTerminal terminal, GlyphPreviewAccess access) {
         glyphPreviewRenderer = new GlyphPreviewRenderer(access, null, null);
         terminal.setTextDecoration(new TerminalTextDecoration() {
             @Override
@@ -85,6 +99,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                 return glyphPreviewRenderer.openHoveredAsset(event.x(), event.y(), event.nativeButton());
             }
         });
+        terminal.invalidatePaint();
     }
 
     @Override
@@ -93,6 +108,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         attachment++;
         attached = true;
         view = terminal;
+        prepareGlyphs(terminal);
         stateListener = state -> applyState(terminal, state);
         operationListener = operation -> {
             boolean active = operation != null && operation.isActive()

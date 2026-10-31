@@ -11,8 +11,10 @@ import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconMessage;
@@ -103,7 +105,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private final AnimatedButton consoleFallbackButton;
     private final AccessView accessView;
     private ServerTerminalPlatform.Access access;
-    private final Map<String, RemotelyServerApi.Player> players = new HashMap<>();
+    private volatile Map<String, RemotelyServerApi.Player> players = Map.of();
     private boolean playersLoaded;
     private boolean playersLoading;
     private long nextPlayersLoad;
@@ -491,15 +493,15 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         statusRequestInFlight = true;
         long requestedStart = lastStartRequested;
         long requestedStop = lastStopRequested;
-        try {
-            lease.observation().status().whenComplete((value, failure) -> host.application().execute(() -> {
-                statusRequestInFlight = false;
-                if (!current() || failure != null || value == null || requestedStart != lastStartRequested || requestedStop != lastStopRequested) return;
-                applyStatus(value);
-            }));
-        } catch (Throwable failure) {
-            statusRequestInFlight = false;
-        }
+        ViewLease requested = lease;
+        long generation = requested.observation().generation();
+        Async.supplyAsync(() -> requested.observation().status()).thenCompose(value -> value)
+                .whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+                    statusRequestInFlight = false;
+                    if (lease != requested || generation != requested.observation().generation() || !current() || failure != null || value == null
+                            || requestedStart != lastStartRequested || requestedStop != lastStopRequested) return;
+                    applyStatus(value);
+                }));
     }
 
     private void applyStatus(Status value) {
@@ -685,11 +687,14 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private void loadRetainedOutput() {
         if (host == null || server == null || liveOutputObserved) return;
         long generation = retainedOutputGeneration;
-        lease.observation().retainedOutput().whenComplete((output, failure) -> {
-            if (failure != null || output == null || output.isBlank() || !current() || liveOutputObserved
-                    || generation != retainedOutputGeneration) return;
-            host.application().execute(() -> tryAppendRetainedOutput(generation, output));
-        });
+        ViewLease requested = lease;
+        long observationGeneration = requested.observation().generation();
+        Async.supplyAsync(() -> requested.observation().retainedOutput()).thenCompose(value -> value)
+                .whenComplete((output, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (lease != requested || observationGeneration != requested.observation().generation() || failure != null
+                            || output == null || output.isBlank()) return;
+                    tryAppendRetainedOutput(generation, output);
+                }));
     }
 
     private synchronized void tryAppendRetainedOutput(long generation, String output) {
@@ -702,20 +707,26 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         long now = System.currentTimeMillis();
         if (now < nextPlayersLoad) return;
         nextPlayersLoad = now + 5000;
-        try {
+        playersLoading = true;
+        ViewLease requested = lease;
+        long generation = requested.observation().generation();
+        Async.supplyAsync(() -> {
             ServerUiCapabilityProvider provider = host.capabilities(server);
-            if (!provider.availability(server, ServerUiCapabilityProvider.Capability.PLAYERS).available()) return;
-            playersLoading = true;
-            provider.players(server).whenComplete((values, failure) -> host.application().execute(() -> {
-                playersLoading = false;
-                if (!current() || failure != null || values == null) return;
-                playersLoaded = true;
-                players.clear();
-                for (RemotelyServerApi.Player player : values) {
-                    if (player != null && player.name() != null && !player.name().isBlank()) players.put(player.name().toLowerCase(Locale.ROOT), player);
-                }
-            }));
-        } catch (RuntimeException failure) { playersLoading = false; }
+            return provider.availability(server, ServerUiCapabilityProvider.Capability.PLAYERS).available()
+                    ? provider.players(server) : Async.<List<RemotelyServerApi.Player>>completed(null);
+        }).thenCompose(value -> value).thenApplyAsync(values -> {
+            if (values == null) return null;
+            Map<String, RemotelyServerApi.Player> prepared = new HashMap<>();
+            for (RemotelyServerApi.Player player : values) {
+                if (player != null && player.name() != null && !player.name().isBlank()) prepared.put(player.name().toLowerCase(Locale.ROOT), player);
+            }
+            return Map.copyOf(prepared);
+        }).whenComplete((values, failure) -> ScreenManager.getInstance().execute(() -> {
+            playersLoading = false;
+            if (lease != requested || generation != requested.observation().generation() || !current() || failure != null || values == null) return;
+            playersLoaded = true;
+            players = values;
+        }));
     }
 
     private List<CompletionItem> buildCompletions(PtyCompletionRequest request) {
