@@ -88,6 +88,9 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         }
         default AutoCloseable watch(String path, Runnable changed) { return () -> { }; }
         default AutoCloseable watch(ReProxyIntegrations.Integration integration, String path, Runnable changed) { return watch(path, changed); }
+        default Async<AutoCloseable> watchAsync(ReProxyIntegrations.Integration integration, String path, Runnable changed) {
+            return Async.supply(() -> watch(integration, path, changed));
+        }
         Async<Void> release(ReProxyIntegrations.Integration integration, Port port);
         default Async<Void> reload(ReProxyIntegrations.Integration integration, String path, Document expected) {
             return Async.failed(new UnsupportedOperationException("Plugin Reload Is Unavailable"));
@@ -113,6 +116,24 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private record Admission(String stamp, String identity, Entry entry, boolean enabled) {
+    }
+
+    private static final class PendingWatch implements AutoCloseable {
+        private AutoCloseable watch;
+        private boolean closed;
+
+        synchronized void admit(AutoCloseable value) {
+            if (closed) PluginForwarding.close(value);
+            else watch = value;
+        }
+
+        synchronized boolean closed() { return closed; }
+
+        @Override public synchronized void close() {
+            closed = true;
+            PluginForwarding.close(watch);
+            watch = null;
+        }
     }
 
     private enum Goal { CONNECT, UNLINK, REPAIR }
@@ -934,7 +955,9 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             if (entry.fileWatch != null || entry.listeners.isEmpty() && !"ACTIVE".equals(journal.phase) && !syncing(journal.phase) && !moving(journal.phase)) return;
             long generation = ++entry.watchGeneration;
             entry.watchedPath = path;
-            entry.fileWatch = access.watch(integration(entry), path, () -> {
+            PendingWatch pending = new PendingWatch();
+            entry.fileWatch = pending;
+            startWatch(entry, path, pending, () -> {
                 synchronized (PluginForwarding.this) {
                     if (entry.watchGeneration != generation) return;
                 }
@@ -967,10 +990,39 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             entry.networkObserved.remove(path);
         }
         for (String path : paths) {
-            entry.networkWatches.computeIfAbsent(path, value -> access.watch(integration(entry), value, () -> networkDocument(entry, value)));
+            if (!entry.networkWatches.containsKey(path)) {
+                PendingWatch pending = new PendingWatch();
+                entry.networkWatches.put(path, pending);
+                startWatch(entry, path, pending, () -> networkDocument(entry, path));
+            }
             Auxiliary edit = journal.auxiliary.get(path);
             if (entry.networkObserved.put(path, edit) != edit) networkDocument(entry, path);
         }
+    }
+
+    private void startWatch(Entry entry, String path, PendingWatch pending, Runnable changed) {
+        access.watchAsync(integration(entry), path, changed).whenComplete((watch, failure) -> {
+            if (failure == null) {
+                pending.admit(watch);
+                if (!pending.closed()) changed.run();
+                return;
+            }
+            synchronized (this) {
+                if (closed || pending.closed()) return;
+                entry.error = message(failure);
+                if (entry.fileWatch == pending) {
+                    entry.fileWatch = null;
+                    entry.watchedPath = "";
+                    entry.watchGeneration++;
+                }
+                if (entry.networkWatches.get(path) == pending) {
+                    entry.networkWatches.remove(path);
+                    entry.networkObserved.remove(path);
+                }
+                pending.close();
+            }
+            announce(entry);
+        });
     }
 
     private void networkDocument(Entry entry, String path) {

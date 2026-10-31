@@ -30,11 +30,14 @@ import java.util.concurrent.CompletionException;
 import java.util.function.IntSupplier;
 
 public final class JvmPluginAccess implements PluginForwarding.Access {
+    private record Target(FileSystemProvider provider, Path path) { }
+
     private final Instance instance;
     private final Path root;
     private final ReStudio studio;
     private final String account;
     private final IntSupplier port;
+    private final Object watchLock = new Object();
     private JvmWorkspaceFileWatcher watcher;
     private int watches;
     private volatile PluginSecretFiles secretProof;
@@ -138,64 +141,100 @@ public final class JvmPluginAccess implements PluginForwarding.Access {
 
     @Override
     public Async<Document> observe(String path) {
-        FileSystemProvider files = files();
-        Path target = path(path);
-        return JvmAsyncBridge.fromFuture(files.exists(target)).thenCompose(exists -> !exists
-                ? Async.completed(new Document(false, "", ""))
-                : JvmAsyncBridge.fromFuture(files.read(target)).thenApply(content -> new Document(true, content, stamp(content))));
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
+            FileSystemProvider provider = files();
+            return new Target(provider, path(path));
+        }, Executors.IO).thenComposeAsync(target -> {
+            FileSystemProvider provider = target.provider();
+            return provider.exists(target.path()).thenComposeAsync(exists -> !exists
+                    ? CompletableFuture.completedFuture(new Document(false, "", ""))
+                    : provider.read(target.path()).thenApplyAsync(content -> new Document(true, content, stamp(content)), Executors.IO), Executors.IO)
+                    .thenApplyAsync(document -> {
+                        if (files() != provider) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+                        return document;
+                    }, Executors.IO);
+        }, Executors.IO));
     }
 
     @Override
-    public synchronized AutoCloseable watch(String value, Runnable changed) {
-        Objects.requireNonNull(changed, "changed");
-        files();
-        Path target = path(value);
-        String relative = ReProxyIntegrations.relativePath(value);
-        if (relative.startsWith(".remotely/")) throw new IllegalArgumentException("Plugin File Is Unavailable");
-        if (watcher == null) {
-            try {
-                watcher = new JvmWorkspaceFileWatcher();
-            } catch (IOException failure) {
-                throw new IllegalStateException("Plugin File Watching Is Unavailable", failure);
-            }
-        }
-        JvmWorkspaceFileWatcher owner = watcher;
-        AtomicBoolean active = new AtomicBoolean(true);
-        AutoCloseable registration;
-        try {
-            registration = owner.watch(RemotePath.of(target.toString()), change -> {
-                if (!active.get() || !current()) return;
+    public Async<AutoCloseable> watchAsync(ReProxyIntegrations.Integration integration, String value, Runnable changed) {
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> watchLocal(value, changed), Executors.IO));
+    }
+
+    private AutoCloseable watchLocal(String value, Runnable changed) {
+        synchronized (watchLock) {
+            Objects.requireNonNull(changed, "changed");
+            FileSystemProvider provider = files();
+            Path target = path(value);
+            String relative = ReProxyIntegrations.relativePath(value);
+            if (relative.startsWith(".remotely/")) throw new IllegalArgumentException("Plugin File Is Unavailable");
+            if (watcher == null) {
                 try {
-                    changed.run();
-                } catch (RuntimeException ignored) {
+                    watcher = new JvmWorkspaceFileWatcher();
+                } catch (IOException failure) {
+                    throw new IllegalStateException("Plugin File Watching Is Unavailable", failure);
                 }
-            });
-        } catch (RuntimeException failure) {
-            if (watches == 0) {
-                owner.close();
-                watcher = null;
             }
-            throw failure;
-        }
-        watches++;
-        return () -> {
-            if (!active.compareAndSet(true, false)) return;
+            JvmWorkspaceFileWatcher owner = watcher;
+            AtomicBoolean active = new AtomicBoolean(true);
+            AutoCloseable registration;
             try {
-                registration.close();
-            } finally {
-                synchronized (JvmPluginAccess.this) {
-                    if (watcher == owner && --watches == 0) {
-                        watcher = null;
-                        owner.close();
+                registration = owner.watch(RemotePath.of(target.toString()), change -> {
+                    if (!active.get() || !current()) return;
+                    try {
+                        if (files() != provider) return;
+                        changed.run();
+                    } catch (RuntimeException ignored) {
+                    }
+                });
+            } catch (RuntimeException failure) {
+                if (watches == 0) {
+                    owner.close();
+                    watcher = null;
+                }
+                throw failure;
+            }
+            watches++;
+            try {
+                if (files() != provider) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+            } catch (RuntimeException failure) {
+                active.set(false);
+                try { registration.close(); } catch (Exception ignored) { }
+                if (--watches == 0) {
+                    watcher = null;
+                    owner.close();
+                }
+                throw failure;
+            }
+            return () -> CompletableFuture.runAsync(() -> {
+                if (!active.compareAndSet(true, false)) return;
+                try {
+                    registration.close();
+                } catch (Exception failure) {
+                    throw new CompletionException(failure);
+                } finally {
+                    synchronized (watchLock) {
+                        if (watcher == owner && --watches == 0) {
+                            watcher = null;
+                            owner.close();
+                        }
                     }
                 }
-            }
-        };
+            }, Executors.IO);
+        }
     }
 
     @Override
     public Async<Document> mutate(String path, Document expected, String content, String operationId) {
-        return JvmAsyncBridge.fromFuture(files().writeConditional(path(path), expected.exists(), expected.content(), content))
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
+            FileSystemProvider provider = files();
+            return new Target(provider, path(path));
+        }, Executors.IO).thenComposeAsync(target -> {
+            if (files() != target.provider()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+            return target.provider().writeConditional(target.path(), expected.exists(), expected.content(), content).thenRunAsync(() -> {
+                if (files() != target.provider()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+            }, Executors.IO);
+        }, Executors.IO))
                 .thenCompose(ignored -> observe(path));
     }
 

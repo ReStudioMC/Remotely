@@ -36,6 +36,7 @@ public final class SshPluginAccess implements PluginForwarding.Access {
     private int changes;
     private record SecretProof(String script, PluginForwarding.Document document, boolean changesDirectory, Object backend) { }
     private record Script(String path, PluginForwarding.Document document) { }
+    private record Target(SshFileSystem files, Path path) { }
 
     public SshPluginAccess(Instance instance, IntSupplier port) {
         this.instance = Objects.requireNonNull(instance, "Server Is Required");
@@ -132,19 +133,23 @@ public final class SshPluginAccess implements PluginForwarding.Access {
 
     @Override
     public Async<PluginForwarding.Document> observe(String value) {
-        FileSystemProvider files = files();
-        Path target = path(value);
-        if (!(files instanceof SshFileSystem ssh)) return Async.failed(new IllegalStateException("Safe Plugin Observation Is Unavailable For This Host"));
-        return JvmAsyncBridge.fromFuture(ssh.readWithin(Path.of(root), target)).thenApply(valueRead -> valueRead
-                .map(content -> new PluginForwarding.Document(true, content, Sha256.hex(content.getBytes(StandardCharsets.UTF_8))))
-                .orElseGet(() -> new PluginForwarding.Document(false, "", "")));
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)
+                .thenComposeAsync(target -> target.files().readWithin(Path.of(root), target.path()).thenApplyAsync(valueRead -> {
+                    if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+                    return valueRead.map(content -> new PluginForwarding.Document(true, content, Sha256.hex(content.getBytes(StandardCharsets.UTF_8))))
+                            .orElseGet(() -> new PluginForwarding.Document(false, "", ""));
+                }, Executors.IO), Executors.IO));
     }
 
     @Override
     public Async<PluginForwarding.Document> mutate(String value, PluginForwarding.Document expected, String content, String operationId) {
-        FileSystemProvider files = files();
-        if (!(files instanceof SshFileSystem ssh)) return Async.failed(new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host"));
-        return JvmAsyncBridge.fromFuture(ssh.writeConditionalWithin(Path.of(root), path(value), expected.exists(), expected.content(), content))
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)
+                .thenComposeAsync(target -> {
+                    if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+                    return target.files().writeConditionalWithin(Path.of(root), target.path(), expected.exists(), expected.content(), content).thenRunAsync(() -> {
+                        if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
+                    }, Executors.IO);
+                }, Executors.IO))
                 .thenCompose(ignored -> observe(value));
     }
 
@@ -158,9 +163,11 @@ public final class SshPluginAccess implements PluginForwarding.Access {
     }
 
     @Override
-    public AutoCloseable watch(String value, Runnable changed) {
-        path(value);
-        return new FileWatch(value, Objects.requireNonNull(changed, "Changed Handler Is Required"));
+    public Async<AutoCloseable> watchAsync(ReProxyIntegrations.Integration integration, String value, Runnable changed) {
+        return JvmAsyncBridge.fromFuture(CompletableFuture.<AutoCloseable>supplyAsync(() -> {
+            target(value);
+            return new FileWatch(value, Objects.requireNonNull(changed, "Changed Handler Is Required"));
+        }, Executors.IO));
     }
 
     @Override
@@ -196,6 +203,12 @@ public final class SshPluginAccess implements PluginForwarding.Access {
         FileSystemProvider files = instance.getBackend().getFileSystem();
         if (files == null || !files.supportsConditionalWrites()) throw new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host");
         return files;
+    }
+
+    private Target target(String value) {
+        FileSystemProvider provider = files();
+        if (!(provider instanceof SshFileSystem ssh)) throw new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host");
+        return new Target(ssh, path(value));
     }
 
     private Path path(String value) {
