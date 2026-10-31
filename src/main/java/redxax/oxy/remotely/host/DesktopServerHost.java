@@ -1712,9 +1712,10 @@ public final class DesktopServerHost implements ServerScreenHost {
     public void onServerTabSelected(Object value) {
         Instance instance = instance(value);
         if (instance == null || !instance.isServer()) return;
-        Instance target = instance;
-        ServerModels.ClientServerView server = serverView(target);
-        PlayerManagerController.getOrCreate(target, capabilities(server)).reloadProviders();
+        Instance.Binding binding = instance.catalogBinding();
+        String stamp = binding == null ? null : binding.generation();
+        PlayerManagerController.getOrCreateAsync(instance, DesktopServerUiCapabilities.desktop(), stamp, () -> instance.catalogBinding() == binding)
+                .thenAccept(PlayerManagerController::reloadProviders);
     }
 
     @Override

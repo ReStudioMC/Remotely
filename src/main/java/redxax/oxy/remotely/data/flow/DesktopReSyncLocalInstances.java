@@ -7,7 +7,6 @@ import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
-import restudio.rebase.resync.ReSyncActiveRoot;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -182,13 +181,13 @@ public final class DesktopReSyncLocalInstances {
     static ReSyncLocalInstances.LocalProfile readLocalReSyncProfile(Object instance) {
         try {
             Path pluginsPath = Path.of(ReSyncLocalInstances.access.instancePath(instance)).resolve("plugins");
-            Path configPath = resolveReSyncConfigPath(pluginsPath, path -> Files.isRegularFile(path), Files::readString);
+            Path configPath = resolveReSyncConfigPath(pluginsPath, path -> Files.isRegularFile(path));
             if (configPath == null || !Files.isRegularFile(configPath)) {
                 return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncNotConfigured", false);
             }
             Path serverIdPath = configPath.resolveSibling("server-id").normalize();
             if (!serverIdPath.getParent().equals(configPath.getParent()) || !Files.isRegularFile(serverIdPath)) {
-                return ReSyncLocalInstances.LocalProfile.missing(legacy(pluginsPath, configPath) ? "ReSyncLegacyInstallation" : "ReSyncServerIdMissing", true);
+                return ReSyncLocalInstances.LocalProfile.missing("ReSyncServerIdMissing", true);
             }
             return ReSyncLocalInstances.LocalProfile.found(Files.readString(configPath), "127.0.0.1",
                 Files.readString(serverIdPath));
@@ -212,8 +211,7 @@ public final class DesktopReSyncLocalInstances {
             }
             Path pluginsPath = Path.of(instancePath == null ? "" : instancePath).resolve("plugins");
             Path configPath = resolveReSyncConfigPath(pluginsPath,
-                path -> Boolean.TRUE.equals(fileExists(fs, path)),
-                path -> readFile(fs, path));
+                path -> Boolean.TRUE.equals(fileExists(fs, path)));
             if (configPath == null) {
                 return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncNotConfigured", false);
             }
@@ -224,7 +222,7 @@ public final class DesktopReSyncLocalInstances {
             Path serverIdPath = configPath.resolveSibling("server-id").normalize();
             if (!serverIdPath.getParent().equals(configPath.getParent())
                 || !Boolean.TRUE.equals(fileExists(fs, serverIdPath))) {
-                return ReSyncLocalInstances.LocalProfile.missing(legacy(pluginsPath, configPath) ? "ReSyncLegacyInstallation" : "ReSyncServerIdMissing", true);
+                return ReSyncLocalInstances.LocalProfile.missing("ReSyncServerIdMissing", true);
             }
             return ReSyncLocalInstances.LocalProfile.found(content, backendHost, readFile(fs, serverIdPath));
         } catch (IllegalStateException error) {
@@ -237,51 +235,19 @@ public final class DesktopReSyncLocalInstances {
         }
     }
 
-    private static boolean legacy(Path pluginsPath, Path configPath) {
-        return configPath.toAbsolutePath().normalize().equals(pluginsPath.toAbsolutePath().normalize().resolve("ReSync").resolve("config.properties").normalize());
-    }
-
     public static Path resolveReSyncConfigPath(Path pluginsPath, FileSystemProvider files) throws Exception {
-        return resolveReSyncConfigPath(pluginsPath, path -> Boolean.TRUE.equals(files.exists(path).get(10, TimeUnit.SECONDS)),
-            path -> files.read(path).get(10, TimeUnit.SECONDS));
+        return resolveReSyncConfigPath(pluginsPath, path -> Boolean.TRUE.equals(files.exists(path).get(10, TimeUnit.SECONDS)));
     }
 
-    private static Path resolveReSyncConfigPath(Path pluginsPath, CheckedPathPredicate exists,
-                                                CheckedPathReader reader) throws Exception {
-        Path plugins = pluginsPath.toAbsolutePath().normalize();
-        Path coordination = plugins.resolve(".resync-coordination").normalize();
-        Path pointer = coordination.resolve("restore-control").resolve("active-root").normalize();
-        if (exists.test(pointer)) {
-            Path activeRoot = resolveActiveRoot(coordination, reader.read(pointer));
-            Path activeConfig = activeRoot.resolve("config.properties").normalize();
-            if (!activeConfig.startsWith(activeRoot) || !exists.test(activeConfig)) {
-                throw new IllegalArgumentException("ReSync active configuration is unavailable");
-            }
-            return activeConfig;
-        }
-        Path legacyConfig = plugins.resolve("ReSync").resolve("config.properties").normalize();
-        return exists.test(legacyConfig) ? legacyConfig : null;
+    private static Path resolveReSyncConfigPath(Path pluginsPath, CheckedPathPredicate exists) throws Exception {
+        Path config = pluginsPath.toAbsolutePath().normalize().resolve("ReSync").resolve("config.properties");
+        return exists.test(config) ? config : null;
     }
 
-    private static Path resolveActiveRoot(Path coordinationRoot, String pointer) {
-        String relative = ReSyncActiveRoot.relative(pointer);
-        Path relativePath = Path.of(relative);
-        Path scope = coordinationRoot.toAbsolutePath().normalize();
-        Path activeRoot = scope.resolve(relativePath).normalize();
-        Path controlRoot = scope.resolve("restore-control").normalize();
-        if (relativePath.isAbsolute() || !activeRoot.startsWith(scope) || activeRoot.startsWith(controlRoot)) {
-            throw new IllegalArgumentException("ReSync active root pointer escapes its scope");
-        }
-        return activeRoot;
-    }
 
     @FunctionalInterface
     private interface CheckedPathPredicate {
         boolean test(Path path) throws Exception;
     }
 
-    @FunctionalInterface
-    private interface CheckedPathReader {
-        String read(Path path) throws Exception;
-    }
 }
