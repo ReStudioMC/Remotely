@@ -238,7 +238,7 @@ val missingBrowserSources = linkedSetOf<String>()
 val browserRequiredSources = linkedSetOf<BrowserJavaSource>()
 val browserSourceQueue = ArrayDeque<BrowserJavaSource>()
 fun isBrowserSource(source: BrowserJavaSource): Boolean =
-    !source.file.name.contains("Desktop") && !source.file.invariantSeparatorsPath.contains("/platform/jvm/")
+    !source.file.name.contains("Desktop") && !source.file.name.startsWith("Jvm") && !source.file.invariantSeparatorsPath.contains("/platform/jvm/")
 browserCanonicalRoots.sorted().forEach { root ->
     val source = resolveBrowserSource(root)
     if (source == null) missingBrowserSources += "Required browser root is missing: $root"
