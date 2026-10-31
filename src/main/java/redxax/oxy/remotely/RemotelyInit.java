@@ -17,6 +17,7 @@ import restudio.rebase.platform.jvm.JvmRebasePlatform;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rebase.restudio.ReStudio;
+import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.util.CredentialsManager;
 import restudio.rescreen.Main;
 import restudio.rescreen.config.Config;
@@ -29,10 +30,12 @@ import restudio.rescreen.lang.Translation;
 import restudio.rescreen.platform.desktop.DesktopAwt;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.jvm.JvmProfiler;
+import restudio.rescreen.platform.jvm.JvmClassWarmup;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.ui.text.TextController;
 
+import restudio.rescreen.ui.core.ScreenManager;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -47,12 +50,14 @@ import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
 
 public class RemotelyInit {
     private static volatile Common common;
     private static final String MAC_RELAUNCH_PROPERTY = "remotely.macos.firstThreadReady";
+    private static final AtomicBoolean CLIENT_WARMED = new AtomicBoolean();
 
     public static void initCommon() {
         initCommon(RemotelyApplication.APP);
@@ -143,8 +148,13 @@ public class RemotelyInit {
     }
 
     public static void warmClient() {
+        if (!CLIENT_WARMED.compareAndSet(false, true)) return;
         TextController.previousWordPosition("", 0);
         ServerTerminalPlatform.NONE.access();
+        JvmClassWarmup.prepare(RemotelyInit.class, "redxax.oxy.remotely.agent", "redxax.oxy.remotely.ui.server");
+        JvmClassWarmup.prepare(DesktopTerminalModelProvider.class, "restudio.rebase.ui.widgets", "restudio.rebase.ui.screens.editor.completion.ui");
+        JvmClassWarmup.prepare(ScreenManager.class, "restudio.rescreen.ui.widgets", "restudio.rescreen.ui.rescreen");
+        DesktopTerminalModelProvider.prepare();
     }
 
     private static void prepareCommon(Common current, Consumer<Runnable> profilePresenter) {

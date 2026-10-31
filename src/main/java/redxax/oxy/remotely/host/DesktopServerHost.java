@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.host;
 
+import restudio.rescreen.debug.Profiler;
 import restudio.rebase.backend.ResourceUsage;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.developer.search.BackupStartSearch;
@@ -2533,7 +2534,9 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (openDevelopment) details.openDevelopment(instance);
             return true;
         }
-        application().setScreen(new ServerDetailsScreen(current, client, instance, openDevelopment));
+        long opening = Profiler.start();
+        try { application().setScreen(new ServerDetailsScreen(current, client, instance, openDevelopment)); }
+        finally { Profiler.end("remotely.details.open", opening); }
         return true;
     }
 
