@@ -284,6 +284,15 @@ public final class DesktopRemotelyComposition {
                     StartupTiming.mark("remotely.desktop.instances.settled");
                 }
                 if (instances == null) return;
+                long agents = Profiler.start();
+                StartupTiming.mark("remotely.agents.prepare.begin");
+                try { client.getComposition().agents(client); }
+                catch (RuntimeException failure) {
+                    ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Regen Preparation Failed", failure);
+                } finally {
+                    Profiler.end("remotely.agents.prepare", agents);
+                    StartupTiming.mark("remotely.agents.prepare.settled");
+                }
                 long networking = Profiler.start();
                 StartupTiming.mark("remotely.desktop.network.begin");
                 DesktopNetworkManager network;

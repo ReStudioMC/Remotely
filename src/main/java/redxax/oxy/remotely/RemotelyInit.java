@@ -34,8 +34,8 @@ import restudio.rescreen.platform.jvm.JvmClassWarmup;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.ui.text.TextController;
-
 import restudio.rescreen.ui.core.ScreenManager;
+
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -59,18 +59,37 @@ public class RemotelyInit {
     private static final String MAC_RELAUNCH_PROPERTY = "remotely.macos.firstThreadReady";
     private static final AtomicBoolean CLIENT_WARMED = new AtomicBoolean();
 
-    public static void initCommon() {
-        initCommon(RemotelyApplication.APP);
+    public static Async<Void> initCommon() {
+        return initCommon(RemotelyApplication.APP);
     }
 
-    public static void initCommon(RemotelyApplication application) {
-        initCommon(application, null);
+    public static Async<Void> initCommon(RemotelyApplication application) {
+        return initCommon(application, null);
     }
 
-    public static void initCommon(RemotelyApplication application, LogConsole console) {
+    public static Async<Void> initCommon(RemotelyApplication application, LogConsole console) {
+        Common current = common;
+        if (!isRebaseInitialized() || current != null && !current.prepared) prepareWindow(application, console);
+        Async<Void> result = Async.pending();
+        JvmIntegrationCatalog.initialize().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (result.isCancelled()) return;
+            if (failure != null) {
+                result.fail(failure);
+                return;
+            }
+            try {
+                initCommonReady(application, console);
+                result.complete(null);
+            } catch (Throwable error) {
+                result.fail(error);
+            }
+        }));
+        return result;
+    }
+
+    private static void initCommonReady(RemotelyApplication application, LogConsole console) {
         Common current = common;
         if (isRebaseInitialized() && (current == null || current.prepared)) {
-            JvmIntegrationCatalog.initialize();
             if (current != null) {
                 installCommon();
                 startCommon();
@@ -94,6 +113,7 @@ public class RemotelyInit {
 
     public static void prepareDesktopStorage() {
         prepareWindow(RemotelyApplication.APP, null);
+        JvmIntegrationCatalog.initialize();
     }
 
     public static void prepareWindow() {
@@ -178,7 +198,7 @@ public class RemotelyInit {
     }
 
     private static void prepareOwners(Common current, Consumer<Runnable> profilePresenter, Deque<Runnable> acquired) {
-        JvmIntegrationCatalog.initialize();
+        JvmIntegrationCatalog.initialize().join();
         current.translation = Translation.prepare("/assets/restudio/lang/", "en_us");
         acquired.push(() -> { synchronized (current) { current.translation = null; } });
         Path remotelyDir = current.directory;
@@ -412,31 +432,44 @@ public class RemotelyInit {
         }
     }
 
-    public static void initClient(ApplicationHost host) {
+    public static Async<Void> initClient(ApplicationHost host) {
         RemotelyComposition.Builder builder = DesktopRemotelyComposition.create(host);
         StartupTiming.mark("remotely.composition.build.begin");
         RemotelyComposition composition = builder.build();
         StartupTiming.mark("remotely.composition.build.ready");
         StartupTiming.mark("remotely.session.start.begin");
-        startSession(composition);
-        StartupTiming.mark("remotely.session.start.ready");
+        return startSession(composition).thenApply(session -> {
+            StartupTiming.mark("remotely.session.start.ready");
+            return null;
+        });
     }
 
-    public static RemotelySession startSession(RemotelyComposition composition) {
+    public static Async<RemotelySession> startSession(RemotelyComposition composition) {
         return startSession(composition, null);
     }
 
-    public static RemotelySession startSession(RemotelyComposition composition, LogConsole console) {
+    public static Async<RemotelySession> startSession(RemotelyComposition composition, LogConsole console) {
         Objects.requireNonNull(composition, "composition");
-        if (composition.capabilities().has(RemotelyComposition.Capability.REBASE_BOOTSTRAP)) {
-            initCommon(composition.application(), console);
-        }
-        RemotelySession session = new RemotelySession(composition);
-        session.initialize();
-        if (composition.capabilities().has(RemotelyComposition.Capability.STORAGE_MIGRATION)) {
-            DesktopRemotelyPaths.migrateLegacyAppDataAsync();
-        }
-        return session;
+        Async<Void> ready = composition.capabilities().has(RemotelyComposition.Capability.REBASE_BOOTSTRAP)
+                ? initCommon(composition.application(), console) : integrationCatalogReady();
+        return ready.thenApply(ignored -> {
+            RemotelySession session = new RemotelySession(composition);
+            session.initialize();
+            if (composition.capabilities().has(RemotelyComposition.Capability.STORAGE_MIGRATION)) {
+                DesktopRemotelyPaths.migrateLegacyAppDataAsync();
+            }
+            return session;
+        });
+    }
+
+    private static Async<Void> integrationCatalogReady() {
+        Async<Void> result = Async.pending();
+        JvmIntegrationCatalog.initialize().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (result.isCancelled()) return;
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        }));
+        return result;
     }
 
     public static void main(String[] args) {

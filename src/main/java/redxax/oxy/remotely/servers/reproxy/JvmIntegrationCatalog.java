@@ -4,6 +4,8 @@ import redxax.oxy.remotely.DesktopRemotelyPaths;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
+import restudio.rescreen.platform.Async;
+import restudio.rebase.util.Executors;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,10 +16,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.util.concurrent.CompletableFuture;
 
 public final class JvmIntegrationCatalog {
     private static final int MAX_BYTES = 256 * 1024;
-    private static boolean initialized;
+    private static CompletableFuture<Void> ready;
 
     private JvmIntegrationCatalog() {
     }
@@ -26,8 +29,17 @@ public final class JvmIntegrationCatalog {
         return DesktopRemotelyPaths.dataDir(DesktopRemotelyPaths.appDir()).resolve("reproxy/integrations.json");
     }
 
-    public static synchronized void initialize() {
-        if (initialized) return;
+    public static synchronized Async<Void> initialize() {
+        if (ready == null) ready = CompletableFuture.runAsync(JvmIntegrationCatalog::load, Executors.IO);
+        Async<Void> result = Async.pending();
+        ready.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
+    }
+
+    private static void load() {
         String defaults;
         try (InputStream input = JvmIntegrationCatalog.class.getResourceAsStream("/assets/remotely/reproxy/integrations.json")) {
             if (input == null) throw new IOException("Plugin Integration Defaults Are Missing");
@@ -69,7 +81,6 @@ public final class JvmIntegrationCatalog {
                     .component(JvmIntegrationCatalog.class).warn("Could Not Load Plugin Integrations. Using Bundled Defaults; The Custom File Was Preserved", failure);
             ReProxyIntegrations.load(defaults);
         }
-        initialized = true;
     }
 
     private static boolean previousDefault(String source) throws IOException {

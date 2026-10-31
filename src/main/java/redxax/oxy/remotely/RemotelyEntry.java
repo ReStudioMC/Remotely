@@ -22,6 +22,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.WindowTitleExtension;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.util.Notification;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -36,6 +37,8 @@ public class RemotelyEntry extends ReStudioEntry {
     private volatile DesktopStartup startup;
     private volatile MinecraftAssetSource assets;
     private volatile boolean closing;
+    private boolean fallbackStarting;
+    private volatile Async<Void> fallbackStartup;
     private CompletableFuture<Void> exitAttempt;
     private final Object presentationLock = new Object();
     private Runnable pendingProfile;
@@ -47,6 +50,7 @@ public class RemotelyEntry extends ReStudioEntry {
         CompletableFuture<Void> attempt;
         synchronized (this) {
             closing = true;
+            if (fallbackStartup != null) fallbackStartup.cancel();
             if (exitAttempt != null && !exitAttempt.isCompletedExceptionally()) return observeExit(exitAttempt);
             attempt = new CompletableFuture<>();
             exitAttempt = attempt;
@@ -139,16 +143,31 @@ public class RemotelyEntry extends ReStudioEntry {
     @Override
     public void init() {
         StartupTiming.mark("remotely.entry.init.begin");
+        if (closing) return;
         if (session == null || !session.isInitialized()) {
-            RemotelyInit.initCommon();
-            prepareAssets(getRemotelyConfigManager());
-            session = createSession();
-            StartupTiming.mark("remotely.session.start.begin");
-            session.prepare();
-            session.install();
-            StartupTiming.mark("remotely.session.start.ready");
-            DesktopRemotelyPaths.migrateLegacyAppDataAsync();
-            requestUpdates();
+            if (fallbackStarting) return;
+            fallbackStarting = true;
+            fallbackStartup = RemotelyInit.initCommon();
+            if (closing) fallbackStartup.cancel();
+            fallbackStartup.whenComplete((ignored, failure) -> {
+                fallbackStarting = false;
+                fallbackStartup = null;
+                if (closing) return;
+                if (failure != null) {
+                    new Notification("Startup Failed", "Could Not Start Remotely", Notification.Type.ERROR);
+                    return;
+                }
+                prepareAssets(getRemotelyConfigManager());
+                session = createSession();
+                StartupTiming.mark("remotely.session.start.begin");
+                session.prepare();
+                session.install();
+                StartupTiming.mark("remotely.session.start.ready");
+                DesktopRemotelyPaths.migrateLegacyAppDataAsync();
+                requestUpdates();
+                finishStartup();
+            });
+            return;
         }
         finishStartup();
     }
