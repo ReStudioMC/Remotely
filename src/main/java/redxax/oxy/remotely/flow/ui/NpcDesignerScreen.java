@@ -208,6 +208,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
             case "dialog" -> "Dialog opened when a player interacts with the NPC.\nChoosing a dialog clears the trade profile.";
             case "tradeProfile" -> "Trades opened when a player interacts with the NPC.\nVillagers receive the trades directly; other NPCs open them virtually.";
             case "lootTable" -> "Items dropped when the NPC dies.\nLinked loot replaces the entity's normal drops.";
+            case "links" -> "Choose Dialog, Trade, or Loot Table to edit its link.\nDialog and Trade replace each other. Loot Table is independent.\nNone clears all links.";
             case "equipment.mainHand" -> "Item held in the NPC's main hand.";
             case "equipment.offHand" -> "Item held in the NPC's off hand.";
             case "equipment.helmet" -> "Item worn in the NPC's helmet slot.";
@@ -560,7 +561,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     protected List<String> npcFields() {
         List<String> fields = new ArrayList<>(List.of(
-            "displayName", "nametag", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable", "hooks.spawnAction", "hooks.interactAction",
+            "displayName", "nametag", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange", "links", "hooks.spawnAction", "hooks.interactAction",
             "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction"
         ));
         if (npcPlayerEntityType()) {

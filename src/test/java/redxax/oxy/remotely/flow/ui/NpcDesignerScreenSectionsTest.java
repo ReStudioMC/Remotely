@@ -36,8 +36,9 @@ class NpcDesignerScreenSectionsTest {
         try {
             assertEquals(List.of(""), designer.sectionTitles());
             assertEquals(designer.fields(), designer.sectionFields(""));
-            assertTrue(designer.fields().containsAll(List.of("displayName", "nametag", "entityType", "skin.username", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable",
+            assertTrue(designer.fields().containsAll(List.of("displayName", "nametag", "entityType", "skin.username", "gravity", "invulnerable", "followPlayer", "followRange", "links",
                 "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction")));
+            assertFalse(designer.fields().stream().anyMatch(List.of("dialog", "tradeProfile", "lootTable")::contains));
             assertFalse(designer.resourcePanelSummaryVisible());
             assertFalse(designer.fields().stream().anyMatch(field -> field.startsWith("spawnMode") || field.startsWith("location.")));
             designer.sanitizeLegacyResourceFields();

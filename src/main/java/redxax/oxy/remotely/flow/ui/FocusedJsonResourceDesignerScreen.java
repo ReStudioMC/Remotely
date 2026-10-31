@@ -1037,23 +1037,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             hostScreen(),
             List.of("None", "Dialog", "Trade", "Loot Table"),
             this::resourceLinkMode,
-            mode -> {
-                if ("None".equals(mode)) {
-                    resourceLinkDraftMode = "";
-                    removeJsonPath("links");
-                    removeJsonPath("dialog");
-                    removeJsonPath("tradeProfile");
-                    removeJsonPath("lootTable");
-                } else {
-                    resourceLinkDraftMode = mode;
-                    removeJsonPath("links");
-                    removeJsonPath("dialog");
-                    removeJsonPath("tradeProfile");
-                    removeJsonPath("lootTable");
-                    ensureJsonPathText(resourceLinkField(mode), "");
-                }
-                refreshResourcePanelFields();
-            },
+            this::selectResourceLinkMode,
             () -> {
                 String mode = resourceLinkMode();
                 return "None".equals(mode) ? List.of("none") : selectorOptions(resourceLinkField(mode));
@@ -1062,16 +1046,14 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 String mode = resourceLinkMode();
                 return "None".equals(mode) ? "" : resourceLinkText(resourceLinkField(mode), legacyResourceLinkField(mode));
             },
-            value -> {
-                String mode = resourceLinkMode();
-                if (!"None".equals(mode)) {
-                    putJsonText(resourceLinkField(mode), value);
-                }
-                refreshResourcePanelFields();
-            },
+            value -> selectResourceLinkTarget(resourceLinkMode(), value),
             () -> List.of(),
             this::openLinkedResource
         )
+            .rememberTargets(false)
+            .createAction("Clear Link", () -> !"None".equals(resourceLinkMode())
+                    && !resourceLinkText(resourceLinkField(resourceLinkMode()), legacyResourceLinkField(resourceLinkMode())).isBlank(),
+                () -> selectResourceLinkTarget(resourceLinkMode(), ""))
             .animationKey("json." + type + "." + field)
             .size(rowWidth, 18)
             .entranceAnimation(false)
@@ -1079,6 +1061,34 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         resourceBindingWidgets.add(widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
+    }
+
+    protected void selectResourceLinkMode(String mode) {
+        if ("None".equals(mode)) {
+            if (deferResourceMutation(() -> selectResourceLinkMode(mode))) {
+                return;
+            }
+            captureResourceSnapshot();
+            removeJsonPath("links.dialog");
+            removeJsonPath("links.tradeProfile");
+            removeJsonPath("links.lootTable");
+            removeJsonPath("dialog");
+            removeJsonPath("tradeProfile");
+            removeJsonPath("lootTable");
+        }
+        resourceLinkDraftMode = mode;
+        refreshResourcePanelFields();
+    }
+
+    protected void selectResourceLinkTarget(String mode, String value) {
+        if ("None".equals(mode) || deferResourceMutation(() -> selectResourceLinkTarget(mode, value))) {
+            return;
+        }
+        String field = resourceLinkField(mode);
+        putJsonText(field, value);
+        removeJsonPath(legacyResourceLinkField(mode));
+        onSelectorValueChanged(field, value);
+        refreshResourcePanelFields();
     }
 
     protected AnimatedWidget flowBindingRow(String field, String label, int rowWidth) {
