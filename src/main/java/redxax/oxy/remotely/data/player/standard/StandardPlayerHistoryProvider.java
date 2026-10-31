@@ -8,6 +8,8 @@ import redxax.oxy.remotely.data.managed.SessionEvent;
 import redxax.oxy.remotely.data.managed.SessionEventType;
 import redxax.oxy.remotely.data.player.IPlayerHistoryCollector;
 import redxax.oxy.remotely.data.player.IPlayerHistoryProvider;
+import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.api.RebaseAPI;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
@@ -16,6 +18,7 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.ui.core.ScreenManager;
 
 import java.lang.reflect.Type;
 import java.nio.file.Path;
@@ -41,7 +44,11 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
     private final Map<UUID, Map<String, Long>> lastCommandSeen = new HashMap<>();
     private final Map<UUID, Map<String, Long>> lastAccessSeen = new HashMap<>();
     private final String instanceId;
-    private int maxProcessedLine = -1;
+    private volatile int maxProcessedLine = -1;
+    private Async<Void> metaWrites = Async.completed(null);
+    private long lifecycle;
+    private volatile boolean active;
+    private boolean patternsRegistered;
     private boolean baselineMode;
 
     private static final Pattern ANSI_PATTERN = Pattern.compile("\u001B\\[[0-9;]*[A-Za-z]");
@@ -60,6 +67,8 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
     private static class HistoryMeta {
         int lastProcessedLine = -1;
     }
+
+    private record MetaValue(int lastProcessedLine) { }
 
     public StandardPlayerHistoryProvider(Instance instance, RebaseAPI api, TerminalWidget terminalWidget, Path instancePath, Function<String, UUID> nameResolver) {
         this.instance = instance;
@@ -83,29 +92,46 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
 
     @Override
     public void initialize() {
-        ensureDir();
-        loadMeta();
-        registerDefaultPatterns();
-        if (instance != null) {
-            instance.addLogListener(logListener);
-        } else if (terminalWidget != null) {
-            terminalWidget.addOutputListener(terminalListener);
+        long ticket;
+        synchronized (this) {
+            if (active) return;
+            active = true;
+            ticket = ++lifecycle;
+            if (!patternsRegistered) {
+                registerDefaultPatterns();
+                patternsRegistered = true;
+            }
+            metaWrites = metaWrites.handle((ignored, failure) -> null).thenCompose(ignored -> loadMeta())
+                    .handle((line, failure) -> {
+                        if (failure == null && line != null) ScreenManager.getInstance().execute(() -> {
+                            synchronized (StandardPlayerHistoryProvider.this) {
+                                if (ticket == lifecycle) maxProcessedLine = Math.max(maxProcessedLine, line);
+                            }
+                        });
+                        return null;
+                    });
         }
+        AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.fileExists(historyDir)))
+                .thenCompose(request -> request).thenCompose(exists -> exists ? Async.completed(null)
+                        : AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.createDirectory(historyDir))).thenCompose(request -> request));
+        if (instance != null) instance.addLogListener(logListener);
+        else if (terminalWidget != null) terminalWidget.addOutputListener(terminalListener);
     }
 
     @Override
     public void shutdown() {
-        if (instance != null) {
-            instance.removeLogListener(logListener);
-        } else if (terminalWidget != null) {
-            terminalWidget.removeOutputListener(terminalListener);
+        if (instance != null) instance.removeLogListener(logListener);
+        else if (terminalWidget != null) terminalWidget.removeOutputListener(terminalListener);
+        synchronized (this) {
+            if (!active) return;
+            active = false;
+            lifecycle++;
+            saveMeta(new MetaValue(maxProcessedLine));
         }
-
-        saveMeta();
     }
 
     public void onLogLine(int lineNum, String line) {
-        if (line == null || line.isEmpty()) return;
+        if (!active || line == null || line.isEmpty()) return;
         String trimmed = line.trim();
         if (BASELINE_START_MARKER.equals(trimmed)) {
             baselineMode = true;
@@ -234,27 +260,28 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
         registerPattern(COMMAND_ISSUED_PATTERN_2, (m, line, ts, ln) -> recordCommandByName(m.group(1), m.group(2), ts, ln), " executed command: ");
     }
 
-    private void ensureDir() {
-        api.fileExists(historyDir).thenAccept(exists -> { if (!exists) api.createDirectory(historyDir); });
+    private Async<Integer> loadMeta() {
+        return AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.readFile(metaFile)))
+                .thenCompose(request -> request).thenCompose(content -> AsyncTools.supply(TaskSchedulers.current(), () -> {
+                    if (content == null || content.isEmpty()) return -1;
+                    try {
+                        HistoryMeta meta = gson.fromJson(content, HistoryMeta.class);
+                        return meta == null ? -1 : meta.lastProcessedLine;
+                    } catch (RuntimeException failure) {
+                        return -1;
+                    }
+                }));
     }
 
-    private void loadMeta() {
-        api.readFile(metaFile).thenAccept(content -> {
-            if (content != null && !content.isEmpty()) {
-                try {
-                    HistoryMeta meta = gson.fromJson(content, HistoryMeta.class);
-                    if (meta != null) this.maxProcessedLine = meta.lastProcessedLine;
-                } catch (Exception ignored) {}
-            }
-        });
+    private synchronized void saveMeta() {
+        saveMeta(new MetaValue(maxProcessedLine));
     }
 
-    private void saveMeta() {
-        if (maxProcessedLine > 0) {
-            HistoryMeta meta = new HistoryMeta();
-            meta.lastProcessedLine = maxProcessedLine;
-            api.writeFile(metaFile, gson.toJson(meta));
-        }
+    private void saveMeta(MetaValue snapshot) {
+        if (snapshot.lastProcessedLine() <= 0) return;
+        metaWrites = metaWrites.handle((ignored, failure) -> null).thenCompose(ignored ->
+                AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.writeFile(metaFile, gson.toJson(snapshot))))
+                        .thenCompose(request -> request));
     }
 
     private Path fileFor(UUID uuid) {

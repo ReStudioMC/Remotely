@@ -23,10 +23,11 @@ import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
-import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.ui.core.ScreenManager;
 
 import java.io.StringReader;
+import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -35,7 +36,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Consumer;
+import java.util.function.BiFunction;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -53,6 +54,8 @@ public class StandardFileSource implements IPlayerSource {
     private final List<WatchedFile<?>> watchedFiles;
     private PlayerService service;
     private volatile boolean enabled;
+    private boolean enabling;
+    private long listingGeneration;
     private volatile BiConsumer<String, String> contentListener;
 
     public void onContent(BiConsumer<String, String> listener) {
@@ -78,6 +81,8 @@ public class StandardFileSource implements IPlayerSource {
     public synchronized void init(PlayerService context) {
         if (service != context) {
             enabled = false;
+            enabling = false;
+            listingGeneration++;
             watchedFiles.forEach(WatchedFile::stop);
         }
         this.service = context;
@@ -94,7 +99,13 @@ public class StandardFileSource implements IPlayerSource {
     @Override
     public synchronized void disable() {
         enabled = false;
+        enabling = false;
+        listingGeneration++;
         watchedFiles.forEach(WatchedFile::stop);
+    }
+
+    public synchronized boolean isEnabling() {
+        return enabling;
     }
 
     @Override
@@ -109,29 +120,35 @@ public class StandardFileSource implements IPlayerSource {
 
     public synchronized void refreshAll() {
         if (!enabled) return;
+        enabling = true;
+        long ticket = ++listingGeneration;
         List<Long> generations = new ArrayList<>(watchedFiles.size());
         for (WatchedFile<?> file : watchedFiles) generations.add(file.refresh());
-        api.listDirectory(instancePath).whenComplete((entries, failure) -> {
-            synchronized (StandardFileSource.this) {
-                if (!enabled) return;
-                if (failure != null || entries == null) {
-                    watchedFiles.getFirst().reject(generations.getFirst(), PlayerFileSnapshotState.MAX_RETRY_ATTEMPT,
-                            failure == null ? new IllegalStateException("Player Data Directory Is Unavailable") : failure);
-                    return;
-                }
-                Set<String> names = new HashSet<>();
-                for (RebaseAPI.FileEntry entry : entries) {
-                    if (entry != null && !entry.isDirectory && entry.displayName != null) names.add(entry.displayName);
-                }
-                for (int i = 0; i < watchedFiles.size(); i++) {
-                    WatchedFile<?> file = watchedFiles.get(i);
-                    long generation = generations.get(i);
-                    if (!file.state.current(generation)) continue;
-                    if (names.contains(file.name)) file.read(generation, 0);
-                    else file.parse("[]", generation, 0);
-                }
-            }
-        });
+        AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.listDirectory(instancePath)))
+                .thenCompose(request -> request).thenCompose(entries -> AsyncTools.supply(TaskSchedulers.current(), () -> {
+                    if (entries == null) throw new IllegalStateException("Player Data Directory Is Unavailable");
+                    Set<String> names = new HashSet<>();
+                    for (RebaseAPI.FileEntry entry : entries) {
+                        if (entry != null && !entry.isDirectory && entry.displayName != null) names.add(entry.displayName);
+                    }
+                    return Set.copyOf(names);
+                })).whenComplete((names, failure) -> ScreenManager.getInstance().execute(() -> {
+                    synchronized (StandardFileSource.this) {
+                        if (!enabled || ticket != listingGeneration) return;
+                        enabling = false;
+                        if (failure != null) {
+                            watchedFiles.getFirst().reject(generations.getFirst(), PlayerFileSnapshotState.MAX_RETRY_ATTEMPT, failure);
+                            return;
+                        }
+                        for (int i = 0; i < watchedFiles.size(); i++) {
+                            WatchedFile<?> file = watchedFiles.get(i);
+                            long generation = generations.get(i);
+                            if (!file.state.current(generation)) continue;
+                            if (names.contains(file.name)) file.read(generation, 0);
+                            else file.parse("[]", generation, 0);
+                        }
+                    }
+                }));
     }
 
     public synchronized void updateFromContent(String fileName, String content) {
@@ -139,8 +156,8 @@ public class StandardFileSource implements IPlayerSource {
         watchedFiles.stream().filter(file -> fileName.endsWith(file.name)).findFirst().ifPresent(file -> file.observe(content));
     }
 
-    private void processOps(List<OpEntry> ops) {
-        if (ops == null || service == null) return;
+    private PlayerUpdateBatch processOps(List<OpEntry> ops, List<UnifiedPlayer> players) {
+        if (ops == null) return new PlayerUpdateBatch("files", getPriority());
         PlayerUpdateBatch batch = new PlayerUpdateBatch("files", getPriority());
         for (OpEntry op : ops) {
             UUID uuid = safeUuid(op.uuid);
@@ -148,7 +165,6 @@ public class StandardFileSource implements IPlayerSource {
             PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(uuid, op.name);
             update.setOp(true);
             batch.add(update);
-            service.ensurePlayer(uuid, op.name, "files", getPriority());
         }
 
         Set<String> opUuids = ops.stream()
@@ -157,7 +173,7 @@ public class StandardFileSource implements IPlayerSource {
             .map(String::toLowerCase)
             .collect(Collectors.toSet());
 
-        service.getRegistry().getAll().stream()
+        players.stream()
             .filter(UnifiedPlayer::isOp)
             .filter(p -> !opUuids.contains(p.getUuid().toString().toLowerCase()))
             .forEach(p -> {
@@ -166,11 +182,11 @@ public class StandardFileSource implements IPlayerSource {
                 batch.add(update);
             });
 
-        service.submitUpdate(batch);
+        return batch;
     }
 
-    private void processBans(List<BanEntry> bans) {
-        if (bans == null || service == null) return;
+    private PlayerUpdateBatch processBans(List<BanEntry> bans, List<UnifiedPlayer> players) {
+        if (bans == null) return new PlayerUpdateBatch("files", getPriority());
         PlayerUpdateBatch batch = new PlayerUpdateBatch("files", getPriority());
         for (BanEntry ban : bans) {
             UUID uuid = safeUuid(ban.uuid);
@@ -179,7 +195,6 @@ public class StandardFileSource implements IPlayerSource {
             BanInfo banInfo = new BanInfo(ban.uuid, ban.name, ban.created, ban.source, ban.expires, ban.reason);
             update.setBan(banInfo);
             batch.add(update);
-            service.ensurePlayer(uuid, ban.name, "files", getPriority());
         }
 
         Set<String> bannedUuids = bans.stream()
@@ -188,7 +203,7 @@ public class StandardFileSource implements IPlayerSource {
             .map(String::toLowerCase)
             .collect(Collectors.toSet());
 
-        service.getRegistry().getAll().stream()
+        players.stream()
             .filter(p -> p.getBan().getValue() != null)
             .filter(p -> !bannedUuids.contains(p.getUuid().toString().toLowerCase()))
             .forEach(p -> {
@@ -197,11 +212,11 @@ public class StandardFileSource implements IPlayerSource {
                 batch.add(update);
             });
 
-        service.submitUpdate(batch);
+        return batch;
     }
 
-    private void processIpBans(List<IpBanEntry> ipBans) {
-        if (ipBans == null || service == null) return;
+    private PlayerUpdateBatch processIpBans(List<IpBanEntry> ipBans, List<UnifiedPlayer> players) {
+        if (ipBans == null) return new PlayerUpdateBatch("files", getPriority());
         PlayerUpdateBatch batch = new PlayerUpdateBatch("files", getPriority());
 
         Set<String> bannedIps = ipBans.stream()
@@ -209,7 +224,7 @@ public class StandardFileSource implements IPlayerSource {
             .filter(ip -> ip != null && !ip.isBlank())
             .collect(Collectors.toSet());
 
-        service.getRegistry().getAll().stream()
+        players.stream()
             .filter(p -> p.getIp().getValue() != null)
             .forEach(p -> {
                 String ip = p.getIp().getValue();
@@ -223,23 +238,23 @@ public class StandardFileSource implements IPlayerSource {
                 }
             });
 
-        if (!batch.getUpdates().isEmpty()) {
-            service.submitUpdate(batch);
-        }
+        return batch;
     }
 
-    private void processWhitelist(List<WhitelistEntry> whitelist) {
-        if (whitelist == null || service == null) return;
+    private PlayerUpdateBatch processWhitelist(List<WhitelistEntry> whitelist, List<UnifiedPlayer> players) {
+        if (whitelist == null) return new PlayerUpdateBatch("files", getPriority());
+        PlayerUpdateBatch batch = new PlayerUpdateBatch("files", getPriority());
         for (WhitelistEntry entry : whitelist) {
             UUID uuid = safeUuid(entry.uuid);
             if (uuid != null) {
-                service.ensurePlayer(uuid, entry.name, "files", getPriority());
+                batch.add(new PlayerUpdateBatch.PlayerUpdate(uuid, entry.name));
             }
         }
+        return batch;
     }
 
-    private void processUsercache(List<UserCacheEntry> cache) {
-        if (cache == null || service == null) return;
+    private PlayerUpdateBatch processUsercache(List<UserCacheEntry> cache, List<UnifiedPlayer> players) {
+        if (cache == null) return new PlayerUpdateBatch("files", getPriority());
         PlayerUpdateBatch batch = new PlayerUpdateBatch("files", getPriority());
         Set<UUID> seen = new HashSet<>();
         for (UserCacheEntry entry : cache) {
@@ -249,9 +264,7 @@ public class StandardFileSource implements IPlayerSource {
             PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(uuid, entry.name);
             batch.add(update);
         }
-        if (!batch.getUpdates().isEmpty()) {
-            service.submitUpdate(batch);
-        }
+        return batch;
     }
 
     private UUID safeUuid(String uuid) {
@@ -267,12 +280,12 @@ public class StandardFileSource implements IPlayerSource {
         private final String name;
         private final Path path;
         private final Type type;
-        private final Consumer<List<T>> consumer;
+        private final BiFunction<List<T>, List<UnifiedPlayer>, PlayerUpdateBatch> consumer;
         private final PlayerFileSnapshotState state = new PlayerFileSnapshotState();
         private TaskScheduler.ScheduledTask pendingRetry;
         private boolean projected;
 
-        private WatchedFile(String name, Path path, Type type, Consumer<List<T>> consumer) {
+        private WatchedFile(String name, Path path, Type type, BiFunction<List<T>, List<UnifiedPlayer>, PlayerUpdateBatch> consumer) {
             this.name = name;
             this.path = path;
             this.type = type;
@@ -291,51 +304,76 @@ public class StandardFileSource implements IPlayerSource {
             parse(content, generation, 0);
         }
 
-        private void read(long generation, int attempt) {
-            synchronized (StandardFileSource.this) {
-                if (!enabled || !state.current(generation)) return;
-                readContent().whenComplete((content, failure) -> {
-                    synchronized (StandardFileSource.this) {
-                        if (!enabled || !state.current(generation)) return;
-                        if (failure != null) {
-                            reject(generation, PlayerFileSnapshotState.MAX_RETRY_ATTEMPT, failure);
-                        } else if (content != null) {
-                            parse(content, generation, attempt);
-                        }
-                    }
-                });
-            }
-        }
+        private record Parsed(boolean unchanged, List<PlayerUpdateBatch> batches) { }
 
-        private Async<String> readContent() {
-            return JvmAsyncBridge.fromFuture(api.readFile(path));
+        private void read(long generation, int attempt) {
+            if (!enabled || !state.current(generation)) return;
+            AsyncTools.supply(TaskSchedulers.current(), () -> JvmAsyncBridge.fromFuture(api.readFile(path)))
+                    .thenCompose(request -> request).whenComplete((content, failure) -> ScreenManager.getInstance().execute(() -> {
+                        synchronized (StandardFileSource.this) {
+                            if (!enabled || !state.current(generation)) return;
+                            if (failure != null) reject(generation, PlayerFileSnapshotState.MAX_RETRY_ATTEMPT, failure);
+                            else if (content != null) parse(content, generation, attempt);
+                        }
+                    }));
         }
 
         private void parse(String content, long generation, int attempt) {
             if (!enabled || !state.current(generation)) return;
-            if (projected && content.equals(state.acceptedContent())) {
-                state.accept(generation, content);
-                return;
-            }
-            List<T> values;
-            try {
+            PlayerService source = service;
+            boolean wasProjected = projected;
+            String accepted = state.acceptedContent();
+            AsyncTools.supply(TaskSchedulers.current(), () -> {
+                if (wasProjected && content.equals(accepted)) return new Parsed(true, List.of());
                 JsonReader reader = new JsonReader(new StringReader(content));
                 reader.setLenient(true);
-                values = gson.fromJson(reader, type);
-                if (values == null || reader.peek() != JsonToken.END_DOCUMENT) {
-                    throw new JsonSyntaxException("Expected one complete player data array");
+                List<T> values = gson.fromJson(reader, type);
+                try {
+                    if (values == null || reader.peek() != JsonToken.END_DOCUMENT) throw new JsonSyntaxException("Expected one complete player data array");
+                } catch (IOException failure) {
+                    throw new JsonSyntaxException("Could Not Read Player Data", failure);
                 }
-            } catch (Exception failure) {
-                reject(generation, attempt, failure);
+                List<UnifiedPlayer> players = source.getRegistry().getAll().stream().map(UnifiedPlayer::snapshot).toList();
+                PlayerUpdateBatch batch = consumer.apply(List.copyOf(values), players);
+                List<PlayerUpdateBatch> batches = new ArrayList<>();
+                PlayerUpdateBatch chunk = new PlayerUpdateBatch(batch.getSource(), batch.getPriority());
+                for (PlayerUpdateBatch.PlayerUpdate update : batch.getUpdates()) {
+                    chunk.add(update);
+                    if (chunk.getUpdates().size() == 64) {
+                        batches.add(chunk);
+                        chunk = new PlayerUpdateBatch(batch.getSource(), batch.getPriority());
+                    }
+                }
+                if (!chunk.getUpdates().isEmpty()) batches.add(chunk);
+                return new Parsed(false, List.copyOf(batches));
+            }).whenComplete((parsed, failure) -> ScreenManager.getInstance().execute(() -> {
+                synchronized (StandardFileSource.this) {
+                    if (!enabled || source != service || !state.current(generation)) return;
+                    if (failure != null) {
+                        reject(generation, attempt, failure);
+                        return;
+                    }
+                    PlayerFileSnapshotState.Accepted result = state.accept(generation, content, !parsed.unchanged());
+                    if (result.current() && !parsed.unchanged() && (result.changed() || !projected)) {
+                        projected = false;
+                        apply(source, parsed.batches(), 0, content, generation);
+                    }
+                }
+            }));
+        }
+
+        private void apply(PlayerService source, List<PlayerUpdateBatch> batches, int index, String content, long generation) {
+            if (!enabled || source != service || !state.current(generation)) return;
+            if (index < batches.size()) source.submitUpdate(batches.get(index));
+            if (index + 1 < batches.size()) {
+                ScreenManager.getInstance().execute(() -> {
+                    synchronized (StandardFileSource.this) { apply(source, batches, index + 1, content, generation); }
+                });
                 return;
             }
-            PlayerFileSnapshotState.Accepted accepted = state.accept(generation, content);
-            if (accepted.current() && (accepted.changed() || !projected)) {
-                projected = true;
-                consumer.accept(values);
-                BiConsumer<String, String> listener = contentListener;
-                if (listener != null) listener.accept(name, content);
-            }
+            projected = true;
+            BiConsumer<String, String> listener = contentListener;
+            if (listener != null) listener.accept(name, content);
         }
 
         private void reject(long generation, int attempt, Throwable failure) {

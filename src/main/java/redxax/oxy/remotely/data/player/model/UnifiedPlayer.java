@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class UnifiedPlayer {
+    private boolean frozen;
     private final UUID uuid;
     private volatile String name;
 
@@ -24,6 +25,29 @@ public class UnifiedPlayer {
         this.name = name;
     }
 
+    public UnifiedPlayer snapshot() {
+        UnifiedPlayer copy = copy();
+        copy.frozen = true;
+        return copy;
+    }
+
+    public synchronized UnifiedPlayer copy() {
+        UnifiedPlayer copy = new UnifiedPlayer(uuid, name);
+        copy.online = online;
+        copy.ping = ping;
+        copy.op = op;
+        copy.ban = ban;
+        copy.ip = ip;
+        copy.lastSeen = lastSeen;
+        copy.onlineRevision = onlineRevision;
+        copy.presence.putAll(presence);
+        return copy;
+    }
+
+    private void requireMutable() {
+        if (frozen) throw new IllegalStateException("Player Snapshot Is Immutable");
+    }
+
     public UUID getUuid() {
         return uuid;
     }
@@ -33,6 +57,7 @@ public class UnifiedPlayer {
     }
 
     public void setName(String name) {
+        requireMutable();
         this.name = name;
     }
 
@@ -62,15 +87,18 @@ public class UnifiedPlayer {
     public synchronized boolean hasOnlineSource(String source) { return presence.containsKey(source); }
 
     public synchronized void updateOnline(boolean value, String source, int priority) {
+        requireMutable();
         presence.put(source, new Presence(new PlayerAttribute<>(value, source, priority), ++onlineRevision));
         resolveOnline();
     }
 
     public synchronized void updateOnline(boolean value, String source, int priority, long expectedRevision) {
+        requireMutable();
         if (onlineRevision == expectedRevision) updateOnline(value, source, priority);
     }
 
     public synchronized boolean releaseOnline(String source) {
+        requireMutable();
         if (presence.remove(source) == null) return false;
         onlineRevision++;
         resolveOnline();
@@ -87,22 +115,27 @@ public class UnifiedPlayer {
     }
 
     public void updatePing(int value, String source, int priority) {
+        requireMutable();
         this.ping = resolve(this.ping, value, source, priority);
     }
 
     public void updateOp(boolean value, String source, int priority) {
+        requireMutable();
         this.op = resolve(this.op, value, source, priority);
     }
 
     public void updateBan(BanInfo value, String source, int priority) {
+        requireMutable();
         this.ban = resolve(this.ban, value, source, priority);
     }
 
     public void updateIp(String value, String source, int priority) {
+        requireMutable();
         this.ip = resolve(this.ip, value, source, priority);
     }
 
     public void updateLastSeen(long value, String source, int priority) {
+        requireMutable();
         this.lastSeen = resolve(this.lastSeen, value, source, priority);
     }
 }

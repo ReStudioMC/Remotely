@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.ui.server.containers;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
@@ -9,7 +11,9 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.rescreen.SelectableContainer;
 import restudio.rescreen.ui.rescreen.ReScreen;
@@ -22,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,7 +37,22 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private final ServerUiCapabilityProvider capabilities;
     private IconMessage emptyMessage;
     private String searchQuery = "";
-    private List<UnifiedPlayer> lastSnapshot = new ArrayList<>();
+    private int bindingToken;
+    private Async<PlayerManagerController> bindingTask;
+    private boolean binding;
+    private String bindingFailure = "";
+    private List<UnifiedPlayer> lastSnapshot = List.of();
+    private long childStamp = -1L;
+    private boolean empty = true;
+    private long viewToken;
+    private boolean viewDirty;
+    private View view = new View(List.of(), Map.of(), List.of());
+    private List<UnifiedPlayer> requestedSnapshot;
+    private String requestedQuery;
+
+    private record View(List<UnifiedPlayer> players, Map<UUID, PlayerEntryWidget> rows, List<AnimatedWidget> widgets) { }
+    private record Plan(List<UnifiedPlayer> players, List<UnifiedPlayer> updates, Map<UUID, PlayerEntryWidget> rows,
+                        List<PlayerEntryWidget> created, boolean layout) { }
 
     public PlayersContainer(ReScreen host, Object instance, TerminalWidget terminalWidget, int x, int y, int width, int height) {
         this(host, instance, terminalWidget, x, y, width, height, defaultCapabilities());
@@ -44,9 +64,8 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         this.host = host;
         this.terminalWidget = terminalWidget;
         this.capabilities = capabilities == null ? ServerUiCapabilityProvider.unavailable() : capabilities;
-        controller = PlayerManagerController.getOrCreate(instance, this.capabilities);
-        controller.setUiBindings(this, terminalWidget);
         emptyMessage = new IconMessage(0, 0, 64, 64, "Loading Players", "remotely.png");
+        bind(instance);
     }
 
     public PlayersContainer useListLayout() {
@@ -78,12 +97,43 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
 
     public void setInstance(Object newInstance) {
         if (controller != null) controller.releaseUiBinding(this);
-        controller = PlayerManagerController.getOrCreate(newInstance, capabilities);
-        controller.setUiBindings(this, terminalWidget);
+        controller = null;
+        viewToken++;
+        viewDirty = false;
+        view = new View(List.of(), Map.of(), List.of());
+        requestedSnapshot = null;
+        clearWidgets();
+        lastSnapshot = List.of();
+        bind(newInstance);
+    }
+
+    private void bind(Object target) {
+        int token = ++bindingToken;
+        if (bindingTask != null) bindingTask.cancel();
+        binding = true;
+        bindingFailure = "";
+        bindingTask = PlayerManagerController.getOrCreateAsync(target, capabilities);
+        bindingTask.whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (token != bindingToken) return;
+            binding = false;
+            bindingTask = null;
+            if (failure != null) {
+                bindingFailure = failure.getMessage() == null || failure.getMessage().isBlank() ? "Player Management Is Unavailable" : failure.getMessage();
+                return;
+            }
+            controller = value;
+            controller.setUiBindings(this, terminalWidget);
+        }));
     }
 
     @Override
     public void cleanup() {
+        viewToken++;
+        requestedSnapshot = null;
+        bindingToken++;
+        if (bindingTask != null) bindingTask.cancel();
+        bindingTask = null;
+        binding = false;
         if (controller != null) controller.releaseUiBinding(this);
     }
 
@@ -99,89 +149,138 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     public void fullRefresh() {
+        viewToken++;
+        viewDirty = false;
+        view = new View(List.of(), Map.of(), List.of());
+        requestedSnapshot = null;
         clearWidgets();
         updateWidgetPositions();
         if (controller != null) controller.fullRefresh();
     }
 
     public void syncUi(List<UnifiedPlayer> snapshot) {
-        if (snapshot == null) return;
-        lastSnapshot = new ArrayList<>(snapshot);
-        if (controller != null) {
-            DiscordRpcBridge.updateServerMetrics(controller.getReSyncServerId(), controller.getOnlinePlayerCount(), 0, 0, 0, 0);
-        }
-        List<UnifiedPlayer> processingList = new ArrayList<>(snapshot);
-        if (searchQuery != null && !searchQuery.isBlank()) {
-            processingList.removeIf(p -> !matchesSearch(p));
-        }
-        List<AnimatedWidget> toRemove = new ArrayList<>();
+        if (snapshot == null || controller == null) return;
+        lastSnapshot = snapshot;
+        if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
+        requestedSnapshot = snapshot;
+        requestedQuery = searchQuery;
+        long ticket = ++viewToken;
+        PlayerManagerController owner = controller;
+        int binding = bindingToken;
+        String query = searchQuery;
+        View base = view;
+        boolean dirty = viewDirty;
+        AsyncTools.supply(TaskSchedulers.current(), () -> plan(snapshot, query, base, dirty))
+                .whenComplete((plan, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (!current(ticket, binding, owner, base)) return;
+                    if (failure != null) {
+                        requestedSnapshot = null;
+                        return;
+                    }
+                    apply(plan, 0, ticket, binding, owner, base);
+                }));
+    }
 
-        for (AnimatedWidget w : getWidgets()) {
-            if (w instanceof PlayerEntryWidget pew) {
-                UnifiedPlayer existing = pew.getPlayer();
-                UnifiedPlayer match = processingList.stream()
-                        .filter(p -> p.getUuid().equals(existing.getUuid()))
-                        .findFirst().orElse(null);
+    private static Plan plan(List<UnifiedPlayer> snapshot, String query, View base, boolean dirty) {
+        List<UnifiedPlayer> players = snapshot.stream().filter(player -> matchesSearch(player, query)).toList();
+        Map<UUID, UnifiedPlayer> previous = new HashMap<>();
+        for (UnifiedPlayer player : base.players()) previous.put(player.getUuid(), player);
+        Map<UUID, PlayerEntryWidget> rows = new HashMap<>();
+        List<UnifiedPlayer> updates = new ArrayList<>();
+        for (UnifiedPlayer player : players) {
+            PlayerEntryWidget row = base.rows().get(player.getUuid());
+            if (row != null) rows.put(player.getUuid(), row);
+            if (dirty || row == null || !same(previous.get(player.getUuid()), player)) updates.add(player);
+        }
+        boolean layout = !players.stream().map(UnifiedPlayer::getUuid).toList().equals(base.players().stream().map(UnifiedPlayer::getUuid).toList());
+        return new Plan(players, List.copyOf(updates), rows, new ArrayList<>(), layout);
+    }
 
-                if (match != null) {
-                    pew.update(match);
-                    processingList.remove(match);
-                } else {
-                    toRemove.add(pew);
-                }
-            } else {
-                if (!snapshot.isEmpty()) toRemove.add(w);
+    private static boolean same(UnifiedPlayer left, UnifiedPlayer right) {
+        return left != null && Objects.equals(left.getName(), right.getName()) && left.presence() == right.presence()
+                && left.isOp() == right.isOp() && left.getPingValue() == right.getPingValue() && left.getLastSeenValue() == right.getLastSeenValue()
+                && Objects.equals(left.getIp().getValue(), right.getIp().getValue()) && Objects.equals(left.getBan().getValue(), right.getBan().getValue());
+    }
+
+    private boolean current(long ticket, int binding, PlayerManagerController owner, View base) {
+        return ticket == viewToken && binding == bindingToken && controller == owner && view == base;
+    }
+
+    private void apply(Plan plan, int index, long ticket, int binding, PlayerManagerController owner, View base) {
+        if (!current(ticket, binding, owner, base)) {
+            discard(plan.created(), 0);
+            return;
+        }
+        viewDirty = true;
+        int end = Math.min(index + 32, plan.updates().size());
+        for (int i = index; i < end; i++) {
+            UnifiedPlayer player = plan.updates().get(i);
+            PlayerEntryWidget row = plan.rows().get(player.getUuid());
+            if (row == null) {
+                row = new PlayerEntryWidget(player, owner);
+                plan.rows().put(player.getUuid(), row);
+                plan.created().add(row);
+            } else row.update(player);
+        }
+        if (end < plan.updates().size()) {
+            ScreenManager.getInstance().execute(() -> apply(plan, end, ticket, binding, owner, base));
+            return;
+        }
+        AsyncTools.supply(TaskSchedulers.current(), () -> {
+            List<AnimatedWidget> widgets = plan.players().stream().map(player -> (AnimatedWidget) plan.rows().get(player.getUuid())).toList();
+            return new View(plan.players(), Map.copyOf(plan.rows()), widgets);
+        }).whenComplete((next, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (!current(ticket, binding, owner, base) || failure != null) {
+                discard(plan.created(), 0);
+                return;
             }
-        }
+            view = next;
+            viewDirty = false;
+            if (plan.layout()) replaceWidgets(next.widgets());
+            DiscordRpcBridge.updateServerMetrics(owner.getReSyncServerId(), owner.getOnlinePlayerCount(), 0, 0, 0, 0);
+        }));
+    }
 
-        for (AnimatedWidget w : toRemove) {
-            this.removeWidget(w);
-        }
-
-        for (UnifiedPlayer p : processingList) {
-            this.addWidget(new PlayerEntryWidget(p, controller));
-        }
-
-        this.sortWidgets((w1, w2) -> {
-            if (w1 instanceof PlayerEntryWidget p1 && w2 instanceof PlayerEntryWidget p2) {
-                UnifiedPlayer u1 = p1.getPlayer();
-                UnifiedPlayer u2 = p2.getPlayer();
-                if (u1.isOnline() != u2.isOnline()) return u1.isOnline() ? -1 : 1;
-                String n1 = u1.getName() != null ? u1.getName() : "";
-                String n2 = u2.getName() != null ? u2.getName() : "";
-                return n1.compareToIgnoreCase(n2);
-            }
-            return 0;
-        });
-
-        this.updateWidgetPositions();
+    private void discard(List<PlayerEntryWidget> rows, int index) {
+        int end = Math.min(index + 32, rows.size());
+        for (int i = index; i < end; i++) rows.get(i).cleanup();
+        if (end < rows.size()) ScreenManager.getInstance().execute(() -> discard(rows, end));
     }
 
     public void search(String query) {
-        this.searchQuery = query == null ? "" : query.trim();
+        searchQuery = query == null ? "" : query.trim();
         syncUi(lastSnapshot);
     }
 
-    private boolean matchesSearch(UnifiedPlayer player) {
-        if (searchQuery == null || searchQuery.isBlank()) return true;
-        String name = player.getName() != null ? player.getName() : "";
-        String uuid = player.getUuid() != null ? player.getUuid().toString() : "";
-        return SearchUtils.isFuzzyMatch(name, searchQuery) || SearchUtils.isFuzzyMatch(uuid, searchQuery);
+    private static boolean matchesSearch(UnifiedPlayer player, String query) {
+        if (query == null || query.isBlank()) return true;
+        String name = Objects.requireNonNullElse(player.getName(), "");
+        String uuid = player.getUuid() == null ? "" : player.getUuid().toString();
+        return SearchUtils.isFuzzyMatch(name, query) || SearchUtils.isFuzzyMatch(uuid, query);
+    }
+
+    private boolean empty() {
+        long stamp = collaborationChildRevision();
+        if (stamp != childStamp) {
+            empty = getWidgets().isEmpty();
+            childStamp = stamp;
+        }
+        return empty;
     }
 
     @Override
     protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
-        if (emptyMessage != null && getWidgets().isEmpty()) {
+        if (emptyMessage != null && empty()) {
             ServerUiCapabilityProvider.Availability availability = controller == null
-                    ? ServerUiCapabilityProvider.Availability.missing("Player Management Is Unavailable")
+                    ? binding ? ServerUiCapabilityProvider.Availability.loading("Loading Players") : ServerUiCapabilityProvider.Availability.missing(bindingFailure)
                     : controller.playersAvailability();
             boolean available = availability.available();
-            PlayerManagerController.LoadState state = controller == null ? PlayerManagerController.LoadState.UNAVAILABLE : controller.getLoadState();
+            PlayerManagerController.LoadState state = controller == null ? binding ? PlayerManagerController.LoadState.LOADING : PlayerManagerController.LoadState.UNAVAILABLE : controller.getLoadState();
             boolean loading = state == PlayerManagerController.LoadState.LOADING;
             boolean failed = state == PlayerManagerController.LoadState.FAILED;
             String failure = controller == null ? "Player Management Is Unavailable" : controller.getLoadFailure();
-            String message = !available ? availability.reason() : failed ? failure : loading ? "Loading Players" : "No Players Found";
-            String icon = !available || failed ? "report.png" : loading ? "remotely.png" : "emptyFolder.png";
+            String message = loading ? "Loading Players" : failed ? failure : !available ? availability.reason() : "No Players Found";
+            String icon = loading ? "remotely.png" : !available || failed ? "report.png" : "emptyFolder.png";
             if (!Objects.equals(emptyMessage.getMessage(), message)) emptyMessage.setMessage(message);
             if (!Objects.equals(emptyMessage.iconPath, icon)) emptyMessage.setIcon(icon);
             emptyMessage.setPosition(getX() + (getWidth() - emptyMessage.getWidth()) / 2,

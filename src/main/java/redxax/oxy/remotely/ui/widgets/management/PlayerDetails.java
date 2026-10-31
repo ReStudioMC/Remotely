@@ -7,6 +7,8 @@ import redxax.oxy.remotely.data.player.management.PlayerSection;
 import redxax.oxy.remotely.data.player.management.PlayerSectionState;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.text.rich.GameAssetSprites;
+import restudio.rescreen.text.rich.RichSprite;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.widgets.IconButton;
@@ -23,8 +25,8 @@ import java.util.Locale;
 public final class PlayerDetails {
     private final Setting setting = new Setting.Builder("Player Data").build();
     private final ResourceBarWidget health = bar("Health", Identifier.icon("heart.png"));
-    private final ResourceBarWidget food = bar("Food", minecraft("item/bread.png"));
-    private final ResourceBarWidget experience = bar("XP", minecraft("item/experience_bottle.png"));
+    private final ResourceBarWidget food = minecraft("Food", "item/bread.png");
+    private final ResourceBarWidget experience = minecraft("XP", "item/experience_bottle.png");
     private final IconButton mode = field();
     private final IconButton world = field();
     private final IconButton coordinates = field();
@@ -112,13 +114,11 @@ public final class PlayerDetails {
         return bar;
     }
 
-    private static Identifier minecraft(String path) {
-        if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            MinecraftGameAssets assets = RemotelyClient.INSTANCE.getHost().getGameAssets();
-            Identifier image = assets.getImageId(assets.texture("minecraft", path));
-            if (image != null) return image;
-        }
-        return Identifier.image("minecraft", "textures/" + path);
+    private static ResourceBarWidget minecraft(String title, String path) {
+        ResourceBarWidget bar = bar(title, Identifier.image("minecraft", "textures/" + path));
+        bar.setRichIcon(() -> GameAssetSprites.of(RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null
+                ? RemotelyClient.INSTANCE.getHost().getGameAssets() : MinecraftGameAssets.EMPTY), new RichSprite("items", "minecraft:" + path));
+        return bar;
     }
 
     public static String name(UnifiedPlayer player) {

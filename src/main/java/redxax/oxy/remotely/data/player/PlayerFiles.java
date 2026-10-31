@@ -11,6 +11,8 @@ import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import java.io.IOException;
 import java.io.StringReader;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Locale;
 import java.util.Properties;
@@ -22,8 +24,40 @@ import java.time.format.DateTimeFormatter;
 public final class PlayerFiles {
     private static final int MAX_CONTENT_LENGTH = 4 * 1024 * 1024;
     private static final DateTimeFormatter BAN_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss Z").withZone(ZoneOffset.UTC);
-    private final Map<String, Document> documents = new LinkedHashMap<>();
+    private Map<String, Document> documents = Map.of();
     private Snapshot snapshot = Snapshot.empty();
+
+    public static final class Value {
+        private final Map<String, Document> documents;
+        private final Snapshot snapshot;
+
+        private Value(Map<String, Document> documents, Snapshot snapshot) {
+            this.documents = documents;
+            this.snapshot = snapshot;
+        }
+    }
+
+    private Value value = new Value(documents, snapshot);
+
+    public synchronized Value value() {
+        return value;
+    }
+
+    public static PlayerFiles copy(Value value) {
+        PlayerFiles files = new PlayerFiles();
+        files.apply(value);
+        return files;
+    }
+
+    public synchronized void apply(Value value) {
+        documents = value.documents;
+        snapshot = value.snapshot;
+        this.value = value;
+    }
+
+    private void changed() {
+        value = new Value(documents, snapshot);
+    }
 
     public synchronized Snapshot snapshot() {
         return snapshot;
@@ -31,12 +65,16 @@ public final class PlayerFiles {
 
     public synchronized void clear() {
         snapshot = Snapshot.empty();
-        documents.clear();
+        documents = Map.of();
+        changed();
     }
 
     public synchronized void clearWhitelist() {
         snapshot = Snapshot.empty();
-        documents.remove("whitelist.json");
+        Map<String, Document> next = new LinkedHashMap<>(documents);
+        next.remove("whitelist.json");
+        documents = Map.copyOf(next);
+        changed();
     }
 
     public synchronized void properties(String content) {
@@ -51,6 +89,7 @@ public final class PlayerFiles {
         boolean enabled = Boolean.parseBoolean(values.getProperty("white-list", "false").trim());
         boolean changed = enabled != snapshot.enabled();
         snapshot = new Snapshot(content, changed ? null : snapshot.content(), enabled, changed ? Map.of() : snapshot.players());
+        changed();
     }
 
     public synchronized void members(String content) {
@@ -66,6 +105,17 @@ public final class PlayerFiles {
             players.put(UUID.fromString(entry.get("uuid").getAsString()), entry.get("name").getAsString());
         }
         snapshot = new Snapshot(snapshot.properties(), content, snapshot.enabled(), Map.copyOf(players));
+        changed();
+    }
+
+    public synchronized void whitelist(Value value) {
+        Map<String, Document> next = new LinkedHashMap<>(documents);
+        Document members = value.documents.get("whitelist.json");
+        if (members == null) next.remove("whitelist.json");
+        else next.put("whitelist.json", members);
+        documents = Map.copyOf(next);
+        snapshot = value.snapshot;
+        changed();
     }
 
     public static boolean editable(PlayerOperation.Type type) {
@@ -106,7 +156,10 @@ public final class PlayerFiles {
             String ip = text(entry, "ip");
             if (!ip.isBlank()) addresses.put(ip.toLowerCase(Locale.ROOT), entry);
         }
-        documents.put(path, new Document(exists, content, values, Map.copyOf(identities), Map.copyOf(addresses)));
+        Map<String, Document> next = new LinkedHashMap<>(documents);
+        next.put(path, new Document(exists, content, values, Map.copyOf(identities), Map.copyOf(addresses)));
+        documents = Map.copyOf(next);
+        changed();
     }
 
     public synchronized Edit edit(PlayerOperation operation, UnifiedPlayer player, boolean exists, String content) {
@@ -143,31 +196,51 @@ public final class PlayerFiles {
         return new Edit(path, exists, content, add == present ? content : values.toString());
     }
 
-    public synchronized void project(PlayerService service) {
+    public synchronized List<PlayerUpdateBatch> projection(List<UnifiedPlayer> players) {
         Map<UUID, JsonObject> ops = identities("ops.json");
         Map<UUID, JsonObject> bans = identities("banned-players.json");
-        PlayerUpdateBatch batch = new PlayerUpdateBatch("player-files", 1_000);
-        Map<UUID, String> names = new LinkedHashMap<>();
-        names.putAll(snapshot.players());
+        Map<UUID, UnifiedPlayer> known = new LinkedHashMap<>();
+        Map<UUID, String> names = new LinkedHashMap<>(snapshot.players());
         ops.forEach((id, entry) -> names.put(id, text(entry, "name")));
         bans.forEach((id, entry) -> names.put(id, text(entry, "name")));
-        service.getRegistry().getAll().forEach(player -> names.putIfAbsent(player.getUuid(), player.getName()));
-        names.forEach((id, name) -> {
+        for (UnifiedPlayer player : players) {
+            known.put(player.getUuid(), player);
+            names.putIfAbsent(player.getUuid(), player.getName());
+        }
+        List<PlayerUpdateBatch> batches = new ArrayList<>();
+        PlayerUpdateBatch batch = new PlayerUpdateBatch("player-files", 1_000);
+        for (var entry : names.entrySet()) {
+            UUID id = entry.getKey();
+            String name = entry.getValue();
+            UnifiedPlayer player = known.get(id);
             PlayerUpdateBatch.PlayerUpdate update = new PlayerUpdateBatch.PlayerUpdate(id, name);
-            if (documents.containsKey("ops.json")) update.setOp(ops.containsKey(id));
+            Boolean op = documents.containsKey("ops.json") ? ops.containsKey(id) : null;
+            if (op != null && (player == null || player.isOp() != op || !"player-files".equals(player.getOp().getSource()))) update.setOp(op);
             JsonObject ban = bans.get(id);
+            BanInfo info = null;
             if (ban != null) {
-                update.setBan(new BanInfo(id.toString(), name, text(ban, "created"), text(ban, "source"), text(ban, "expires"), text(ban, "reason")));
+                info = new BanInfo(id.toString(), name, text(ban, "created"), text(ban, "source"), text(ban, "expires"), text(ban, "reason"));
             } else {
-                UnifiedPlayer player = service.getRegistry().get(id);
                 JsonObject ipBan = player == null ? null : ipBan(player.getIp().getValue());
-                if (ipBan != null) {
-                    update.setBan(new BanInfo(id.toString(), name, text(ipBan, "created"), "IP Ban", text(ipBan, "expires"), text(ipBan, "reason")));
-                } else if (documents.containsKey("banned-players.json") && documents.containsKey("banned-ips.json")) update.clearBan();
+                if (ipBan != null) info = new BanInfo(id.toString(), name, text(ipBan, "created"), "IP Ban", text(ipBan, "expires"), text(ipBan, "reason"));
             }
+            if (info != null && (player == null || !info.equals(player.getBan().getValue()) || !"player-files".equals(player.getBan().getSource()))) update.setBan(info);
+            else if (info == null && (player == null || player.getBan().getValue() != null || !"player-files".equals(player.getBan().getSource()))
+                    && documents.containsKey("banned-players.json") && documents.containsKey("banned-ips.json")) update.clearBan();
+            if (player != null && update.getOp() == null && update.getBan() == null && !update.shouldClearBan()
+                    && (name == null || name.isEmpty() || name.equals(player.getName()))) continue;
             batch.add(update);
-        });
-        service.submitUpdate(batch);
+            if (batch.getUpdates().size() == 64) {
+                batches.add(batch);
+                batch = new PlayerUpdateBatch("player-files", 1_000);
+            }
+        }
+        if (!batch.getUpdates().isEmpty()) batches.add(batch);
+        return List.copyOf(batches);
+    }
+
+    public void project(PlayerService service) {
+        for (PlayerUpdateBatch batch : projection(service.getRegistry().getAll())) service.submitUpdate(batch);
     }
 
     private Map<UUID, JsonObject> identities(String path) {

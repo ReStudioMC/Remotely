@@ -26,6 +26,9 @@ public class PlayerService {
     private final List<IActionExecutor> executors = BrowserSafeState.list();
     private final List<Consumer<List<UnifiedPlayer>>> listeners = BrowserSafeState.list();
     private final Map<String, PendingOnline> pendingOnlineByName = BrowserSafeState.map();
+    private final List<Runnable> changes = BrowserSafeState.list();
+    private volatile long revision;
+    private volatile int updating;
     private int notificationBatchDepth;
     private boolean notificationPending;
     private volatile PresenceObservation presenceObservation;
@@ -59,38 +62,40 @@ public class PlayerService {
     }
 
     public void submitUpdate(PlayerUpdateBatch batch, Map<UUID, Long> presenceRevisions) {
-        for (PlayerUpdateBatch.PlayerUpdate update : batch.getUpdates()) {
-            boolean discovered = registry.get(update.getUuid()) == null;
-            UnifiedPlayer player = registry.getOrCreate(update.getUuid(), update.getName());
-            if (discovered && !"api".equals(batch.getSource())) applyPresence(player);
-            
-            if (update.getName() != null && !update.getName().isEmpty()) {
-                player.setName(update.getName());
-            }
+        beginUpdate();
+        try {
+            for (PlayerUpdateBatch.PlayerUpdate update : batch.getUpdates()) {
+                boolean discovered = registry.get(update.getUuid()) == null;
+                UnifiedPlayer player = registry.getOrCreate(update.getUuid(), update.getName());
+                if (discovered && !"api".equals(batch.getSource())) applyPresence(player);
+                
+                if (update.getName() != null && !update.getName().isEmpty()) {
+                    player.setName(update.getName());
+                }
 
-            String src = batch.getSource();
-            int prio = batch.getPriority();
+                String src = batch.getSource();
+                int prio = batch.getPriority();
 
-            if (update.getOnline() != null) {
-                if (presenceRevisions == null) player.updateOnline(update.getOnline(), src, prio);
-                else player.updateOnline(update.getOnline(), src, prio, presenceRevisions.getOrDefault(player.getUuid(), 0L));
-            }
-            if (update.getPing() != null) player.updatePing(update.getPing(), src, prio);
-            if (update.getOp() != null) player.updateOp(update.getOp(), src, prio);
-            if (update.getLastSeen() != null && "world".equalsIgnoreCase(src)) {
-                player.updateLastSeen(update.getLastSeen(), src, prio);
-            }
-            
-            if (update.shouldClearBan()) player.updateBan(null, src, prio);
-            else if (update.getBan() != null) player.updateBan(update.getBan(), src, prio);
-            
-            if (update.shouldClearIp()) player.updateIp(null, src, prio);
-            else if (update.getIp() != null) player.updateIp(update.getIp(), src, prio);
+                if (update.getOnline() != null) {
+                    if (presenceRevisions == null) player.updateOnline(update.getOnline(), src, prio);
+                    else player.updateOnline(update.getOnline(), src, prio, presenceRevisions.getOrDefault(player.getUuid(), 0L));
+                }
+                if (update.getPing() != null) player.updatePing(update.getPing(), src, prio);
+                if (update.getOp() != null) player.updateOp(update.getOp(), src, prio);
+                if (update.getLastSeen() != null && "world".equalsIgnoreCase(src)) {
+                    player.updateLastSeen(update.getLastSeen(), src, prio);
+                }
+                
+                if (update.shouldClearBan()) player.updateBan(null, src, prio);
+                else if (update.getBan() != null) player.updateBan(update.getBan(), src, prio);
+                
+                if (update.shouldClearIp()) player.updateIp(null, src, prio);
+                else if (update.getIp() != null) player.updateIp(update.getIp(), src, prio);
 
-            String name = update.getName() != null ? update.getName() : player.getName();
-            applyPendingOnline(player, name);
-        }
-        
+                String name = update.getName() != null ? update.getName() : player.getName();
+                applyPendingOnline(player, name);
+            }
+        } finally { endUpdate(); }
         notifyListeners();
     }
 
@@ -203,9 +208,12 @@ public class PlayerService {
 
     public void releaseOnlineSource(String source, Set<UUID> retained) {
         boolean changed = false;
-        for (UnifiedPlayer player : registry.getAll()) {
-            if (!retained.contains(player.getUuid())) changed |= player.releaseOnline(source);
-        }
+        beginUpdate();
+        try {
+            for (UnifiedPlayer player : registry.getAll()) {
+                if (!retained.contains(player.getUuid())) changed |= player.releaseOnline(source);
+            }
+        } finally { endUpdate(); }
         if (changed) notifyListeners();
     }
 
@@ -216,6 +224,7 @@ public class PlayerService {
         sources.clear();
         executors.clear();
         listeners.clear();
+        changes.clear();
         pendingOnlineByName.clear();
         presenceObservation = null;
     }
@@ -300,6 +309,10 @@ public class PlayerService {
         listeners.add(listener);
     }
 
+    public void onChange(Runnable listener) {
+        changes.add(listener);
+    }
+
     public synchronized void beginNotificationBatch() {
         notificationBatchDepth++;
     }
@@ -314,6 +327,15 @@ public class PlayerService {
         if (notify) dispatchListeners();
     }
 
+    private synchronized void beginUpdate() { updating++; }
+
+    private synchronized void endUpdate() {
+        revision++;
+        updating--;
+    }
+
+    public long revision() { return updating == 0 ? revision : -1L; }
+
     private void notifyListeners() {
         synchronized (this) {
             if (notificationBatchDepth > 0) {
@@ -325,6 +347,8 @@ public class PlayerService {
     }
 
     private void dispatchListeners() {
+        for (Runnable listener : snapshot(changes)) listener.run();
+        if (listeners.isEmpty()) return;
         List<UnifiedPlayer> allPlayers = registry.getAll();
         for (Consumer<List<UnifiedPlayer>> listener : snapshot(listeners)) {
             listener.accept(allPlayers);

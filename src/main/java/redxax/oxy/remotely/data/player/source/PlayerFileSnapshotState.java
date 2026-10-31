@@ -21,10 +21,13 @@ final class PlayerFileSnapshotState {
     }
 
     synchronized Accepted accept(long candidate, String content) {
+        return accept(candidate, content, !content.equals(acceptedContent));
+    }
+
+    synchronized Accepted accept(long candidate, String content, boolean changed) {
         if (candidate != generation) {
             return new Accepted(false, false);
         }
-        boolean changed = !content.equals(acceptedContent);
         acceptedContent = content;
         failures = 0;
         firstFailureAt = -1L;
