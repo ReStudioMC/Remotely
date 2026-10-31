@@ -295,6 +295,10 @@ public class RemotelyEntry extends ReStudioEntry {
     @Override
     public IDrawContext getDrawContext() {
         return new DrawContextLwjgl(new MinecraftAssetSource() {
+            @Override public boolean supportsWorkerReads() {
+                MinecraftAssetSource current = assets;
+                return current != null && current.supportsWorkerReads();
+            }
             @Override
             public byte[] readAsset(String path) throws IOException {
                 MinecraftAssetSource current = assets;
