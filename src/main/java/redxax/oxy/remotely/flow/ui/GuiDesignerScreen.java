@@ -2149,7 +2149,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void updateLayout(boolean force) {
-        int inspectorWidth = inspectorPanel != null ? inspectorPanel.layoutWidth(0) : 0;
+        int inspectorWidth = getRightSidePanelLayoutWidth();
         int studioLeftWidth = parent instanceof StudioScreen studio
             ? studio.studioContentBrowserWidth() : studioContentBrowserWidth();
         if (!force && width == lastWidth && height == lastHeight

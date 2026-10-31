@@ -434,11 +434,6 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected boolean centeredTextPreview() {
-        return false;
-    }
-
-    @Override
     protected void renderResourcePreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
         renderChatRealPreview(context, previewX, previewY, previewWidth, previewHeight, text, muted);
     }

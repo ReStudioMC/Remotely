@@ -7829,19 +7829,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     protected int viewportFitWidth() {
-        int right = 0;
-        if (paletteSidePanel != null && !paletteSidePanel.isLeftAnchored()) {
-            right += paletteSidePanel.layoutWidth(8);
-        }
-        int contextualPanelWidth = 0;
-        if (studioResourcePanel != null && !studioResourcePanel.isLeftAnchored()) {
-            contextualPanelWidth = studioResourcePanel.layoutWidth(8);
-        }
-        if (itemComponentEditor != null && itemComponentEditor.isOpen()
-            && !itemComponentEditor.sidePanel().isLeftAnchored()) {
-            contextualPanelWidth = Math.max(contextualPanelWidth, itemComponentEditor.sidePanel().layoutWidth(8));
-        }
-        right += contextualPanelWidth;
+        int right = getRightSidePanelLayoutWidth();
         return Math.max(1, width - viewportFitLeft() - right);
     }
 

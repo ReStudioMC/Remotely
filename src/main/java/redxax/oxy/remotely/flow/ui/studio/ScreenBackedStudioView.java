@@ -41,6 +41,10 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         this.host = host;
         this.screen = screen;
         this.fullEditor = fullEditor;
+        if (host instanceof ReScreen owner && screen instanceof ReScreen child && owner != child) {
+            child.sidePanelContext(false);
+            child.useRightPanelSlot(owner.rightPanelSlot());
+        }
     }
 
     public Screen screen() {
@@ -211,6 +215,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     public void selected() {
         init();
         resizeScreen(host.width, host.height);
+        if (screen != host && screen instanceof ReScreen child) child.sidePanelContext(true);
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
             lifecycleScreen.studioDocumentSelected();
         }
@@ -221,6 +226,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void deselected() {
+        if (screen != host && screen instanceof ReScreen child) child.sidePanelContext(false);
         if (screen instanceof GraphEditorScreen editor) {
             editor.retainStudioViewport();
         }
@@ -241,6 +247,10 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public void closed() {
+        if (screen != host && screen instanceof ReScreen child) {
+            child.sidePanelContext(false);
+            child.releaseSidePanelSlot();
+        }
         if (screen instanceof GraphEditorScreen editor) {
             editor.retainStudioViewport();
         }

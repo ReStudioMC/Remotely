@@ -60,10 +60,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private final Supplier<AgentFocus> focusSource;
     private final Supplier<List<AgentFocus>> referencesSource;
     private final SidePanel panel;
-    private final List<DisplacedPanel> displaced = new ArrayList<>();
-    private record DisplacedPanel(ReScreen owner, SidePanel panel) {}
-    private Supplier<ReScreen> peerSource = () -> null;
-    private ReScreen peerScreen;
     private final AgentSettingsController controls;
     private final AgentConnectionPanel connection;
     private final AgentDirectoryPanel directory;
@@ -305,6 +301,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                         transcript.setWidth(Math.max(1, container.getEffectiveWidth() - 2));
                     }
                 });
+        panel.replacement(screen.rightPanelSlot());
+        panel.onSelected(value -> { if (!closed) assistant.expanded(value); });
         toolbar.setClickableSurface(true);
         toolbar.autoSetHovered = false;
         toolbar.selectable = true;
@@ -317,23 +315,19 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         panel.addWidget(transcript, empty, approvalsBox, composer);
         mounted = List.of(transcript, empty, approvalsBox, composer);
         panel.onUserVisibilityChanged(value -> {
-            syncPeerScreen();
             assistant.expanded(value);
-            if (value) closePeers();
-            else {
+            if (!value) {
                 composer.setFocused(false);
                 toolbar.setFocused(false);
                 model.setFocused(false);
-                restorePeers();
             }
         });
-        panel.show().collapsed(!assistant.expanded());
+        panel.collapsed(!assistant.expanded()).show();
         toggle = icon("Regen.png", "Regen", () -> {
             if (closed) return;
             if (panel.isVisible()) panel.collapse(); else panel.expand();
         });
         screen.header().addRight(toggle);
-        if (assistant.expanded()) closePeers();
         controls.activate(screen, this::refreshDetails);
         connection.activate(screen);
         directory.activate(screen);
@@ -343,67 +337,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     public AnimatedWidget toggleButton() { return toggle; }
     public SidePanel panel() { return panel; }
     public AgentSidePanel renderedByOwner() { panel.renderedByOwner(); return this; }
-
-    public AgentSidePanel peers(Supplier<ReScreen> source) {
-        peerSource = Objects.requireNonNull(source);
-        refreshPeers();
-        return this;
-    }
-
-    public void refreshPeers() {
-        syncPeerScreen();
-        if (panel.isVisible()) closePeers();
-    }
-
-    private void syncPeerScreen() {
-        ReScreen next = peerSource.get();
-        if (next == screen) next = null;
-        if (next == peerScreen) return;
-        restorePeers(true);
-        peerScreen = next;
-        if (panel.isVisible()) closePeers();
-    }
-
-    private void closePeers() {
-        closePeers(screen);
-        if (peerScreen != null) closePeers(peerScreen);
-    }
-
-    private void closePeers(ReScreen owner) {
-        for (SidePanel other : owner.getSidePanels()) {
-            if (rightPeer(other) && owner.isSidePanelShown(other)) {
-                DisplacedPanel entry = new DisplacedPanel(owner, other);
-                if (!displaced.contains(entry)) displaced.add(entry);
-                other.collapse(false);
-            }
-        }
-    }
-
-    private boolean rightPeer(SidePanel other) {
-        return other != panel && !other.isLeftAnchored() && !other.isBottomAnchored() && other.mode() == SidePanel.Mode.COLLAPSIBLE;
-    }
-
-    private void restorePeers() {
-        restorePeers(false);
-    }
-
-    private void restorePeers(boolean switching) {
-        if (switching || !hasVisiblePeer()) {
-            for (DisplacedPanel entry : displaced) {
-                SidePanel other = entry.panel();
-                if (entry.owner().getSidePanels().contains(other) && rightPeer(other) && other.isCollapsed()) other.collapsed(false);
-            }
-        }
-        displaced.clear();
-    }
-
-    private boolean hasVisiblePeer() {
-        return hasVisiblePeer(screen) || peerScreen != null && hasVisiblePeer(peerScreen);
-    }
-
-    private boolean hasVisiblePeer(ReScreen owner) {
-        return owner.getSidePanels().stream().anyMatch(other -> rightPeer(other) && owner.isSidePanelShown(other));
-    }
 
     private static AnimatedButton button(String label, Runnable action) {
         AnimatedButton button = new AnimatedButton.Builder().label(label).onClick(action).size(TextRenderer.cachedWidth(label) + 10, 18).build();
@@ -537,10 +470,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     @Override
     public void tick() {
         if (closed) return;
-        syncPeerScreen();
         if (!screen.isSidePanelShown(panel) && composer.isFocused()) composer.setFocused(false);
         if (!screen.header().rightButtons.contains(toggle)) { screen.header().addRight(toggle); screen.header().build(); }
-        if (panel.isVisible() && hasVisiblePeer()) panel.collapse();
         assistant.refresh();
         String user = assistant.user();
         AgentThreadStore.Owner draftOwner = assistant.owner();
@@ -1270,9 +1201,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     public void close() {
         if (closed) return;
         closed = true;
-        restorePeers();
-        peerScreen = null;
-        peerSource = () -> null;
         toggle.setActive(false);
         screen.removeSidePanel(panel);
         if (popup != null) popup.hideImmediately();

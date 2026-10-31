@@ -568,7 +568,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private void updateLayout(boolean force) {
-        int inspectorWidth = inspector != null ? inspector.layoutWidth(0) : 0;
+        int inspectorWidth = getRightSidePanelLayoutWidth();
         if (!force && width == lastWidth && height == lastHeight && inspectorWidth == lastInspectorWidth) {
             return;
         }

@@ -1577,7 +1577,6 @@ public class StudioScreen extends StudioInfiniteScreen {
             FlowManager manager = FlowManager.getInstance();
             RemotelyClient client = manager == null ? null : manager.getClient();
             if (client != null && client.getComposition().assistantVisible()) assistantPanel = client.getComposition().assistant(client).mount(this, this::studioAgentFocus)
-                    .peers(() -> activeStudioViewScreen() instanceof ReScreen screen ? screen : null)
                     .bounds(this::studioPanelTop, () -> studioPanelBottomReserve() + getTotalBottomSidePanelHeight()).renderedByOwner();
         }
         if (studioContentBrowser == null) {
@@ -4000,7 +3999,6 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (selected.view() == null || selected.view().hasPanel()) {
             refreshStudioResourcePanel();
         }
-        if (assistantPanel != null) assistantPanel.refreshPeers();
         updatePositions();
     }
 
@@ -4067,7 +4065,6 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         afterActiveStudioDocumentCleared();
         refreshActiveViewHeaderButtons();
-        if (assistantPanel != null) assistantPanel.refreshPeers();
         updatePositions();
     }
 
