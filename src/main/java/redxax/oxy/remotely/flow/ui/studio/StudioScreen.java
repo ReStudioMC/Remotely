@@ -1743,6 +1743,10 @@ public class StudioScreen extends StudioInfiniteScreen {
         return studioContentBrowser != null ? studioContentBrowser.visibleLayoutWidth() : 0;
     }
 
+    public int studioRightPanelWidth() {
+        return getRightSidePanelLayoutWidth();
+    }
+
     public int studioContentBrowserPanelWidth() {
         if (studioContentBrowser == null || studioContentBrowser.sidePanel() == null) {
             return 0;

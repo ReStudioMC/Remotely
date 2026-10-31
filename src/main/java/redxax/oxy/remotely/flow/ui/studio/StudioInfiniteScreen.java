@@ -49,11 +49,11 @@ public class StudioInfiniteScreen extends InfiniteScreen {
     }
 
     protected int studioPanelTop() {
-        return 54;
+        return ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_TOP;
     }
 
     protected int studioPanelBottomReserve() {
-        return 8;
+        return ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_BOTTOM;
     }
 
     protected boolean handleStudioHistoryShortcut(ReKeyEvent event) {

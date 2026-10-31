@@ -28,17 +28,17 @@ class NpcDesignerScreenSectionsTest {
     }
 
     @Test
-    void groupsCurrentNpcFieldsWithoutLegacySpawnFields() {
+    void showsNpcFieldsWithoutSectionHeadingsOrLegacySpawnFields() {
         JsonObject resource = new JsonObject();
         resource.addProperty("entityType", "player");
         resource.addProperty("ai", true);
         TestNpcDesigner designer = new TestNpcDesigner(new StudioScreen(), resource);
         try {
-            assertEquals(List.of("NPC", "Skin", "Interaction", "Hooks"), designer.sectionTitles());
-            assertEquals(List.of("displayName", "entityType", "gravity", "invulnerable", "followPlayer", "followRange"), designer.sectionFields("NPC"));
-            assertEquals(List.of("skin.username"), designer.sectionFields("Skin"));
-            assertEquals(List.of("dialog", "tradeProfile", "lootTable"), designer.sectionFields("Interaction"));
-            assertEquals(List.of("hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction"), designer.sectionFields("Hooks"));
+            assertEquals(List.of(""), designer.sectionTitles());
+            assertEquals(designer.fields(), designer.sectionFields(""));
+            assertTrue(designer.fields().containsAll(List.of("displayName", "nametag", "entityType", "skin.username", "gravity", "invulnerable", "followPlayer", "followRange", "dialog", "tradeProfile", "lootTable",
+                "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction")));
+            assertFalse(designer.resourcePanelSummaryVisible());
             assertFalse(designer.fields().stream().anyMatch(field -> field.startsWith("spawnMode") || field.startsWith("location.")));
             designer.sanitizeLegacyResourceFields();
             assertFalse(resource.get("ai").getAsBoolean());
@@ -54,12 +54,12 @@ class NpcDesignerScreenSectionsTest {
         resource.addProperty("ai", true);
         TestNpcDesigner designer = new TestNpcDesigner(new StudioScreen(), resource);
         try {
-            assertTrue(designer.sectionFields("NPC").contains("ai"));
+            assertTrue(designer.fields().contains("ai"));
             designer.applyEntityTypeSelection("entityType", "player");
             assertFalse(resource.get("ai").getAsBoolean());
-            assertFalse(designer.sectionFields("NPC").contains("ai"));
+            assertFalse(designer.fields().contains("ai"));
             designer.applyEntityTypeSelection("entityType", "zombie");
-            assertTrue(designer.sectionFields("NPC").contains("ai"));
+            assertTrue(designer.fields().contains("ai"));
         } finally {
             designer.closed();
         }

@@ -32,6 +32,8 @@ import java.util.Map;
 
 public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     private static final String ENTITY_TYPE_OPTIONS_SOURCE = "server:minecraft:entity_type";
+    private static final int EQUIPMENT_SLOT_SIZE = 24;
+    private static final int PREVIEW_PADDING = 24;
     private final Map<String, Identifier> equipmentTextures = new LinkedHashMap<>();
     private MinecraftGameAssets equipmentAssets;
     private long equipmentAssetRevision;
@@ -86,13 +88,8 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected List<ResourcePanelSection> editorSections(List<String> fields) {
-        return appendRemainingSections(List.of(
-            new ResourcePanelSection("NPC", fields.stream().filter(field -> List.of("displayName", "nametag", "entityType", "ai", "gravity", "invulnerable", "followPlayer", "followRange").contains(field)).toList()),
-            new ResourcePanelSection("Skin", fields.stream().filter(field -> field.startsWith("skin.")).toList()),
-            new ResourcePanelSection("Interaction", fields.stream().filter(field -> List.of("dialog", "tradeProfile", "lootTable").contains(field)).toList()),
-            new ResourcePanelSection("Hooks", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
-        ), fields);
+    protected boolean resourcePanelSummaryVisible() {
+        return false;
     }
 
     @Override
@@ -350,6 +347,8 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     protected void renderNpcRealPreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
         if (npcEntityPreview == null) {
             npcEntityPreview = new EntityPreviewWidget();
+            npcEntityPreview.setMaximumSize(Integer.MAX_VALUE);
+            npcEntityPreview.setPreviewPadding(PREVIEW_PADDING);
         }
         npcEntityPreview.setSkinName(jsonPathText("skin.username"));
         Map<String, Object> tag = npcEntityPreviewTag();
@@ -380,7 +379,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
             IconButton button = new IconButton.Builder()
                 .identifier(npcEquipmentSlotTexture(control))
                 .label("")
-                .size(26, 26)
+                .size(EQUIPMENT_SLOT_SIZE, EQUIPMENT_SLOT_SIZE)
                 .iconSize(16)
                 .iconPadding(5)
                 .active(false)
@@ -405,19 +404,21 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     protected void layoutNpcEquipmentButtons(int previewX, int previewY, int previewWidth, int previewHeight) {
-        int slotSize = Math.clamp(Math.min(previewWidth / 20, previewHeight / 18), 24, 26);
+        int slotSize = EQUIPMENT_SLOT_SIZE;
         int gap = 5;
         int centerX = previewX + previewWidth / 2;
         int centerY = previewY + previewHeight / 2;
-        int armorX = Math.max(previewX + 14, centerX - 106);
+        int modelSize = Math.max(1, Math.min(previewWidth, previewHeight) - PREVIEW_PADDING * 2);
+        int handOffset = Math.max(70, modelSize / 4);
+        int armorX = Math.max(previewX + 14, centerX - handOffset - 36);
         int armorTop = Math.max(previewY + 18, centerY - (slotSize * 4 + gap * 3) / 2);
         List<NpcEquipmentControl> controls = npcEquipmentControls();
         for (int index = 2; index < controls.size(); index++) {
             positionNpcEquipmentButton(controls.get(index).field(), armorX, armorTop + (index - 2) * (slotSize + gap), slotSize, slotSize);
         }
-        int handY = Math.min(previewY + previewHeight - slotSize - 14, centerY + 58);
-        positionNpcEquipmentButton(controls.get(0).field(), Math.max(previewX + 14, centerX - 70), handY, slotSize, slotSize);
-        positionNpcEquipmentButton(controls.get(1).field(), Math.min(previewX + previewWidth - slotSize - 14, centerX + 44), handY, slotSize, slotSize);
+        int handY = armorTop + 4 * (slotSize + gap);
+        positionNpcEquipmentButton(controls.get(0).field(), Math.max(previewX + 14, centerX - handOffset), handY, slotSize, slotSize);
+        positionNpcEquipmentButton(controls.get(1).field(), Math.min(previewX + previewWidth - slotSize - 14, centerX + handOffset - slotSize), handY, slotSize, slotSize);
     }
 
     protected void positionNpcEquipmentButton(String field, int x, int y, int width, int height) {

@@ -498,7 +498,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private void renderPreviewCanvas(IDrawContext context, int mouseX, int mouseY, int text, int muted) {
         int previewX = x + 12;
         int previewY = y + 12;
-        int rightReserve = getRightSidePanelLayoutWidth();
+        int rightReserve = host != null ? host.studioRightPanelWidth() : getRightSidePanelLayoutWidth();
         int previewWidth = Math.max(160, x + width - rightReserve - previewX - 14);
         int previewHeight = Math.max(80, height - 24);
         renderResourcePreview(context, previewX, previewY, previewWidth, previewHeight, mouseX, mouseY, text, muted);
