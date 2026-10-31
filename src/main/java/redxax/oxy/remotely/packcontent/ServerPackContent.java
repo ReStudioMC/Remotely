@@ -631,6 +631,20 @@ public final class ServerPackContent implements MinecraftRenderScope {
     }
 
     private final class PackAssets implements MinecraftGameAssets {
+        @Override public boolean supportsWorkerReads() {
+            MinecraftGameAssets current = base;
+            return current != null && current.supportsWorkerReads();
+        }
+        @Override public byte[] readWorkerBytes(MinecraftAssetReference reference) throws IOException {
+            if (reference == null) return null;
+            synchronized (ServerPackContent.this) {
+                Asset asset = admitted.get(reference.assetPath());
+                if (asset != null) return asset.bytes.clone();
+            }
+            request(reference.assetPath());
+            MinecraftGameAssets current = base;
+            return current == null ? null : current.readWorkerBytes(reference);
+        }
         @Override public long revision() { return ServerPackContent.this.revision(); }
         @Override public byte[] readBytes(MinecraftAssetReference reference) throws IOException {
             if (reference == null) return null;
