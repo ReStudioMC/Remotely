@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
+import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
@@ -91,6 +92,11 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             CollaborationReSyncTransport current = target.reSyncTransport();
             return current != null && current.isOpen() && target.reSyncConnection(flows) != null
                     ? Async.completed(null) : connect(target, flows, scheduler);
+        }).thenCompose(ignored -> flows.awaitFlowClientConnected(target.reSyncServerId(), true)).thenApply(readiness -> {
+            if (readiness != ReSyncFlowClient.ReadinessState.READY || !target.active()) throw new IllegalStateException("The Shared ReSync Connection Is Not Ready");
+            CollaborationComposition composition = flows.getClient().collaboration();
+            if (composition != null) composition.bindReSyncTarget(flows.existingFlowClient(target.reSyncServerId()), target.view());
+            return null;
         });
     }
 

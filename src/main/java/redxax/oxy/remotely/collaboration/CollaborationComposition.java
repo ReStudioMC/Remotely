@@ -14,6 +14,7 @@ import restudio.rebase.collaboration.CollaborationControllerTransport;
 import restudio.rebase.controller.ControllerOperation;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Participant;
 import restudio.rebase.collaboration.ServerCollaborationModels.RespondRequest;
@@ -57,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashMap;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.HashSet;
 import java.util.function.Consumer;
 import java.util.Objects;
@@ -86,6 +88,8 @@ public final class CollaborationComposition implements AutoCloseable {
     private final Map<String, Consumer<Snapshot>> ownerListeners = new LinkedHashMap<>();
     private RemotelyClient attachedClient;
     private CollaborationCursors cursors;
+    private final Map<ReSyncFlowClient, ReSyncTarget> reSyncTargets = new WeakHashMap<>();
+    private record ReSyncTarget(Object target, int generation, String authority) { }
     private final Map<String, CursorAttempt> cursorAttempts = new LinkedHashMap<>();
     private record CursorAttempt(String session, long retryAt) { }
     private final CollaborationGuests guests = new CollaborationGuests();
@@ -335,6 +339,7 @@ public final class CollaborationComposition implements AutoCloseable {
         presencePoll = scheduler.schedule(this::keepPresence, Duration.ZERO);
         closeRemoteOwners();
         owners.clear();
+        reSyncTargets.clear();
         resources.clear();
         notices.clear();
         closeJoinPrompt();
@@ -432,6 +437,29 @@ public final class CollaborationComposition implements AutoCloseable {
 
     public synchronized void bindCursorSource(Screen screen, Supplier<CollaborationCursors.View> view, Supplier<List<CollaborationCursors.Channel>> sources) {
         if (!closed && cursors != null) cursors.bind(screen, view, sources);
+    }
+
+    public synchronized void bindReSyncTarget(ReSyncFlowClient source, Object target) {
+        if (closed || source == null || target == null || !source.isConnectedState() || !source.handshakeObservation().authenticated()) return;
+        ReSyncTarget next = new ReSyncTarget(target, source.collaborationGeneration(), currentAuthority());
+        if (next.equals(reSyncTargets.get(source))) return;
+        reSyncTargets.entrySet().removeIf(entry -> entry.getKey().collaborationGeneration() != entry.getValue().generation()
+                || !entry.getKey().isConnectedState() || !entry.getValue().authority().equals(currentAuthority()));
+        if (reSyncTargets.size() < 64 || reSyncTargets.containsKey(source)) reSyncTargets.put(source, next);
+    }
+
+    public synchronized Object reSyncTarget(ReSyncFlowClient source) {
+        ReSyncTarget target = reSyncTargets.get(source);
+        if (closed || target == null) return source;
+        if (source.collaborationGeneration() != target.generation() || !source.isConnectedState() || !target.authority().equals(currentAuthority())) {
+            reSyncTargets.remove(source);
+            return source;
+        }
+        return target.target();
+    }
+
+    public synchronized String followingReSyncSession(ReSyncFlowClient source) {
+        return closed || cursors == null ? "" : cursors.reSyncSession(source);
     }
 
     private synchronized void notifyOwner(RemotelyClient client, Snapshot snapshot) {
@@ -1002,6 +1030,7 @@ public final class CollaborationComposition implements AutoCloseable {
                     closeRemoteOwners();
                     attachedClient = null;
                     owners.clear();
+                    reSyncTargets.clear();
                     resources.clear();
                     notices.clear();
                     closeJoinPrompt();

@@ -23,7 +23,7 @@ public record CollaborationLocation(String serverId, String surface, String path
             if (!id.matches("[a-z][a-z0-9-]{0,31}")) throw new IllegalArgumentException("Collaboration Route Is Invalid");
             view = "route:" + id + view.substring(state);
         } else view = view.toLowerCase(Locale.ROOT);
-        if (view.length() > 255) throw new IllegalArgumentException("Collaboration View Is Invalid");
+        if (view.length() > 4096) throw new IllegalArgumentException("Collaboration View Is Invalid");
     }
 
     public boolean files() { return files(surface); }
@@ -43,9 +43,11 @@ public record CollaborationLocation(String serverId, String surface, String path
     public String tabId() { return files() ? surface + ":" + serverId + ":" + path : "server:" + serverId; }
 
     public CollaborationLocation wholeScreen() {
-        if (("screen".equals(surface) || "terminal".equals(surface)) && view.startsWith("details:")
-                || "screen".equals(surface) && "details".equals(routeId())) {
-            return new CollaborationLocation(serverId, "screen", "/", "route:details:");
+        if (("screen".equals(surface) || "terminal".equals(surface)) && view.startsWith("details:")) {
+            return new CollaborationLocation(serverId, "screen", "/", "route:details:" + view.substring(8));
+        }
+        if ("screen".equals(surface) && "details".equals(routeId())) {
+            return new CollaborationLocation(serverId, "screen", "/", "route:details:" + routeState().toLowerCase(Locale.ROOT));
         }
         return this;
     }

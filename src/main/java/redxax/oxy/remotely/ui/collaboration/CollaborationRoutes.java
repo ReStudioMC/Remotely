@@ -70,6 +70,7 @@ public final class CollaborationRoutes {
                 BooleanSupplier admitted = () -> current.getAsBoolean() && client.getFlowManager().existingFlowClient(source.getServerId()) == source
                         && source.isConnectedState() && source.handshakeObservation().authenticated() && source.collaborationGeneration() == generation;
                 if (!admitted.getAsBoolean()) return unavailable();
+                if (id.equals("resync")) return resync(parent, target, state, admitted);
                 for (Screen screen : open) {
                     ScreenRoute route = screen.screenRoute();
                     if (route != null && route.target() == source && route.id().equals(id) && screen.navigateRoute(state)) {
@@ -106,7 +107,34 @@ public final class CollaborationRoutes {
 
     private Async<Void> resync(Screen parent, Object target, String state, BooleanSupplier current) {
         FlowManager manager = client.getFlowManager();
-        if (!(target instanceof ReSyncFlowClient source) || manager == null) return unavailable();
+        if (manager == null) return unavailable();
+        if (!(target instanceof ReSyncFlowClient)) {
+            CollaborationGuestTarget guest = composition.guest(target);
+            Async<ReSyncFlowClient> connection;
+            if (guest != null) {
+                connection = CollaborationReSyncTransport.ensure(guest, manager, client.getComposition().scheduler())
+                        .thenApply(ignored -> manager.existingFlowClient(guest.reSyncServerId()));
+            } else {
+                var server = host().serverView(target);
+                if (server == null || !current.getAsBoolean()) return unavailable();
+                connection = manager.resolveReSyncProfile(host().identity(target).id(), server).thenCompose(resolution -> {
+                    if (!current.getAsBoolean() || resolution == null || !resolution.available()) return Async.failed(new IllegalStateException("ReSync Is Unavailable"));
+                    Async<ReSyncFlowClient> ready = Async.pending();
+                    client.getHost().execute(() -> {
+                        if (!current.getAsBoolean()) { ready.cancel(); return; }
+                        host().openReSyncStudio(parent, server);
+                        awaitReSyncConnection(resolution.serverId(), current, ready, System.nanoTime() + Duration.ofSeconds(30).toNanos());
+                    });
+                    return ready;
+                });
+            }
+            return connection.thenCompose(source -> {
+                if (source == null || !current.getAsBoolean()) return unavailable();
+                composition.bindReSyncTarget(source, target);
+                return resync(parent, source, state, current);
+            });
+        }
+        ReSyncFlowClient source = (ReSyncFlowClient) target;
         int generation = source.collaborationGeneration();
         boolean home = "home".equals(state);
         ReSyncCollaborationClient.Resource resource = source.collaboration().resource(state);
@@ -125,12 +153,21 @@ public final class CollaborationRoutes {
             manager.openStudioDocument(source.getServerId(), key, screen -> {
                 if (!result.isDone() && admitted.getAsBoolean()) {
                     if (home) screen.openStudioHome();
-                    else screen.openWorkspaceDesigner(resource.type(), resource.id(), false);
+                    else screen.openWorkspaceResource(resource.type(), resource.id());
                 }
             });
             awaitReSync(source, state, admitted, result, System.nanoTime() + Duration.ofSeconds(30).toNanos());
         }));
         return result;
+    }
+
+    private void awaitReSyncConnection(String server, BooleanSupplier current, Async<ReSyncFlowClient> result, long deadline) {
+        if (result.isDone()) return;
+        if (!current.getAsBoolean()) { result.cancel(); return; }
+        ReSyncFlowClient source = client.getFlowManager().existingFlowClient(server);
+        if (source != null && source.isConnectedState() && source.handshakeObservation().authenticated()) result.complete(source);
+        else if (System.nanoTime() >= deadline) result.fail(new IllegalStateException("The ReSync Connection Could Not Open"));
+        else client.getComposition().scheduler().schedule(() -> client.getHost().execute(() -> awaitReSyncConnection(server, current, result, deadline)), Duration.ofMillis(100));
     }
 
     private void awaitReSync(ReSyncFlowClient source, String state, BooleanSupplier current, Async<Void> result, long deadline) {

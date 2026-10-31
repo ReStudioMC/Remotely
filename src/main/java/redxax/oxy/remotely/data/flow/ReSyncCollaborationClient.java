@@ -6,7 +6,6 @@ import com.google.gson.JsonObject;
 import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rescreen.util.JsonTreeParser;
-import restudio.resync.flow.canonical.CanonicalJson;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +40,7 @@ public final class ReSyncCollaborationClient extends CollaborationService {
     }
 
     public CollaborationService navigation() { return navigation; }
+    public synchronized String sessionId() { return presenceSessionId; }
 
     public synchronized boolean current(String server, int generation) { return this.server.equals(server) && this.generation == generation; }
 
@@ -83,7 +83,7 @@ public final class ReSyncCollaborationClient extends CollaborationService {
         Resource resource = new Resource(type, id);
         String resident = routeIds.get(resource);
         if (resident != null) return resident;
-        String stamp = CanonicalJson.sha256("remotely-resync-route", Map.of("server", server, "type", type, "id", id));
+        String stamp = type + ':' + id;
         Route previous = routes.get(stamp);
         if (previous != null && !previous.resource().equals(resource)) throw new IllegalArgumentException("ReSync Route Identity Is Ambiguous");
         if (routes.size() >= 256) {
@@ -95,7 +95,18 @@ public final class ReSyncCollaborationClient extends CollaborationService {
         return stamp;
     }
 
-    public synchronized Resource resource(String route) { Route resident = routes.get(route); return resident == null ? null : resident.resource(); }
+    public synchronized Resource resource(String route) {
+        Route resident = routes.get(route);
+        if (resident != null) return resident.resource();
+        if (route == null) return null;
+        int split = route.indexOf(':');
+        if (split < 1) return null;
+        try {
+            Resource resource = new Resource(route.substring(0, split), route.substring(split + 1));
+            route(resource.type(), resource.id());
+            return resource;
+        } catch (IllegalArgumentException | IllegalStateException invalid) { return null; }
+    }
 
     public synchronized boolean applySnapshot(String json) {
         JsonObject root;
