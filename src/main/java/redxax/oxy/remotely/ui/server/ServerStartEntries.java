@@ -1,18 +1,17 @@
 package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.backend.feature.ServerSettingsFeature;
-import restudio.rebase.restudio.api.models.ServerModels;
-import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsPack;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
 import redxax.oxy.remotely.settings.server.ServerSettingsField;
+import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import restudio.rescreen.ui.desktop.StartEntry;
-import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.util.Identifier;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 final class ServerStartEntries {
     private record Section(String tab, String terms) {
@@ -72,63 +71,60 @@ final class ServerStartEntries {
     private ServerStartEntries() {
     }
 
-    static List<StartEntry> global(Screen screen, ServerScreenHost host) {
-        if (!host.supports(ServerScreenHost.Action.HOST_SETTINGS)) return List.of();
+    static List<StartEntry> global(boolean enabled, List<String> tabs, BiConsumer<String, String> open) {
+        if (!enabled) return List.of();
         List<StartEntry> entries = new ArrayList<>();
         entries.add(new StartEntry("settings:global", "Global Settings", "Customize Remotely", StartEntry.Category.SETTINGS,
-                Identifier.icon("settings.png"), () -> host.openSettings(screen), List.of("preferences", "options", "configuration")));
+                Identifier.icon("settings.png"), () -> open.accept(null, null), List.of("preferences", "options", "configuration")));
         for (Section section : GLOBAL) {
             entries.add(new StartEntry("settings:global:" + section.tab(), section.tab(), "Global Settings", StartEntry.Category.SETTINGS,
-                    Identifier.icon("edit.png"), () -> host.openSettings(screen, section.tab(), section.tab()), List.of(section.terms())));
+                    Identifier.icon("edit.png"), () -> open.accept(section.tab(), section.tab()), List.of(section.terms())));
         }
         for (Section section : GLOBAL) {
             String tab = section.tab();
             for (String label : GLOBAL_OPTIONS.getOrDefault(tab, List.of())) entries.add(new StartEntry("settings:global:" + tab + ":" + label, label, "Global Settings / " + tab,
-                    StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> host.openSettings(screen, tab, label), List.of(tab, label)));
+                    StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> open.accept(tab, label), List.of(tab, label)));
         }
-        for (String tab : host.extraGlobalSettingTabs()) {
+        for (String tab : tabs) {
             entries.add(new StartEntry("settings:global:" + tab, tab, "Global Settings", StartEntry.Category.SETTINGS,
-                    Identifier.icon("edit.png"), () -> host.openSettings(screen, tab, tab), List.of(tab, "connections", "hosts", "panel", "ssh")));
+                    Identifier.icon("edit.png"), () -> open.accept(tab, tab), List.of(tab, "connections", "hosts", "panel", "ssh")));
         }
         return List.copyOf(entries);
     }
 
-    static List<StartEntry> server(Screen screen, ServerScreenHost host, ServerModels.ClientServerView server, String key) {
+    static List<StartEntry> server(String key, String name, String backend, ServerSettingsFeature.Access access, boolean enabled, boolean proxy,
+                                   List<String> tokens, ServerSettingsSnapshot settings, BiConsumer<String, String> open) {
         List<StartEntry> entries = new ArrayList<>();
-        String name = host.identity(server).name();
-        Object source = host.iconTarget(server);
-        ServerSettingsFeature.Access access = host.configurationAccess(source);
-        if (!host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available()) return List.of();
+        if (!enabled) return List.of();
         entries.add(new StartEntry(key + ":settings", name + " Settings", "Server Settings", StartEntry.Category.SETTINGS,
-                Identifier.icon("edit.png"), () -> host.openServerConfiguration(screen, server), List.of(name, "configuration", "options")));
+                Identifier.icon("edit.png"), () -> open.accept(null, null), List.of(name, "configuration", "options")));
         if (access == ServerSettingsFeature.Access.PROVIDER) {
-            entries.add(section(screen, host, server, key, name, new Section("Panel", "startup resources memory cpu disk name environment limits")));
-            entries.add(section(screen, host, server, key, name, new Section("Storage Breakdown", "storage disk usage space folder size")));
+            entries.add(section(open, key, name, new Section("Panel", "startup resources memory cpu disk name environment limits")));
+            entries.add(section(open, key, name, new Section("Storage Breakdown", "storage disk usage space folder size")));
             return List.copyOf(entries);
         }
-        for (Section section : SERVER) entries.add(section(screen, host, server, key, name, section));
-        if ("RESTUDIO".equalsIgnoreCase(host.identity(server).backendType())) {
-            entries.add(section(screen, host, server, key, name, new Section("Software Settings", "startup environment update install executable")));
-            entries.add(section(screen, host, server, key, name, new Section("Network", "ports addresses domain subdomain allocations")));
-            entries.add(section(screen, host, server, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
+        for (Section section : SERVER) entries.add(section(open, key, name, section));
+        if ("RESTUDIO".equalsIgnoreCase(backend)) {
+            entries.add(section(open, key, name, new Section("Software Settings", "startup environment update install executable")));
+            entries.add(section(open, key, name, new Section("Network", "ports addresses domain subdomain allocations")));
+            entries.add(section(open, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
         }
-        if (host.supportsReProxy(source)) entries.add(section(screen, host, server, key, name, new Section("ReProxy", "domain ports addresses tunnel forwarding")));
+        if (proxy) entries.add(section(open, key, name, new Section("ReProxy", "domain ports addresses tunnel forwarding")));
         SERVER_OPTIONS.forEach((tab, labels) -> {
             for (String label : labels) {
-                boolean local = "LOCAL".equalsIgnoreCase(host.identity(server).backendType());
+                boolean local = "LOCAL".equalsIgnoreCase(backend);
                 if (tab.equals("Java") && ((label.contains("Remote") && local) || (label.equals("Java Runtime") && !local))) continue;
                 entries.add(new StartEntry(key + ":option:" + tab + ":" + label, label, name + " / " + tab, StartEntry.Category.SETTINGS,
-                        Identifier.icon("edit.png"), () -> host.openServerConfiguration(screen, server, tab, null, label), List.of(tab, label)));
+                        Identifier.icon("edit.png"), () -> open.accept(tab, label), List.of(tab, label)));
             }
         });
-        var tokens = host.settingsSoftwareTokens(source);
-        for (ServerSettingsPack pack : ServerSettingsRegistry.getInstance().snapshotFor(server).packs()) {
+        for (ServerSettingsPack pack : settings.packs()) {
             if (!pack.appliesTo(tokens)) continue;
             for (ServerSettingsDocument document : pack.documents()) {
                 for (ServerSettingsField field : document.fields()) {
                     entries.add(new StartEntry(key + ":field:" + pack.id() + ":" + document.relativePath() + ":" + field.id(), field.name(),
                             name + " / " + field.tab(), StartEntry.Category.SETTINGS, Identifier.icon("edit.png"),
-                            () -> host.openServerConfiguration(screen, server, field.tab(), null, field.name()),
+                            () -> open.accept(field.tab(), field.name()),
                             List.of(name, field.key(), field.group(), field.description(), document.relativePath())));
                 }
             }
@@ -136,8 +132,8 @@ final class ServerStartEntries {
         return List.copyOf(entries);
     }
 
-    private static StartEntry section(Screen screen, ServerScreenHost host, ServerModels.ClientServerView server, String key, String name, Section section) {
+    private static StartEntry section(BiConsumer<String, String> open, String key, String name, Section section) {
         return new StartEntry(key + ":settings:" + section.tab(), section.tab(), name + " Settings", StartEntry.Category.SETTINGS,
-                Identifier.icon("edit.png"), () -> host.openServerConfiguration(screen, server, section.tab(), null, section.tab()), List.of(name, section.terms()));
+                Identifier.icon("edit.png"), () -> open.accept(section.tab(), section.tab()), List.of(name, section.terms()));
     }
 }

@@ -715,31 +715,39 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
     }
 
     private boolean saveToCache(Instance instance, BufferedImage icon, String expectedKey, Long expectedGeneration) throws IOException {
+        String key;
+        File cacheFile;
         synchronized (assets) {
-            String key = getInstanceUniqueId(instance);
+            key = getInstanceUniqueId(instance);
             if (assets.closed || expectedKey != null && !expectedKey.equals(key)
                     || expectedGeneration != null && expectedGeneration != assets.generation(key)) return false;
-            File cacheFile = getCachePath(key);
+            cacheFile = getCachePath(key);
+        }
+        Path temporary = null;
+        try {
             if (cacheFile != null) {
-                Path target = cacheFile.toPath();
-                Files.createDirectories(target.getParent());
-                Path temporary = Files.createTempFile(target.getParent(), ".server-icon-", ".png");
-                try {
-                    if (!ImageIO.write(icon, "png", temporary.toFile())) throw new IOException("Could Not Encode Server Icon");
-                    if (!key.equals(getInstanceUniqueId(instance))) return false;
+                Files.createDirectories(cacheFile.toPath().getParent());
+                temporary = Files.createTempFile(cacheFile.toPath().getParent(), ".server-icon-", ".png");
+                if (!ImageIO.write(icon, "png", temporary.toFile())) throw new IOException("Could Not Encode Server Icon");
+            }
+            synchronized (assets) {
+                if (assets.closed || !key.equals(getInstanceUniqueId(instance))
+                        || expectedGeneration != null && expectedGeneration != assets.generation(key)) return false;
+                if (temporary != null) {
+                    Path target = cacheFile.toPath();
                     try {
                         Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                     } catch (AtomicMoveNotSupportedException ignored) {
                         Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
                     }
-                } finally {
-                    Files.deleteIfExists(temporary);
+                    assets.paths.put(key, Optional.of(target));
                 }
-                assets.paths.put(key, Optional.of(cacheFile.toPath()));
+                assets.generations.merge(key, 1L, Long::sum);
+                cacheIcon(key, icon);
+                return true;
             }
-            assets.generations.merge(key, 1L, Long::sum);
-            cacheIcon(key, icon);
-            return true;
+        } finally {
+            if (temporary != null) Files.deleteIfExists(temporary);
         }
     }
 

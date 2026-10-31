@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 public final class StartSources implements AutoCloseable {
@@ -103,9 +102,13 @@ public final class StartSources implements AutoCloseable {
     private long startResourceRevision;
     private long startPublishedResources = -1;
     private final Map<String, StartFileRows> startFileRows = new LinkedHashMap<>();
+    private long fileBuildGeneration;
     private Map<String, ServerModels.ClientServerView> startServers = Map.of();
     private List<StartEntry> startCatalog = List.of();
     private CatalogStamp startStamp;
+    private CatalogStamp pendingStamp;
+    private long catalogGeneration;
+    private final Map<String, ServerRows> serverRows = new LinkedHashMap<>();
     private boolean startCatalogDirty = true;
     private String startAuthority = "";
     private String startScope = "";
@@ -129,6 +132,9 @@ public final class StartSources implements AutoCloseable {
     private record StartMarketBinding(StartMarketStamp stamp, ResourceStartSearch.Target target) {}
     private record StartFileRows(StartFileBinding source, String authority, RemotePath root, String revision, String name, String serverId,
                                  Identifier icon, long resultRevision, Map<WorkspaceFileIndex.Entry, StartEntry> rows, List<StartEntry> entries) {}
+    private record FileInput(String scope, StartFileBinding source, String authority, RemotePath root, String name, String serverId,
+                             Identifier icon, WorkspaceFileIndex.Snapshot files, StartFileRows previous) {}
+    private record FileBuild(List<StartEntry> entries, Map<String, StartFileRows> rows) {}
     private record Reference(Object value) {
         @Override
         public boolean equals(Object other) {
@@ -145,6 +151,9 @@ public final class StartSources implements AutoCloseable {
                                Reference target, Reference owner, Map<String, String> credentials, String version, String loader,
                                ServerSettingsFeature.Access access, boolean configuration, boolean proxy, List<String> tokens) {}
     private record CatalogStamp(String context, ServerSettingsSnapshot settings, List<ServerScreenHost.Action> actions, List<String> tabs, List<ServerStamp> servers) {}
+    private record ServerRows(ServerStamp stamp, ServerSettingsSnapshot settings, List<StartEntry> entries) {}
+    private record BuildServer(ServerStamp stamp, StartEntry.Selection selection) {}
+    private record CatalogBuild(List<StartEntry> entries, Map<String, ServerRows> rows) {}
 
 
     public StartSources(RemotelyClient client, StartCatalog catalog) {
@@ -190,7 +199,7 @@ public final class StartSources implements AutoCloseable {
         if (manager != view) return;
         manager = null;
         if (context == view) context(null);
-        catalog.publish(published);
+        catalog.publishIncremental(published, task -> ScreenManager.getInstance().execute(task), null);
     }
 
     public void context(ReScreen view) {
@@ -371,32 +380,6 @@ public final class StartSources implements AutoCloseable {
                 : host.startBackups(parent, host.iconTarget(server));
     }
 
-    private List<StartEntry> dynamicEntries(Function<ReScreen, List<StartEntry>> factory) {
-        List<StartEntry> entries = factory.apply(null);
-        List<StartEntry> result = new ArrayList<>(entries.size());
-        long generation = lifetimeGeneration;
-        for (StartEntry entry : entries) {
-            Runnable action = () -> runEntry(factory, entry.id(), null, generation);
-            List<StartEntry.Action> actions = entry.actions().stream().map(control -> new StartEntry.Action(control.id(), control.label(), control.icon(),
-                    () -> runEntry(factory, entry.id(), control.id(), generation), control.enabled(), control.closeMenu())).toList();
-            result.add(new StartEntry(entry.id(), entry.title(), entry.detail(), entry.category(), entry.icon(), action, entry.searchTerms(),
-                    entry.scopeId(), entry.scopeLabel(), entry.badge(), actions, entry.selection()));
-        }
-        return List.copyOf(result);
-    }
-
-    private void runEntry(Function<ReScreen, List<StartEntry>> factory, String id, String action, long generation) {
-        ReScreen parent = actionParent();
-        if (parent == null || generation != lifetimeGeneration || !currentStartSearch()) return;
-        for (StartEntry entry : factory.apply(parent)) {
-            if (!entry.id().equals(id)) continue;
-            if (action == null) entry.action().run();
-            else entry.actions().stream().filter(control -> control.id().equals(action) && control.enabled()).findFirst().ifPresent(control -> control.action().run());
-            return;
-        }
-        new Notification("Action Unavailable", "The Selected Item Changed", Notification.Type.WARN);
-    }
-
     private void openStartServer(String key) {
         ReScreen parent = actionParent();
         ServerModels.ClientServerView server = startServers.get(key);
@@ -429,17 +412,16 @@ public final class StartSources implements AutoCloseable {
         return ("LOCAL".equalsIgnoreCase(backend) || "SSH".equalsIgnoreCase(backend)) && root.isAbsolute() && !root.isRoot();
     }
 
-    private static StartEntry.Selection fileSelection(String serverId, StartFileBinding binding, String scope, WorkspaceFileIndex.Entry entry) {
+    private static StartEntry.Selection fileSelection(String serverId, String backend, RemotePath root, String scope, WorkspaceFileIndex.Entry entry) {
         if (serverId.isBlank()) return null;
-        RemotePath root = binding.files().root();
         Map<String, String> facts = new LinkedHashMap<>();
         facts.put("serverId", serverId);
         facts.put("path", entry.path().value());
         facts.put("root", root.value());
         facts.put("relativePath", entry.relativePath());
-        facts.put("backend", binding.backend());
+        facts.put("backend", backend);
         facts.put("source", scope);
-        if (declaredRoot(binding.backend(), root)) facts.put("rootId", "server");
+        if (declaredRoot(backend, root)) facts.put("rootId", "server");
         return new StartEntry.Selection(entry.directory() ? "folder" : "file", entry.path().value(), facts);
     }
 
@@ -461,7 +443,7 @@ public final class StartSources implements AutoCloseable {
     private void setStartEntries(List<StartEntry> entries) {
         published = List.copyOf(entries);
         if (manager != null) manager.startEntries(published);
-        else catalog.publish(published);
+        else catalog.publishIncremental(published, task -> ScreenManager.getInstance().execute(task), null);
     }
 
     private void setStartScopes(List<StartMenuWidget.Scope> values, String selected, Consumer<String> listener) {
@@ -532,7 +514,11 @@ public final class StartSources implements AutoCloseable {
             }
             startServers = Map.copyOf(servers);
             CatalogStamp stamp = catalogStamp(servers);
-            if (!stamp.equals(startStamp)) rebuildCatalog(servers, stamp);
+            if (!stamp.equals(startStamp) && !stamp.equals(pendingStamp)) rebuildCatalog(servers, stamp);
+            else if (stamp.equals(startStamp) && pendingStamp != null) {
+                pendingStamp = null;
+                catalogGeneration++;
+            }
             startCatalogDirty = false;
         }
         bindStartFiles();
@@ -558,34 +544,42 @@ public final class StartSources implements AutoCloseable {
     }
 
     private void rebuildCatalog(Map<String, ServerModels.ClientServerView> servers, CatalogStamp stamp) {
-        List<StartEntry> entries = new ArrayList<>(dynamicEntries(parent -> ServerStartEntries.global(parent, host)));
-        String context = inventory.context();
-        for (ServerModels.ClientServerView server : servers.values()) {
-            String key = context + ":" + host.serverOrderKey(server);
-            String name = serverName(server);
-            entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
-                    startServerIcon(server), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name)
-                    .withSelection(startServerSelection(server, key)));
-            entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
-                    Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(startServerIcon(server)));
-            entries.addAll(dynamicEntries(parent -> {
-                ServerModels.ClientServerView current = startServers.get(key);
-                return current == null ? List.of() : ServerStartEntries.server(parent, host, current, "server:" + key);
-            }).stream().map(entry -> entry.withScope(key, name).withBadge(startServerIcon(server))).toList());
-            entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
-                    Identifier.icon("explorer.png"), () -> {
-                        ServerModels.ClientServerView current = startServers.get(key);
-                        ReScreen parent = actionParent();
-                        if (current != null && parent != null) host.openFileExplorer(parent, current);
-                    }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(startServerIcon(server)));
+        List<BuildServer> inputs = new ArrayList<>(stamp.servers().size());
+        for (ServerStamp server : stamp.servers()) {
+            inputs.add(new BuildServer(server, startServerSelection(servers.get(server.key()), server.key())));
         }
-        entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
-                Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
-        startServers = Map.copyOf(servers);
+        List<BuildServer> snapshot = List.copyOf(inputs);
+        Map<String, ServerRows> retained = Map.copyOf(serverRows);
+        long generation = ++catalogGeneration;
+        long lifetime = lifetimeGeneration;
+        pendingStamp = stamp;
+        Async.supplyAsync(() -> buildCatalog(stamp, snapshot, retained, lifetime)).whenComplete((result, failure) ->
+                ScreenManager.getInstance().execute(() -> {
+                    if (closed || generation != catalogGeneration || lifetime != lifetimeGeneration || !stamp.equals(pendingStamp)
+                            || !startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()
+                            || !stamp.settings().equals(ServerSettingsRegistry.getInstance().snapshot())) return;
+                    pendingStamp = null;
+                    if (failure != null) {
+                        startCatalogDirty = true;
+                        setStartStatus("Server Search Could Not Refresh");
+                        return;
+                    }
+                    serverRows.clear();
+                    serverRows.putAll(result.rows());
+                    startCatalog = result.entries();
+                    startStamp = stamp;
+                    startCatalogRevision++;
+                    if (!startServers.containsKey(startScope)) startScope = "";
+                    setStartScopes(stamp.servers().stream().map(server -> new StartMenuWidget.Scope(server.key(), server.identity().name(), server.icon())).toList(),
+                            startScope, this::selectStartScope);
+                    bindStartFiles();
+                    bindStartResources();
+                    bindStartSearches();
+                    publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+                }));
         boolean changedSource = startBindings.entrySet().stream().anyMatch(entry -> {
             ServerModels.ClientServerView current = servers.get(entry.getKey());
-            if (current == null) return true;
-            return !currentStartSource(current, entry.getValue());
+            return current == null || !currentStartSource(current, entry.getValue());
         });
         if (changedSource) {
             startNavigationGeneration++;
@@ -595,12 +589,71 @@ public final class StartSources implements AutoCloseable {
                 return true;
             });
         }
-        startCatalog = List.copyOf(entries);
-        startStamp = stamp;
-        startCatalogRevision++;
-        if (!servers.containsKey(startScope)) startScope = "";
-        setStartScopes(servers.entrySet().stream().map(entry -> new StartMenuWidget.Scope(entry.getKey(), serverName(entry.getValue()), startServerIcon(entry.getValue()))).toList(),
-                startScope, this::selectStartScope);
+    }
+
+    private CatalogBuild buildCatalog(CatalogStamp stamp, List<BuildServer> servers, Map<String, ServerRows> retained, long lifetime) {
+        List<StartEntry> entries = new ArrayList<>(ServerStartEntries.global(stamp.actions().contains(ServerScreenHost.Action.HOST_SETTINGS), stamp.tabs(),
+                (tab, label) -> openStartSettings(tab, label, lifetime)));
+        Map<String, ServerRows> rowsByKey = new LinkedHashMap<>();
+        for (BuildServer input : servers) {
+            ServerStamp server = input.stamp();
+            String key = server.key();
+            String name = server.identity().name();
+            entries.add(new StartEntry("server:" + key, name, "Open Server", StartEntry.Category.SERVERS,
+                    server.icon(), () -> openStartServer(key), List.of(name, "terminal", "console")).withScope(key, name)
+                    .withSelection(input.selection()));
+            entries.add(new StartEntry("server:" + key + ":terminal", "Terminal", name + " Console", StartEntry.Category.ACTIONS,
+                    Identifier.icon("terminal.png"), () -> openStartServer(key), List.of("console", "commands")).withScope(key, name).withBadge(server.icon()));
+            ServerRows rows = retained.get(key);
+            if (rows == null || !rows.stamp().equals(server) || !rows.settings().equals(stamp.settings())) {
+                List<StartEntry> settings = ServerStartEntries.server("server:" + key, name, server.identity().backendType(), server.access(),
+                        server.configuration(), server.proxy(), server.tokens(), stamp.settings(),
+                        (tab, label) -> openStartServerSettings(key, tab, label, lifetime)).stream()
+                        .map(entry -> entry.withScope(key, name).withBadge(server.icon())).toList();
+                rows = new ServerRows(server, stamp.settings(), settings);
+            }
+            rowsByKey.put(key, rows);
+            entries.addAll(rows.entries());
+            entries.add(new StartEntry("server:" + key + ":files", name + " Files", "Open File Explorer", StartEntry.Category.ACTIONS,
+                    Identifier.icon("explorer.png"), () -> {
+                        ServerModels.ClientServerView current = startServers.get(key);
+                        ReScreen parent = actionParent();
+                        if (current != null && parent != null) host.openFileExplorer(parent, current);
+                    }, List.of(name, "files", "folder", "explorer")).withScope(key, name).withBadge(server.icon()));
+        }
+        entries.add(new StartEntry("action:refresh-files", "Refresh Files", "Refresh File Search", StartEntry.Category.ACTIONS,
+                Identifier.icon("reload.png"), () -> { if (startFileIndex != null) startFileIndex.refresh(); }, List.of("search", "index", "reload")));
+        return new CatalogBuild(List.copyOf(entries), Map.copyOf(rowsByKey));
+    }
+
+    private void openStartSettings(String tab, String label, long generation) {
+        ReScreen parent = actionParent();
+        if (parent == null || generation != lifetimeGeneration || !currentStartSearch()) return;
+        if (!host.supports(ServerScreenHost.Action.HOST_SETTINGS)) {
+            new Notification("Action Unavailable", "The Selected Item Changed", Notification.Type.WARN);
+            return;
+        }
+        if (tab == null) host.openSettings(parent);
+        else host.openSettings(parent, tab, label);
+    }
+
+    private void openStartServerSettings(String key, String tab, String label, long generation) {
+        ReScreen parent = actionParent();
+        ServerModels.ClientServerView server = startServers.get(key);
+        if (parent == null || server == null || generation != lifetimeGeneration || !currentStartSearch()) return;
+        ServerRows rows = serverRows.get(key);
+        Object target = host.iconTarget(server);
+        if (rows == null || !rows.settings().equals(ServerSettingsRegistry.getInstance().snapshot())
+                || !rows.stamp().identity().equals(host.identity(server)) || rows.stamp().target().value() != target
+                || rows.stamp().access() != host.configurationAccess(target)
+                || rows.stamp().proxy() != host.supportsReProxy(target)
+                || !rows.stamp().tokens().equals(List.copyOf(host.settingsSoftwareTokens(target)))
+                || !host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available()) {
+            new Notification("Action Unavailable", "The Selected Item Changed", Notification.Type.WARN);
+            return;
+        }
+        if (tab == null) host.openServerConfiguration(parent, server);
+        else host.openServerConfiguration(parent, server, tab, null, label);
     }
 
     private void selectStartScope(String scope) {
@@ -893,13 +946,17 @@ public final class StartSources implements AutoCloseable {
     private void publishStartEntries(WorkspaceFileCatalog.Snapshot snapshot) {
         if (!startAuthority.equals(currentStartAuthority()) || startApi != remotelyClient.getApiClient()) return;
         long revision = snapshot == null ? -1 : snapshot.revision();
-        long resourcesRevision = startResourceRevision;
-        if (startPublishedCatalog == startCatalogRevision && startPublishedIndex == revision && startPublishedResources == resourcesRevision && startPublishedSpecial == startSpecialRevision) return;
+        if (startPublishedCatalog == startCatalogRevision && startPublishedIndex == revision
+                && startPublishedResources == startResourceRevision && startPublishedSpecial == startSpecialRevision) return;
         startPublishedCatalog = startCatalogRevision;
         startPublishedIndex = revision;
-        startPublishedResources = resourcesRevision;
+        startPublishedResources = startResourceRevision;
         startPublishedSpecial = startSpecialRevision;
-        List<StartEntry> entries = new ArrayList<>(startCatalog);
+        long generation = ++fileBuildGeneration;
+        long lifetime = lifetimeGeneration;
+        String authority = startAuthority;
+        Object api = startApi;
+        List<FileInput> inputs = new ArrayList<>();
         if (snapshot != null) {
             for (WorkspaceFileCatalog.Result result : snapshot.scopes()) {
                 String scope = result.scope().id();
@@ -907,39 +964,78 @@ public final class StartSources implements AutoCloseable {
                 StartFileBinding binding = startBindings.get(scope);
                 if (server == null || !currentStartSource(server, binding) || result.scope().provider() != binding.files().provider()
                         || !result.scope().root().equals(binding.files().root())) continue;
-                String name = serverName(server);
-                String serverId = host.detailsTarget(server).id();
-                Identifier icon = startServerIcon(server);
-                StartFileRows rows = startFileRows.get(scope);
-                boolean presentation = rows != null && rows.source() == binding && rows.authority().equals(startAuthority)
-                        && rows.root().equals(result.scope().root()) && rows.name().equals(name) && rows.serverId().equals(serverId) && Objects.equals(rows.icon(), icon);
-                if (!presentation || !rows.revision().equals(result.files().sourceRevision()) || rows.resultRevision() != result.files().revision()) {
-                    Map<WorkspaceFileIndex.Entry, StartEntry> retained = new LinkedHashMap<>();
-                    List<StartEntry> files = new ArrayList<>();
-                    for (WorkspaceFileIndex.Entry entry : result.files().entries()) {
-                        StartEntry row = presentation ? rows.rows().get(entry) : null;
-                        if (row == null) row = new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), name + " / " + entry.relativePath(),
-                                StartEntry.Category.FILES, Identifier.icon(entry.directory() ? "folder.png" : "file.png"),
-                                () -> openStartFile(scope, entry), List.of(entry.relativePath())).withScope(scope, name).withBadge(icon)
-                                .withSelection(fileSelection(serverId, binding, scope, entry));
-                        retained.put(entry, row);
-                        files.add(row);
-                    }
-                    if (presentation && retained.isEmpty() && (result.files().state() == WorkspaceFileIndex.State.IDLE || result.files().state() == WorkspaceFileIndex.State.INDEXING)) retained.putAll(rows.rows());
-                    rows = new StartFileRows(binding, startAuthority, result.scope().root(), result.files().sourceRevision(), name, serverId, icon,
-                            result.files().revision(), Map.copyOf(retained), List.copyOf(files));
-                    startFileRows.put(scope, rows);
-                }
-                entries.addAll(rows.entries());
+                inputs.add(new FileInput(scope, binding, authority, result.scope().root(), serverName(server), host.detailsTarget(server).id(),
+                        startServerIcon(server), result.files(), startFileRows.get(scope)));
             }
         }
-        entries.addAll(startResourceEntries);
-        entries.addAll(startLogEntries);
-        entries.addAll(startBackupEntries);
-        entries.addAll(startActionEntries);
-        if (snapshot != null) startFileRows.keySet().retainAll(snapshot.scopes().stream().map(result -> result.scope().id()).collect(Collectors.toSet()));
-        if (snapshot != null) updateStartStatus(snapshot);
-        setStartEntries(entries);
+        List<FileInput> files = List.copyOf(inputs);
+        List<StartEntry> catalogEntries = startCatalog;
+        List<StartEntry> resourceEntries = startResourceEntries;
+        List<StartEntry> logEntries = startLogEntries;
+        List<StartEntry> backupEntries = startBackupEntries;
+        List<StartEntry> actionEntries = startActionEntries;
+        Async.supplyAsync(() -> buildFileEntries(files, catalogEntries, resourceEntries, logEntries, backupEntries, actionEntries))
+                .whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
+                    if (closed || generation != fileBuildGeneration || lifetime != lifetimeGeneration || !authority.equals(currentStartAuthority())
+                            || api != remotelyClient.getApiClient()) return;
+                    if (failure != null) {
+                        startPublishedIndex = -1;
+                        setStartStatus("File Search Could Not Refresh");
+                        return;
+                    }
+                    for (FileInput input : files) {
+                        if (startBindings.get(input.scope()) != input.source() || !currentStartSource(startServers.get(input.scope()), input.source())) {
+                            startPublishedCatalog = -1;
+                            startCatalogDirty = true;
+                            return;
+                        }
+                    }
+                    if (snapshot != null) {
+                        startFileRows.clear();
+                        startFileRows.putAll(result.rows());
+                        updateStartStatus(snapshot);
+                    }
+                    setStartEntries(result.entries());
+                }));
+    }
+
+    private FileBuild buildFileEntries(List<FileInput> inputs, List<StartEntry> catalogEntries, List<StartEntry> resourceEntries,
+                                       List<StartEntry> logEntries, List<StartEntry> backupEntries, List<StartEntry> actionEntries) {
+        List<StartEntry> entries = new ArrayList<>(catalogEntries);
+        Map<String, StartFileRows> nextRows = new LinkedHashMap<>();
+        for (FileInput input : inputs) {
+            String scope = input.scope();
+            WorkspaceFileIndex.Snapshot files = input.files();
+            StartFileRows rows = input.previous();
+            boolean presentation = rows != null && rows.source() == input.source() && rows.authority().equals(input.authority())
+                    && rows.root().equals(input.root()) && rows.name().equals(input.name()) && rows.serverId().equals(input.serverId())
+                    && Objects.equals(rows.icon(), input.icon());
+            if (!presentation || !rows.revision().equals(files.sourceRevision()) || rows.resultRevision() != files.revision()) {
+                Map<WorkspaceFileIndex.Entry, StartEntry> retained = new LinkedHashMap<>();
+                List<StartEntry> values = new ArrayList<>();
+                for (WorkspaceFileIndex.Entry entry : files.entries()) {
+                    StartEntry row = presentation ? rows.rows().get(entry) : null;
+                    if (row == null) row = new StartEntry("file:" + scope + ":" + entry.path(), entry.name(), input.name() + " / " + entry.relativePath(),
+                            StartEntry.Category.FILES, Identifier.icon(entry.directory() ? "folder.png" : "file.png"),
+                            () -> openStartFile(scope, entry), List.of(entry.relativePath())).withScope(scope, input.name()).withBadge(input.icon())
+                            .withSelection(fileSelection(input.serverId(), input.source().backend(), input.root(), scope, entry));
+                    retained.put(entry, row);
+                    values.add(row);
+                }
+                if (presentation && retained.isEmpty() && (files.state() == WorkspaceFileIndex.State.IDLE || files.state() == WorkspaceFileIndex.State.INDEXING)) {
+                    retained.putAll(rows.rows());
+                }
+                rows = new StartFileRows(input.source(), input.authority(), input.root(), files.sourceRevision(), input.name(), input.serverId(), input.icon(),
+                        files.revision(), Map.copyOf(retained), List.copyOf(values));
+            }
+            nextRows.put(scope, rows);
+            entries.addAll(rows.entries());
+        }
+        entries.addAll(resourceEntries);
+        entries.addAll(logEntries);
+        entries.addAll(backupEntries);
+        entries.addAll(actionEntries);
+        return new FileBuild(List.copyOf(entries), Map.copyOf(nextRows));
     }
 
     private void updateStartStatus(WorkspaceFileCatalog.Snapshot snapshot) {
@@ -1015,6 +1111,10 @@ public final class StartSources implements AutoCloseable {
     }
 
     private void resetStartSearch() {
+        fileBuildGeneration++;
+        catalogGeneration++;
+        pendingStamp = null;
+        serverRows.clear();
         lifetimeGeneration++;
         retireInventory();
         dropStartFiles();

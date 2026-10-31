@@ -212,11 +212,40 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private List<ServerModels.ClientServerView> currentServerViews = List.of();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> pendingServerViews = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> directInventory = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> visibleInventory = new IdentityHashMap<>();
     private static final int SERVER_ICON_BATCH = 12;
     private static final long SERVER_ICON_BUDGET_NANOS = 2_000_000L;
     private final Map<TabsManager.Tab, ServerLoad> serverLoads = new IdentityHashMap<>();
+    private final Set<TabsManager.Tab> dirtyTabs = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<TabsManager.Tab, Set<Object>> hostRefreshes = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, Long> tabChanges = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, Long> hostVersions = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, Long> loadedHostVersions = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, List<HostRow>> hostRows = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, TabStamp> loadedTabs = new IdentityHashMap<>();
+    private long inventoryChange;
+    private long runtimeChange;
+    private long restudioChange;
+    private long collaborationChange;
+    private long presentationChange;
     private long serverLoadTicket;
     private boolean serverLoadsSuspended;
+    private record TabStamp(Object data, Container container, ServerScreenHost host, Object api, Object config,
+                            ServerScreenHost.AccountIdentity account, String session, long generation, long inventory, long runtime,
+                            long restudio, long restudioRevision, long collaboration, long presentation, long requested,
+                            List<ServerScreenHost.NetworkView> networks) { }
+    private record TargetRef(Object value) {
+        @Override public boolean equals(Object other) { return other instanceof TargetRef target && value == target.value; }
+        @Override public int hashCode() { return System.identityHashCode(value); }
+    }
+    private record HostLimits(Integer memory, Integer swap, Integer disk, Integer io, Integer cpu, String threads) { }
+    private record HostRow(String id, String order, ServerScreenHost.ServerIdentity identity, ServerScreenHost.ServerState state,
+                           ServerScreenHost.ServerIconAccent accent, TargetRef target, String name, String version, String loader,
+                           String software, String uuid, String description, String ip, int port, String ipAlias, String subdomain,
+                           String fullDomain, String nodeName, String sftpIp, int sftpPort, String sftpUser, HostLimits limits,
+                           String invocation, String dockerImage, boolean suspended, boolean installing, boolean linkedModpack,
+                           String backendType, Map<String, String> environment, ServerScreenHost.NetworkView network) { }
+    private record HostResult(List<ServerModels.ClientServerView> servers, List<HostRow> rows) { }
     private final Set<String> pendingNetworkMembershipInstances = new HashSet<>();
     private boolean instanceChangeListenerRegistered;
     private boolean authStateListenerRegistered;
@@ -441,7 +470,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             .onPlusButtonClicked(() -> runManagerAction(ServerScreenHost.Action.REMOTE_HOST,
                     () -> serverHost().openRemoteHost(this)))
             .onTabSelected(this::onHostTabSelected)
-            .onTabClosed(this::cancelServerLoad)
+            .onTabClosed(this::closeServerTab)
             .onTabContextMenu(this::onHostTabContextMenu);
         layoutDesktopTabs(tabsBuilder);
         tabsBuilder.build();
@@ -714,6 +743,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void refreshForAuthStateChange() {
         cancelServerLoads();
+        clearLoadedTabs();
         directInventory.keySet().removeIf(tab -> "RESTUDIO_MARKER".equals(tab.getData()));
         startSources().changed();
         if (!reactiveRefreshEnabled) {
@@ -758,9 +788,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void refreshInventoryViews() {
+        inventoryChange++;
         iconManager.clearAllRemoteTracking();
-        refreshNetworkViews(this::loadServersForAllTabs);
-        loadServersForAllTabs();
+        List<ServerScreenHost.NetworkView> previous = networkViews;
+        refreshNetworkViews(() -> {
+            if (!previous.equals(networkViews)) requestAllTabs();
+        });
+        requestAllTabs();
     }
 
     private void refreshNetworkViews(Runnable afterRefresh) {
@@ -794,7 +828,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         networkFetchGeneration++;
         if (!isActiveScreen()) return;
         networkRefreshRequired = false;
-        refreshNetworkViews(this::loadServersForAllTabs);
+        List<ServerScreenHost.NetworkView> previous = networkViews;
+        refreshNetworkViews(() -> {
+            if (!previous.equals(networkViews)) requestAllTabs();
+        });
     }
 
     void refreshNetworks(String dissolvedId) {
@@ -842,7 +879,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             loadServersForAllTabs();
             return;
         }
-        tabs().addTab("Local", activeContainer).setData(null);
+        TabsManager.Tab local = tabs().addTab("Local", activeContainer);
+        local.setData(null);
+        loadServersForTab(local);
         long generation = callbackGeneration;
         serverHost().remoteHosts().whenComplete((hosts, failure) -> ScreenManager.getInstance().execute(() -> {
             if (!isCurrentCallback(generation)) {
@@ -858,8 +897,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     c.layout(remoteLayout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
                     TabsManager.Tab hostTab = tabs().addTab(host.name(), c);
                     hostTab.setData(host);
+                    loadServersForTab(hostTab);
+                    Object refresh = beginHostRefresh(hostTab);
                     serverHost().refreshRemoteInstance(host).whenComplete((ignored, refreshFailure) ->
                             ScreenManager.getInstance().execute(() -> {
+                                endHostRefresh(hostTab, refresh);
                                 if (isCurrentCallback(generation) && tabs().getTabs().contains(hostTab)) {
                                     loadServersForTab(hostTab);
                                 }
@@ -870,7 +912,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             addCollaborationTab();
             int savedIndex = remotelyClient.getSavedTabIndex();
             tabs().setActiveTab(Math.min(savedIndex, tabs().getTabs().size() - 1));
-            loadServersForAllTabs();
+            for (TabsManager.Tab tab : tabs().getTabs()) {
+                if ("RESTUDIO_MARKER".equals(tab.getData()) || "RECOLLAB_MARKER".equals(tab.getData())) loadServersForTab(tab);
+            }
         }));
     }
 
@@ -956,7 +1000,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void loadServersForCurrentTab() {
         ensureCurrentRestudioInventory();
-        loadServersForTab(tabs().getActiveTab());
+        TabsManager.Tab tab = tabs().getActiveTab();
+        invalidateTab(tab);
+        loadServersForTab(tab);
     }
 
     private void ensureCurrentRestudioInventory() {
@@ -991,6 +1037,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void loadServersForAllTabs() {
+        if (tabsManager != null) tabs().getTabs().forEach(this::invalidateTab);
+        requestAllTabs();
+    }
+
+    private void requestAllTabs() {
         if (tabsManager == null) {
             return;
         }
@@ -1009,12 +1060,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (current.equals(collaborationViews) && cards.equals(collaborationCards)) return;
             collaborationViews = current;
             collaborationCards = cards;
+            collaborationChange++;
             refreshCollaborationTab();
         });
     }
 
     private void queueServerRefresh() {
         ScreenManager.getInstance().execute(() -> {
+            runtimeChange++;
             if (!reactiveRefreshEnabled || serverRefreshQueued) {
                 return;
             }
@@ -1031,6 +1084,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void queueStartSourceRefresh() {
         ScreenManager.getInstance().execute(() -> {
             if (!reactiveRefreshEnabled) return;
+            inventoryChange++;
             startSources().changed();
             ensureCurrentRestudioInventory();
             queueServerRefresh();
@@ -1124,6 +1178,37 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void loadServersForTab(TabsManager.Tab tab) {
+        if (!isActiveScreen() || serverLoadsSuspended) return;
+        if (tab == null) updateNoServersOverlayVisibility(false);
+        else dirtyTabs.add(tab);
+    }
+
+    private void invalidateTab(TabsManager.Tab tab) {
+        if (tab != null) tabChanges.merge(tab, 1L, Long::sum);
+    }
+
+    private TabStamp tabStamp(TabsManager.Tab tab) {
+        Object data = tab.getData();
+        RemotelyConfigStore config = remotelyClient.getComposition().configManager();
+        ServerScreenHost host = serverHost();
+        return new TabStamp(data, tab.getContainer(), host, remotelyClient.getApiClient(), config, host.accountIdentity(),
+                Objects.requireNonNullElse(host.authenticationSession(), ""), callbackGeneration, inventoryChange, runtimeChange, restudioChange,
+                restudioInventoryRevision, collaborationChange, presentationChange, tabChanges.getOrDefault(tab, 0L), networkViews);
+    }
+
+    private void restoreCurrentTab(TabsManager.Tab tab) {
+        if (tab != tabs().getActiveTab()) return;
+        List<ServerModels.ClientServerView> servers = visibleInventory.get(tab);
+        if (servers == null) return;
+        if (currentServerViews == servers) return;
+        currentServerViews = servers;
+        startInventoryAuthority = startSources().authority();
+        startInventoryApi = remotelyClient.getApiClient();
+        startSources().changed();
+        updateNoServersOverlayVisibility(servers.isEmpty());
+    }
+
+    private void loadDirtyTab(TabsManager.Tab tab) {
         if (!isActiveScreen() || serverLoadsSuspended) {
             return;
         }
@@ -1133,10 +1218,25 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
 
-        cancelServerLoad(tab);
         if (!isCurrentTab(tab) || tab.getContainer() == null) {
             return;
         }
+        TabStamp stamp = tabStamp(tab);
+        TabStamp previous = loadedTabs.get(tab);
+        if (previous != null && (previous.data() != stamp.data() || previous.container() != stamp.container())) {
+            loadedTabs.remove(tab);
+            loadedHostVersions.remove(tab);
+            hostRows.remove(tab);
+        }
+        long hostVersion = hostVersions.getOrDefault(tab, 0L);
+        ServerLoad running = serverLoads.get(tab);
+        if (running != null && running.stamp.equals(stamp) && running.hostVersion == hostVersion) return;
+        if (running == null && stamp.equals(loadedTabs.get(tab))
+                && (!(tab.getData() instanceof ServerScreenHost.HostView) || loadedHostVersions.getOrDefault(tab, -1L) == hostVersion)) {
+            restoreCurrentTab(tab);
+            return;
+        }
+        cancelServerLoad(tab);
 
         Object tabData = tab.getData();
 
@@ -1153,7 +1253,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
         }
 
-        ServerLoad load = new ServerLoad(tab, ++serverLoadTicket);
+        ServerLoad load = new ServerLoad(tab, ++serverLoadTicket, stamp, hostVersion);
         serverLoads.put(tab, load);
         try {
             if ("RECOLLAB_MARKER".equals(tabData)) {
@@ -1161,8 +1261,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             } else if ("RESTUDIO_MARKER".equals(tabData)) {
                 load.prepare(new ArrayList<>(restudioInstances));
             } else {
-                load.request = tabData instanceof ServerScreenHost.HostView host
-                        ? load.host.hostServers(host) : load.host.localServers();
+                if (tabData instanceof ServerScreenHost.HostView remote) {
+                    load.loadHost(remote);
+                    return;
+                }
+                load.request = load.host.localServers();
                 load.request.whenComplete((servers, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!load.current() || failure != null) {
                         load.stop();
@@ -1194,8 +1297,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             List<String> hidden = config == null ? List.of() : config.getHiddenRestudioServers();
             instances.removeIf(server -> isHiddenRestudioServer(hidden, server));
         }
+        load.visible = List.copyOf(instances);
         if (tab == tabs().getActiveTab()) {
-            currentServerViews = List.copyOf(instances);
+            currentServerViews = load.visible;
             startInventoryAuthority = startSources().authority();
             startInventoryApi = remotelyClient.getApiClient();
             startSources().changed();
@@ -1337,12 +1441,55 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (load != null) load.cancel();
     }
 
+    private void closeServerTab(TabsManager.Tab tab) {
+        dirtyTabs.remove(tab);
+        cancelServerLoad(tab);
+        loadedTabs.remove(tab);
+        tabChanges.remove(tab);
+        hostVersions.remove(tab);
+        loadedHostVersions.remove(tab);
+        hostRows.remove(tab);
+        hostRefreshes.remove(tab);
+        directInventory.remove(tab);
+        visibleInventory.remove(tab);
+    }
+
+    private static HostResult hostResult(ServerScreenHost host, List<ServerModels.ClientServerView> values,
+                                         List<ServerScreenHost.NetworkView> networks) {
+        List<ServerModels.ClientServerView> servers = values == null ? List.of() : List.copyOf(values);
+        Map<String, ServerScreenHost.NetworkView> memberships = new HashMap<>();
+        for (ServerScreenHost.NetworkView network : networks) {
+            for (String member : network.members()) memberships.putIfAbsent(member, network);
+        }
+        List<HostRow> rows = new ArrayList<>(servers.size());
+        for (ServerModels.ClientServerView server : servers) {
+            String id = serverId(server);
+            ServerModels.Limits limits = server.limits;
+            HostLimits amounts = limits == null ? null : new HostLimits(limits.memory, limits.swap, limits.disk, limits.io, limits.cpu, limits.threads);
+            Map<String, String> environment = server.environment == null ? null : Collections.unmodifiableMap(new LinkedHashMap<>(server.environment));
+            rows.add(new HostRow(id, host.serverOrderKey(server), host.identity(server), host.state(server), host.serverIconAccent(server, false),
+                    new TargetRef(host.iconTarget(server)), server.name, server.version, server.loader, server.software, server.uuid, server.description,
+                    server.ip, server.port, server.ipAlias, server.subdomain, server.fullDomain, server.nodeName, server.sftpIp, server.sftpPort,
+                    server.sftpUser, amounts, server.invocation, server.dockerImage, server.isSuspended, server.isInstalling, server.linkedModpack,
+                    server.backendType, environment, memberships.get(id)));
+        }
+        return new HostResult(servers, List.copyOf(rows));
+    }
+
     private void cancelServerLoads() {
+        dirtyTabs.clear();
+        hostRefreshes.clear();
         serverLoadTicket++;
         List<ServerLoad> loads = new ArrayList<>(serverLoads.values());
         serverLoads.clear();
         pendingServerViews.clear();
         loads.forEach(ServerLoad::cancel);
+    }
+
+    private void clearLoadedTabs() {
+        loadedTabs.clear();
+        loadedHostVersions.clear();
+        hostRows.clear();
     }
 
     private final class ServerLoad implements Runnable {
@@ -1355,20 +1502,45 @@ public class ServerManagerScreen extends DesktopShellScreen {
         private final long generation = callbackGeneration;
         private final long restudioRequest = restudioFetchGeneration;
         private final long ticket;
+        private final TabStamp stamp;
+        private final long hostVersion;
         private final List<DesktopIconWidget<ServerModels.ClientServerView>> created = new ArrayList<>();
         private Map<String, DesktopIconWidget<ServerModels.ClientServerView>> prepared = new HashMap<>();
         private List<ServerModels.ClientServerView> servers = List.of();
+        private List<ServerModels.ClientServerView> visible = List.of();
         private List<ServerModels.ClientServerView> missing = List.of();
         private Async<List<ServerModels.ClientServerView>> request;
+        private Async<HostResult> hostRequest;
+        private List<HostRow> rows;
         private int index;
         private boolean cancelled;
         private boolean cleanupQueued;
 
-        private ServerLoad(TabsManager.Tab tab, long ticket) {
+        private ServerLoad(TabsManager.Tab tab, long ticket, TabStamp stamp, long hostVersion) {
             this.tab = tab;
             this.container = tab.getContainer();
             this.data = tab.getData();
             this.ticket = ticket;
+            this.stamp = stamp;
+            this.hostVersion = hostVersion;
+        }
+
+        private void loadHost(ServerScreenHost.HostView remote) {
+            hostRequest = Async.supplyAsync(() -> host.hostServers(remote)).thenCompose(value -> value)
+                    .thenCompose(values -> Async.supplyAsync(() -> hostResult(host, values, stamp.networks())));
+            hostRequest.whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (!current() || failure != null) {
+                    stop();
+                    return;
+                }
+                rows = result.rows();
+                try {
+                    prepare(result.servers());
+                } catch (RuntimeException | Error error) {
+                    stop();
+                    throw error;
+                }
+            }));
         }
 
         private boolean current() {
@@ -1388,11 +1560,17 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 stop();
                 return;
             }
-            this.servers = servers == null ? List.of() : List.copyOf(servers);
-            if (!"RECOLLAB_MARKER".equals(data)) {
-                directInventory.put(tab, this.servers);
-                refreshCollaborationTab();
+            if (!stamp.equals(tabStamp(tab)) || data instanceof ServerScreenHost.HostView && hostVersion != hostVersions.getOrDefault(tab, 0L)) {
+                stop();
+                loadServersForTab(tab);
+                return;
             }
+            if (rows != null && stamp.equals(loadedTabs.get(tab)) && rows.equals(hostRows.get(tab))) {
+                loadedHostVersions.put(tab, hostVersion);
+                stop();
+                return;
+            }
+            this.servers = servers == null ? List.of() : List.copyOf(servers);
             pendingServerViews.put(tab, this.servers);
             Set<String> keys = new HashSet<>();
             for (AnimatedWidget widget : container.getWidgets()) {
@@ -1439,8 +1617,26 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 stop();
                 return;
             }
+            if (!stamp.equals(tabStamp(tab)) || data instanceof ServerScreenHost.HostView && hostVersion != hostVersions.getOrDefault(tab, 0L)) {
+                stop();
+                dirtyTabs.add(tab);
+                return;
+            }
             try {
                 renderServerViews(this);
+                if (current() && stamp.equals(tabStamp(tab))) {
+                    visibleInventory.put(tab, visible);
+                    if (data instanceof ServerScreenHost.HostView && hostVersion == hostVersions.getOrDefault(tab, 0L)) {
+                        hostRows.put(tab, rows);
+                        loadedHostVersions.put(tab, hostVersion);
+                    }
+                    if (!"RECOLLAB_MARKER".equals(data)) {
+                        directInventory.put(tab, servers);
+                        refreshCollaborationTab();
+                    }
+                    loadedTabs.put(tab, stamp);
+                }
+                else if (current()) ScreenManager.getInstance().execute(() -> loadServersForTab(tab));
             } finally {
                 try {
                     Set<DesktopIconWidget<?>> attached = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1465,10 +1661,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 cancelled = true;
                 Async<List<ServerModels.ClientServerView>> pending = request;
                 request = null;
+                Async<HostResult> pendingHost = hostRequest;
+                hostRequest = null;
                 servers = List.of();
                 missing = List.of();
                 prepared = Map.of();
                 if (pending != null) pending.cancel();
+                if (pendingHost != null) pendingHost.cancel();
             }
             if (!cleanupQueued && !created.isEmpty()) {
                 cleanupQueued = true;
@@ -1627,6 +1826,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
 
         serverHost().saveServerOrder(context, newOrderIds);
+        presentationChange++;
     }
 
     private DesktopIconWidget<ServerModels.ClientServerView> createServerWidget(ServerModels.ClientServerView info, boolean isCreate) {
@@ -1777,7 +1977,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             fetchReStudioServers();
         }
 
-        loadServersForCurrentTab();
+        ensureCurrentRestudioInventory();
+        if (tabStamp(tab).equals(loadedTabs.get(tab))) restoreCurrentTab(tab);
+        loadServersForTab(tab);
     }
 
     private void handleRemoteHostTabSelected(TabsManager.Tab tab, ServerScreenHost.HostView host, int selectionToken) {
@@ -1793,11 +1995,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
             tab.getWidget().setAccent(connected ? ThemeManager.getDefaultAccent() : ThemeManager.getAccent("calm"));
         }
         Async<Void> connection = connected ? Async.completed(null) : serverHost().hostAction(host, "connect");
+        Object refresh = beginHostRefresh(tab);
         connection.thenCompose(ignored -> {
                     if (!connected) tab.setData(target);
                     return serverHost().refreshRemoteInstance(target);
                 })
                 .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                    endHostRefresh(tab, refresh);
                     if (!isActiveScreen() || selectionToken != remoteHostSelectionToken || tabs().getActiveTab() != tab) {
                         return;
                     }
@@ -1806,6 +2010,20 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     }
                     loadServersForTab(tab);
                 }));
+    }
+
+    private Object beginHostRefresh(TabsManager.Tab tab) {
+        Object token = new Object();
+        hostRefreshes.computeIfAbsent(tab, ignored -> Collections.newSetFromMap(new IdentityHashMap<>())).add(token);
+        return token;
+    }
+
+    private void endHostRefresh(TabsManager.Tab tab, Object token) {
+        Set<Object> pending = hostRefreshes.get(tab);
+        if (pending != null && pending.remove(token)) {
+            hostVersions.merge(tab, 1L, Long::sum);
+            if (pending.isEmpty()) hostRefreshes.remove(tab);
+        }
     }
 
     private void fetchReStudioServers() {
@@ -1876,6 +2094,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void applyRestudioServers(List<ServerModels.ClientServerView> servers, String account) {
+        if (!restudioInstances.equals(servers == null ? List.of() : servers) || !restudioInstancesAccount.equals(account)) restudioChange++;
         restudioInstances.clear();
         restudioInstances.addAll(servers == null ? List.of() : servers);
         restudioServerViews.clear();
@@ -3376,6 +3595,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void clearRestudioModels() {
+        if (!restudioInstances.isEmpty() || !restudioInstancesAccount.isEmpty()) restudioChange++;
         restudioInstances.clear();
         restudioServerViews.clear();
         restudioInstancesAccount = "";
@@ -3671,6 +3891,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         reactiveRefreshEnabled = false;
         serverLoadsSuspended = true;
         cancelServerLoads();
+        clearLoadedTabs();
         if (collaborationListening) {
             if (remotelyClient.collaborationRuntime() != null) remotelyClient.collaborationRuntime().removeListener(collaborationListener);
             collaborationListening = false;
@@ -3708,6 +3929,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     public void onSuspended() {
         startSources().detach(this);
         serverLoadsSuspended = true;
+        clearLoadedTabs();
         cancelServerLoads();
         startSources().changed();
         super.onSuspended();
@@ -3735,7 +3957,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (displayedOnce && instanceRefresh.refresh()) refreshInventoryViews();
         displayedOnce = true;
         ensureCurrentRestudioInventory();
-        loadServersForCurrentTab();
+        loadServersForTab(tabs().getActiveTab());
     }
 
     @Override
@@ -3767,6 +3989,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
     @Override
     public void tick() {
         super.tick();
+        if (!dirtyTabs.isEmpty() && isActiveScreen() && !serverLoadsSuspended) {
+            List<TabsManager.Tab> pending = List.copyOf(dirtyTabs);
+            for (TabsManager.Tab tab : pending) {
+                if (hostRefreshes.containsKey(tab)) continue;
+                dirtyTabs.remove(tab);
+                loadDirtyTab(tab);
+            }
+        }
         if (reactiveRefreshEnabled && !remotelyClient.getComposition().searchClosed()) startSources().refresh();
         if (networkRefreshRequired && isActiveScreen()) refreshNetworks();
         Object data = tabs().getActiveTab() != null ? tabs().getActiveTab().getData() : null;
@@ -3790,6 +4020,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverHost().refreshRemoteInstance(host).whenComplete((v, e) -> ScreenManager.getInstance().execute(() -> {
             pteroStatePollInFlight = false;
             if (isCurrentCallback(generation) && tabs().getActiveTab() == activeTab && activeTab != null && activeTab.getData() == host) {
+                hostVersions.merge(activeTab, 1L, Long::sum);
                 loadServersForTab(activeTab);
             }
         }));
@@ -4032,6 +4263,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 .map(group -> new ServerScreenHost.GroupView(group.id(), group.name(), group.members()))
                 .toList();
         serverHost().saveConfiguredGroups(context, views);
+        presentationChange++;
     }
 
 }
