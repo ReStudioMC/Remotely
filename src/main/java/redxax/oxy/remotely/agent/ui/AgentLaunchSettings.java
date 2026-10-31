@@ -40,8 +40,12 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
     private static final String KEY = "remotely.agent.profiles.v2";
     private final RemotelyConfigStore config;
     private final Consumer<Runnable> worker;
+    private final Object workLock = new Object();
     private Async<AgentDirectory.Stored> loading;
     private AgentDirectory.Stored resident;
+    private record Published(AgentDirectory.Stored stored, Map<String, SavedChoices> choices, Map<String, SavedControls> controls,
+                             AgentSession.SendMode mode) { }
+    private volatile Published published;
     private String encoded;
     private JsonObject original = new JsonObject();
     private final Map<String, JsonObject> originals = new LinkedHashMap<>();
@@ -50,12 +54,10 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
     private record SavedChoices(AgentProfile profile, Map<String, AgentDirectory.Preference> values) { }
     private record SavedControls(AgentProfile profile, AgentControls.View view) { }
     private final Map<String, AgentControls.View> metadata = new LinkedHashMap<>();
-    private volatile Map<String, SavedControls> savedControls = Map.of();
-    private volatile Map<String, SavedChoices> savedChoices = Map.of();
-    private volatile AgentSession.SendMode sendMode = AgentSession.SendMode.STEER;
-    private AgentDirectory directory;
-    private Command command;
-    private String commandRevision;
+    private AgentSession.SendMode sendMode = AgentSession.SendMode.STEER;
+    private volatile AgentDirectory directory;
+    private record CommandView(AgentProfile profile, Command command) { }
+    private volatile CommandView commandView;
 
     public AgentLaunchSettings(RemotelyConfigStore config) {
         this(config, Runnable::run);
@@ -75,16 +77,20 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         directory = Objects.requireNonNull(value, "directory");
     }
 
-    @Override public synchronized Async<AgentDirectory.Stored> load() {
-        if (resident != null) return Async.completed(resident);
-        if (loading != null) return loading;
+    @Override public Async<AgentDirectory.Stored> load() {
         Async<AgentDirectory.Stored> result = Async.pending();
-        loading = result;
+        synchronized (this) {
+            if (loading != null && !loading.isDone()) return loading;
+            Published snapshot = published;
+            if (snapshot != null) return Async.completed(snapshot.stored());
+            if (loading != null) return loading;
+            loading = result;
+        }
         try {
             worker.accept(() -> {
                 try {
                     AgentDirectory.Stored value;
-                    synchronized (AgentLaunchSettings.this) {
+                    synchronized (workLock) {
                         value = read();
                         resident = value;
                         publishChoices();
@@ -101,7 +107,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         try {
             worker.accept(() -> {
                 try {
-                    synchronized (AgentLaunchSettings.this) {
+                    synchronized (workLock) {
                         if (resident == null || !resident.revision().equals(expectedRevision)) throw new IllegalStateException("Agent Profiles Changed Before Saving");
                         String current = config.get(KEY, null);
                         if (!Objects.equals(current, encoded)) throw new IllegalStateException("Agent Settings Changed Outside This Workspace. Reopen Agents Before Saving");
@@ -127,24 +133,25 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
     }
 
     @Override public Map<String, AgentDirectory.Preference> preferences(AgentProfile captured) {
-        SavedChoices choices = savedChoices.get(captured.id());
+        Published snapshot = published;
+        SavedChoices choices = snapshot == null ? null : snapshot.choices().get(captured.id());
         return choices != null && same(choices.profile(), captured) ? choices.values() : Map.of();
     }
 
     private void publishChoices() {
         Map<String, SavedChoices> next = new LinkedHashMap<>();
         if (resident != null) resident.profiles().forEach(profile -> next.put(profile.id(), new SavedChoices(profile, preferences.getOrDefault(profile.id(), Map.of()))));
-        savedChoices = Map.copyOf(next);
         Map<String, SavedControls> controls = new LinkedHashMap<>();
         if (resident != null) resident.profiles().forEach(profile -> {
             AgentControls.View view = metadata.get(profile.id());
             if (view != null) controls.put(profile.id(), new SavedControls(profile, selectedControls(view, preferences.getOrDefault(profile.id(), Map.of()))));
         });
-        savedControls = Map.copyOf(controls);
+        published = new Published(resident, Map.copyOf(next), Map.copyOf(controls), sendMode);
     }
 
     @Override public AgentControls.View cachedControls(AgentProfile captured) {
-        SavedControls saved = savedControls.get(captured.id());
+        Published snapshot = published;
+        SavedControls saved = snapshot == null ? null : snapshot.controls().get(captured.id());
         return saved != null && same(saved.profile(), captured) ? saved.view() : null;
     }
 
@@ -157,7 +164,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         try {
             worker.accept(() -> {
                 try {
-                    synchronized (AgentLaunchSettings.this) {
+                    synchronized (workLock) {
                         if (!current(captured)) throw new IllegalStateException("The Saved Agent Profile Changed");
                         if (!admitted.equals(metadata.get(captured.id()))) {
                             String current = config.get(KEY, null);
@@ -283,7 +290,10 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         return new AgentControls.Selector(current, options, false, "Available After Startup");
     }
 
-    @Override public AgentSession.SendMode sendMode() { return sendMode; }
+    @Override public AgentSession.SendMode sendMode() {
+        Published snapshot = published;
+        return snapshot == null ? AgentSession.SendMode.STEER : snapshot.mode();
+    }
 
     @Override public Async<Void> rememberSendMode(AgentSession.SendMode mode) {
         Objects.requireNonNull(mode, "mode");
@@ -291,7 +301,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         try {
             worker.accept(() -> {
                 try {
-                    synchronized (AgentLaunchSettings.this) {
+                    synchronized (workLock) {
                         if (resident == null) throw new IllegalStateException("Agent Settings Are Still Loading");
                         if (sendMode != mode) {
                             String current = config.get(KEY, null);
@@ -304,6 +314,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
                             original = document;
                             encoded = body;
                             sendMode = mode;
+                            publishChoices();
                         }
                     }
                     result.complete(null);
@@ -318,7 +329,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         try {
             worker.accept(() -> {
                 try {
-                    rememberNow(captured, preference);
+                    synchronized (workLock) { rememberNow(captured, preference); }
                     result.complete(null);
                 } catch (RuntimeException failure) { result.fail(failure); }
             });
@@ -326,7 +337,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         return result;
     }
 
-    private synchronized void rememberNow(AgentProfile captured, AgentDirectory.Preference preference) {
+    private void rememberNow(AgentProfile captured, AgentDirectory.Preference preference) {
         if (!current(captured)) throw new IllegalStateException("The Saved Agent Profile Changed");
         AgentDirectory.Preference admitted = admitPreference(preference);
         if (admitted == null) throw new IllegalArgumentException("This Agent Choice Cannot Be Saved Safely");
@@ -442,61 +453,97 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         preferences.put(profile.id(), Map.copyOf(values));
     }
 
-    @Override public synchronized Async<AgentDirectory.Stored> reload() {
-        if (loading != null && !loading.isDone()) return loading;
-        resident = null;
-        savedChoices = Map.of();
-        savedControls = Map.of();
-        metadata.clear();
-        loading = null;
-        original = new JsonObject();
-        originals.clear();
-        rejected.clear();
-        preferences.clear();
-        sendMode = AgentSession.SendMode.STEER;
-        commandRevision = null;
-        return load();
-    }
-
-    public synchronized Command command() {
-        AgentProfile profile;
-        if (directory != null) profile = directory.snapshot().selectedProfile();
-        else {
-            if (resident == null) resident = read();
-            String selected = resident.selectedProfileId();
-            profile = resident.profiles().stream().filter(value -> value.id().equals(selected)).findFirst().orElse(null);
+    @Override public Async<AgentDirectory.Stored> reload() {
+        Async<AgentDirectory.Stored> result = Async.pending();
+        synchronized (this) {
+            if (loading != null && !loading.isDone()) return loading;
+            loading = result;
         }
-        String revision = profile == null ? "empty" : profile.id() + ":" + profile.revision();
-        if (revision.equals(commandRevision)) return command;
-        command = profile == null ? Command.empty() : Command.from(profile.launch());
-        commandRevision = revision;
-        return command;
+        try {
+            worker.accept(() -> {
+                try {
+                    AgentDirectory.Stored value;
+                    synchronized (workLock) {
+                        resident = null;
+                        metadata.clear();
+                        original = new JsonObject();
+                        originals.clear();
+                        rejected.clear();
+                        preferences.clear();
+                        sendMode = AgentSession.SendMode.STEER;
+                        commandView = null;
+                        value = read();
+                        resident = value;
+                        publishChoices();
+                    }
+                    result.complete(value);
+                } catch (RuntimeException failure) { result.fail(failure); }
+            });
+        } catch (RuntimeException failure) { result.fail(failure); }
+        return result;
     }
 
-    public synchronized void save(Command command) {
+    public Command command() {
+        AgentProfile profile;
+        AgentDirectory owner = directory;
+        if (owner != null) profile = owner.snapshot().selectedProfile();
+        else {
+            Published snapshot = published;
+            if (snapshot == null) {
+                load();
+                snapshot = published;
+            }
+            if (snapshot == null) return Command.empty();
+            AgentDirectory.Stored value = snapshot.stored();
+            String selected = value.selectedProfileId();
+            profile = value.profiles().stream().filter(item -> item.id().equals(selected)).findFirst().orElse(null);
+        }
+        CommandView current = commandView;
+        if (current != null && Objects.equals(current.profile(), profile)) return current.command();
+        Command result = profile == null ? Command.empty() : Command.from(profile.launch());
+        commandView = new CommandView(profile, result);
+        return result;
+    }
+
+    public Async<Void> save(Command command) {
         Objects.requireNonNull(command, "command");
-        if (directory != null) throw new IllegalStateException("Save The Agent Profile Through The Agents Workspace");
-        if (resident == null) resident = read();
-        String id = resident.selectedProfileId().isEmpty() ? "configured" : resident.selectedProfileId();
-        String revision = UUID.randomUUID().toString();
-        List<AgentProfile> profiles = new ArrayList<>(resident.profiles());
-        AgentProfile profile = profiles.stream().filter(value -> value.id().equals(id)).findFirst()
-                .orElseGet(() -> new AgentProfile(id, "Configured Agent", "configured", AgentToggles.ready()));
-        profiles.removeIf(value -> value.id().equals(id));
-        profiles.add(profile.withLaunch(command.launch()).withRevision(revision));
-        AgentDirectory.Stored next = new AgentDirectory.Stored(revision, id, profiles, resident.diagnostics());
-        JsonObject document = encode(next);
-        String body = document.toString();
-        if (body.length() > 1048576) throw new IllegalArgumentException("Saved Agent Profiles Exceed Their Limit");
-        config.commit(KEY, encoded, body);
-        original = document;
-        rejected.clear();
-        encoded = body;
-        preferences.remove(id);
-        metadata.remove(id);
-        resident = next;
-        publishChoices();
-        commandRevision = null;
+        Async<Void> result = Async.pending();
+        try {
+            worker.accept(() -> {
+                try {
+                    saveCommand(command);
+                    result.complete(null);
+                } catch (RuntimeException failure) { result.fail(failure); }
+            });
+        } catch (RuntimeException failure) { result.fail(failure); }
+        return result;
+    }
+
+    private void saveCommand(Command command) {
+        synchronized (workLock) {
+            if (directory != null) throw new IllegalStateException("Save The Agent Profile Through The Agents Workspace");
+            if (resident == null) resident = read();
+            String id = resident.selectedProfileId().isEmpty() ? "configured" : resident.selectedProfileId();
+            String revision = UUID.randomUUID().toString();
+            List<AgentProfile> profiles = new ArrayList<>(resident.profiles());
+            AgentProfile profile = profiles.stream().filter(value -> value.id().equals(id)).findFirst()
+                    .orElseGet(() -> new AgentProfile(id, "Configured Agent", "configured", AgentToggles.ready()));
+            profiles.removeIf(value -> value.id().equals(id));
+            profiles.add(profile.withLaunch(command.launch()).withRevision(revision));
+            AgentDirectory.Stored next = new AgentDirectory.Stored(revision, id, profiles, resident.diagnostics());
+            JsonObject document = encode(next);
+            String body = document.toString();
+            if (body.length() > 1048576) throw new IllegalArgumentException("Saved Agent Profiles Exceed Their Limit");
+            config.commit(KEY, encoded, body);
+            original = document;
+            rejected.clear();
+            encoded = body;
+            preferences.remove(id);
+            metadata.remove(id);
+            resident = next;
+            publishChoices();
+            commandView = null;
+        }
     }
 
     private AgentDirectory.Stored read() {

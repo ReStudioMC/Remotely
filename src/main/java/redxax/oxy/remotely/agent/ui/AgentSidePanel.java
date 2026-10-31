@@ -94,7 +94,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private final IconMessage emptyMessage;
     private final AgentComposer composer;
     private final MountableButtonWidget toolbar;
-    private final AnimatedButton fast;
+    private final IconButton fast;
     private AgentPrompt displayedDraft = AgentPrompt.EMPTY;
     private Map<String, AgentFocus> displayedReferences = Map.of();
     private final IconButton agent;
@@ -258,15 +258,14 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         choices.setFixedWidth(agent, () -> 18);
         choices.setFixedWidth(attention, () -> attention.isVisible() ? Math.max(0, Math.min(width(attention), choices.getWidth() - 18 * 5 - 24)) : 0);
         send = icon("start.png", "Send", this::sendOrStop);
-        fast = button("Fast Mode", this::toggleFastMode);
+        fast = icon("rocket.png", "Fast Mode: Uses More Of Your Provider Allowance", this::toggleFastMode);
         fast.selectable = true;
-        fast.setHint("Fast Mode Uses More Of Your Provider Allowance");
         SquareButtonWidget attach = new SquareButtonWidget.Builder().identifier(Identifier.icon("mention.png")).hint("Attach Files Or Mention Context").onClick(this::attachments).size(18, 18).build();
         attach.setCollaborationEnabled(false);
         actions = new RowWidget.Builder().addWidget(attach, model, thinking, fast, new RowWidget.Builder().build(), send).padding(4).size(260, 18).build();
         actions.setFixedWidth(model, () -> modelWidth());
         actions.setFixedWidth(thinking, () -> connection.thinkingAvailable() ? Math.min(connection.thinkingWidth(), Math.max(0, footerWidth() / 2)) : 0);
-        actions.setFixedWidth(fast, () -> fast.isVisible() ? width(fast) : 0);
+        actions.setFixedWidth(fast, () -> fast.isVisible() ? 18 : 0);
         actions.setFixedWidth(send, () -> 18);
         for (AnimatedWidget widget : List.of(navigation, choices, attention, actions, model, thinking, more, attach)) {
             widget.entranceAnimationEnabled = false;
@@ -381,7 +380,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     }
 
     private int footerWidth() {
-        return Math.max(0, composer.getWidth() - 14 - 18 - 18 - (fast.isVisible() ? width(fast) + 4 : 0) - 16);
+        return Math.max(0, composer.getWidth() - 14 - 18 - 18 - (fast.isVisible() ? 18 + 4 : 0) - 16);
     }
 
     private int modelWidth() {
@@ -578,7 +577,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentSession.Transcript projection = session == null ? null : session.transcript();
         transcriptOwner = session;
         admittedTranscript = projection;
-        transcript.history(nextId, projection == null ? List.of() : projection.updates());
+        transcript.history(session, nextId, projection == null ? List.of() : projection.updates());
         transcript.activity(snapshot != null && snapshot.turn().pending()
                 ? snapshot.turn().state() == AgentSession.TurnState.STARTING || snapshot.turn().startedAt() == 0 ? "Starting Up"
                 : snapshot.turn().state() == AgentSession.TurnState.CANCELLING ? "Stopping…"

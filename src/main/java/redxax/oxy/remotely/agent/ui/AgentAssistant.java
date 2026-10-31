@@ -17,6 +17,7 @@ import restudio.rebase.ui.screens.editor.FileEditorScreen;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.ui.desktop.StartCatalog;
 import restudio.rescreen.ui.desktop.StartEntry;
 import restudio.rebase.backend.RemotePath;
@@ -124,13 +125,14 @@ public final class AgentAssistant implements AutoCloseable {
     }
 
     public AgentSidePanel mount(ReScreen screen, Supplier<AgentFocus> focus) {
-        if (closed) throw new IllegalStateException("Regen Is Closed");
-        return new AgentSidePanel(screen, this, focus, () -> List.of(focus.get()));
+        return mount(screen, focus, () -> List.of(focus.get()));
     }
 
     private AgentSidePanel mount(ReScreen screen, Supplier<AgentFocus> focus, Supplier<List<AgentFocus>> references) {
         if (closed) throw new IllegalStateException("Regen Is Closed");
-        return new AgentSidePanel(screen, this, focus, references);
+        long started = Profiler.start();
+        try { return new AgentSidePanel(screen, this, focus, references); }
+        finally { Profiler.end("remotely.agent.panel.mount", started); }
     }
 
     AgentService service() { return closed ? null : services.get(); }
