@@ -449,6 +449,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         adoptPlayer(selected);
     }
 
+    void selectNearbyPlayer(UUID id) {
+        selectPlayer(id);
+        if (player.getUuid().equals(id)) activateTab(overview);
+    }
+
     private void adoptPlayer(UnifiedPlayer selected) {
         boolean changed = !player.getUuid().equals(selected.getUuid());
         player = selected;

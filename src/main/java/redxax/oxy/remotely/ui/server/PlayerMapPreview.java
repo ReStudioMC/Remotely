@@ -207,7 +207,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     }
 
     @Override public boolean mouseClicked(ReMouseEvent event) {
-        if (!isMouseOver(event.x(), event.y()) || event.button() != ReMouseButton.LEFT) return false;
+        if (closed || !activeMap || !isMouseOver(event.x(), event.y()) || event.button() != ReMouseButton.LEFT) return false;
         for (MinecraftPlayerLocation nearby : players) {
             if (!matches(nearby)) continue;
             WorldMapMarker marker = markers.get(nearby.uuid());
@@ -215,11 +215,10 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
             double x = getX() + getWidth() / 2d + (marker.x() - centerX) * zoom();
             double y = getY() + getHeight() / 2d + (marker.z() - centerZ) * zoom();
             if (Math.abs(x - event.x()) <= 8 && Math.abs(y - event.y()) <= 8) {
-                screen.selectPlayer(nearby.uuid());
+                screen.selectNearbyPlayer(nearby.uuid());
                 return event.finish(true);
             }
         }
-        open();
         return event.finish(true);
     }
 
