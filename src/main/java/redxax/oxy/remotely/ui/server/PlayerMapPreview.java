@@ -17,6 +17,7 @@ import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
+import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -31,6 +32,7 @@ import java.util.UUID;
 import java.util.function.Predicate;
 
 import static restudio.rescreen.config.Config.deltaTime;
+import static restudio.rescreen.config.Config.animationsEnabled;
 
 final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     private final PlayerManagementScreen screen;
@@ -47,6 +49,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     private long refreshAt;
     private double centerX;
     private double centerZ;
+    private float zoomScale = 1;
+    private float targetZoom = 1;
     private List<MinecraftPlayerLocation> players = List.of();
     private final Map<UUID, WorldMapMarker> markers = new HashMap<>();
 
@@ -93,6 +97,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
             live.setActive(activeMap);
         }
         session = WorldMapProvider.current().open(source, world, null, null);
+        session.renderer().setVisibleOnly(true);
     }
 
     static String liveWorld(String dimension, PlayerDossier dossier, Predicate<String> known) {
@@ -112,6 +117,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     @Override public void tick() {
         super.tick();
         if (!activeMap || closed || session == null || position == null) return;
+        zoomScale = animationsEnabled ? zoomScale + (targetZoom - zoomScale) * (float) (1 - Math.exp(-10 * Math.max(0, deltaTime))) : targetZoom;
+        if (Math.abs(targetZoom - zoomScale) < 0.001f) zoomScale = targetZoom;
         long now = System.currentTimeMillis();
         if (reading || now < refreshAt) return;
         refreshAt = now + (connected ? 250 : 2000);
@@ -140,7 +147,15 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         else marker.target(x, z, world);
     }
 
-    private float zoom() { return Math.max(0.5f, Math.max(getWidth(), getHeight()) / 160f); }
+    private float zoom() { return Math.max(1, Math.max(getWidth(), getHeight())) / 96f * zoomScale; }
+
+    @Override public boolean mouseScrolled(ReScrollEvent event) {
+        if (closed || !activeMap || session == null || !isMouseOver(event.x(), event.y())) return false;
+        double factor = event.isPinch() ? event.scaleFactor() : Math.pow(1.15, Math.clamp(event.verticalAmount(), -12, 12));
+        if (!Double.isFinite(factor) || factor <= 0) return false;
+        targetZoom = (float) Math.clamp(targetZoom * factor, 0.6, 8);
+        return event.finish(true);
+    }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
         if (session == null || position == null) {
