@@ -642,7 +642,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         if (mode == Mode.ENDER_CHEST) {
             MinecraftAssetReference backgroundReference = gameAssets.containerTexture("generic_54.png");
             int topHeight = CHEST_GUI_TOP_MARGIN + 3 * SLOT_SIZE;
-            if (gameAssets.exists(backgroundReference)) {
+            if (gameAssets.exists(backgroundReference) || gameAssets.pending(backgroundReference)) {
                 Identifier backgroundId = gameAssets.getImageId(backgroundReference);
                 drawMinecraftTexture(ctx, gameAssets, backgroundReference, backgroundId, baseX, baseY, CHEST_GUI_TEXTURE_WIDTH, topHeight, 0, 0, CHEST_GUI_TEXTURE_WIDTH, topHeight);
                 drawMinecraftTexture(ctx, gameAssets, backgroundReference, backgroundId, baseX, baseY + topHeight, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT, 0, CHEST_GUI_BOTTOM_TEXTURE_Y, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT);
@@ -655,7 +655,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
             int bgW = INV_TEXTURE_WIDTH;
             int bgH = INV_TEXTURE_HEIGHT;
             float scale = lastScale;
-            if (gameAssets.exists(backgroundReference)) {
+            if (gameAssets.exists(backgroundReference) || gameAssets.pending(backgroundReference)) {
                 float clipX = ctx.scissorFollowsMatrices() ? 0 : renderX() - getX();
                 float clipY = ctx.scissorFollowsMatrices() ? 0 : renderY() - getY();
                 ctx.pushScissorState();
@@ -1002,7 +1002,9 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     }
 
     private MinecraftTooltip buildItemFallbackTooltip(PlayerItem item) {
-        String title = formatLabel(item != null ? item.id() : null);
+        MinecraftRenderItem rendered = toRenderItem(item);
+        String title = rendered != null && rendered.name() != null && !rendered.name().isBlank()
+            ? rendered.name() : formatLabel(item != null ? item.id() : null);
         if (title.isBlank()) {
             title = "Item";
         }
@@ -1634,6 +1636,9 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     }
 
     private MinecraftGameAssets getGameAssets() {
+        var owner = paintOwner();
+        var scope = owner == null ? null : owner.minecraftRenderScope();
+        if (scope != null && scope.active()) return scope.assets();
         if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
             MinecraftGameAssets gameAssets = RemotelyClient.INSTANCE.getHost().getGameAssets();
             if (gameAssets != null) {
@@ -1670,7 +1675,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         if (mode != Mode.INVENTORY || !playerPreviewMasked || !isVisible()) return;
         MinecraftGameAssets assets = getGameAssets();
         MinecraftAssetReference reference = assets.containerTexture("inventory.png");
-        if (!assets.exists(reference)) return;
+        if (!assets.exists(reference) && !assets.pending(reference)) return;
         PlayerPreview preview = playerPreview();
         IMatrixStack matrices = context.getMatrices();
         context.pushScissorState();

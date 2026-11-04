@@ -2213,7 +2213,7 @@ public class ReSyncConnectionManager {
     }
 
     public Object getInstanceByServerId(String serverId) {
-        return findInstanceByServerId(serverId, null);
+        return findInstanceByServerId(targetId(serverId), null);
     }
 
     public Object findInstanceByServerId(String serverId, ClientServerView server) {

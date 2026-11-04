@@ -339,6 +339,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
     }
 
+    @Override
+    protected String studioServerId() { return serverId; }
+
     public AdvancementDesignerScreen(JsonObject tree, String serverId, Object parent) {
         this(tree, serverId, parent, !(parent instanceof Screen));
     }
@@ -4388,16 +4391,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             return parts[0] + ":" + normalizeAssetPath(parts[1], "textures/gui/advancements/backgrounds/stone.png");
         }
         return "minecraft:" + normalizeAssetPath(background, "textures/gui/advancements/backgrounds/stone.png");
-    }
-
-    private MinecraftGameAssets getGameAssets() {
-        if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            MinecraftGameAssets gameAssets = RemotelyClient.INSTANCE.getHost().getGameAssets();
-            if (gameAssets != null) {
-                return gameAssets;
-            }
-        }
-        return MinecraftGameAssets.EMPTY;
     }
 
     private MinecraftAssetReference assetReference(String value, String fallbackPath) {

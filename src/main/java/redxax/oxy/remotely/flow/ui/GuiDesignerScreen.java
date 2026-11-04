@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.flow.ui;
 
+import restudio.rescreen.text.rich.RichText;
+
 import redxax.oxy.remotely.util.BrowserSafeState;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -151,6 +153,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private final Map<Integer, SlotButton> slotButtons = new HashMap<>();
     private final Map<Integer, GuiElement> slotElements = new HashMap<>();
     private final Map<String, MinecraftAssetReference> materialTextureReferences = new HashMap<>();
+    private MinecraftGameAssets materialTextureAssets;
+    private long materialTextureRevision = Long.MIN_VALUE;
     private final Map<Visual, MinecraftRenderItem> renderItems = new IdentityHashMap<>();
     private long renderItemsVersion = -1L;
     private final Set<Integer> dragPreviewSlots = new HashSet<>();
@@ -360,6 +364,9 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             this.placementTemplate = placementTemplate;
         }
     }
+
+    @Override
+    protected String studioServerId() { return serverId; }
 
     public GuiDesignerScreen(GuiDefinition gui, String serverId, Object parent) {
         this(gui, serverId, parent, !(parent instanceof Screen));
@@ -638,11 +645,21 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         if (title != null && !title.isBlank()) {
             int titleX = guiBackgroundX + Math.round(GUI_TITLE_X * guiScale);
             int titleY = guiBackgroundY + Math.round(GUI_TITLE_Y * guiScale);
-            context.drawRichText(title, titleX, titleY, TITLE_COLOR, false);
+            context.getMatrices().push();
+            try {
+                context.getMatrices().translate(titleX, titleY, 0);
+                context.getMatrices().scale(guiScale, guiScale, 1);
+                context.drawMinecraftText(RichText.cached(title), 0, 0, TITLE_COLOR, false);
+            } finally { context.getMatrices().pop(); }
         }
         int invLabelX = guiBackgroundX + Math.round(GUI_TITLE_X * guiScale);
         int invLabelY = guiBackgroundY + Math.round((GUI_TOP_MARGIN + rows * SLOT_BASE_SIZE + 3) * guiScale);
-        context.drawText("Inventory", invLabelX, invLabelY, TITLE_COLOR, false);
+        context.getMatrices().push();
+        try {
+            context.getMatrices().translate(invLabelX, invLabelY, 0);
+            context.getMatrices().scale(guiScale, guiScale, 1);
+            context.drawMinecraftText(RichText.cached("Inventory"), 0, 0, TITLE_COLOR, false);
+        } finally { context.getMatrices().pop(); }
         renderGuiHighlights(context);
     }
 
@@ -2511,16 +2528,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         return builder.toString();
     }
 
-    private MinecraftGameAssets getGameAssets() {
-        if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            MinecraftGameAssets gameAssets = RemotelyClient.INSTANCE.getHost().getGameAssets();
-            if (gameAssets != null) {
-                return gameAssets;
-            }
-        }
-        return MinecraftGameAssets.EMPTY;
-    }
-
     private void drawGuiTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight) {
         MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, 256, 256,
             paint -> paint.fill(x, y, x + width, y + height, ThemeManager.getColor(ThemeColor.innerBackground)));
@@ -2534,10 +2541,17 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private MinecraftAssetReference cachedMaterialTexture(String material, Integer modelData) {
+        MinecraftGameAssets assets = getGameAssets();
+        long revision = assets.contentRevision();
+        if (materialTextureAssets != assets || materialTextureRevision != revision) {
+            materialTextureReferences.clear();
+            materialTextureAssets = assets;
+            materialTextureRevision = revision;
+        }
         String key = (material != null ? material : "") + '\u0000' + (modelData != null ? modelData : "");
         MinecraftAssetReference reference = materialTextureReferences.get(key);
         if (reference == null) {
-            reference = getGameAssets().resolveMaterialTexture(material, modelData);
+            reference = assets.resolveMaterialTexture(material, modelData);
             materialTextureReferences.put(key, reference);
         }
         return reference;

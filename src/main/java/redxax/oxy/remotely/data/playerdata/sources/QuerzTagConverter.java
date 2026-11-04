@@ -17,7 +17,7 @@ final class QuerzTagConverter {
     static Nbt.Tag convert(String name, Tag<?> source) {
         if (source == null) return new Nbt.Tag(name, null);
         if (source instanceof CompoundTag compound) {
-            List<Nbt.Tag> children = new ArrayList<>();
+            Nbt.Compound children = new Nbt.Compound();
             compound.forEach((key, value) -> children.add(convert(key, value)));
             return new Nbt.Tag(name, children);
         }

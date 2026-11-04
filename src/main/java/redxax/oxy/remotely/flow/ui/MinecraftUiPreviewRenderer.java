@@ -97,6 +97,20 @@ public final class MinecraftUiPreviewRenderer {
     }
 
     public static void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight, Consumer<IDrawContext> fallback) {
+        if (gameAssets != null && width > 0 && height > 0 && textureWidth > 0 && textureHeight > 0) {
+            Identifier image = gameAssets.getImageId(reference);
+            if (image != null) {
+                MinecraftGameAssets.ImageDimensions dimensions = gameAssets.getImageDimensions(reference);
+                float scaleX = dimensions == null ? 1f : (float) dimensions.width() / textureWidth;
+                float scaleY = dimensions == null ? 1f : (float) dimensions.height() / textureHeight;
+                context.drawImageRegion(image, x, y, width, height, u * scaleX, v * scaleY, regionWidth * scaleX, regionHeight * scaleY, true, 1f);
+                return;
+            }
+            if (gameAssets.pending(reference)) {
+                context.drawGameTexture(gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback);
+                return;
+            }
+        }
         if (!PaintFragment.isRecording(context)) {
             if (!drawLiveAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight) && fallback != null) {
                 fallback.accept(context);

@@ -235,6 +235,9 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         }
     }
 
+    @Override
+    protected String studioServerId() { return serverId; }
+
     public DialogDesignerScreen(JsonObject dialog, String serverId, Object parent) {
         this(dialog, serverId, parent, !(parent instanceof Screen));
     }
@@ -1679,16 +1682,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
 
     private void drawSlider(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, float percent, String label, boolean hovered) {
         MinecraftUiPreviewRenderer.drawSlider(context, gameAssets, x, y, width, height, percent, label, hovered);
-    }
-
-    private MinecraftGameAssets getGameAssets() {
-        if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            MinecraftGameAssets gameAssets = RemotelyClient.INSTANCE.getHost().getGameAssets();
-            if (gameAssets != null) {
-                return gameAssets;
-            }
-        }
-        return MinecraftGameAssets.EMPTY;
     }
 
     private void drawCenteredRichText(IDrawContext context, String text, int x, int y, int width, int color, boolean shadow) {

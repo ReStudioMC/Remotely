@@ -2,12 +2,15 @@ package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import redxax.restudio.Remodel.graphics.RenderPending;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.text.rich.MinecraftText;
 import restudio.rescreen.text.rich.RichStyle;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -31,13 +34,17 @@ public final class PlayerChatOverlay {
     private final Deque<Message> messages = new ArrayDeque<>();
     private MinecraftGameAssets assets;
     private long assetRevision = Long.MIN_VALUE;
+    private long readinessRevision = Long.MIN_VALUE;
     private long languageGeneration;
+    private long languageRevision = Long.MIN_VALUE;
+    private boolean languageLoading;
+    private boolean languageReady;
     private Map<String, String> translations = Map.of();
     private long version;
     private Layout layout;
 
     private record Message(MinecraftTextComponent component, String fallback, long addedAt) {}
-    private record Unit(RichText.Glyph glyph, Object font, int width) {}
+    private record Unit(RichText.Glyph glyph, Object font, float width) {}
     private record Line(Message message, List<Unit> glyphs) {}
     private record Layout(long version, ITextRenderer renderer, long metrics, int width, List<Line> lines) {}
 
@@ -104,9 +111,9 @@ public final class PlayerChatOverlay {
                 if (alpha == 0) continue;
                 int bottom = y + height - index * LINE_HEIGHT;
                 context.fill(x, bottom - LINE_HEIGHT, x + width, bottom, (int) (127.5 * fade) << 24);
-                int left = x + 4;
+                float left = x + 4;
                 for (Unit unit : line.glyphs()) {
-                    unit.glyph().draw(context, left, bottom - 8, alpha << 24 | 0xFFFFFF, true, unit.font());
+                    unit.glyph().drawAt(context, left, bottom - 8, alpha << 24 | 0xFFFFFF, true, unit.font(), null);
                     left += unit.width();
                 }
             }
@@ -139,7 +146,7 @@ public final class PlayerChatOverlay {
     private List<List<Unit>> wrap(List<Unit> glyphs, int width) {
         Deque<List<Unit>> lines = new ArrayDeque<>();
         List<Unit> line = new ArrayList<>();
-        int used = 0;
+        float used = 0;
         int space = -1;
         for (int index = 0; index < glyphs.size(); index++) {
             Unit glyph = glyphs.get(index);
@@ -182,7 +189,7 @@ public final class PlayerChatOverlay {
     private void flatten(MinecraftTextComponent component, RichStyle inherited, Object inheritedFont, ITextRenderer renderer, List<Unit> glyphs, int depth) {
         if (component == null || depth > 64) return;
         RichStyle style = style(component, inherited);
-        Object font = component.font() != null && renderer.supportsFont(component.font()) ? component.font() : inheritedFont;
+        Object font = component.font() == null ? inheritedFont : component.font();
         if (component.text() != null) append(component.text(), style, font, renderer, glyphs);
         else if (component.translate() != null) {
             String pattern = translations.getOrDefault(component.translate(), component.fallback() == null ? component.translate() : component.fallback());
@@ -230,7 +237,8 @@ public final class PlayerChatOverlay {
                     own.underlined() == null ? inherited.underlined() : own.underlined(), own.strikethrough() == null ? inherited.strikethrough() : own.strikethrough(),
                     own.obfuscated() == null ? inherited.obfuscated() : own.obfuscated(), null, null);
             RichText.Glyph glyph = new RichText.Glyph(part.text(), style, null);
-            glyphs.add(new Unit(glyph, font, glyph.text().equals("\n") ? 0 : Math.max(0, renderer.getGlyphWidth(glyph, font))));
+            Float advance = MinecraftText.advance(glyph, font);
+            glyphs.add(new Unit(glyph, font, glyph.text().equals("\n") ? 0 : advance == null ? renderer.getGlyphWidth(glyph, font) : advance));
         }
     }
 
@@ -244,19 +252,36 @@ public final class PlayerChatOverlay {
     private void syncAssets() {
         MinecraftGameAssets next = assetSource == null ? MinecraftGameAssets.EMPTY : assetSource.get();
         if (next == null) next = MinecraftGameAssets.EMPTY;
-        long revision = next.revision();
-        if (assets == next && assetRevision == revision) return;
-        assets = next;
-        assetRevision = revision;
-        translations = Map.of();
-        version++;
-        long generation = ++languageGeneration;
-        if (next == MinecraftGameAssets.EMPTY) return;
+        long revision = next.contentRevision();
+        long readiness = next.revision();
+        if (assets != next || assetRevision != revision) {
+            assets = next;
+            assetRevision = revision;
+            readinessRevision = Long.MIN_VALUE;
+            translations = Map.of();
+            languageGeneration++;
+            languageLoading = false;
+            languageReady = false;
+            languageRevision = Long.MIN_VALUE;
+        }
+        if (readinessRevision != readiness) {
+            readinessRevision = readiness;
+            version++;
+        }
+        if (languageLoading || languageReady || languageRevision == readiness || next == MinecraftGameAssets.EMPTY) return;
+        languageLoading = true;
+        languageRevision = readiness;
+        long generation = languageGeneration;
         MinecraftGameAssets source = next;
         AsyncTools.supply(TaskSchedulers.current(), () -> language(source)).whenComplete((language, failure) -> ScreenManager.getInstance().execute(() -> {
             if (languageGeneration != generation || assets != source || assetRevision != revision) return;
+            languageLoading = false;
+            Throwable problem = failure;
+            while (problem != null && problem.getCause() != null) problem = problem.getCause();
+            languageReady = !(problem instanceof RenderPending);
             translations = failure == null && language != null ? language : Map.of();
             version++;
+            FrameSchedule.request();
         }));
     }
 
@@ -268,6 +293,8 @@ public final class PlayerChatOverlay {
                 if (entry.getValue() instanceof String text) result.put(entry.getKey(), text);
             }
             return Map.copyOf(result);
+        } catch (RenderPending pending) {
+            throw pending;
         } catch (IOException | RuntimeException ignored) {
             return Map.of();
         }

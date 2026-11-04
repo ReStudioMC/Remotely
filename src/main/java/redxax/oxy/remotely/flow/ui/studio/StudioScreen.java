@@ -4,6 +4,8 @@ import redxax.oxy.remotely.agent.ui.AgentSidePanel;
 import redxax.oxy.remotely.agent.ui.AgentFocus;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.packcontent.ServerPackContent;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
+import restudio.rescreen.game.MinecraftGameAssets;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 
 import java.time.Duration;
@@ -138,15 +140,35 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     private ServerPackContent.Lease renderScopeLease;
+    private RenderTarget renderTarget;
+    private record RenderTarget(String id, FlowManager.ServerConnectionToken connection) {}
+
+    protected MinecraftGameAssets getGameAssets() {
+        var scope = minecraftRenderScope();
+        return scope != null && scope.active() ? scope.assets() : ApplicationHostRegistry.gameAssets();
+    }
 
     @Override public void init() {
         super.init();
+        ensureRenderScope();
+    }
+
+    @Override protected void prepareFrame() {
+        super.prepareFrame();
+        ensureRenderScope();
+    }
+
+    private void ensureRenderScope() {
         if (renderScopeLease != null) return;
         FlowManager manager = FlowManager.getInstance();
         ApplicationHost application = manager == null ? null : manager.getApplicationHost();
         String serverId = studioServerId();
-        Object target = manager == null || serverId == null || serverId.isBlank() ? null : manager.getInstanceByServerId(serverId);
-        if (application == null || target == null) return;
+        if (application == null || serverId == null || serverId.isBlank()) return;
+        RenderTarget next = new RenderTarget(manager.reSyncTargetId(serverId), manager.currentServerConnectionToken(serverId));
+        if (next.equals(renderTarget)) return;
+        renderTarget = next;
+        Object target = manager.getInstanceByServerId(serverId);
+        if (target == null) return;
         ServerScreenHost host = application.serverScreenHost(RemotelyClient.INSTANCE);
         renderScopeLease = ServerPackContent.acquire(host, target, serverId);
         setMinecraftRenderScope(renderScopeLease.scope());
@@ -5168,6 +5190,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         setMinecraftRenderScope(null);
         if (renderScopeLease != null) renderScopeLease.close();
         renderScopeLease = null;
+        renderTarget = null;
         if (assistantPanel != null) { assistantPanel.close(); assistantPanel = null; }
         studioResourceOpenVersion++;
         studioResourceOpenIntents.clear();

@@ -362,7 +362,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
 
     private void sprite(String key, String path, int width, int height, String legacy, int u, int v) {
         MinecraftAssetReference reference = assets.asset("minecraft", "textures/gui/sprites/" + path + ".png");
-        if (assets.exists(reference)) {
+        if (assets.exists(reference) || assets.pending(reference)) {
             MinecraftGameAssets.ImageDimensions dimensions = assets.getImageDimensions(reference);
             int sourceWidth = dimensions != null && dimensions.width() > 0 ? dimensions.width() : width;
             int sourceHeight = dimensions != null && dimensions.height() > 0 ? dimensions.height() : height;
@@ -370,7 +370,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
             return;
         }
         reference = assets.asset("minecraft", "textures/gui/" + legacy);
-        if (!assets.exists(reference)) return;
+        if (!assets.exists(reference) && !assets.pending(reference)) return;
         MinecraftGameAssets.ImageDimensions dimensions = assets.getImageDimensions(reference);
         int textureWidth = dimensions != null && dimensions.width() > 0 ? dimensions.width() : 256;
         int textureHeight = dimensions != null && dimensions.height() > 0 ? dimensions.height() : 256;

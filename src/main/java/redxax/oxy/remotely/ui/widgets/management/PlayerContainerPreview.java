@@ -2,25 +2,27 @@ package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.data.player.management.PlayerContainerSnapshot;
 import redxax.oxy.remotely.flow.ui.ItemIconPreview;
+import redxax.oxy.remotely.flow.ui.MinecraftUiPreviewRenderer;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
-import restudio.rebase.minecraft.player.PlayerItem;
+import redxax.restudio.Remodel.graphics.RenderPending;
 import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
-import restudio.rescreen.game.MinecraftGameAssets;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import restudio.rebase.minecraft.player.PlayerItem;
+import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
-import restudio.rescreen.render.PaintFragment;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.text.rich.MinecraftText;
 import restudio.rescreen.text.rich.RichStyle;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.SimpleJsonParser;
 
 import java.io.IOException;
@@ -41,25 +43,26 @@ public final class PlayerContainerPreview {
     private final String serverId;
     private final PlayerItemMoves moves = new PlayerItemMoves(false);
     private final Map<PlayerItem, ItemView> items = new IdentityHashMap<>();
-    private final Map<Region, Texture> textures = new HashMap<>();
     private PlayerContainerSnapshot snapshot;
     private Map<Integer, PlayerItem> slots = Map.of();
     private Layout layout;
     private MinecraftGameAssets assets;
     private long assetRevision = Long.MIN_VALUE;
+    private long readinessRevision = Long.MIN_VALUE;
     private long languageGeneration;
+    private long languageRevision = Long.MIN_VALUE;
+    private boolean languageLoading;
+    private boolean languageReady;
     private Map<String, String> translations = Map.of();
     private List<RichText.Glyph> title = List.of();
     private List<TitleGlyph> titleLayout = List.of();
     private ITextRenderer titleRenderer;
     private long titleMetrics = Long.MIN_VALUE;
-    private int titleWidth;
+    private float titleWidth;
     private ItemView hovered;
 
     private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item, MinecraftTooltip tooltip) {}
-    private record TitleGlyph(RichText.Glyph glyph, int width) {}
-    private record Region(String path, int u, int v, int width, int height, int textureWidth, int textureHeight) {}
-    private record Texture(Identifier image, PaintFragment fallback, PaintFragment.NativeDraw.Texture draw) {}
+    private record TitleGlyph(RichText.Glyph glyph, float width) {}
     private record Layout(String menu, String texture, int width, int height, int inventoryX, int inventoryY, int titleX, int titleY,
                           boolean centeredTitle, Map<Integer, PlayerItemMoves.Point> positions) {}
 
@@ -103,7 +106,6 @@ public final class PlayerContainerPreview {
         titleLayout = List.of();
         moves.clear();
         items.clear();
-        textures.clear();
     }
 
     public int contentWidth() { return layout == null ? 176 : layout.width(); }
@@ -195,15 +197,16 @@ public final class PlayerContainerPreview {
             titleWidth = 0;
             List<TitleGlyph> measured = new ArrayList<>();
             for (RichText.Glyph glyph : title) {
-                int width = renderer.getGlyphWidth(glyph, null);
+                Float advance = MinecraftText.advance(glyph, null);
+                float width = advance == null ? renderer.getGlyphWidth(glyph, null) : advance;
                 measured.add(new TitleGlyph(glyph, width));
                 titleWidth += width;
             }
             titleLayout = List.copyOf(measured);
         }
-        int x = layout.menu().equals("merchant") ? 187 - titleWidth / 2 : layout.centeredTitle() ? (layout.width() - titleWidth) / 2 : layout.titleX();
+        float x = layout.menu().equals("merchant") ? 187 - titleWidth / 2 : layout.centeredTitle() ? (layout.width() - titleWidth) / 2 : layout.titleX();
         for (TitleGlyph glyph : titleLayout) {
-            glyph.glyph().draw(context, x, layout.titleY(), 0xFF404040, false, null);
+            glyph.glyph().drawAt(context, x, layout.titleY(), 0xFF404040, false, null, null);
             x += glyph.width();
         }
         if (snapshot.slotCount() >= snapshot.topSize() + 36) context.drawText("Inventory", layout.inventoryX(), layout.inventoryY() - 12, 0xFF404040, false);
@@ -299,52 +302,46 @@ public final class PlayerContainerPreview {
 
     private void region(IDrawContext context, String path, int x, int y, int width, int height, int u, int v, int textureWidth, int textureHeight) {
         if (width <= 0 || height <= 0) return;
-        Region key = new Region(path, u, v, width, height, textureWidth, textureHeight);
-        Texture texture = textures.computeIfAbsent(key, region -> {
-            MinecraftAssetReference reference = assets.asset("minecraft", path);
-            Object nativeId = assets.getNativeIdentifier(reference);
-            Identifier image = assets.getImageRegionId(reference, u, v, width, height);
-            PaintFragment fallback = image == null ? null : new PaintFragment();
-            PaintFragment.NativeDraw.Texture draw = nativeId == null ? null
-                : new PaintFragment.NativeDraw.Texture(nativeId, 0, 0, width, height, u, v, width, height,
-                    textureWidth, textureHeight, fallback);
-            return new Texture(image, fallback, draw);
-        });
-        if (texture.draw() == null) {
-            if (texture.image() != null) context.drawPixelArt(texture.image(), x, y, width, height);
-            return;
-        }
-        if (texture.fallback() != null) {
-            texture.fallback().prepare(context, 1, 0, 0, width, height,
-                paint -> paint.drawPixelArt(texture.image(), 0, 0, width, height));
-        }
-        context.getMatrices().push();
-        try {
-            context.getMatrices().translate(x, y, 0);
-            PaintFragment.drawNative(context, texture.draw());
-        } finally {
-            context.getMatrices().pop();
-        }
+        MinecraftAssetReference reference = assets.asset("minecraft", path);
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, assets, reference, x, y, width, height,
+                u, v, width, height, textureWidth, textureHeight, null);
     }
 
     private void syncAssets() {
         MinecraftGameAssets next = assetSource == null ? MinecraftGameAssets.EMPTY : assetSource.get();
         if (next == null) next = MinecraftGameAssets.EMPTY;
-        long revision = next.revision();
-        if (assets == next && assetRevision == revision) return;
-        assets = next;
-        assetRevision = revision;
-        textures.clear();
-        items.clear();
-        translations = Map.of();
-        updateTitle();
-        long generation = ++languageGeneration;
-        if (next == MinecraftGameAssets.EMPTY) return;
+        long revision = next.contentRevision();
+        long readiness = next.revision();
+        if (assets != next || assetRevision != revision) {
+            assets = next;
+            assetRevision = revision;
+            readinessRevision = Long.MIN_VALUE;
+            items.clear();
+            translations = Map.of();
+            languageGeneration++;
+            languageLoading = false;
+            languageReady = false;
+            languageRevision = Long.MIN_VALUE;
+            updateTitle();
+        }
+        if (readinessRevision != readiness) {
+            readinessRevision = readiness;
+            titleMetrics = Long.MIN_VALUE;
+        }
+        if (languageLoading || languageReady || languageRevision == readiness || next == MinecraftGameAssets.EMPTY) return;
+        languageLoading = true;
+        languageRevision = readiness;
+        long generation = languageGeneration;
         MinecraftGameAssets source = next;
         AsyncTools.supply(TaskSchedulers.current(), () -> language(source)).whenComplete((language, failure) -> ScreenManager.getInstance().execute(() -> {
             if (languageGeneration != generation || assets != source || assetRevision != revision) return;
+            languageLoading = false;
+            Throwable problem = failure;
+            while (problem != null && problem.getCause() != null) problem = problem.getCause();
+            languageReady = !(problem instanceof RenderPending);
             translations = failure == null && language != null ? language : Map.of();
             updateTitle();
+            FrameSchedule.request();
         }));
     }
 
@@ -365,6 +362,8 @@ public final class PlayerContainerPreview {
                 if (entry.getValue() instanceof String text) result.put(entry.getKey(), text);
             }
             return Map.copyOf(result);
+        } catch (RenderPending pending) {
+            throw pending;
         } catch (IOException | RuntimeException ignored) {
             return Map.of();
         }
@@ -433,10 +432,12 @@ public final class PlayerContainerPreview {
 
     private void component(MinecraftTextComponent component, RichStyle inherited, List<RichText.Glyph> glyphs, int depth) {
         if (component == null || depth > 64) return;
-        RichStyle style = new RichStyle(component.color() == null ? inherited.color() : component.color(), null,
+        Integer shadow = component.raw().get("shadow_color") instanceof Number color ? color.intValue() : inherited.shadow();
+        RichStyle style = new RichStyle(component.color() == null ? inherited.color() : component.color(), shadow,
                 component.bold() == null ? inherited.bold() : component.bold(), component.italic() == null ? inherited.italic() : component.italic(),
                 component.underlined() == null ? inherited.underlined() : component.underlined(), component.strikethrough() == null ? inherited.strikethrough() : component.strikethrough(),
-                component.obfuscated() == null ? inherited.obfuscated() : component.obfuscated(), null, null);
+                component.obfuscated() == null ? inherited.obfuscated() : component.obfuscated(), null, null,
+                component.font() == null ? inherited.font() : component.font());
         if (component.text() != null) literal(component.text(), style, glyphs);
         else if (component.translate() != null) {
             String pattern = translations.getOrDefault(component.translate(), component.fallback() == null ? component.translate() : component.fallback());

@@ -209,6 +209,9 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         this(tab, null, null);
     }
 
+    @Override
+    protected String studioServerId() { return serverId; }
+
     public TabDesignerScreen(TabDefinition tab, String serverId, Object parent) {
         this(tab, serverId, parent, !(parent instanceof Screen));
     }

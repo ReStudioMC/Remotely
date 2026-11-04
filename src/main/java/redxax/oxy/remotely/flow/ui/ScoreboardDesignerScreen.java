@@ -212,6 +212,9 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         this(scoreboard, null, null);
     }
 
+    @Override
+    protected String studioServerId() { return serverId; }
+
     public ScoreboardDesignerScreen(ScoreboardDefinition scoreboard, String serverId, Object parent) {
         this(scoreboard, serverId, parent, !(parent instanceof Screen));
     }

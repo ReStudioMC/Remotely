@@ -114,8 +114,9 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private final Map<String, ToggleWidget> resourceToggleFieldInputs = new LinkedHashMap<>();
     private final Map<String, DropDownWidget<String>> resourceDropdownFieldInputs = new LinkedHashMap<>();
     private final Map<String, AnimatedWidget> resourceSelectorButtons = new LinkedHashMap<>();
-    private final Map<String, String> resourceItemSelections = new LinkedHashMap<>();
     private final List<CompactBindingWidget> resourceBindingWidgets = new ArrayList<>();
+    private final Map<String, ItemSelection> resourceItemSelections = new LinkedHashMap<>();
+    private record ItemSelection(String value, ItemIconPreview.Stamp stamp) {}
     private final Map<AnimatedWidget, Accent> diagnosticAccents = new LinkedHashMap<>();
     private EditorError activeEditorError;
     private boolean resourcePanelMounted;
@@ -133,6 +134,9 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     protected record ResourcePanelSection(String title, List<String> fields) {
     }
+
+    @Override
+    protected String studioServerId() { return serverId; }
 
     protected FocusedJsonResourceDesignerScreen(StudioScreen owner, String type, String id, JsonObject resource, String serverId, Object parent) {
         this.type = type;
@@ -508,16 +512,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         renderGenericRealPreview(context, previewX, previewY, previewWidth, previewHeight, text, muted);
     }
 
-    protected MinecraftGameAssets getGameAssets() {
-        if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
-            MinecraftGameAssets gameAssets = RemotelyClient.INSTANCE.getHost().getGameAssets();
-            if (gameAssets != null) {
-                return gameAssets;
-            }
-        }
-        return MinecraftGameAssets.EMPTY;
-    }
-
     protected void drawMinecraftTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, Identifier fallbackId, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
         MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight,
             paint -> MinecraftUiPreviewRenderer.drawImage(paint, fallbackId, x, y, width, height));
@@ -841,10 +835,12 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             if (changed) {
                 button.setMessage(label);
             }
-            if (button instanceof IconButton itemButton && isRecipeItemSelectorField(entry.getKey())
-                && !Objects.equals(resourceItemSelections.get(entry.getKey()), selected)) {
-                itemButton.setMinecraftItem(ItemIconPreview.project(serverId, selected).toRenderItem());
-                resourceItemSelections.put(entry.getKey(), selected);
+            if (button instanceof IconButton itemButton && isRecipeItemSelectorField(entry.getKey())) {
+                ItemSelection selection = new ItemSelection(selected, ItemIconPreview.stamp(serverId, selected));
+                if (!Objects.equals(resourceItemSelections.get(entry.getKey()), selection)) {
+                    itemButton.setMinecraftItem(ItemIconPreview.project(serverId, selected).toRenderItem());
+                    resourceItemSelections.put(entry.getKey(), selection);
+                }
             }
         }
     }
@@ -925,7 +921,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .entranceAnimation(false)
             .build();
         resourceSelectorButtons.put(field, button);
-        resourceItemSelections.put(field, selected);
+        resourceItemSelections.put(field, new ItemSelection(selected, ItemIconPreview.stamp(serverId, selected)));
         button.setOnClick(() -> showRecipeMaterialSelector(field, button.getX(), button.getY() + button.getHeight()));
         return studioPanelState.row(label, button, rowWidth, jsonResourceDescription(field, label));
     }

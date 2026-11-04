@@ -386,6 +386,9 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         return value != null ? value : fallback;
     }
 
+    @Override
+    protected String studioServerId() { return serverId; }
+
     public WorldDesignerScreen(String worldName, String serverId, Object parent) {
         this.worldName = safeText(worldName);
         this.serverId = safeText(serverId);

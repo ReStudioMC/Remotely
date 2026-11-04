@@ -83,6 +83,7 @@ final class Nbt {
 
     private static Object normalizeValue(Object value) {
         if (value instanceof Nbt.Tag tag) return toMap(tag);
+        if (value instanceof Compound compound) return toMap(new Tag("", compound));
         if (value instanceof List<?> list) {
             List<Object> result = new ArrayList<>(list.size());
             for (Object entry : list) result.add(normalizeValue(entry));
@@ -105,6 +106,8 @@ final class Nbt {
         }
         return value;
     }
+
+    static final class Compound extends ArrayList<Tag> {}
 
     static final class Tag {
         final String name;
