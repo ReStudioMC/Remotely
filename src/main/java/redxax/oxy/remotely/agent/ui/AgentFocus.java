@@ -5,6 +5,8 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rescreen.ui.desktop.StartEntry;
 import restudio.rescreen.util.Identifier;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
+import redxax.oxy.remotely.data.flow.FlowManager;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceKey;
@@ -74,7 +76,11 @@ public record AgentFocus(String kind, String serverId, String path, String resou
     public String detail() {
         if (kind.equals("resync")) {
             ReSyncResourceType type = ReSyncResourceType.byTypeId(resourceType);
-            return (type == null ? resourceType : type.displayName()) + " · " + resourceId;
+            FlowManager manager = FlowManager.getInstance();
+            String owner = facts.getOrDefault("reSyncServerId", serverId);
+            String name = manager == null ? ResourceNames.empty().label(resourceType, resourceId)
+                : manager.resourceName(owner, resourceType, resourceId);
+            return (type == null ? resourceType : type.displayName()) + " · " + name;
         }
         return path;
     }

@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.flow.ui;
 
 import redxax.oxy.remotely.data.flow.OptionCatalogItem;
+import redxax.oxy.remotely.data.flow.FlowManager;
+import restudio.resync.flow.resource.ResourceNames;
 import redxax.oxy.remotely.data.flow.OptionCatalogCache;
 import redxax.oxy.remotely.data.flow.OptionCatalogLoader;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
@@ -236,12 +238,12 @@ public final class OptionCatalogSelector {
             String searchTerms = String.join(" ", resource.id(), resource.owner().canonicalText(),
                 resource.resourceType().value(), item.getLabel(), item.getDescription(), item.getGroup(),
                 aliases != null ? aliases.toString() : "");
-            items.add(asyncItem(item, label(item, resource.id()), searchTerms,
+            items.add(asyncItem(item, label(item, resourceLabel(resource)), searchTerms,
                 item.isAvailable() && onSelected != null ? () -> onSelected.accept(resource) : null));
         }
         ServerResourceLocator selected = selectedSupplier != null ? selectedSupplier.get() : null;
         if (selected != null && !richByResource.containsKey(selected)) {
-            items.add(unavailable(selected.id(), selected.canonicalText()));
+            items.add(unavailable(resourceLabel(selected), selected.canonicalText()));
         }
         String message = emptyMessage != null && !emptyMessage.isBlank() ? emptyMessage : "No Options";
         boolean loading = catalog == null || catalog.loading();
@@ -271,13 +273,13 @@ public final class OptionCatalogSelector {
             return "";
         }
         if (catalog == null) {
-            return resource.id();
+            return resourceLabel(resource);
         }
         return catalog.items().stream()
             .filter(item -> resource.equals(item.getResource()))
-            .map(item -> label(item, resource.id()))
+            .map(item -> label(item, resourceLabel(resource)))
             .findFirst()
-            .orElse(resource.id());
+            .orElse(resourceLabel(resource));
     }
 
     private static ItemSelectorWidget.AsyncItem asyncItem(OptionCatalogItem item, String label, String searchTerms,
@@ -301,18 +303,25 @@ public final class OptionCatalogSelector {
             "Selected", "", null);
     }
 
+    private static String resourceLabel(ServerResourceLocator resource) {
+        FlowManager manager = FlowManager.getInstance();
+        String type = resource.resourceType().value();
+        return manager == null ? ResourceNames.empty().label(type, resource.id())
+            : manager.resourceName(resource.serverId().canonicalText(), type, resource.id());
+    }
+
     private static String typedLabel(TypedValue value) {
         if (value == null) {
             return "";
         }
-        return value.locator() != null ? value.locator().id() : switch (value.state()) {
+        return value.locator() != null ? resourceLabel(value.locator()) : switch (value.state()) {
             case ABSENT -> "Absent";
             case NULL -> "Null";
             case VALUE -> value.value() instanceof String text ? text
                 : value.value() instanceof Map<?, ?> snapshot && "paper-item-v1".equals(snapshot.get("format"))
                     ? String.valueOf(snapshot.get("material")) : String.valueOf(value.value());
             case OPAQUE -> "Unavailable";
-            case LOCATOR -> value.locator().id();
+            case LOCATOR -> resourceLabel(value.locator());
         };
     }
 

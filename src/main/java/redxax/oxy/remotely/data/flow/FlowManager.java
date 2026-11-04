@@ -98,6 +98,7 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.AuthoringTemplateRequest;
 import restudio.resync.flow.protocol.AuthoringTemplateResponse;
@@ -925,9 +926,12 @@ public class FlowManager {
                                           WorldGenMembershipVersion worldGen) {
     }
 
-    private record ProjectResourcesView(ProjectResourcesStamp stamp, List<ProjectResource> resources) {
-        private ProjectResourcesView {
-            resources = List.copyOf(resources);
+    private record ProjectResourcesView(ProjectResourcesStamp stamp, List<ProjectResource> resources, ResourceNames names) {
+        private ProjectResourcesView(ProjectResourcesStamp stamp, List<ProjectResource> resources) {
+            this(stamp, List.copyOf(resources), new ResourceNames(stamp.resourceGeneration() + ":" + stamp.presentation()
+                + ":" + stamp.membershipRevision() + ":" + stamp.catalogRevision(), resources.stream()
+                .map(resource -> new ResourceNames.Entry(ResourceNames.key(resource.type(), resource.id()),
+                    resource.displayName(), resource.path())).toList()));
         }
     }
 
@@ -14032,7 +14036,21 @@ public class FlowManager {
         return new ProjectMetadataEdit(serverId, currentProjectMetadataSnapshot(serverId).edit());
     }
 
-    public List<ReSyncProjectMetadata.ResourceEntry> getProjectResources(String serverId) {
+    public ResourceNames resourceNames(String serverId) {
+        return projectResourcesView(serverId).names();
+    }
+
+    public String resourceName(String serverId, String type, String id) {
+        String actualServerId = serverId == null ? "" : serverId;
+        ProjectMetadataSnapshot metadata = currentProjectMetadataSnapshot(actualServerId);
+        ProjectResourcesView view = projectResourceViews.get(actualServerId);
+        if (view != null && view.stamp().equals(projectResourcesStamp(actualServerId, metadata))) return view.names().label(type, id);
+        ProjectMetadataSnapshot.Resource resource = metadata.resource(type, id);
+        return resource == null ? ResourceNames.empty().label(type, id)
+            : new ResourceNames.Entry(ResourceNames.key(type, id), resource.displayName(), resource.path()).address();
+    }
+
+    private ProjectResourcesView projectResourcesView(String serverId) {
         String actualServerId = serverId != null ? serverId : "";
         ProjectMetadataSnapshot metadata = currentProjectMetadataSnapshot(actualServerId);
         ProjectResourcesStamp stamp = projectResourcesStamp(actualServerId, metadata);
@@ -14046,7 +14064,11 @@ public class FlowManager {
                 projectResourceViews.put(actualServerId, view);
             }
         }
-        return view.resources().stream().map(resource -> {
+        return view;
+    }
+
+    public List<ReSyncProjectMetadata.ResourceEntry> getProjectResources(String serverId) {
+        return projectResourcesView(serverId).resources().stream().map(resource -> {
             ReSyncProjectMetadata.ResourceEntry entry = new ReSyncProjectMetadata.ResourceEntry();
             entry.setType(resource.type());
             entry.setId(resource.id());

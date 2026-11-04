@@ -69,7 +69,7 @@ public final class AgentAssistant implements AutoCloseable {
     private final Map<String, Draft> drafts = new LinkedHashMap<>();
     private final Map<QueueKey, QueuedDraft> queuedDrafts = new LinkedHashMap<>();
     private long mentionSequence;
-    private record ResourceStamp(String target, FlowManager.ServerConnectionToken connection, long revision, long epoch) {}
+    private record ResourceStamp(String target, FlowManager.ServerConnectionToken connection, long revision, long epoch, long presentation) {}
     private List<ResourceStamp> resourceStamps = List.of();
     private List<AgentFocus> resourceReferences = List.of();
     private AuthorityFence.VisibilityStamp resourceAuthority;
@@ -331,7 +331,7 @@ public final class AgentAssistant implements AutoCloseable {
             if (!target.equals(manager.reSyncTargetId(canonical))) continue;
             token = manager.currentServerConnectionToken(canonical);
             try {
-                if (manager.isCurrentServerConnection(token)) stamps.add(new ResourceStamp(target, token, manager.typedMembershipRevision(token), token.source().resourceRevisionReconciler().authorityEpoch(token.serverId())));
+                if (manager.isCurrentServerConnection(token)) stamps.add(new ResourceStamp(target, token, manager.typedMembershipRevision(token), token.source().resourceRevisionReconciler().authorityEpoch(token.serverId()), manager.projectMetadataStamp(token.serverId())));
             } catch (RuntimeException unavailable) { }
         }
         boolean resident = resourceService == service && resourceManager == manager && resourceAuthority != null && resourceAuthority.current()
@@ -362,12 +362,13 @@ public final class AgentAssistant implements AutoCloseable {
         for (ResourceStamp stamp : stamps) {
             FlowManager.TypedResourceMembershipSnapshot membership = manager.snapshotTypedResourceMembership(stamp.connection().serverId());
             if (membership.connectionGeneration() != stamp.connection().generation()) return List.of();
+            var names = manager.resourceNames(membership.serverId());
             for (FlowManager.ProjectResource resource : membership.resources()) {
                 ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.type());
                 if (type == null || !type.enabled() || type == ReSyncResourceType.PROJECT_METADATA || membership.tombstones().contains(resource.key())) continue;
                 try {
                     values.add(new AgentFocus("resync", stamp.target(), "", resource.type(), resource.id(),
-                            resource.displayName() == null || resource.displayName().isBlank() ? resource.id() : resource.displayName(), resource.key(),
+                            names.label(resource.type(), resource.id()), resource.key(),
                             Map.of("reSyncServerId", membership.serverId(), "resourceType", resource.type(), "resourceId", resource.id()), Identifier.icon("ReSync.png")));
                 } catch (IllegalArgumentException invalid) { }
             }
@@ -380,6 +381,7 @@ public final class AgentAssistant implements AutoCloseable {
             try {
                 if (!manager.isCurrentServerConnection(stamp.connection()) || manager.typedMembershipRevision(stamp.connection()) != stamp.revision()
                         || stamp.connection().source().resourceRevisionReconciler().authorityEpoch(stamp.connection().serverId()) != stamp.epoch()
+                        || manager.projectMetadataStamp(stamp.connection().serverId()) != stamp.presentation()
                         || !stamp.target().equals(manager.reSyncTargetId(stamp.connection().serverId()))) return false;
             } catch (RuntimeException unavailable) { return false; }
         }

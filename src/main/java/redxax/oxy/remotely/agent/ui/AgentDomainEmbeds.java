@@ -2,6 +2,7 @@ package redxax.oxy.remotely.agent.ui;
 
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
+import restudio.resync.flow.resource.ResourceNames;
 import redxax.oxy.remotely.data.flow.world.WorldSnapshot;
 import redxax.oxy.remotely.data.flow.world.WorldRegistryEntry;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
@@ -253,8 +254,8 @@ final class AgentDomainEmbeds {
             owner.publishState();
         }), Duration.ofSeconds(20)));
         AgentEmbeds.Slot slot = row(embed, owner, value -> value.contains(type.typeId(), id),
-                value -> embed.label().isBlank() ? id : embed.label(),
-                value -> type.displayName() + " · " + id, (card, current, alive) -> {
+                value -> manager.resourceName(serverId, type.typeId(), id),
+                value -> type.displayName() + " · " + manager.resourceName(serverId, type.typeId(), id), (card, current, alive) -> {
                     card.addMountedWidget(button("edit.png", "Open ReSync Editor", () -> {
                         if (!alive.getAsBoolean()) return;
                         if (type.isGraph()) manager.openGraphEditor(serverId, null, type, id);
@@ -769,7 +770,11 @@ final class AgentDomainEmbeds {
         if (!reSync(embed.kind())) return status;
         String typeId = embed.kind().equals("resync") ? embed.attribute("type") : embed.kind().replace('-', '_');
         ReSyncResourceType type = ReSyncResourceType.byTypeId(typeId);
-        String reference = (type == null ? typeId : type.displayName()) + " · " + embed.attribute("id");
+        FlowManager manager = FlowManager.getInstance();
+        String id = embed.attribute("id");
+        String name = id.isBlank() || typeId.isBlank() ? embed.label() : manager == null || embed.server().isBlank()
+            ? ResourceNames.empty().label(typeId, id) : manager.resourceName(embed.server(), typeId, id);
+        String reference = (type == null ? typeId : type.displayName()) + " · " + name;
         return reference + " · " + status;
     }
 

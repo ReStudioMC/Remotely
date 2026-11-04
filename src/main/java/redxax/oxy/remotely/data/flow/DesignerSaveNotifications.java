@@ -9,6 +9,7 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
+import restudio.resync.flow.resource.ResourceNames;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -122,7 +123,10 @@ public final class DesignerSaveNotifications {
         long started = Profiler.start();
         pending.completion.whenComplete((saved, failure) -> Profiler.end("resync.studio.write." + type.typeId(), started));
         pending.resumable = resumable;
-        pending.name = cleanName(name, id);
+        FlowManager manager = FlowManager.getInstance();
+        pending.name = name == null || name.isBlank() || name.equals(id) || ResourceNames.opaque(name)
+            ? manager == null ? ResourceNames.empty().label(type.typeId(), id) : manager.resourceName(serverId, type.typeId(), id)
+            : cleanName(name, id);
         GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
         if (studioScreen != null) {
             studioScreen.markStudioDocumentSaving(type.typeId(), id, sequence);
