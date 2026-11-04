@@ -35,8 +35,19 @@ class ReSyncFlowClientJobRetentionTest {
             snapshot.addProperty("action", "jobSnapshot");
             snapshot.add("data", history);
             track(fixture.client(), snapshot);
+            JsonObject task = new JsonObject();
+            task.addProperty("taskId", "main_callback_old-failure");
+            task.addProperty("kind", "scheduled_flow");
+            task.addProperty("status", "failed");
+            task.addProperty("lastFailure", "Previous Callback Failed");
+            JsonArray tasks = new JsonArray();
+            tasks.add(task);
+            snapshot.addProperty("action", "scheduledTaskSnapshot");
+            snapshot.add("data", tasks);
+            track(fixture.client(), snapshot);
             ScreenManager.getInstance().processTasks();
             assertTrue(jobs(fixture.client()).containsKey("old-failure"));
+            assertTrue(jobs(fixture.client()).containsKey("main_callback_old-failure"));
             assertEquals(before, Notification.getActiveNotifications().length);
         } finally {
             fixture.shutdown();
@@ -50,11 +61,13 @@ class ReSyncFlowClientJobRetentionTest {
         try {
             track(client, job("active", "running"));
             track(client, job("terminal", "cancelled"));
+            track(client, job("finished-task", "finished"));
 
             invokePrune(client, System.currentTimeMillis() + 16 * 60 * 1000L);
 
             assertTrue(jobs(client).containsKey("active"));
             assertFalse(jobs(client).containsKey("terminal"));
+            assertFalse(jobs(client).containsKey("finished-task"));
             assertFalse(terminalNotifications(client).contains("terminal"));
         } finally {
             fixture.shutdown();

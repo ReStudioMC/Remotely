@@ -11522,7 +11522,9 @@ public class ReSyncFlowClient {
             return;
         }
         if (data.has("data")) {
-            trackJobElement(data.get("data"), snapshot || "jobSnapshot".equals(stringField(data, "action")));
+            String action = stringField(data, "action");
+            trackJobElement(data.get("data"), snapshot || "jobSnapshot".equals(action)
+                || "scheduledTaskSnapshot".equals(action));
             return;
         }
         String jobId = stringField(data, "jobId");
@@ -11607,10 +11609,7 @@ public class ReSyncFlowClient {
             completeResourceDelete(data);
             if (!historical) refreshAfterJob(action);
         } else if ("failed".equalsIgnoreCase(status)) {
-            String reason = stringField(data, "errorText");
-            if (reason == null || reason.isBlank()) {
-                reason = stringField(data, "message");
-            }
+            String reason = messageFromJob(data);
             List<Map<String, Object>> attributeErrors = parseAttributeValidationErrors(reason);
             if (!attributeErrors.isEmpty()) {
                 List<Map<String, Object>> errors = attributeErrors;
@@ -11665,6 +11664,9 @@ public class ReSyncFlowClient {
         String message = stringField(data, "errorText");
         if (message == null || message.isBlank()) {
             message = stringField(data, "message");
+        }
+        if (message == null || message.isBlank()) {
+            message = stringField(data, "lastFailure");
         }
         return message;
     }
@@ -13708,7 +13710,7 @@ public class ReSyncFlowClient {
             return false;
         }
         return switch (status.trim().toLowerCase(Locale.ROOT)) {
-            case "succeeded", "success", "completed", "complete", "done", "failed", "failure", "error",
+            case "succeeded", "success", "completed", "complete", "done", "finished", "failed", "failure", "error",
                 "cancelled", "canceled", "rejected", "aborted", "terminated", "timeout", "timed_out", "expired" -> true;
             default -> false;
         };
