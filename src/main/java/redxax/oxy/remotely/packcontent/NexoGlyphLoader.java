@@ -203,6 +203,8 @@ public final class NexoGlyphLoader {
         @Override
         public Async<List<Entry>> list(RemotePath path) {
             return directories.computeIfAbsent(path, key -> delegate.list(key)
+                    .exceptionallyCompose(failure -> delegate.exists(key).thenCompose(present -> present
+                            ? Async.failed(failure) : Async.completed(List.of())))
                     .thenApply(entries -> entries == null ? List.of() : List.copyOf(entries)));
         }
 

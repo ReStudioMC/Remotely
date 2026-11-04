@@ -1846,13 +1846,13 @@ public final class RematrixContext implements ReContext {
     }
 
     //#if MC >= 1.21.11 || MC >= 26.1
-    private Identifier resourceLocation(String value) {
+    private static Identifier resourceLocation(String value) {
     //#endif
     //#if MC >= 1.21.1 && MC < 1.21.11
-    //$$ private ResourceLocation resourceLocation(String value) {
+    //$$ private static ResourceLocation resourceLocation(String value) {
     //#endif
     //#if MC < 1.21.1
-    //$$ private ResourceLocation resourceLocation(String value) {
+    //$$ private static ResourceLocation resourceLocation(String value) {
     //#endif
         if (value == null || value.isBlank()) {
             return null;
@@ -2054,6 +2054,8 @@ public final class RematrixContext implements ReContext {
         }
         drawText(String.valueOf(text), x, y, color, shadow);
     }
+
+    public static Object font(String value) { return resourceLocation(value); }
 
     public static synchronized FormattedCharSequence prepareText(String text, Object font) {
         prepareFrame();

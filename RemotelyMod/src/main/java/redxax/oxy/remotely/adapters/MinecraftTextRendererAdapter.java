@@ -33,9 +33,16 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
     private final Map<WidthKey, Integer> widthCache = new LinkedHashMap<>(256, 0.75f, true);
     private long widthRevision = -1;
     private Object widthFont;
+    private final Map<String, Object> fonts = new LinkedHashMap<>();
     private final Map<GlyphKey, PreparedGlyph> glyphCache = new LinkedHashMap<>(256, 0.75f, true);
 
     public MinecraftTextRendererAdapter() {}
+
+    @Override
+    public Object resolveFont(String font) {
+        if (fonts.size() >= 512 && !fonts.containsKey(font)) fonts.clear();
+        return fonts.computeIfAbsent(font, RematrixContext::font);
+    }
 
     @Override
     public void draw(IDrawContext ctx, String text, int x, int y, int color, boolean shadow) {
@@ -78,6 +85,7 @@ public class MinecraftTextRendererAdapter implements ITextRenderer {
 
     private PreparedGlyph glyph(RichText.Glyph glyph, Object font) {
         refreshMetrics();
+        if (font == null && glyph.style().font() != null) font = resolveFont(glyph.style().font());
         GlyphKey key = new GlyphKey(glyph.text(), Boolean.TRUE.equals(glyph.style().bold()), Boolean.TRUE.equals(glyph.style().italic()),
                 Boolean.TRUE.equals(glyph.style().underlined()), Boolean.TRUE.equals(glyph.style().strikethrough()), Boolean.TRUE.equals(glyph.style().obfuscated()), font);
         PreparedGlyph cached = glyphCache.get(key);

@@ -1,6 +1,11 @@
 package redxax.oxy.remotely.packcontent;
 
 import org.junit.jupiter.api.Test;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import redxax.restudio.Remodel.graphics.ModelImage;
+import redxax.restudio.Remodel.minecraft.MinecraftFont;
+import restudio.rescreen.text.rich.RichText;
 
 import java.util.HashMap;
 import java.util.List;
@@ -11,6 +16,35 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class NexoGlyphCatalogTest {
+    @Test
+    void glyphTagsUsePackMetricsAndPreserveNegativeSpacing() {
+        ModelImage sheet = new ModelImage(4, 8, ModelImage.TYPE_INT_ARGB);
+        sheet.setRGB(2, 0, 0xFFFFFFFF);
+        MinecraftFont font = new MinecraftFont(new MinecraftFont.Source() {
+            @Override public long revision() { return 1; }
+            @Override public JsonObject json(String path) {
+                String json = path.equals("nexo/font/shift.json")
+                    ? "{\"providers\":[{\"type\":\"minecraft:space\",\"advances\":{\"\\ue001\":-8}}]}"
+                    : "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"test:panel.png\",\"height\":8,\"ascent\":7,\"chars\":[\"\\ua410\"]}]}";
+                return JsonParser.parseString(json).getAsJsonObject();
+            }
+            @Override public ModelImage texture(String id) { return sheet; }
+            @Override public byte[] read(String path) { return null; }
+        });
+        try {
+            GlyphDefinition glyph = NexoGlyphCatalog.definition("panel", "glyphs/ui.yml", new GlyphAssetRef("test:panel", false, null), Map.of("char", "\ua410"));
+            NexoPackText resolver = new NexoPackText(Map.of("panel", glyph), "test:ui");
+            String resolved = resolver.resolve("<shift:-8><glyph:panel>", font);
+            float advance = 0;
+            for (RichText.Glyph part : RichText.parse(resolved).glyphs()) advance += font.glyph(part.style().font(), part.text().codePointAt(0)).advance();
+
+            assertEquals(-4f, advance);
+            assertEquals(0f, font.glyph("test:ui", 0xA410).top());
+            assertEquals(8f, font.glyph("test:ui", 0xA410).height());
+            assertEquals(0xFFFFFF, RichText.parse(resolved).glyphs().getLast().style().color());
+        } finally { font.close(); }
+    }
+
     @Test
     void materializesReferenceMetadataAndOneBasedIndex() {
         GlyphAssetRef asset = new GlyphAssetRef("custom:faces", false, "pack/assets/custom/textures/faces.png");

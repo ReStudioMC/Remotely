@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,12 +20,16 @@ class NexoGlyphLoaderTest {
     void keepsValidGlyphsWhenAnotherYamlCannotBeRead() {
         FakeFiles files = catalogFiles();
         files.file("/plugins/Nexo/glyphs/broken.yml", Async.failed(new IllegalStateException("Unreadable")));
+        files.file("/plugins/Nexo/glyphs/icons.yml", Async.completed("test_icon:\n  texture: custom:icon\n  char: 'ꐓ'\nmenu_items:\n  texture: required/ui/menu_items\n  char: 'ꐐ'\n"));
 
         NexoGlyphLoader.Result result = NexoGlyphLoader.load(files, RemotePath.root()).join();
 
         NexoGlyphCatalog catalog = catalog(result);
         GlyphDefinition glyph = catalog.materialized("test_icon");
         assertEquals("/plugins/Nexo/pack/assets/custom/textures/icon.png", glyph.assetRef().resolvedPath());
+        GlyphDefinition packed = catalog.materialized("menu_items");
+        assertNull(packed.assetRef().resolvedPath());
+        assertEquals("ꐐ", NexoGlyphText.characters(packed));
         assertEquals(1, result.diagnostics().size());
     }
 

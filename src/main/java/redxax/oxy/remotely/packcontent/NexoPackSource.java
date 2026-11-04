@@ -8,6 +8,22 @@ import java.util.List;
 import java.util.Map;
 
 final class NexoPackSource implements PackSources.Provider {
+    @Override public Async<PackSources.Text> text(PackSources.Files files, RemotePath workspace) {
+        NexoGlyphLoader.Files access = new NexoGlyphLoader.Files() {
+            @Override public Async<List<NexoGlyphLoader.Entry>> list(RemotePath path) {
+                return files.list(path).thenApply(entries -> entries.stream().map(entry -> new NexoGlyphLoader.Entry(entry.path(), entry.directory())).toList());
+            }
+            @Override public Async<String> read(RemotePath path) { return files.read(path); }
+            @Override public Async<Boolean> exists(RemotePath path) { return files.exists(path); }
+        };
+        return NexoGlyphLoader.load(access, workspace).thenCompose(result -> {
+            if (result.root() == null) return Async.completed(null);
+            return files.read(result.root().resolve("settings.yml")).exceptionally(ignored -> "").thenApply(settings -> {
+                Object name = NexoGlyphConfig.parse(settings).getOrDefault("Glyphs", Map.of()).get("default_font");
+                return new NexoPackText(result.glyphs(), name instanceof String font ? font : null, result.diagnostics());
+            });
+        });
+    }
     @Override public Async<PackSources.Source> discover(PackSources.Files files, RemotePath workspace) {
         RemotePath primary = workspace.resolve("plugins/Nexo");
         return files.exists(primary).thenCompose(found -> found ? source(files, workspace, primary)
