@@ -3842,11 +3842,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             return Async.failed(new UnsupportedOperationException("Server Ownership Does Not Allow This Action"));
         }
         return switch (normalized) {
-            case "duplicate" -> {
-                String name = instance.getName() == null || instance.getName().isBlank() ? "Server" : instance.getName();
-                instances.duplicateInstance(instance, name + " Copy");
-                yield Async.completed(null);
-            }
+            case "duplicate" -> duplicateLocalInstance(instance);
             case "trash" -> JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, false));
             case "delete" -> JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, true));
             case "install-resync" -> ((DesktopServerUiCapabilities) capabilities(server)).provisionReSync(instance).thenApply(ignored -> null);
@@ -5260,11 +5256,25 @@ public final class DesktopServerHost implements ServerScreenHost {
             unavailable(Action.DUPLICATE_SERVER);
             return;
         }
+        duplicateLocalInstance(instance);
+    }
+
+    private Async<Void> duplicateLocalInstance(Instance instance) {
         String name = instance.getName() == null || instance.getName().isBlank() ? "Server" : instance.getName();
-        Instance duplicate = Rebase.get().getInstanceManager().duplicateInstance(instance, name + " Copy");
-        if (duplicate == null) {
-            unavailable(Action.DUPLICATE_SERVER);
-        }
+        Notification progress = new Notification.Builder().message("Duplicating Server").description(name)
+                .type(Notification.Type.INFO).loading(true).autoSlideOut(false).deduplicate(false).progress(0, 100).build();
+        CompletableFuture<Instance> duplication = Rebase.get().getInstanceManager().duplicateInstanceAsync(instance, name + " Copy",
+                value -> application().execute(() -> progress.update().progress(value, 100).commit()));
+        duplication.whenComplete((duplicate, failure) -> application().execute(() -> {
+            if (failure != null) {
+                progress.update().message("Duplication Failed").description(NotificationDetails.describe(failure))
+                        .type(Notification.Type.ERROR).cause(failure).loading(false).autoSlideOut(true).commit();
+                return;
+            }
+            progress.update().message("Server Duplicated").description(duplicate.getName()).type(Notification.Type.SUCCESS)
+                    .loading(false).autoSlideOut(true).progress(100, 100).commit();
+        }));
+        return JvmAsyncBridge.fromFuture(duplication.thenApply(ignored -> null));
     }
 
     @Override
