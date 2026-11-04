@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.host;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.server.packs.PackResources;
+import net.minecraft.server.packs.PackType;
 //#if MC >= 1.21.11
 import net.minecraft.resources.Identifier;
 //#else
@@ -9,6 +11,7 @@ import net.minecraft.resources.Identifier;
 import redxax.oxy.remotely.rematrix.mc.MinecraftModels;
 import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.AbstractMinecraftGameAssets;
+import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.game.MinecraftSpriteLoader;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.render.TextRenderer;
@@ -16,12 +19,18 @@ import restudio.rescreen.render.TextRenderer;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets {
     private static final AtomicLong RESOURCE_REVISION = new AtomicLong();
     private static final int BYTE_LIMIT = 16 * 1024 * 1024;
     private final Minecraft minecraft = Minecraft.getInstance();
+    private final boolean vanilla;
+
+    public MinecraftNativeGameAssets() { this(false); }
+    private MinecraftNativeGameAssets(boolean vanilla) { this.vanilla = vanilla; }
+    public static MinecraftGameAssets vanilla() { return new MinecraftNativeGameAssets(true); }
 
     public static void resourcesReloaded() {
         RESOURCE_REVISION.incrementAndGet();
@@ -37,9 +46,10 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
         else minecraft.execute(TextRenderer::invalidateMetrics);
     }
 
-    @Override public boolean supportsSprites() { return true; }
+    @Override public boolean supportsSprites() { return !vanilla; }
 
     @Override public Async<SpriteImage> loadSprite(MinecraftAssetReference asset, long expectedRevision) {
+        if (vanilla) return Async.completed(null);
         Async<SpriteImage> result = Async.pending();
         try {
             minecraft.execute(() -> {
@@ -62,10 +72,22 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
         return result;
     }
 
-    @Override protected long getRevision() { return RESOURCE_REVISION.get(); }
+    @Override protected long getRevision() { return vanilla ? 0 : RESOURCE_REVISION.get(); }
+
+    @Override public boolean supportsWorkerReads() { return vanilla; }
+
+    @Override public byte[] readWorkerBytes(MinecraftAssetReference asset) throws IOException {
+        if (!vanilla) throw new UnsupportedOperationException("Worker Asset Reads Are Unavailable");
+        return loadBytes(asset);
+    }
 
     @Override protected byte[] loadBytes(MinecraftAssetReference asset) throws IOException {
         if (asset == null) return null;
+        if (vanilla) {
+            var resource = vanillaResources().getResource(PackType.CLIENT_RESOURCES, identifier(asset));
+            if (resource == null) return null;
+            try (InputStream stream = resource.get()) { return read(stream); }
+        }
         var resource = minecraft.getResourceManager().getResource(identifier(asset));
         if (resource.isEmpty()) return null;
         try (InputStream stream = resource.get().open()) { return read(stream); }
@@ -76,13 +98,28 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
         String selectedPrefix = prefix == null ? "" : prefix;
         String selectedSuffix = suffix == null ? "" : suffix;
         String lookup = selectedPrefix.endsWith("/") ? selectedPrefix.substring(0, selectedPrefix.length() - 1) : selectedPrefix;
+        if (vanilla) {
+            List<MinecraftAssetReference> result = new ArrayList<>();
+            vanillaResources().listResources(PackType.CLIENT_RESOURCES, selectedNamespace, lookup, (id, resource) -> {
+                if (id.getPath().startsWith(selectedPrefix) && id.getPath().endsWith(selectedSuffix)) result.add(MinecraftAssetReference.of(id.getNamespace(), id.getPath()));
+            });
+            return result.stream().sorted((first, second) -> first.namespacedPath().compareToIgnoreCase(second.namespacedPath())).toList();
+        }
         return minecraft.getResourceManager().listResources(lookup, id -> id.getNamespace().equals(selectedNamespace)
                 && id.getPath().startsWith(selectedPrefix) && id.getPath().endsWith(selectedSuffix)).keySet().stream()
                 .map(id -> MinecraftAssetReference.of(id.getNamespace(), id.getPath()))
                 .sorted((first, second) -> first.namespacedPath().compareToIgnoreCase(second.namespacedPath())).toList();
     }
 
-    @Override public Object getNativeIdentifier(MinecraftAssetReference asset) { return asset == null ? null : identifier(asset); }
+    @Override public Object getNativeIdentifier(MinecraftAssetReference asset) { return asset == null ? null : vanilla ? getImageId(asset) : identifier(asset); }
+
+    private PackResources vanillaResources() {
+        //#if MC >= 26.3
+        return minecraft.getVanillaPackResources().fullResources();
+        //#else
+        //$$ return minecraft.getVanillaPackResources();
+        //#endif
+    }
 
     //#if MC >= 1.21.11
     private static Identifier identifier(MinecraftAssetReference asset) { return Identifier.fromNamespaceAndPath(asset.namespace(), asset.path()); }
