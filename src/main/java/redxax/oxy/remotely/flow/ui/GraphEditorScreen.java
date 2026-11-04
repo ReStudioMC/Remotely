@@ -11781,7 +11781,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             } else {
                 if (!prepared.failure().isEmpty()) {
                     coreLiveWorkspace.accept(prepared);
-                    new Notification("Collaboration Paused", prepared.failure() + ". Your local changes are retained.", Notification.Type.ERROR);
+                    new Notification("Live Updates Paused", prepared.failure() + ". Your local changes are retained.", Notification.Type.ERROR);
                 } else if (prepared.edit() == null && prepared.latest() != null) {
                     coreLiveWorkspace.defer(prepared);
                 } else if (prepared.edit() == null) {

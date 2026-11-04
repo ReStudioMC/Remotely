@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.function.Consumer;
 
 public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Listener {
+    private static final String SNAPSHOT_TIMEOUT = "Workspace Snapshot Timed Out";
     private final ReSyncFlowClient client;
     private final CoreGraphEditorSession session;
     private final String type;
@@ -28,6 +29,7 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     private volatile boolean closed;
     private Prepared prepared;
     private boolean awaitingSnapshot;
+    private boolean snapshotTimedOut;
     private int retries;
     private long retryAt;
     private final Consumer<ReSyncWorkspaceClient.Awareness> awareness;
@@ -79,15 +81,13 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             if (closed) {
                 return;
             }
+            awaitingSnapshot = true;
+            retryAt = System.currentTimeMillis() + 3000L;
         }
         client.joinWorkspace(type, resourceId, this);
         boolean retire;
         synchronized (this) {
             retire = closed;
-            if (!retire && inputs.stream().noneMatch(input -> input.snapshot() != null)) {
-                awaitingSnapshot = true;
-                retryAt = System.currentTimeMillis() + 3000L;
-            }
         }
         if (retire) {
             client.leaveWorkspace(type, resourceId, this);
@@ -169,6 +169,10 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         if (input.snapshot() != null) {
             awaitingSnapshot = false;
             retryAt = 0L;
+            if (snapshotTimedOut) {
+                snapshotTimedOut = false;
+                conflict = "";
+            }
         }
     }
 
@@ -178,7 +182,7 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         }
         Input input = inputs.peek();
         if (input == null && awaitingSnapshot) {
-            input = new Input(null, null, "Workspace Snapshot Timed Out");
+            input = new Input(null, null, SNAPSHOT_TIMEOUT);
             inputs.add(input);
         }
         if (input == null && (confirmed == null || !pending.isEmpty()
@@ -241,7 +245,7 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             Input input = request.input();
             if (input != null && !input.reason().isEmpty()) {
                 if (retries >= 3) {
-                    throw new IllegalStateException(input.reason() + ". Reopen the resource to retry collaboration");
+                    throw new IllegalStateException(input.reason() + ". Reopen The Resource To Retry Live Updates");
                 }
                 if (client.isConnectedState()) {
                     client.resyncWorkspace(type, resourceId);
@@ -360,6 +364,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             }
             if (!result.failure().isEmpty()) {
                 conflict = result.failure();
+                snapshotTimedOut = result.request().input() != null
+                    && SNAPSHOT_TIMEOUT.equals(result.request().input().reason());
                 return;
             }
             Input input = result.request().input();

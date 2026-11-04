@@ -154,6 +154,10 @@ public final class ReSyncWorkspaceClient {
         documents.sent(target(type, resourceId), operationId);
     }
 
+    public boolean resync(String type, String resourceId) {
+        return lifecycleAllowed() && documents.resync(target(type, resourceId));
+    }
+
     public void discard(String operationId) {
         if (!lifecycleAllowed()) return;
         documents.discard(operationId);

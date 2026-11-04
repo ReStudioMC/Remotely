@@ -19,6 +19,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncWorkspaceClientTest {
     @Test
+    void laterEditorsAndExplicitRetriesReceiveAnUnchangedSnapshot() {
+        ReSyncWorkspaceClient client = new ReSyncWorkspaceClient(new Gson());
+        ReSyncWorkspaceClient.WorkspaceSource source = client.bind(null);
+        RecordingListener first = new RecordingListener();
+        RecordingListener second = new RecordingListener();
+        String snapshot = """
+            {"type":"flow","resourceId":"main","sequence":4,"document":{"nodes":{}},"awareness":[]}
+            """;
+        client.connect(1);
+        client.join("flow", "main", first);
+        source.applySnapshot(snapshot, 1);
+        client.join("flow", "main", second);
+        source.applySnapshot(snapshot, 1);
+        assertEquals(List.of(4L), second.snapshotSequences);
+        assertTrue(client.resync("flow", "main"));
+        source.applySnapshot(snapshot, 1);
+        assertEquals(List.of(4L, 4L, 4L), first.snapshotSequences);
+        assertEquals(List.of(4L, 4L), second.snapshotSequences);
+        source.applySnapshot(snapshot, 1);
+        assertEquals(List.of(4L, 4L), second.snapshotSequences);
+        client.disconnect("Reconnect", 1);
+        assertFalse(client.resync("flow", "main"));
+        client.connect(2);
+        source.applySnapshot(snapshot, 1);
+        assertEquals(List.of(4L, 4L), second.snapshotSequences);
+        source.applySnapshot(snapshot, 2);
+        assertEquals(List.of(4L, 4L, 4L), second.snapshotSequences);
+    }
+
+    @Test
     void ordersOperationsAndRecognizesOptimisticEchoes() {
         ReSyncWorkspaceClient client = new ReSyncWorkspaceClient(new Gson());
         ReSyncWorkspaceClient.WorkspaceSource source = client.bind(null);

@@ -12282,8 +12282,7 @@ public class ReSyncFlowClient {
 
     public void resyncWorkspace(String type, String resourceId) {
         if (shutdownRequested) return;
-        sendWorkspacePacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_JOIN,
-            workspaceTarget(new WorkspaceTarget(type, resourceId)));
+        workspaces.resync(type, resourceId);
     }
 
     private boolean sendWorkspacePacket(byte packetId, JsonObject payload) {
