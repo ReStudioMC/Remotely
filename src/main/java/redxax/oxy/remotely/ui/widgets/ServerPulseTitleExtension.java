@@ -228,29 +228,34 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         float exit = Math.clamp((progress - EVENT_EXIT_START) / (1f - EVENT_EXIT_START), 0f, 1f);
         float easedEntrance = 1f - (1f - entrance) * (1f - entrance) * (1f - entrance);
         float easedExit = exit * exit * exit;
-        int availableHeight = getHeight() - 2;
-        int innerHeight = Math.max(1, availableHeight / count);
-        int innerTop = getY() + 1 + innerHeight * index;
-        if (index == count - 1) innerHeight = Math.max(1, availableHeight - innerHeight * index);
-        int textY = innerTop + Math.round((innerHeight - ITextRenderer.fontHeight) / 2f);
-        int headY = innerTop + (innerHeight - EVENT_HEAD_SIZE) / 2;
+        float innerHeight = Math.max(1f, (renderHeight() - 2f) / count);
+        float innerTop = getY() + 1f + innerHeight * index;
+        float raster = Math.max(1f, ScreenManager.getInstance().getGuiScale());
+        float offsetX = renderX() - getX();
+        float offsetY = renderY() - getY();
+        float textY = snap(innerTop + offsetY + (innerHeight - ITextRenderer.fontHeight) / 2f, raster) - offsetY;
+        float headY = snap(innerTop + offsetY + (innerHeight - EVENT_HEAD_SIZE) / 2f, raster) - offsetY;
         int contentWidth = eventContentWidth(event);
         float contentOffsetX = -(1f - easedEntrance) * contentWidth + easedExit * contentWidth;
+        float contentX = snap(renderX() + renderWidth() - EVENT_HORIZONTAL_PADDING - contentWidth + contentOffsetX, raster) - offsetX;
         context.pushScissorState();
-        context.enableScissor(getX() + 1, innerTop, getX() + getWidth() - 1, innerTop + innerHeight);
+        context.enableScissor(getX() + 1f, innerTop, getX() + renderWidth() - 1f, innerTop + innerHeight);
         context.getMatrices().push();
-        context.getMatrices().translate(contentOffsetX, 0, 0);
-        int contentX = getX() + getWidth() - EVENT_HORIZONTAL_PADDING - contentWidth;
+        context.getMatrices().translate(contentX, textY, 0);
         Identifier face = playerFace(event);
-        context.drawPixelArt(face, contentX, headY, EVENT_HEAD_SIZE, EVENT_HEAD_SIZE);
-        contentX += EVENT_HEAD_SIZE + 4;
+        context.drawPixelArt(face, 0, headY - textY, EVENT_HEAD_SIZE, EVENT_HEAD_SIZE);
+        int textX = EVENT_HEAD_SIZE + 4;
         String sign = event.joined() ? "+" : "-";
-        context.drawText(sign, contentX, textY, ThemeManager.getAccent(event.joined() ? "nice" : "danger").getAccentColor(), false);
-        contentX += TextRenderer.getWidth(sign) + 3;
-        context.drawText(eventMessage(event), contentX, textY, ThemeManager.getColor(ThemeColor.text), false);
+        context.drawText(sign, textX, 0, ThemeManager.getAccent(event.joined() ? "nice" : "danger").getAccentColor(), false);
+        textX += TextRenderer.cachedWidth(sign) + 3;
+        context.drawText(eventMessage(event), textX, 0, ThemeManager.getColor(ThemeColor.text), false);
         context.getMatrices().pop();
         context.disableScissor();
         context.popScissorState();
+    }
+
+    private static float snap(float value, float raster) {
+        return Math.round(value * raster) / raster;
     }
 
     private void requestRefresh(long now) {
@@ -683,7 +688,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
 
     private int eventContentWidth(PlayerEvent event) {
         String sign = event.joined() ? "+" : "-";
-        return EVENT_HEAD_SIZE + 4 + TextRenderer.getWidth(sign) + 3 + TextRenderer.getWidth(eventMessage(event));
+        return EVENT_HEAD_SIZE + 4 + TextRenderer.cachedWidth(sign) + 3 + TextRenderer.cachedWidth(eventMessage(event));
     }
 
     private float eventVisibility(PlayerEvent event, long now) {
