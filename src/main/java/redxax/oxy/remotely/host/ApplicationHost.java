@@ -21,6 +21,7 @@ public interface ApplicationHost {
     Screen getCurrentScreen();
     void ensureTextRenderer();
     MinecraftGameAssets getGameAssets();
+    default MinecraftGameAssets getBaseGameAssets() { return getGameAssets(); }
     Object getFontIdentifier(String namespace, String path);
     void openParentScreen(Screen currentScreen, Object parent);
     void setClipboard(String text);

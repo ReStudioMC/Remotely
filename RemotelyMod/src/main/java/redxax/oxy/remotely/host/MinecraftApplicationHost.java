@@ -13,6 +13,8 @@ import redxax.oxy.remotely.adapters.MinecraftTextRendererAdapter;
 import redxax.oxy.remotely.adapters.ReScreenWrapper;
 import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
 import restudio.rescreen.Main;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
+import restudio.rescreen.platform.lwjgl.DesktopMinecraftRenderAccess;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.ClipboardHandler;
@@ -47,10 +49,12 @@ import java.lang.reflect.Field;
 public class MinecraftApplicationHost extends ReScreenApplicationHost {
     private final Minecraft mc = Minecraft.getInstance();
     private final MinecraftGameAssets gameAssets = new MinecraftNativeGameAssets();
+    private final MinecraftGameAssets baseGameAssets = MinecraftNativeGameAssets.vanilla();
     private final ITextRenderer textRenderer = new MinecraftTextRendererAdapter();
     private final ReScreenRuntime runtime = new MinecraftReScreenRuntime();
 
     public void installRuntime() {
+        MinecraftRenderPlatform.install(new DesktopMinecraftRenderAccess());
         ReInputEventFactory.setNativeMapper(runtime.nativeInputMapper());
         UiTasks.setUiThreadChecker(mc::isSameThread);
         ScreenManager.getInstance().installRuntime(runtime);
@@ -261,6 +265,8 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
     public MinecraftGameAssets getGameAssets() {
         return gameAssets;
     }
+
+    @Override public MinecraftGameAssets getBaseGameAssets() { return baseGameAssets; }
 
     @Override
     public Object getFontIdentifier(String namespace, String path) {

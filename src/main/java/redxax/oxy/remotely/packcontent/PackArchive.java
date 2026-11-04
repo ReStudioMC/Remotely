@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.CRC32;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
@@ -16,6 +17,8 @@ final class PackArchive {
     private record Entry(int offset, int compressed, int size, int method, long crc) {}
 
     private PackArchive(byte[] bytes, Map<String, Entry> entries) { this.bytes = bytes; this.entries = Map.copyOf(entries); }
+
+    int size() { return bytes.length; }
 
     static PackArchive read(byte[] bytes) throws IOException {
         if (bytes.length < 22 || bytes.length > MAX_BYTES) throw new IOException("Pack Archive Is Too Large Or Invalid");
@@ -37,11 +40,11 @@ final class PackArchive {
             int nameLength = word(bytes, cursor + 28), extra = word(bytes, cursor + 30), comment = word(bytes, cursor + 32);
             require(bytes, cursor + 46, nameLength + extra + comment);
             String path = new String(bytes, cursor + 46, nameLength, StandardCharsets.UTF_8);
-            if (path.startsWith("assets/") && (path.endsWith(".png") || path.endsWith(".json") || path.endsWith(".mcmeta"))) {
+            if (path.startsWith("assets/") && (path.endsWith(".png") || path.endsWith(".json") || path.endsWith(".mcmeta") || path.endsWith(".zip"))) {
                 String key = path.substring(7);
                 if ((flags & 1) != 0 || method != 0 && method != 8 || compressed > MAX_BYTES || expanded > 16 * 1024 * 1024 || local > Integer.MAX_VALUE
                     || !key.matches("[a-z0-9_.-]+/[a-z0-9_./-]+") || key.contains("..")) throw new IOException("Pack Archive Entry Is Invalid");
-                if (key.endsWith(".png") || key.endsWith(".json") || key.endsWith(".mcmeta")) {
+                if (key.endsWith(".png") || key.endsWith(".json") || key.endsWith(".mcmeta") || key.endsWith(".zip")) {
                     require(bytes, (int) local, 30);
                     if (integer(bytes, (int) local) != 0x04034b50L || word(bytes, (int) local + 6) != flags || word(bytes, (int) local + 8) != method) throw new IOException("Pack Archive Entry Is Invalid");
                     int localName = word(bytes, (int) local + 26);
@@ -58,6 +61,9 @@ final class PackArchive {
         if (cursor != start + size) throw new IOException("Pack Archive Directory Is Invalid");
         return new PackArchive(bytes, entries);
     }
+
+    boolean contains(String path) { return entries.containsKey(path); }
+    Set<String> paths() { return entries.keySet(); }
 
     byte[] asset(String path) throws IOException {
         Entry entry = entries.get(path);

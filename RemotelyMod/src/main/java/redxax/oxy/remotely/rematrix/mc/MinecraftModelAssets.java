@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.rematrix.mc;
 
+import redxax.restudio.Remodel.minecraft.MinecraftFont;
 import net.minecraft.client.Minecraft;
 import redxax.oxy.remotely.host.MinecraftNativeGameAssets;
 import redxax.restudio.Remodel.graphics.CaptureException;
@@ -59,9 +60,13 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     private final DesktopMinecraftRenderAccess values = new DesktopMinecraftRenderAccess();
     private final MinecraftRenderScope scope;
     private final MinecraftGameAssets nativeAssets = new MinecraftNativeGameAssets();
+    private final MinecraftGameAssets source;
     private volatile boolean closed;
 
-    MinecraftModelAssets(MinecraftRenderScope scope) { this.scope = scope; }
+    MinecraftModelAssets(MinecraftRenderScope scope) {
+        this.scope = scope;
+        source = scope == null ? nativeAssets : scope.assets();
+    }
     private record ConvertedImage(long revision, ModelImage image) {}
     private static final class OwnedImage implements Image {
         private final long identity = IMAGE_IDENTITIES.incrementAndGet();
@@ -93,8 +98,10 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
         @Override public String toString() { return "rematrix:image/" + identity; }
     }
 
-    MinecraftGameAssets gameAssets() { return scope == null ? nativeAssets : scope.assets(); }
-    @Override public long getRevision() { return scope == null ? nativeAssets.revision() : scope.revision(); }
+    MinecraftGameAssets gameAssets() { return source; }
+    @Override public MinecraftFont font() { return scope == null ? null : scope.font(); }
+    @Override public long getRevision() { return scope == null ? nativeAssets.contentRevision() : scope.contentRevision(); }
+    @Override public long getReadinessRevision() { return source.revision(); }
     MinecraftRenderItem resolve(MinecraftRenderItem item) { return scope == null ? item : scope.resolve(item); }
 
     static MinecraftAssetReference reference(String path) {
@@ -105,10 +112,14 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     }
 
     @Override public byte[] readAsset(String path) throws IOException {
-        byte[] bytes = gameAssets().readBytes(reference(path));
+        byte[] bytes = source.supportsWorkerReads() ? source.readWorkerBytes(reference(path)) : source.readBytes(reference(path));
         if (bytes != null && bytes.length > BYTE_LIMIT) throw new IOException("Model Asset Is Too Large");
         return bytes;
     }
+
+    @Override public boolean supportsWorkerReads() { return source.supportsWorkerReads(); }
+    @Override public boolean readsAsync() { return source.supportsWorkerReads(); }
+    @Override public Load read(Bytes bytes, BooleanSupplier current, BiConsumer<byte[], Throwable> complete) { return values.read(bytes, current, complete); }
 
     @Override public List<String> listAssets(String prefix, String suffix) {
         if (prefix.startsWith("assets/")) prefix = prefix.substring(7);

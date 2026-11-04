@@ -6,6 +6,8 @@ import redxax.oxy.remotely.data.flow.OptionCatalogItem;
 import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import restudio.rescreen.game.tooltip.MinecraftTextComponent;
+import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,7 +42,7 @@ public final class ItemIconPreview {
             }
             MinecraftRenderItem item = MinecraftGameItems.fromMap(map);
             if (item != null) {
-                return item;
+                return new MinecraftRenderItem(item.id(), item.count(), item.name() == null ? name : item.name(), item.lore(), item.modelData(), item.tag(), item.predicates());
             }
             return MinecraftGameItems.fromVisual(material, 1, name, List.of(), customModelData);
         }
@@ -64,6 +66,13 @@ public final class ItemIconPreview {
         return project(serverId, value).preview();
     }
 
+    public record Stamp(long recipe, long material, long custom, long content) {}
+
+    public static Stamp stamp(String serverId, String value) {
+        CatalogState catalogs = catalogState(serverId);
+        return catalogs.stamp(customContentRevision(serverId, value));
+    }
+
     public static String label(String serverId, String value) {
         return project(serverId, value).label();
     }
@@ -74,7 +83,7 @@ public final class ItemIconPreview {
             return new Projection(new Preview("stone", null, Map.of()), "none");
         }
         CatalogState catalogs = catalogState(serverId);
-        ProjectionKey key = new ProjectionKey(serverId, normalized, catalogs.revision(), customContentRevision(serverId, normalized));
+        ProjectionKey key = new ProjectionKey(serverId, normalized, catalogs.stamp(customContentRevision(serverId, normalized)));
         if (normalized.length() <= PROJECTION_CACHE_VALUE_MAX_CHARS) {
             Projection cached = PROJECTION_CACHE.get(key);
             if (cached != null) {
@@ -105,6 +114,7 @@ public final class ItemIconPreview {
         Preview preview = catalogItem == null ? null : fromCatalogItem(catalogItem);
         String label = catalogItem == null ? fallbackLabel(value) : catalogItem.getLabel();
         if (preview != null) {
+            label = previewLabel(preview, label);
             return new Projection(preview, label);
         }
         if (value.startsWith("content:")) {
@@ -114,7 +124,22 @@ public final class ItemIconPreview {
         } else {
             preview = fromVanilla(value);
         }
-        return new Projection(preview, label);
+        return new Projection(preview, previewLabel(preview, label));
+    }
+
+    private static String previewLabel(Preview preview, String fallback) {
+        Object name = firstPresent(preview.components(), "minecraft:custom_name", "custom_name", "minecraft:item_name", "item_name");
+        if (name == null) return fallback;
+        StringBuilder text = new StringBuilder();
+        appendText(text, MinecraftTextComponents.fromValue(name));
+        return text.isEmpty() ? fallback : text.toString();
+    }
+
+    private static void appendText(StringBuilder text, MinecraftTextComponent component) {
+        if (component == null) return;
+        if (component.text() != null) text.append(component.text());
+        else if (component.fallback() != null) text.append(component.fallback());
+        for (MinecraftTextComponent child : component.extra()) appendText(text, child);
     }
 
     private static CatalogState catalogState(String serverId) {
@@ -122,15 +147,7 @@ public final class ItemIconPreview {
         OptionCatalogCache.CatalogLookup recipe = cache.lookup(serverId, ItemOptionCatalog.SOURCE);
         OptionCatalogCache.CatalogLookup material = cache.lookup(serverId, MATERIAL_OPTIONS_SOURCE);
         OptionCatalogCache.CatalogLookup custom = cache.lookupAcrossContexts(serverId, CUSTOM_CONTENT_ASSET_SOURCE);
-        long revision = mixRevision(recipe.revision(), material.revision(), custom.revision());
-        return new CatalogState(revision, recipe, material, custom);
-    }
-
-    private static long mixRevision(long first, long second, long third) {
-        long result = 17L;
-        result = 31L * result + first;
-        result = 31L * result + second;
-        return 31L * result + third;
+        return new CatalogState(recipe, material, custom);
     }
 
     private static Preview fromCatalogItem(OptionCatalogItem item) {
@@ -243,7 +260,7 @@ public final class ItemIconPreview {
     private static Preview fromProviderReference(String value, CatalogState catalogs) {
         OptionCatalogItem item = catalogs.find(value);
         Preview preview = item == null ? null : fromCatalogItem(item);
-        return preview != null ? preview : new Preview("PAPER", null, Map.of());
+        return preview != null ? preview : new Preview(value, null, Map.of());
     }
 
     private static Preview fromVanilla(String value) {
@@ -277,8 +294,12 @@ public final class ItemIconPreview {
         return value == null ? 0L : (long) value.length() * Character.BYTES;
     }
 
-    private record CatalogState(long revision, OptionCatalogCache.CatalogLookup recipe,
+    private record CatalogState(OptionCatalogCache.CatalogLookup recipe,
                                 OptionCatalogCache.CatalogLookup material, OptionCatalogCache.CatalogLookup custom) {
+        private Stamp stamp(long content) {
+            return new Stamp(recipe.revision(), material.revision(), custom.revision(), content);
+        }
+
         private OptionCatalogItem find(String value) {
             OptionCatalogItem item = recipe.get(value);
             if (item == null) {
@@ -291,6 +312,6 @@ public final class ItemIconPreview {
         }
     }
 
-    private record ProjectionKey(String serverId, String value, long catalogRevision, long contentRevision) {
+    private record ProjectionKey(String serverId, String value, Stamp stamp) {
     }
 }
