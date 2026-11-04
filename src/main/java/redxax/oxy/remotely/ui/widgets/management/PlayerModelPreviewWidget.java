@@ -82,6 +82,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private int responseHeight;
     private float responseSpeed;
     private boolean inventoryHovered;
+    private int containerMouseX;
+    private int containerMouseY;
     private boolean closed;
 
     public PlayerModelPreviewWidget(UnifiedPlayer player, PlayerManagerController controller) {
@@ -425,6 +427,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        container.clearHover();
         if (closed) return;
         inventoryHovered = false;
         inventory.setPosition(getX(), getY() + 22);
@@ -444,7 +447,12 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 if (incoming > 0) renderInventoryPlayer(context, mouseX, mouseY, inventorySlide, incoming);
             }
             if (containerView && (inventoryView || viewProgress > 0)) {
-                container.draw(context, getX(), getY() + 22 + inventorySlide, getWidth(), getHeight() - 22);
+                boolean hover = containerOpen && inventoryView && viewProgress == 1 && context.scissorsContains(mouseX, mouseY);
+                float localX = hover ? getX() + (mouseX - renderX()) * getWidth() / renderWidth() : Float.NaN;
+                float localY = hover ? getY() + (mouseY - renderY()) * getHeight() / renderHeight() : Float.NaN;
+                containerMouseX = mouseX;
+                containerMouseY = mouseY;
+                container.draw(context, getX(), getY() + 22 + inventorySlide, getWidth(), getHeight() - 22, localX, localY);
             } else renderInventoryLayer(context, mouseX, mouseY, inventorySlide);
             if (outgoing < 1) {
                 float slide = (modelHeight(getWidth()) + 4f) * outgoing;
@@ -576,7 +584,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public void renderHintOverlay(IDrawContext context) {
         if (closed) return;
         switchView.renderHintOverlay(context);
-        if (inventoryView && hasInventory && (inventoryHovered || inventory.hasCursorItem())) inventory.renderHintOverlay(context);
+        if (visible && visualsActive && containerView && containerOpen && inventoryView && viewProgress == 1) container.drawTooltip(context, containerMouseX, containerMouseY);
+        else if (inventoryView && hasInventory && (inventoryHovered || inventory.hasCursorItem())) inventory.renderHintOverlay(context);
         else if (!inventoryView && viewProgress == 0 && hud.isVisible()) {
             hud.renderHintOverlay(context);
             for (String id : effectIds) effects.get(id).renderHintOverlay(context);

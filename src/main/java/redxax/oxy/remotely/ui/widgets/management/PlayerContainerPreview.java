@@ -10,12 +10,15 @@ import restudio.rescreen.game.MinecraftGameAssets;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
+import restudio.rescreen.game.tooltip.MinecraftTooltip;
+import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.text.rich.RichStyle;
 import restudio.rescreen.text.rich.RichText;
+import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.SimpleJsonParser;
@@ -51,8 +54,9 @@ public final class PlayerContainerPreview {
     private ITextRenderer titleRenderer;
     private long titleMetrics = Long.MIN_VALUE;
     private int titleWidth;
+    private ItemView hovered;
 
-    private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item) {}
+    private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item, MinecraftTooltip tooltip) {}
     private record TitleGlyph(RichText.Glyph glyph, int width) {}
     private record Region(String path, int u, int v, int width, int height, int textureWidth, int textureHeight) {}
     private record Texture(Identifier image, PaintFragment fallback, PaintFragment.NativeDraw.Texture draw) {}
@@ -71,6 +75,7 @@ public final class PlayerContainerPreview {
     public void update(PlayerContainerSnapshot value, boolean animate) {
         if (value == null) { clear(); return; }
         if (snapshot == value) return;
+        clearHover();
         boolean titleChanged = snapshot == null || !snapshot.title().equals(value.title()) || !snapshot.component().equals(value.component());
         boolean changed = snapshot == null || snapshot.id() != value.id() || !snapshot.key().equals(value.key()) || snapshot.topSize() != value.topSize() || snapshot.slotCount() != value.slotCount()
                 || !snapshot.entityType().equals(value.entityType()) || !snapshot.properties().getOrDefault("horseStrength", 0).equals(value.properties().getOrDefault("horseStrength", 0))
@@ -90,6 +95,7 @@ public final class PlayerContainerPreview {
     }
 
     public void clear() {
+        clearHover();
         snapshot = null;
         layout = null;
         slots = Map.of();
@@ -109,11 +115,18 @@ public final class PlayerContainerPreview {
     }
 
     public void draw(IDrawContext context, float x, float y, int width, int height) {
+        draw(context, x, y, width, height, Float.NaN, Float.NaN);
+    }
+
+    public void draw(IDrawContext context, float x, float y, int width, int height, float mouseX, float mouseY) {
+        clearHover();
         if (snapshot == null || layout == null || context == null || width <= 0 || height <= 0) return;
         syncAssets();
         float scale = Math.min(1f, Math.min(width / (float) layout.width(), height / (float) layout.height()));
         float left = x + (width - layout.width() * scale) / 2f;
         float top = y + (height - layout.height() * scale) / 2f;
+        float localX = (mouseX - left) / scale;
+        float localY = (mouseY - top) / scale;
         context.pushScissorState();
         context.getMatrices().push();
         try {
@@ -125,11 +138,31 @@ public final class PlayerContainerPreview {
             labels(context);
             for (Map.Entry<Integer, PlayerItem> entry : slots.entrySet()) {
                 PlayerItemMoves.Point point = layout.positions().get(entry.getKey());
-                if (point != null) item(context, moves.display(entry.getKey(), entry.getValue()), point.x(), point.y());
+                if (point == null) continue;
+                PlayerItem displayed = moves.display(entry.getKey(), entry.getValue());
+                item(context, displayed, point.x(), point.y());
+                if (displayed != null && localX >= point.x() && localX < point.x() + 18 && localY >= point.y() && localY < point.y() + 18) hovered = items.get(displayed);
             }
             moves.draw(layout.positions()::get, (item, px, py) -> item(context, item, px, py));
         } finally {
             context.getMatrices().pop();
+            context.popScissorState();
+        }
+    }
+
+    public void clearHover() { hovered = null; }
+
+    public void drawTooltip(IDrawContext context, int mouseX, int mouseY) {
+        ItemView view = hovered;
+        clearHover();
+        if (view == null || view.item() == null || view.item().isEmpty()) return;
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        if (screen == null) return;
+        context.pushScissorState();
+        try {
+            context.clearScissor();
+            context.drawMinecraftItemTooltip(view.item(), view.tooltip(), mouseX, mouseY, screen.getWidth(), screen.getHeight());
+        } finally {
             context.popScissorState();
         }
     }
@@ -235,7 +268,15 @@ public final class PlayerContainerPreview {
         ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId, value);
         ItemView cached = items.get(value);
         if (cached == null || cached.projection() != projection) {
-            cached = new ItemView(projection, PlayerItemPreview.render(value, projection));
+            MinecraftRenderItem rendered = PlayerItemPreview.render(value, projection);
+            List<MinecraftTooltipLine> lines = new ArrayList<>();
+            if (rendered != null) {
+                String name = rendered.name();
+                if (name == null || name.isBlank()) name = projection == null ? PlayerDetails.label(value.id()) : projection.label();
+                lines.add(new MinecraftTooltipLine(MinecraftTextComponents.fromValue(name)));
+                lines.addAll(MinecraftTextComponents.fromPlainLore(rendered.lore()));
+            }
+            cached = new ItemView(projection, rendered, new MinecraftTooltip(lines));
             if (items.size() > 512) items.clear();
             items.put(value, cached);
         }
