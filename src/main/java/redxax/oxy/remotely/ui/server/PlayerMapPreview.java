@@ -62,27 +62,35 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     void update(PlayerManagementSnapshot snapshot) {
         if (closed) return;
         UUID target = screen.player.getUuid();
+        if (!target.equals(player)) {
+            player = target;
+            position = players.stream().filter(location -> target.equals(location.uuid()) && Objects.equals(world, location.dimension()))
+                    .map(location -> new PlayerLocation(location.x(), location.y(), location.z(), 0, 0, world)).findFirst().orElse(null);
+        }
         PlayerLocation next = snapshot == null || snapshot.playerData() == null ? null : snapshot.playerData().location();
+        if (next == null) return;
         boolean online = screen.controller.isReSyncPlayerManagementAvailable();
-        String dimension = next == null || next.dimension() == null ? "" : next.dimension();
+        String dimension = next.dimension() == null ? "" : next.dimension();
         FlowManager flows = manager();
         ReSyncFlowClient flow = !online || flows == null ? null : flows.ensureReSyncFlowClient(screen.controller.getReSyncServerId());
         if (online) dimension = liveWorld(dimension, snapshot == null ? null : snapshot.dossier(),
             name -> flow != null && flow.hasWorld(name));
-        if (!target.equals(player) || !dimension.equals(world) || connected != online) {
+        if (dimension.isBlank()) return;
+        if (!dimension.equals(world) || connected != online) {
             release();
-            player = target;
             world = dimension;
             connected = online;
-            if (next != null) { centerX = next.x(); centerZ = next.z(); }
+            centerX = next.x();
+            centerZ = next.z();
         }
         position = next;
-        if (next != null) target(player, next.x(), next.z());
-        if (position == null || world.isBlank() || session != null) return;
+        target(player, next.x(), next.z());
+        if (session != null) return;
         Object source = screen.controller.getInstance();
         if (connected) {
             live = new ReSyncWorldMapDataProvider(manager(), screen.controller.getReSyncServerId());
             source = new WorldMapSource(screen.controller.getInstance(), live);
+            live.setActive(activeMap);
         }
         session = WorldMapProvider.current().open(source, world, null, null);
     }
