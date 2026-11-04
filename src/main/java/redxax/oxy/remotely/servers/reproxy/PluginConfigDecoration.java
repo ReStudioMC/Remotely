@@ -223,7 +223,7 @@ public final class PluginConfigDecoration implements TextLineDecoration {
             diskChanged.run();
             return;
         }
-        new Notification("Plugin Connection Failed", ReProxyManager.failureMessage(failure), Notification.Type.ERROR);
+        Notification.error("Plugin Connection Failed", ReProxyManager.failureMessage(failure), failure);
     }
 
     private boolean contains(double x, double y) {

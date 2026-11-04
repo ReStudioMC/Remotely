@@ -265,7 +265,7 @@ public final class BrowserLaunchSession {
         }
         if (message != null && !message.isBlank()) {
             String nonce = pendingLogoutNonce;
-            new Notification("Sign Out Failed", message + ". Click To Retry", Notification.Type.ERROR, () -> {
+            new Notification.Builder().message("Sign Out Failed").description("Your Sign Out Was Not Confirmed. Try Again").type(Notification.Type.ERROR).action("Retry", () -> {
                 if (!nonce.isBlank() && nonce.equals(pendingLogoutNonce)) signOut();
             });
         }
@@ -454,8 +454,8 @@ public final class BrowserLaunchSession {
                 demoEndPending = false;
                 demoOperationPending = false;
                 DemoLease failedLease = demoLease;
-                new Notification("End Demo Failed", "Your Demo End Was Not Confirmed. Click To Retry", Notification.Type.ERROR,
-                        () -> {
+                new Notification.Builder().message("End Demo Failed").description("Your Demo End Was Not Confirmed. Try Again")
+                        .type(Notification.Type.ERROR).cause(failure).action("Retry", () -> {
                             if (demoLease != null && failedLease.sameIdentity(demoLease)) signOut();
                         });
             } else if (BrowserServerScreenHost.isSessionExpired(failure)) {

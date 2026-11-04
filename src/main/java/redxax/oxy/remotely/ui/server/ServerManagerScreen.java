@@ -697,7 +697,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ServerScreenHost host = serverHost();
         host.endImpersonation().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             if (host != serverHost()) return;
-            if (failure != null) new Notification("Account Switch", rootMessage(failure), Notification.Type.WARN);
+            if (failure != null) new Notification.Builder().message("Account Switch Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.WARN).build();
             refreshAccountButton();
             fetchReStudioServers();
         }));
@@ -815,7 +815,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 networkViews = List.copyOf(networks);
                 networkViewsAccount = account;
             } else if (failure != null) {
-                new Notification("Network Refresh Failed", rootMessage(failure), Notification.Type.ERROR);
+                Notification.error("Network Refresh Failed", rootMessage(failure), failure);
             }
             if (afterRefresh != null) {
                 afterRefresh.run();
@@ -863,7 +863,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             bukkit = Identifier.icon("bukkit.png");
             purpur = Identifier.icon("purpur.png");
         } catch (Exception e) {
-            new Notification("Failed to load icons: " + e.getMessage(), Notification.Type.ERROR);
+            Notification.error("Server Icons Could Not Load", e);
         }
     }
 
@@ -2077,7 +2077,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     restudioInventoryRevision = inventory.revision();
                     applyRestudioServers(inventory.servers(), requestAccount);
                 }
-                new Notification("Error Fetching ReStudio Servers", rootMessage(e), Notification.Type.ERROR);
+                Notification.error("ReStudio Servers Could Not Load", rootMessage(e), e);
                 if (restudioTab != null && restudioTab.getWidget() != null) {
                     restudioTab.getWidget().setAccent(ThemeManager.getAccent("danger"));
                 }
@@ -2134,15 +2134,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
                 boolean isPteroTab = tabs().getActiveTab().getData() instanceof ServerScreenHost.HostView host && host.panel();
                 if (isPteroTab) {
-                    new Notification("Panel Managed", "Create Servers In Your Panel", Notification.Type.WARN);
+                    new Notification("Server Creation Managed By Panel", "Create Servers In Your Panel", Notification.Type.WARN);
                     return;
                 }
                 if ("RESTUDIO_MARKER".equals(tabs().getActiveTab().getData()) && !authenticated()) {
                     new Notification.Builder()
                         .message("Not Authenticated")
-                        .description("Click To Log-In")
+                        .description("Log In To Create ReStudio Servers")
                         .type(Notification.Type.ERROR)
-                        .action(this::openReStudioLogin)
+                        .action("Log In", this::openReStudioLogin)
                         .build();
                     return;
                 }
@@ -2325,7 +2325,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return true;
         }
         if (!reactorOnlyServerManager()) {
-            new Notification("Unavailable", serverHost().serverActionAvailability(server, action).reason(), Notification.Type.WARN);
+            new Notification("Action Unavailable", serverHost().serverActionAvailability(server, action).reason(), Notification.Type.WARN);
             return false;
         }
         ServerUiCapabilityProvider.Availability availability = server == null
@@ -2336,7 +2336,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             reason = action == ServerScreenHost.Action.DUPLICATE_SERVER
                     ? "Server Duplication Is Unavailable" : "Server Deletion Is Unavailable";
         }
-        new Notification("Unavailable", reason, Notification.Type.WARN);
+        new Notification("Action Unavailable", reason, Notification.Type.WARN);
         return false;
     }
 
@@ -2442,7 +2442,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             networkOperationInFlight = false;
             pendingNetworkMembershipInstances.remove(serverId(instance));
             if (throwable != null) {
-                notification.update().message("Add Server Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Add Server Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message("Server Added").description(serverName(instance) + " Is Ready").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
@@ -2463,7 +2463,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             networkOperationInFlight = false;
             if (throwable != null) {
-                notification.update().message("Network Sync Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Network Sync Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message("Network Synced").description("Ports And Routes Are Current").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                 loadServersForAllTabs();
@@ -2496,7 +2496,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             if (throwable != null) {
                 String message = throwable instanceof HostedNetworkClient.OperationFailure ? "Dissolve Failed" : "Dissolve Not Confirmed";
-                notification.update().message(message).description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message(message).description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refreshNetworks();
                 return;
             }
@@ -2517,7 +2517,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (!isCurrentCallback(generation)) {
                 return;
             }
-            if (failure != null) new Notification("Edit Failed", rootMessage(failure), Notification.Type.ERROR);
+            if (failure != null) Notification.error("Network Update Failed", rootMessage(failure), failure);
             else { new Notification("Network Updated", name, Notification.Type.SUCCESS); loadServersForAllTabs(); }
         }));
     }
@@ -2530,7 +2530,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (throwable != null) {
-                notification.update().message("Network Needs Attention").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Network Needs Attention").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message("Network Ready").description("Network Operation Complete").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
@@ -2560,7 +2560,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
         request.whenComplete((report, failure) -> ScreenManager.getInstance().execute(() -> {
             if (failure != null) {
-                notification.update().message("Network Scan Failed").description(rootMessage(failure)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Network Scan Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message("Network Scanned").description("Review Routes And Findings Before Importing").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
@@ -2570,7 +2570,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             try {
                 serverHost().openNetworkImport(this, proxy, report, migrate);
             } catch (RuntimeException error) {
-                new Notification("Network Import Unavailable", rootMessage(error), Notification.Type.ERROR);
+                Notification.error("Network Import Unavailable", rootMessage(error), error);
             }
         }));
     }
@@ -2617,7 +2617,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             networkOperationInFlight = false;
             pendingNetworkMembershipInstances.remove(serverId(instance));
             if (throwable != null) {
-                notification.update().message("Detach Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Detach Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message("Server Detached").description(serverName(instance) + " Is Standalone").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
@@ -2703,7 +2703,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             networkOperationInFlight = false;
             joinedMembers.stream().map(ServerManagerScreen::serverId).forEach(pendingNetworkMembershipInstances::remove);
             if (throwable != null) {
-                notification.update().message("Add Group Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Add Group Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 groups.removeIf(group -> group.members().stream().anyMatch(member -> joinedMembers.stream().anyMatch(instance -> serverId(instance).equals(member))));
                 saveConfiguredGroups(groupContext, groups);
@@ -2849,7 +2849,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (!isCurrentCallback(generation)) {
                 return;
             }
-            if (throwable != null) new Notification(start ? "Server Start Failed" : "Server Stop Failed", rootMessage(throwable), Notification.Type.ERROR);
+            if (throwable != null) Notification.error(start ? "Server Start Failed" : "Server Stop Failed", rootMessage(throwable), throwable);
             else new Notification(start ? "Server Started" : "Server Stopped", serverName(instance), Notification.Type.SUCCESS);
             loadServersForCurrentTab();
         }));
@@ -2864,7 +2864,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (!isCurrentCallback(generation)) {
                 return;
             }
-            new Notification(failure == null ? "Server Duplicated" : "Duplication Failed", failure == null ? "Server Is Ready" : rootMessage(failure), failure == null ? Notification.Type.SUCCESS : Notification.Type.ERROR);
+            new Notification.Builder().message(failure == null ? "Server Duplicated" : "Duplication Failed").description(failure == null ? "Server Is Ready" : rootMessage(failure)).cause(failure)
+                    .type(failure == null ? Notification.Type.SUCCESS : Notification.Type.ERROR).build();
             if (failure == null) loadServersForCurrentTab();
         }));
     }
@@ -3014,7 +3015,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 if ("RESTUDIO_MARKER".equals(data)) {
                     ResourcePoolScreen.openCreate(this, remotelyClient);
                 } else if (data instanceof ServerScreenHost.HostView host && host.panel()) {
-                    new Notification("Panel Managed", "Create Servers In Your Panel", Notification.Type.WARN);
+                    new Notification("Server Creation Managed By Panel", "Create Servers In Your Panel", Notification.Type.WARN);
                 } else {
                     serverHost().createServer(this, data instanceof ServerScreenHost.HostView host ? host : null);
                 }
@@ -3076,7 +3077,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         Object target = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
         ServerScreenHost.ActionAvailability availability = serverHost().managerAction(action, target);
         if (!availability.available()) {
-            new Notification("Unavailable", availability.reason(), Notification.Type.WARN);
+            new Notification("Action Unavailable", availability.reason(), Notification.Type.WARN);
             return;
         }
         operation.run();
@@ -3176,7 +3177,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (!validateServerTargets(List.of(target), true)) return;
         deleteServer(target.server(), permanent).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             if (failure == null) deleteServers(selected, index + 1, permanent, current);
-            else if (selected.size() > 1) new Notification("Deletion Stopped", "Remaining Servers Were Not Deleted", Notification.Type.WARN);
+            else if (selected.size() > 1) new Notification.Builder().message("Deletion Stopped").description("Remaining Servers Were Not Deleted").type(Notification.Type.WARN).cause(failure).build();
         }));
     }
 
@@ -3189,8 +3190,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (!isCurrentCallback(generation) || host != serverHost() || !account.equals(accountKey(host.accountIdentity()))) {
                 return;
             }
-            new Notification(failure == null ? "Server Hidden" : "Hide Failed", failure == null ? serverName(server) : rootMessage(failure),
-                    failure == null ? Notification.Type.SUCCESS : Notification.Type.ERROR);
+            new Notification.Builder().message(failure == null ? "Server Hidden" : "Hide Failed").description(failure == null ? serverName(server) : rootMessage(failure)).cause(failure)
+                    .type(failure == null ? Notification.Type.SUCCESS : Notification.Type.ERROR).build();
             loadServersForAllTabs();
         }));
     }
@@ -3243,7 +3244,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                notification.update().message(permanent ? "Delete Failed" : "Move Failed").description(rootMessage(failure)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message(permanent ? "Delete Failed" : "Move Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 result.fail(failure);
                 return;
             }
@@ -3365,7 +3366,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void openReactorConfigWithPlan() {
         if (selectedReactorPlanName == null || selectedReactorPlanName.isBlank()) {
-            new Notification("Select Plan", Notification.Type.WARN);
+            new Notification("Server Plan Required", Notification.Type.WARN);
             return;
         }
         hideReactorPlanSelection();
@@ -3625,7 +3626,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 notification.update().message("Host Ready").description("Connection ok").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                 if (onSuccess != null) onSuccess.run();
             } else {
-                notification.update().message("Error While Testing Host").description(rootMessage(failure)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Host Connection Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 if (onFailure != null) onFailure.run();
             }
         }));
@@ -3638,7 +3639,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             try {
                 type = RemoteHostType.fromId(host.type());
             } catch (IllegalArgumentException error) {
-                new Notification("Host Type Unavailable", error.getMessage(), Notification.Type.ERROR);
+                Notification.error("Host Type Unavailable", error);
                 return;
             }
             resetRemoteHostFields();
@@ -3688,7 +3689,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             builder.addTitleAction(action.equals("connect-controller") ? "Connect Controller" : "Install Controller", () -> {
                 popup[0].hide();
                 serverHost().hostAction(host, action).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (failure != null) new Notification("Controller Setup Failed", rootMessage(failure), Notification.Type.ERROR);
+                    if (failure != null) Notification.error("Controller Setup Failed", rootMessage(failure), failure);
                     else new Notification("Controller Ready", "Background Services Are Connected", Notification.Type.SUCCESS);
                 }));
             }, PopupWidget.TitleActionRole.PRIMARY);
@@ -3706,7 +3707,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         try {
             port = isPanel ? 443 : Integer.parseInt(remoteHostPortInput.getText());
         } catch (NumberFormatException exception) {
-            new Notification("Error", "Port Must Be A Valid Number", Notification.Type.ERROR);
+            Notification.error("Host Port Invalid", "Port Must Be A Valid Number", exception);
             return;
         }
         String type = remoteHostType.id;
@@ -3714,7 +3715,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String address = remoteHostIpInput.getText();
         String name = remoteHostNameInput.getText();
         if (name == null || name.isBlank() || address == null || address.isBlank()) {
-            new Notification("Error", "Host Name And Address Are Required", Notification.Type.ERROR);
+            new Notification("Host Details Required", "Host Name And Address Are Required", Notification.Type.ERROR);
             return;
         }
         String id = isEditing && editTab.getData() instanceof ServerScreenHost.HostView host ? host.id() : "";
@@ -3731,7 +3732,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                notification.update().message("Host Failed").description(rootMessage(failure)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Host Connection Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             if (!isEditing) {
@@ -3818,7 +3819,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                new Notification("Host Delete Failed", rootMessage(failure), Notification.Type.ERROR);
+                Notification.error("Host Delete Failed", rootMessage(failure), failure);
                 return;
             }
             int tabIndex = tabs().getTabs().indexOf(editTab);

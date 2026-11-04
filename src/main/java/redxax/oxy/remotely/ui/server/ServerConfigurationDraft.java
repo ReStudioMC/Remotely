@@ -237,7 +237,7 @@ final class ServerConfigurationDraft {
             loading = false;
             if (error != null) {
                 failure = loadFailure(error);
-                new Notification("Server Configuration", failure, Notification.Type.ERROR);
+                Notification.error("Server Configuration Failed", failure, error);
             }
             rebuildDataSections();
             changed.run();

@@ -40,6 +40,7 @@ import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 import restudio.rescreen.util.Sound;
 
 import java.io.IOException;
@@ -532,8 +533,7 @@ public class ServerConfigurationScreen extends ReScreen {
         ReLog.logger(LogTypes.CONFIGURATION).source(LogSource.instance(tempInstance.id(), tempInstance.name()))
                 .component(ServerConfigurationScreen.class).operation("Load " + operation)
                 .error("Could not load " + operation.toLowerCase(Locale.ROOT), failure);
-        new Notification("Server Configuration Partially Unavailable",
-                operation + " Could Not Be Loaded. Available Settings Remain Open.", Notification.Type.WARN);
+        new Notification.Builder().message("Server Configuration Partially Unavailable").description(operation + " Could Not Be Loaded. Available Settings Remain Open.").type(Notification.Type.WARN).cause(failure).build();
         return false;
     }
 
@@ -938,7 +938,7 @@ public class ServerConfigurationScreen extends ReScreen {
         if (configurationUi == null || creationInFlight) return;
         String planName = configurationUi.planName().get();
         if (planName == null) {
-            new Notification("Error", "Please select a plan.", Notification.Type.ERROR);
+            new Notification("Server Plan Required", "Select A Plan Before Creating The Server", Notification.Type.ERROR);
             return;
         }
 
@@ -946,7 +946,7 @@ public class ServerConfigurationScreen extends ReScreen {
         try {
             fileConfigs = initialFiles();
         } catch (IOException e) {
-            new Notification("Error", "Failed to prepare server properties: " + e.getMessage(), Notification.Type.ERROR);
+            Notification.error("Server Configuration Failed", e);
             return;
         }
 
@@ -983,7 +983,7 @@ public class ServerConfigurationScreen extends ReScreen {
             return;
         }
         if (failure != null || checkout == null) {
-            new Notification("Checkout Needs Attention", failure == null ? "Checkout Link Unavailable" : ResourcePoolController.message(failure), Notification.Type.ERROR);
+            Notification.error("Checkout Needs Attention", failure == null ? "Checkout Link Unavailable" : ResourcePoolController.message(failure), failure);
             return;
         }
         if (checkout.url == null || checkout.url.isBlank()) {
@@ -1058,14 +1058,14 @@ public class ServerConfigurationScreen extends ReScreen {
             files = initialFiles();
         } catch (IOException failure) {
             creationInFlight = false;
-            new Notification("Server Creation Error", configurationFailureMessage(failure), Notification.Type.ERROR);
+            Notification.error("Server Creation Failed", configurationFailureMessage(failure), failure);
             return;
         }
         ResourcePoolController controller = parent instanceof ResourcePoolScreen resourceScreen
                 ? resourceScreen.controller() : null;
         if (controller == null) {
             creationInFlight = false;
-            new Notification("Server Draft Error", "Resource Pool Session Is Unavailable", Notification.Type.ERROR);
+            new Notification("Server Draft Unavailable", "Resource Pool Session Is Unavailable", Notification.Type.ERROR);
             return;
         }
         Notification notice = new Notification.Builder().message("Creating Server").description(tempInstance.name())
@@ -1079,7 +1079,7 @@ public class ServerConfigurationScreen extends ReScreen {
                     new LinkedHashMap<>(remoteVariables), files, modpack, configurationUi.subdomain().get());
         } catch (RuntimeException failure) {
             creationInFlight = false;
-            notice.update().message("Server Draft Invalid").description(ResourcePoolController.message(failure))
+            notice.update().message("Server Draft Invalid").description(ResourcePoolController.message(failure)).cause(failure)
                     .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             return;
         }
@@ -1092,7 +1092,7 @@ public class ServerConfigurationScreen extends ReScreen {
             }
             if (failure != null) {
                 creationInFlight = false;
-                notice.update().message("Server Creation Needs Attention").description(ResourcePoolController.message(failure))
+                notice.update().message("Server Creation Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
                         .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
@@ -1110,7 +1110,7 @@ public class ServerConfigurationScreen extends ReScreen {
                             ? "No Free Server Address Is Available. Your Draft Is Saved. Contact Support To Add An Address."
                             : failureMessage + ". Open Server Drafts To Retry Activation.";
                     notice.update().message("Server Draft Needs Attention")
-                            .description(description)
+                            .description(description).cause(activationFailure)
                             .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                     return;
                 }
@@ -1178,7 +1178,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 tempInstance.log("Creation Failed: " + message);
                 if (localCreatedInstance != null) {
                     host.configurationTarget(localCreatedInstance).state("STOPPED");
-                    new Notification("Server Setup Needs Attention", message + ". The Server Was Kept. Open Its Settings To Continue.", Notification.Type.WARN);
+                    new Notification.Builder().message("Server Setup Needs Attention").description(message + ". The Server Was Kept. Open Its Settings To Continue.").type(Notification.Type.WARN).cause(ex).build();
                 } else host.failOperation(tempInstance.raw(), host.activeOperationId(tempInstance.raw()), "CRASHED", message);
             });
             return null;
@@ -1211,7 +1211,7 @@ public class ServerConfigurationScreen extends ReScreen {
             .thenCompose(newInstance -> screenHost().refreshRemoteInstance(remoteHostContext).handle((v, e) -> {
                 if (e != null) {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    ScreenManager.getInstance().execute(() -> new Notification("Refresh Failed", cause.getMessage(), Notification.Type.WARN));
+                    ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Server Details Refresh Failed").description(NotificationDetails.describe(cause)).type(Notification.Type.WARN).cause(cause).build());
                 }
                 return newInstance;
             }))
@@ -1228,7 +1228,7 @@ public class ServerConfigurationScreen extends ReScreen {
                     String message = configurationFailureMessage(ex);
                     tempInstance.log("Remote Creation Failed: " + message);
                     screenHost().failOperation(tempInstance.raw(), screenHost().activeOperationId(tempInstance.raw()), "CRASHED", message);
-                    notification.update().message("Creation Failed").description(message).type(Notification.Type.ERROR).loading(false).image(null).autoSlideOut(true);
+                    notification.update().message("Server Creation Failed").description(message).cause(ex).type(Notification.Type.ERROR).loading(false).image(null).autoSlideOut(true);
                 });
                 return null;
             }).whenComplete((ignored, failure) -> releaseSettingsController());
@@ -1285,7 +1285,7 @@ public class ServerConfigurationScreen extends ReScreen {
                     .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                         editInFlight = false;
                         if (screenClosed) return;
-                        if (failure != null) new Notification("Save Failed", configurationFailureMessage(failure), Notification.Type.ERROR);
+                        if (failure != null) Notification.error("Server Settings Save Failed", configurationFailureMessage(failure), failure);
                         else {
                             new Notification("Server Settings Saved", Notification.Type.SUCCESS);
                             ServerScreenHost.HostView host = resolveRemoteHostForOriginalInstance();
@@ -1332,7 +1332,7 @@ public class ServerConfigurationScreen extends ReScreen {
                                 updateNotification.autoSlideOut = true;
                                 if (refreshError != null) {
                                     Throwable cause = refreshError.getCause() != null ? refreshError.getCause() : refreshError;
-                                    new Notification("Refresh Failed", cause.getMessage(), Notification.Type.WARN);
+                                    new Notification.Builder().message("Server Details Refresh Failed").description(NotificationDetails.describe(cause)).type(Notification.Type.WARN).cause(cause).build();
                                 }
                             }));
                         } else {
@@ -1348,12 +1348,12 @@ public class ServerConfigurationScreen extends ReScreen {
                         editInFlight = false;
                         String detail = configurationFailureMessage(ex);
                         if (updateNotification != null) {
-                            updateNotification.update().message("Update Failed").description(detail).type(Notification.Type.ERROR).loading(false).image(null);
+                            updateNotification.update().message("Server Update Failed").description(detail).cause(ex).type(Notification.Type.ERROR).loading(false).image(null);
                             updateNotification.loading = false;
                             updateNotification.autoSlideOut = true;
                             return;
                         }
-                        new Notification("Edit Failed", detail, Notification.Type.ERROR);
+                        Notification.error("Server Settings Update Failed", detail, ex);
                     });
                     return null;
                 });

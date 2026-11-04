@@ -130,12 +130,12 @@ final class AgentConnectionPanel {
         try { directory.rememberSendMode(mode).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             savingSendMode = false;
             syncSendMode();
-            if (failure != null && active) new Notification("Send Mode Not Saved", "Retry To Keep Your Send Mode", Notification.Type.ERROR);
+            if (failure != null && active) Notification.error("Send Mode Not Saved", "Retry To Keep Your Send Mode", failure);
             if (active) refresh.run();
         })); } catch (RuntimeException failure) {
             savingSendMode = false;
             syncSendMode();
-            if (active) new Notification("Send Mode Not Saved", "Retry To Keep Your Send Mode", Notification.Type.ERROR);
+            if (active) Notification.error("Send Mode Not Saved", "Retry To Keep Your Send Mode", failure);
         }
     }
 
@@ -143,8 +143,8 @@ final class AgentConnectionPanel {
         AgentService service = services.get();
         if (service == null) return;
         try { AgentSettingsController.applyAccess(service, value, failure -> ScreenManager.getInstance().execute(() ->
-                new Notification("Agent Access Not Saved", "Reload The Profile And Retry", Notification.Type.ERROR))); }
-        catch (RuntimeException failure) { new Notification("Agent Access Not Saved", "Choose A Saved Profile And Retry", Notification.Type.ERROR); }
+                Notification.error("Agent Access Not Saved", "Reload The Profile And Retry", failure))); }
+        catch (RuntimeException failure) { Notification.error("Agent Access Not Saved", "Choose A Saved Profile And Retry", failure); }
     }
 
     private void syncSendMode() {
@@ -389,7 +389,7 @@ final class AgentConnectionPanel {
                 if (directory == null) return;
                 directory.remember(binding.owner().snapshot().profile(), preference).whenComplete((saved, failure) -> {
                     if (failure != null) ScreenManager.getInstance().execute(() -> {
-                        if (current(binding.owner(), binding.context(), binding.generation())) new Notification("Agent Choice Not Saved", "Your Choice Applies Now. Retry To Keep It After Restart", Notification.Type.ERROR);
+                        if (current(binding.owner(), binding.context(), binding.generation())) Notification.error("Agent Choice Not Saved", "Your Choice Applies Now. Retry To Keep It After Restart", failure);
                     });
                 });
             });
@@ -698,11 +698,11 @@ final class AgentConnectionPanel {
         try {
             operation.get().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                 if (!active || session != owner) return;
-                if (failure != null) new Notification("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", Notification.Type.ERROR);
+                if (failure != null) Notification.error("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", failure);
                 revision = -1;
             }));
         } catch (RuntimeException failure) {
-            new Notification("Agent Control Failed", "The Agent Control Is No Longer Available", Notification.Type.ERROR);
+            Notification.error("Agent Control Failed", "The Agent Control Is No Longer Available", failure);
             revision = -1;
         }
     }

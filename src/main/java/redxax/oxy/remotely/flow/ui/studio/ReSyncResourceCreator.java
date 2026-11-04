@@ -57,7 +57,7 @@ public final class ReSyncResourceCreator {
                 return;
             }
             traceUiCreation(serverId, type, null, "create_popup_rejected", "studio_unavailable", 0L);
-            new Notification("Create", "ReSync Studio Is Unavailable", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "ReSync Studio Is Unavailable", Notification.Type.ERROR);
             return;
         }
         FlowManager manager = FlowManager.getInstance();
@@ -123,11 +123,11 @@ public final class ReSyncResourceCreator {
             String displayName = name.getText() == null ? "" : name.getText().trim();
             String destination = normalizedFolder(folder);
             if (!validName(displayName)) {
-                new Notification("Create", "Invalid Name", Notification.Type.ERROR);
+                new Notification("Resource Creation Failed", "Use A Valid Name And Try Again", Notification.Type.ERROR);
                 return;
             }
             if (exists(manager, serverId, type.typeId(), displayName, destination)) {
-                new Notification("Create", type.displayName() + " Name Already Exists", Notification.Type.ERROR);
+                new Notification("Resource Creation Failed", type.displayName() + " Name Already Exists", Notification.Type.ERROR);
                 return;
             }
             String id = preparation.resource() != null ? preparation.resource().id() : "";
@@ -140,7 +140,7 @@ public final class ReSyncResourceCreator {
                     studio -> studio.openWorkspaceCoreEditor(session, displayName, null));
             }, result -> {
                 if (result == null) {
-                    new Notification("Create", "Creation Failed. Draft Kept If Opened", Notification.Type.ERROR);
+                    new Notification("Resource Creation Failed", "Creation Failed. Draft Kept If Opened", Notification.Type.ERROR);
                     return;
                 }
                 if (completion != null && FlowManager.getInstance() == manager) {
@@ -148,7 +148,7 @@ public final class ReSyncResourceCreator {
                 }
             });
             if (admission.rejected()) {
-                new Notification("Create", admission.message(), Notification.Type.ERROR);
+                new Notification("Resource Creation Failed", admission.message(), Notification.Type.ERROR);
                 return;
             }
             submitted[0] = true;
@@ -189,19 +189,19 @@ public final class ReSyncResourceCreator {
         long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
         if (manager == null || serverId == null || serverId.isBlank()) {
             traceUiCreation(serverId, type, id, "create_rejected", "manager_missing", startedAt);
-            new Notification("Create", "No Server Connection", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "No Server Connection", Notification.Type.ERROR);
             return rejectedSubmission("No Server Connection");
         }
         if (!AutomationDefinitionDraft.supports(type) || !validName(name)
             || prepared == null || !type.equals(prepared.type())) {
             traceUiCreation(serverId, type, id, "create_rejected", "automation_input_invalid", startedAt);
-            new Notification("Create", "Invalid Automation Definition", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "Invalid Automation Definition", Notification.Type.ERROR);
             return rejectedSubmission("Invalid Automation Definition");
         }
         ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
         if (resourceType == null || !resourceType.enabled()) {
             traceUiCreation(serverId, type, id, "create_rejected", "resource_type_unavailable", startedAt);
-            new Notification("Create", "Resource Type Unavailable", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "Resource Type Unavailable", Notification.Type.ERROR);
             return rejectedSubmission("Resource Type Unavailable");
         }
         ReSyncValueTypeCatalog.Snapshot typeCatalog = AutomationDefinitionDraft.VARIABLE.equals(type)
@@ -226,14 +226,14 @@ public final class ReSyncResourceCreator {
             String message = exception.getMessage() == null || exception.getMessage().isBlank()
                 ? "Automation Definition Is Invalid" : exception.getMessage();
             traceUiCreation(serverId, type, id, "create_rejected", "automation_template_invalid", startedAt);
-            new Notification("Automation", message, Notification.Type.ERROR);
+            Notification.error("Automation Creation Failed", message, exception);
             return rejectedSubmission(message);
         }
         String targetFolder = normalizedFolder(folder);
         if (exists(manager, serverId, type, name, targetFolder)) {
             String message = resourceTypeName(type) + " Name Already Exists";
             traceUiCreation(serverId, type, id, "create_rejected", "resource_exists", startedAt);
-            new Notification("Create", message, Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", message, Notification.Type.ERROR);
             return rejectedSubmission(message);
         }
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
@@ -247,7 +247,7 @@ public final class ReSyncResourceCreator {
                 traceCreationProjection(manager, serverId, resourceType, id, result,
                     result != null ? "create_observer_complete" : "create_observer_rejected", startedAt);
                 if (result == null || !resourceType.typeId().equals(result.type()) || !id.equals(result.id())) {
-                    new Notification("Create", "Creation Result Invalid", Notification.Type.ERROR);
+                    new Notification("Resource Creation Failed", "Creation Result Invalid", Notification.Type.ERROR);
                     return;
                 }
                 if (completion != null && FlowManager.getInstance() == manager) {
@@ -257,7 +257,7 @@ public final class ReSyncResourceCreator {
         traceUiCreation(serverId, type, id, admission.queued() ? "create_request_admitted"
             : "create_request_rejected", admission.message(), startedAt);
         if (admission.rejected()) {
-            new Notification("Create", admission.message(), Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", admission.message(), Notification.Type.ERROR);
         }
         return new Submission(admission.queued(), admission.message(), admission.durable());
     }
@@ -276,18 +276,18 @@ public final class ReSyncResourceCreator {
         String id = ReSyncResourceDragPayload.FOLDER.equals(type) || AutomationDefinitionDraft.supports(type)
             ? name : FlowManager.newResourceId();
         if (!validName(name)) {
-            new Notification("Create", "Invalid Name", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "Use A Valid Name And Try Again", Notification.Type.ERROR);
             return;
         }
         FlowManager manager = FlowManager.getInstance();
         if (manager == null) {
             traceUiCreation(serverId, type, id, "create_rejected", "manager_missing", 0L);
-            new Notification("Error", "No server connection", Notification.Type.ERROR);
+            new Notification("Server Connection Unavailable", "Connect To The Server And Try Again", Notification.Type.ERROR);
             return;
         }
         if (serverId == null || serverId.isBlank()) {
             traceUiCreation(serverId, type, id, "create_rejected", "server_identity_missing", 0L);
-            new Notification("Error", "No server connection", Notification.Type.ERROR);
+            new Notification("Server Connection Unavailable", "Connect To The Server And Try Again", Notification.Type.ERROR);
             return;
         }
         if (AutomationDefinitionDraft.supports(type)) {
@@ -303,7 +303,7 @@ public final class ReSyncResourceCreator {
                 String message = exception.getMessage() == null || exception.getMessage().isBlank()
                     ? "Automation Definition Is Invalid" : exception.getMessage();
                 traceUiCreation(serverId, type, id, "create_rejected", "automation_template_invalid", 0L);
-                new Notification("Automation", message, Notification.Type.ERROR);
+                Notification.error("Automation Creation Failed", message, exception);
             }
             return;
         }
@@ -314,14 +314,14 @@ public final class ReSyncResourceCreator {
         if (ReSyncResourceDragPayload.FOLDER.equals(type)) {
             if (id == null || id.isBlank() || id.contains("/") || id.contains("\\")) {
                 traceUiCreation(serverId, type, id, "create_rejected", "folder_name_invalid", startedAt);
-                new Notification("Explorer", "Invalid Name", Notification.Type.ERROR);
+                new Notification("Folder Unavailable", "Use A Valid Name And Try Again", Notification.Type.ERROR);
                 return;
             }
             String parent = normalizedFolder(folder);
             String path = parent.isBlank() ? id.trim() : parent + "/" + id.trim();
             if (manager.getProjectFolder(serverId, path) != null) {
                 traceUiCreation(serverId, type, path, "create_rejected", "folder_exists", startedAt);
-                new Notification("Explorer", "Folder Already Exists", Notification.Type.ERROR);
+                new Notification("Folder Unavailable", "Choose Another Folder Name", Notification.Type.ERROR);
                 return;
             }
             FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
@@ -338,7 +338,7 @@ public final class ReSyncResourceCreator {
             traceUiCreation(serverId, type, path, admission.queued() ? "create_request_admitted"
                 : "create_request_rejected", admission.message(), startedAt);
             if (admission.rejected()) {
-                new Notification("Explorer", admission.message(), Notification.Type.ERROR);
+                new Notification("Folder Unavailable", admission.message(), Notification.Type.ERROR);
             }
             return;
         }
@@ -347,7 +347,7 @@ public final class ReSyncResourceCreator {
             ReSyncFlowClient.traceLifecycle(serverId, "create_rejected", "serverId", serverId, "resourceKey",
                 type + ":" + id, "requestId", "ui", "mutationId", null, "generation", -1L, "authorityEpoch", 0L,
                 "revision", 0L, "reason", "resource_exists", "elapsedMs", elapsedMillis(startedAt));
-            new Notification("Error", resourceTypeName(type) + " Name Already Exists", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", resourceTypeName(type) + " Name Already Exists", Notification.Type.ERROR);
             return;
         }
         if (ReSyncResourceDragPayload.WORLDGEN.equals(type)) {
@@ -390,7 +390,7 @@ public final class ReSyncResourceCreator {
                                 "elapsedMs", elapsedMillis(startedAt));
                             if (!"settled".equals(metadataReason)) {
                                 if (result != null && !result.successful()) {
-                                    new Notification("Create", "Metadata Save Failed", Notification.Type.ERROR);
+                                    new Notification("Resource Creation Failed", "Metadata Save Failed", Notification.Type.ERROR);
                                 }
                                 return;
                             }
@@ -403,7 +403,7 @@ public final class ReSyncResourceCreator {
                     if (!admitted) {
                         traceUiCreation(serverId, type, id, "create_metadata_rejected",
                             "metadata_reconciliation_not_admitted", startedAt);
-                        new Notification("Create", "Metadata Save Not Started", Notification.Type.ERROR);
+                        new Notification("Resource Creation Failed", "Metadata Save Not Started", Notification.Type.ERROR);
                     }
                 });
             ReSyncFlowClient.traceLifecycle(serverId, submission != null ? "create_request_admitted"
@@ -419,7 +419,7 @@ public final class ReSyncResourceCreator {
         if (resourceType == null || !resourceType.enabled()) {
             traceUiCreation(serverId, type, id, "create_rejected",
                 resourceType == null ? "resource_type_unknown" : "resource_type_disabled", startedAt);
-            new Notification("Create", "Resource Type Unavailable", Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", "Resource Type Unavailable", Notification.Type.ERROR);
             return;
         }
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
@@ -433,7 +433,7 @@ public final class ReSyncResourceCreator {
                     traceCreationProjection(manager, serverId, resourceType, id, result,
                         result != null ? "create_observer_complete" : "create_observer_rejected", startedAt);
                     if (result == null || !resourceType.typeId().equals(result.type()) || !id.equals(result.id())) {
-                        new Notification("Create", "Creation Result Invalid", Notification.Type.ERROR);
+                        new Notification("Resource Creation Failed", "Creation Result Invalid", Notification.Type.ERROR);
                         return;
                     }
                     if (completion != null && FlowManager.getInstance() == manager) {
@@ -445,7 +445,7 @@ public final class ReSyncResourceCreator {
                 "requestId", request.requestId(), "mutationId", null, "generation", -1L, "authorityEpoch", 0L,
                 "revision", 0L, "reason", request.reason(), "elapsedMs", elapsedMillis(startedAt));
             if (!request.admitted()) {
-                new Notification("Create", coreCreationFailure(request.reason()), Notification.Type.ERROR);
+                new Notification("Resource Creation Failed", coreCreationFailure(request.reason()), Notification.Type.ERROR);
             }
             return;
         }
@@ -456,7 +456,7 @@ public final class ReSyncResourceCreator {
                 traceCreationProjection(manager, serverId, resourceType, id, result,
                     result != null ? "create_observer_complete" : "create_observer_rejected", startedAt);
                 if (result == null || !resourceType.typeId().equals(result.type()) || !id.equals(result.id())) {
-                    new Notification("Create", "Creation Result Invalid", Notification.Type.ERROR);
+                    new Notification("Resource Creation Failed", "Creation Result Invalid", Notification.Type.ERROR);
                     return;
                 }
                 if (completion != null && FlowManager.getInstance() == manager) {
@@ -468,7 +468,7 @@ public final class ReSyncResourceCreator {
             "mutationId", null, "generation", -1L, "authorityEpoch", 0L, "revision", 0L, "reason",
             admission.message(), "elapsedMs", elapsedMillis(startedAt));
         if (admission.rejected()) {
-            new Notification("Create", admission.message(), Notification.Type.ERROR);
+            new Notification("Resource Creation Failed", admission.message(), Notification.Type.ERROR);
         }
     }
 

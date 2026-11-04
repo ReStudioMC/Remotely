@@ -154,7 +154,7 @@ public class RemotelyEntry extends ReStudioEntry {
                 fallbackStartup = null;
                 if (closing) return;
                 if (failure != null) {
-                    new Notification("Startup Failed", "Could Not Start Remotely", Notification.Type.ERROR);
+                    Notification.error("Startup Failed", "Could Not Start Remotely", failure);
                     return;
                 }
                 prepareAssets(getRemotelyConfigManager());

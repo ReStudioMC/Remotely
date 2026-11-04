@@ -218,7 +218,7 @@ public class NetworkRealmScreen extends ReScreen {
             realms = List.copyOf(draft);
             refreshDraft();
         } catch (RuntimeException exception) {
-            new Notification("Realm Invalid", rootMessage(exception), Notification.Type.ERROR);
+            Notification.error("Realm Invalid", rootMessage(exception), exception);
         }
     }
 
@@ -263,7 +263,7 @@ public class NetworkRealmScreen extends ReScreen {
         DesktopNetworkAccess.capability(remotelyClient).prepareSharedData(network, realms, features, sharedDataPolicy, instances).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
             preparing = false;
             if (throwable != null) {
-                notification.update().message("Review Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Review Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             notification.update().message("Review Ready").description(prepared.prepared().plan().changes().size() + " Changes").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();

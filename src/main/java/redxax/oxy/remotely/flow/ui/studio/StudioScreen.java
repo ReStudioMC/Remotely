@@ -460,7 +460,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     private void requestStudioResource(FlowManager manager, ReSyncResourceType type, String id) {
         String serverId = studioServerId();
         if (manager == null || type == null || serverId == null || serverId.isBlank() || id == null || id.isBlank()) {
-            new Notification("ReSync", "Connection Unavailable", Notification.Type.ERROR);
+            new Notification("ReSync Unavailable", "Connection Unavailable", Notification.Type.ERROR);
             return;
         }
         if (!admitStudioResource(manager, type.typeId(), id)) return;
@@ -527,7 +527,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     protected void notifyCoreGraphOpenFailed(String reason) {
         String normalized = reason == null ? "" : reason.toLowerCase(Locale.ROOT);
         if (normalized.contains("catalog") || normalized.contains("authoring publication")) {
-            new Notification("Open Resource", "The Node Catalog Is Not Ready. Check The Node Status And Retry.", Notification.Type.ERROR);
+            new Notification("Resource Could Not Open", "The Node Catalog Is Not Ready. Check The Node Status And Retry.", Notification.Type.ERROR);
             return;
         }
         String message = switch (reason == null ? "" : reason) {
@@ -536,7 +536,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             case "legacy_draft_dirty", "legacy_ownership_unverified" -> "Legacy Draft Preserved";
             default -> reason == null || reason.isBlank() ? "Resource Unavailable" : reason;
         };
-        new Notification("Open Resource", message, Notification.Type.ERROR);
+        new Notification("Resource Could Not Open", message, Notification.Type.ERROR);
     }
 
     private CoreOpenIntent acceptCoreOpenIntent(ReSyncResourceType type, String id, String title) {
@@ -737,7 +737,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                 "generation", -1L, "authorityEpoch", 0L, "revision",
                 document.graph() != null ? document.graph().getResourceRevision() : -1L,
                 "reason", reason);
-            new Notification("Core Editor", "Legacy Draft Preserved", Notification.Type.ERROR);
+            new Notification("Core Editor Unavailable", "Legacy Draft Preserved", Notification.Type.ERROR);
         }
     }
 
@@ -920,7 +920,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     private boolean showFlowAdmissionIssue(FlowManager manager, String title) {
         String issue = manager.getFlowAvailabilityIssue(studioServerId(), null);
         boolean loading = issue == null || "ReSyncProfileLoading".equals(issue) || "ReSyncProfileChanged".equals(issue);
-        new Notification(title, loading ? "Connection Loading" : manager.normalizeReSyncNotificationMessage(issue),
+        new Notification(loading ? title : title + " Unavailable", loading ? "Connection Loading" : manager.normalizeReSyncNotificationMessage(issue),
             loading ? Notification.Type.INFO : Notification.Type.ERROR);
         return loading;
     }
@@ -929,7 +929,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         String issue = manager.getFlowAvailabilityIssue(studioServerId(), null);
         String message = issue == null || "ReSyncProfileLoading".equals(issue) ? "Connection Unavailable"
             : manager.normalizeReSyncNotificationMessage(issue);
-        new Notification(title, message, Notification.Type.ERROR);
+        new Notification(title + " Unavailable", message, Notification.Type.ERROR);
     }
 
     private void cancelCollaborationChat() {
@@ -1235,11 +1235,11 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (document.coreSession() != null) {
             if (manager == null || type == null || !manager.ownsCoreGraphEditorSession(
                 studioServerId(), type, document.id(), document.coreSession())) {
-                new Notification("Core Editor", "Discard Unavailable", Notification.Type.ERROR);
+                new Notification("Core Editor Unavailable", "Discard Unavailable", Notification.Type.ERROR);
                 return false;
             }
             if (!manager.discardCoreGraphSession(studioServerId(), type, document.id())) {
-                new Notification("Core Editor", "Discard Unavailable", Notification.Type.ERROR);
+                new Notification("Core Editor Unavailable", "Discard Unavailable", Notification.Type.ERROR);
                 return false;
             }
             return true;
@@ -1375,7 +1375,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (pendingCoreStudioDocumentKey == null || pendingCoreStudioDocumentKey.isBlank()) {
             return false;
         }
-        new Notification("Core Editor", "Editor Loading", Notification.Type.ERROR);
+        new Notification("Core Editor Unavailable", "Editor Loading", Notification.Type.ERROR);
         return true;
     }
 
@@ -1789,27 +1789,27 @@ public class StudioScreen extends StudioInfiniteScreen {
         FlowManager manager = FlowManager.getInstance();
         String serverId = studioServerId();
         if (manager == null || serverId == null || serverId.isBlank()) {
-            new Notification("Permissions", "ReSync Is Not Connected", Notification.Type.ERROR);
+            new Notification("Permissions Unavailable", "ReSync Is Not Connected", Notification.Type.ERROR);
             return;
         }
         ReSyncFlowClient client = manager.existingFlowClient(serverId);
         if (client == null || !client.isPluginChannelAvailable(LuckPermsManagementContract.CHANNEL_ID)) {
-            new Notification("Permissions", "LuckPerms Unavailable", Notification.Type.ERROR);
+            new Notification("Permissions Unavailable", "LuckPerms Unavailable", Notification.Type.ERROR);
             return;
         }
         ApplicationHost host = manager.getApplicationHost();
         if (host == null) {
-            new Notification("Permissions", "Permissions Unavailable", Notification.Type.ERROR);
+            new Notification("Permissions Unavailable", "Permissions Unavailable", Notification.Type.ERROR);
             return;
         }
         if (!manager.withCurrentFlowClientNow(serverId, client, current -> {
             if (current.isPluginChannelAvailable(LuckPermsManagementContract.CHANNEL_ID)) {
                 host.openPermissionManager(this, current.luckPerms());
             } else {
-                new Notification("Permissions", "LuckPerms Unavailable", Notification.Type.ERROR);
+                new Notification("Permissions Unavailable", "LuckPerms Unavailable", Notification.Type.ERROR);
             }
         })) {
-            new Notification("Permissions", "Connection Changed", Notification.Type.ERROR);
+            new Notification("Permissions Unavailable", "Connection Changed", Notification.Type.ERROR);
         }
     }
 
@@ -1863,7 +1863,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             "resourceKey", type + ":" + id, "requestId", "open", "mutationId", null, "generation", -1L,
             "authorityEpoch", 0L, "revision", -1L, "reason", "authoritative_membership_absent");
         refreshStudioContentBrowser();
-        new Notification("Open Resource", "This Resource Is No Longer Listed. Refreshing Resources.", Notification.Type.ERROR);
+        new Notification("Resource Could Not Open", "This Resource Is No Longer Listed. Refreshing Resources.", Notification.Type.ERROR);
         return false;
     }
 
@@ -1923,7 +1923,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                                 if (studioResourcePanelResources.get(key) == prepared.value()) {
                                     studioResourcePanelResources.remove(key);
                                 }
-                                new Notification("Open Resource", "Resource Is Unavailable", Notification.Type.ERROR);
+                                new Notification("Resource Could Not Open", "Resource Is Unavailable", Notification.Type.ERROR);
                             }
                             return;
                         }
@@ -1948,7 +1948,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                                     "mutationId", null, "generation", -1L, "authorityEpoch", 0L, "revision", -1L,
                                     "elapsedMs", startedAt == 0L ? -1L : ((
                                         System.nanoTime() - startedAt) / 1_000_000L), "reason", "mount_failed");
-                                new Notification("Open Resource", "Resource Could Not Be Opened", Notification.Type.ERROR);
+                                Notification.error("Resource Could Not Open", "Resource Could Not Be Opened", exception);
                             }
                         }
                     });
@@ -1960,7 +1960,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                                 "mutationId", null, "generation", -1L, "authorityEpoch", 0L, "revision", -1L,
                                 "elapsedMs", startedAt == 0L ? -1L : ((
                                     System.nanoTime() - startedAt) / 1_000_000L), "reason", "materialize_failed");
-                            new Notification("Open Resource", "Resource Is Unavailable", Notification.Type.ERROR);
+                            Notification.error("Resource Could Not Open", "Resource Is Unavailable", exception);
                         }
                     });
                 }
@@ -2063,7 +2063,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             }
             if (resourceType != null) {
                 if (ReSyncResourceDragPayload.COMMAND.equals(resource.getType()) && manager.isCommandFlowIdentityBlocked(studioServerId(), resource.getId())) {
-                    new Notification("Command", "ID Conflicts With Content", Notification.Type.ERROR);
+                    new Notification("Command Unavailable", "ID Conflicts With Content", Notification.Type.ERROR);
                     return;
                 }
                 requestStudioResource(manager, resourceType, resource.getId());
@@ -2848,7 +2848,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (documentIndex >= 0) {
             StudioDocument document = studioDocuments.get(documentIndex);
             if (document.coreSession() != null) {
-                new Notification("Core Editor", "Rename Unavailable", Notification.Type.WARN);
+                new Notification("Core Editor Unavailable", "Rename Unavailable", Notification.Type.WARN);
                 return;
             }
             if (document.view() instanceof StudioResourceRenameAware view

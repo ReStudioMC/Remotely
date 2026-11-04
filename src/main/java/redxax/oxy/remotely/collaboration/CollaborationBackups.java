@@ -19,6 +19,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.HostActionHandler;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -297,6 +298,6 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
 
     private static void notifyFailure(Throwable failure) {
         ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Shared Backup Failed")
-                .description(failure.getMessage()).type(Notification.Type.ERROR).build());
+                .description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build());
     }
 }

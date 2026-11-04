@@ -30,7 +30,7 @@ public class BanPlayerPopup extends PopupWidget {
                 if (failure != null) { ref.busy = false; return; }
                 if (result != null && result.success()) {
                     hide();
-                    new Notification(player.getName() + " Has Been Banned", "Click Here To Unban", Notification.Type.SUCCESS, () -> controller.unbanPlayer(player));
+                    new Notification.Builder().message(player.getName() + " Has Been Banned").type(Notification.Type.SUCCESS).action("Unban", () -> controller.unbanPlayer(player)).build();
                 } else if (result != null && (result.outcome() == PlayerActionResult.Outcome.SUBMITTED || result.outcome() == PlayerActionResult.Outcome.UNKNOWN)) {
                     hide();
                 } else {
@@ -42,7 +42,7 @@ public class BanPlayerPopup extends PopupWidget {
                         default -> "Ban Failed";
                     };
                     String detail = result == null ? "Refresh Before Trying Again" : result.reason().isBlank() ? "The Server Did Not Confirm The Ban" : result.reason();
-                    new Notification(title, detail, Notification.Type.ERROR);
+                    Notification.error(title, detail, failure);
                 }
             }));
         };

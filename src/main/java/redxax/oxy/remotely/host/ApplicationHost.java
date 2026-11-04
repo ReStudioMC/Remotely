@@ -33,6 +33,10 @@ public interface ApplicationHost {
     default void notify(String title, String message, ReSyncNotificationLevel level) {
     }
 
+    default void notify(String title, String message, ReSyncNotificationLevel level, Throwable failure) {
+        notify(title, message, level);
+    }
+
     default boolean authenticated() {
         return false;
     }
@@ -47,7 +51,7 @@ public interface ApplicationHost {
     }
 
     default void openPermissionManager(Screen parent, Object client) {
-        notify("Permissions", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
+        notify("Permissions Unavailable", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
     }
 
     default void chooseImage(String title, Consumer<HostImage> callback) {
@@ -170,8 +174,7 @@ public interface ApplicationHost {
     }
 
     default void reportReSyncPreparationFailure(String message) {
-        notify("ReSync", message == null || message.isBlank() ? "ReSync Unavailable" : message,
-            ReSyncNotificationLevel.WARN);
+        notify("ReSync Unavailable", message == null || message.isBlank() ? "ReSync Unavailable" : message, ReSyncNotificationLevel.WARN);
     }
 
 

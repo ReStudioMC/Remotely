@@ -454,7 +454,7 @@ final class ReProxyAccountSettings {
         timeout(capability.serverTargets()).whenComplete((choices, failure) -> ui(() -> {
             if (!valid(epoch, identity)) return;
             if (failure != null) {
-                notifyFailure(failure(failure));
+                notifyFailure(failure(failure), failure);
                 return;
             }
             PopupWidget.Builder popup = popup("Connect Server");
@@ -494,7 +494,7 @@ final class ReProxyAccountSettings {
             if (!valid(epoch, identity)) return;
             busy = false;
             error = problem == null ? "" : failure(problem);
-            if (problem != null) notifyFailure(error);
+            if (problem != null) notifyFailure(error, problem);
             actionState.setMessage(problem == null ? "Server Connected" : "Registration Failed");
             if (problem == null) targetRetry = null;
             updateStatus();
@@ -524,7 +524,7 @@ final class ReProxyAccountSettings {
             if (!valid(epoch, identity)) return;
             busy = false;
             error = failure == null ? "" : failure(failure);
-            if (failure != null) notifyFailure(error);
+            if (failure != null) notifyFailure(error, failure);
             actionState.setMessage(failure == null ? "Server Connection Selected" : "Selection Failed");
             updateStatus();
             refresh.run();
@@ -770,7 +770,7 @@ final class ReProxyAccountSettings {
                 }
                 popup.getWidget().setVisible(false);
             } catch (IllegalArgumentException failure) {
-                notifyFailure(failure.getMessage());
+                notifyFailure("Check The Address And Port Values And Try Again", failure);
             }
         }, PopupWidget.TitleActionRole.PRIMARY);
         show(popup);
@@ -811,7 +811,7 @@ final class ReProxyAccountSettings {
                 if (!valid(epoch, identity)) return;
                 busy = false;
                 error = failure == null ? "" : failure(failure);
-                if (failure != null) notifyFailure(error);
+                if (failure != null) notifyFailure(error, failure);
                 actionState.setMessage(failure == null ? "Plugin Settings Applied" : "Plugin Settings Failed");
                 updateStatus();
                 if (failure == null) load();
@@ -997,7 +997,7 @@ final class ReProxyAccountSettings {
             error = failure != null ? failure(failure) : operation == null ? "Operation Response Is Missing"
                     : operation.error() == null ? "Operation Failed" : structured(operation.error());
             actionState.setMessage("Try Again");
-            notifyFailure(error);
+            notifyFailure(error, failure);
             completeControl(new IllegalStateException(error));
         } else {
             receipt = null;
@@ -1180,7 +1180,11 @@ final class ReProxyAccountSettings {
     }
 
     private void notifyFailure(String value) {
-        new Notification(value.startsWith("Too Many Changes") ? "Please Wait" : "ReProxy", value, Notification.Type.ERROR);
+        notifyFailure(value, null);
+    }
+
+    private void notifyFailure(String value, Throwable failure) {
+        Notification.error(value.startsWith("Too Many Changes") ? "ReProxy Changes Limited" : "ReProxy Action Failed", value, failure);
     }
 
     private <T> Async<T> timeout(Async<T> value) {
@@ -1372,7 +1376,7 @@ final class ReProxyAccountSettings {
                         if (!valid(epoch, identity) || formId != form || id != checkId) return;
                         if (failure != null) {
                             availability.setMessage("Could Not Check This Address");
-                            notifyFailure(ReProxyAccountSettings.this.failure(failure));
+                            notifyFailure(ReProxyAccountSettings.this.failure(failure), failure);
                             return;
                         }
                         if (value == null || value.results().isEmpty()) {
@@ -1405,7 +1409,7 @@ final class ReProxyAccountSettings {
                 if (!valid(epoch, identity) || formId != form || id != checkId) return;
                 if (failure != null || value == null) {
                     availability.setMessage("Could Not Refresh Availability");
-                    notifyFailure(ReProxyAccountSettings.this.failure(failure));
+                    notifyFailure(ReProxyAccountSettings.this.failure(failure), failure);
                     return;
                 }
                 List<Suffix> next = availableSuffixes(value);

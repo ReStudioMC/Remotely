@@ -212,10 +212,10 @@ public final class CollaborationComposition implements AutoCloseable {
             synchronized (CollaborationComposition.this) {
                 if (closed || ready || recoveryFailure == null) return;
                 if (recoveryNotice == null || !recoveryNotice.visible) recoveryNotice = new Notification.Builder().message("Collaboration Unavailable")
-                        .description("Recovery Storage Could Not Open. Click To Retry")
-                        .type(Notification.Type.WARN).autoSlideOut(false).action(this::retryRecovery).build();
-                else recoveryNotice.update().message("Collaboration Unavailable").description("Recovery Storage Could Not Open. Click To Retry")
-                        .loading(false).type(Notification.Type.WARN).autoSlideOut(false).action(this::retryRecovery).commit();
+                        .description("Recovery Storage Could Not Open. Try Again")
+                        .type(Notification.Type.WARN).autoSlideOut(false).cause(recoveryFailure).action("Retry", this::retryRecovery).build();
+                else recoveryNotice.update().message("Collaboration Unavailable").description("Recovery Storage Could Not Open. Try Again")
+                        .loading(false).type(Notification.Type.WARN).autoSlideOut(false).cause(recoveryFailure).action("Retry", this::retryRecovery).commit();
             }
         });
     }
@@ -505,9 +505,9 @@ public final class CollaborationComposition implements AutoCloseable {
                 if (notices.contains(key)) continue;
                 new Notification.Builder().message("Collaboration Join Request")
                         .description((participant.displayName().isBlank() ? participant.username() : participant.displayName())
-                                + " Wants To Join " + target.server().name() + ". Click To Accept Or Deny")
+                                + " Wants To Join " + target.server().name())
                         .type(Notification.Type.INFO).dismissAfterSeconds(20)
-                        .action(() -> openJoin(client, account, key, target.server(), session, participant)).build();
+                        .action("Review", () -> openJoin(client, account, key, target.server(), session, participant)).build();
             }
         }
         for (ServerCollaborationRuntime.Approval approval : snapshot.approvals()) {
@@ -518,7 +518,7 @@ public final class CollaborationComposition implements AutoCloseable {
             if (notices.contains(key)) continue;
             new Notification.Builder().message("Collaboration Approval")
                     .description(approval.displayName() + " Requested " + approval.action() + " " + approval.path())
-                    .type(Notification.Type.INFO).action(() -> openOwner(client, account, key, target.target())).build();
+                    .type(Notification.Type.INFO).action("Review", () -> openOwner(client, account, key, target.target())).build();
         }
         notices.clear();
         notices.addAll(pending);
@@ -557,8 +557,7 @@ public final class CollaborationComposition implements AutoCloseable {
                 participant.permissions(), participant.scopes(), review));
         result.whenComplete((accepted, failure) -> client.getHost().execute(() -> {
             if (closed || !prompt.account().equals(currentAuthority())) return;
-            if (failure != null) new Notification("Join Request Failed",
-                    failure.getMessage() == null ? "The Request Changed. Open Collaboration And Try Again" : failure.getMessage(), Notification.Type.ERROR);
+            if (failure != null) Notification.error("Join Request Failed", "The Request Changed. Open Collaboration And Try Again", failure);
             else new Notification(review == null ? "Join Denied" : "Join Accepted",
                     participant.displayName().isBlank() ? participant.username() : participant.displayName(), Notification.Type.INFO);
         }));
@@ -913,9 +912,9 @@ public final class CollaborationComposition implements AutoCloseable {
         String key = target.sessionId() + ":" + original.read().request().namespace() + ":" + original.read().request().id();
         synchronized (receiptNotices) { if (receiptNotices.size() >= 256) receiptNotices.clear(); if (!receiptNotices.add(key)) return; }
         Notification[] owner = new Notification[1];
-        owner[0] = new Notification.Builder().message("Previous Server Action")
-                .description(target.name() + "\nClick To Check Its Original Receipt")
-                .type(Notification.Type.WARN).autoSlideOut(false).action(() -> checkReceipt(target, original, key, owner[0])).build();
+        owner[0] = new Notification.Builder().message("Server Action Needs Review")
+                .description(target.name() + " Has An Action Awaiting Confirmation")
+                .type(Notification.Type.WARN).autoSlideOut(false).action("Check Status", () -> checkReceipt(target, original, key, owner[0])).build();
     }
 
     private void checkReceipt(CollaborationGuestTarget target, CollaborationControllerTransport.Pending original, String key, Notification notice) {
@@ -926,17 +925,20 @@ public final class CollaborationComposition implements AutoCloseable {
             synchronized (receiptReads) { receiptReads.remove(key); }
             if (!target.active()) { notice.update().message("Receipt Session Has Ended").loading(false).action(null).commit(); return; }
             if (failure != null) {
-                notice.update().message("Receipt Needs Recovery").description("Click To Check The Original Action Again")
-                        .loading(false).type(Notification.Type.WARN).action(() -> checkReceipt(target, original, key, notice)).commit();
+                notice.update().message("Receipt Needs Recovery").description("The Original Action Could Not Be Confirmed. Check Its Status Again").cause(failure)
+                        .loading(false).type(Notification.Type.WARN).action("Check Status", () -> checkReceipt(target, original, key, notice)).commit();
                 return;
             }
             boolean complete = receipt.terminal();
             String message = receipt.state() == ControllerOperation.State.SUCCEEDED ? "Server Action Completed"
                     : receipt.state() == ControllerOperation.State.CANCELLED ? "Server Action Cancelled"
                     : complete ? "Server Action Ended" : receipt.state() == ControllerOperation.State.RECOVERY || receipt.state() == ControllerOperation.State.EXPIRED ? "Server Action Needs Recovery" : "Server Action Is Pending";
-            notice.update().message(message).description(receipt.detail()).loading(false)
-                    .type(receipt.state() == ControllerOperation.State.SUCCEEDED ? Notification.Type.SUCCESS : Notification.Type.WARN)
-                    .action(complete ? null : () -> checkReceipt(target, original, key, notice)).commit();
+            Notification.Updater update = notice.update().message(message).description(receipt.detail()).cause(null).loading(false)
+                    .type(receipt.state() == ControllerOperation.State.SUCCEEDED ? Notification.Type.SUCCESS
+                            : receipt.state() == ControllerOperation.State.CANCELLED ? Notification.Type.INFO : Notification.Type.WARN)
+                    .action(null);
+            if (!complete) update.action("Check Status", () -> checkReceipt(target, original, key, notice));
+            update.commit();
             if (complete) receiptNotice(target);
         }));
     }
@@ -1058,7 +1060,7 @@ public final class CollaborationComposition implements AutoCloseable {
         drainedClose().whenComplete((ignored, failure) -> {
             if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Collaboration Recovery Pending")
                     .description("Server Actions Are Still Settling. Keep This Session Open And Retry Close")
-                    .type(Notification.Type.WARN).action(this::close).build());
+                    .type(Notification.Type.WARN).cause(failure).action("Retry Close", this::close).build());
         });
     }
 }

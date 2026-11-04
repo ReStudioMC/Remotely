@@ -2367,7 +2367,7 @@ public class WorldGenManager {
                 });
             } else {
                 if (!failProjectSave(normalizedServerId, projectId, requestId, mutationId, operationId, "ReSync Offline")) {
-                    executeWorldGenUi(uiToken, () -> new Notification("World Generation Failed", "ReSync Offline", Notification.Type.ERROR));
+                    executeWorldGenUi(uiToken, () -> new Notification("World Generation Failed", "Connect To ReSync And Try Again", Notification.Type.ERROR));
                 }
                 return false;
             }
@@ -2375,7 +2375,7 @@ public class WorldGenManager {
             String message = exception.getMessage() == null || exception.getMessage().isBlank()
                 ? "Save Failed" : exception.getMessage();
             if (!failProjectSave(normalizedServerId, projectId, requestId, mutationId, operationId, message)) {
-                executeWorldGenUi(uiToken, () -> new Notification("World Generation Failed", message, Notification.Type.ERROR));
+                executeWorldGenUi(uiToken, () -> Notification.error("World Generation Failed", message, exception));
             }
             return false;
         }
@@ -2902,7 +2902,7 @@ public class WorldGenManager {
         scheduleMetadataReconciliation(reconciliation, METADATA_RECONCILIATION_RETRY_MILLIS);
         if (notify) {
             executeAfterManagerRelease(() -> ScreenManager.getInstance().execute(() ->
-                new Notification("World Generation", message, Notification.Type.WARN)));
+                new Notification("World Generation Unavailable", message, Notification.Type.WARN)));
         }
     }
 
@@ -2933,7 +2933,7 @@ public class WorldGenManager {
             }));
         } else if (!committed) {
             executeAfterManagerRelease(() -> ScreenManager.getInstance().execute(() ->
-                new Notification("World Generation", "Metadata Sync Required", Notification.Type.ERROR)));
+                new Notification("World Generation Unavailable", "Metadata Sync Required", Notification.Type.ERROR)));
         }
     }
 
@@ -3111,8 +3111,7 @@ public class WorldGenManager {
                     removeSilentDuplicate(targetKey, true);
                     if (notify) {
                         executeWorldGenUi(captureWorldGenUiToken(normalizedServerId, normalizedTargetId,
-                            authorityEpoch(normalizedServerId)), () -> new Notification("World Generation Failed",
-                            "Project Copy Failed", Notification.Type.ERROR));
+                            authorityEpoch(normalizedServerId)), () -> Notification.error("World Generation Failed", "Project Copy Failed", exception));
                     }
                     return null;
                 }
@@ -3125,8 +3124,7 @@ public class WorldGenManager {
                 }
                 if (notify) {
                     executeWorldGenUi(captureWorldGenUiToken(normalizedServerId, normalizedTargetId,
-                        authorityEpoch(normalizedServerId)), () -> new Notification("World Generation Failed",
-                        "Project Copy Failed", Notification.Type.ERROR));
+                        authorityEpoch(normalizedServerId)), () -> Notification.error("World Generation Failed", "Project Copy Failed", exception));
                 }
             }
             return null;
@@ -3453,8 +3451,7 @@ public class WorldGenManager {
                     releaseMetadataReconciliation(admission.submission.operationId());
                 }
                 WorldGenUiToken token = captureWorldGenUiToken(serverId, duplicateId, authorityEpoch(serverId));
-                executeWorldGenUi(token, () -> new Notification("World Generation Failed", "Project Copy Failed",
-                    Notification.Type.ERROR));
+                executeWorldGenUi(token, () -> Notification.error("World Generation Failed", "Project Copy Failed", exception));
             }
             return;
         }
@@ -5256,7 +5253,7 @@ public class WorldGenManager {
         }
         ReSyncFlowClient client = flowClient(serverId);
         if (client == null) {
-            new Notification("World Generation", "ReSync Offline", Notification.Type.ERROR);
+            new Notification("World Generation Unavailable", "Connect To ReSync And Try Again", Notification.Type.ERROR);
             return;
         }
         WorldGenProject project = getOrCreateProject(serverId);
@@ -5267,7 +5264,7 @@ public class WorldGenManager {
     public void requestPreview(String serverId, String previewId, WorldGenProject project, String environment, long seed, String playerUuid) {
         ReSyncFlowClient client = flowClient(serverId);
         if (client == null) {
-            new Notification("World Generation", "ReSync Offline", Notification.Type.ERROR);
+            new Notification("World Generation Unavailable", "Connect To ReSync And Try Again", Notification.Type.ERROR);
             return;
         }
         if (!canMutateWorldGen(serverId)) {
@@ -5281,7 +5278,7 @@ public class WorldGenManager {
             previewController.fail(serverId, previewId);
             String message = exception.getMessage() == null || exception.getMessage().isBlank()
                 ? "Preview Failed" : exception.getMessage();
-            new Notification("World Generation", message, Notification.Type.ERROR);
+            Notification.error("World Generation Unavailable", message, exception);
         }
     }
 
@@ -5332,13 +5329,13 @@ public class WorldGenManager {
                     previewController.fail(normalizedServerId, previewId);
                     String message = failure;
                     executeWorldGenUi(prepared.sourceToken,
-                        () -> new Notification("World Generation", message, Notification.Type.ERROR));
+                        () -> new Notification("World Generation Unavailable", message, Notification.Type.ERROR));
                 }
             });
         } catch (IllegalStateException exception) {
             previewController.fail(normalizedServerId, previewId);
             executeWorldGenUi(prepared.sourceToken,
-                () -> new Notification("World Generation", "Preview Busy", Notification.Type.WARN));
+                () -> new Notification.Builder().message("World Generation Unavailable").description("Preview Busy").type(Notification.Type.WARN).cause(exception).build());
         }
     }
 
@@ -5348,7 +5345,7 @@ public class WorldGenManager {
         if (client == null) {
             traceWorldGenLifecycle(serverId, "worldgen_request", "preview_saved_project", projectId, "", "", -1L,
                 authorityEpoch(serverId), -1L, "rejected", "client_missing", 0, 0, "none", startedAt);
-            new Notification("World Generation", "ReSync Offline", Notification.Type.ERROR);
+            new Notification("World Generation Unavailable", "Connect To ReSync And Try Again", Notification.Type.ERROR);
             return;
         }
         if (!canMutateWorldGen(serverId)) {
@@ -5382,7 +5379,7 @@ public class WorldGenManager {
             traceWorldGenLifecycle(serverId, "worldgen_request", "preview_saved_project", projectId, "", "", -1L,
                 authorityEpoch(serverId), -1L, "failed", "preview_request_exception", 1, 0, "WorldGenNotification",
                 startedAt);
-            new Notification("World Generation", message, Notification.Type.ERROR);
+            Notification.error("World Generation Unavailable", message, exception);
         }
     }
 
@@ -5397,7 +5394,7 @@ public class WorldGenManager {
                 previewController.stop(serverId, previewId);
                 String message = exception.getMessage() == null || exception.getMessage().isBlank()
                     ? "Preview Stop Failed" : exception.getMessage();
-                new Notification("World Generation", message, Notification.Type.ERROR);
+                Notification.error("World Generation Unavailable", message, exception);
             }
         }
     }
@@ -5418,7 +5415,7 @@ public class WorldGenManager {
             return;
         }
         executeWorldGenUi(uiToken, () -> {
-            new Notification("World Generation", message == null || message.isBlank() ? status : message, "ready".equalsIgnoreCase(status) ? Notification.Type.SUCCESS : Notification.Type.ERROR);
+            new Notification("ready".equalsIgnoreCase(status) ? "World Generation" : "World Generation Unavailable", message == null || message.isBlank() ? status : message, "ready".equalsIgnoreCase(status) ? Notification.Type.SUCCESS : Notification.Type.ERROR);
             String uiTarget = "WorldGenNotification";
             if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldGenEditorScreen screen
                 && sameServer(serverId, screen.getActualServerId())) {

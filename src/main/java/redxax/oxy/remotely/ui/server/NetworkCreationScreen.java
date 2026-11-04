@@ -203,7 +203,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                         createdHosted = true;
                     }
                 } catch (RuntimeException error) {
-                    fail(rootMessage(error));
+                    fail(rootMessage(error), error);
                 }
             }
             createNetworkOptions();
@@ -871,7 +871,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         try {
             plan = hosted != null ? null : pendingPlan == null ? plan() : pendingPlan;
         } catch (RuntimeException error) {
-            fail(rootMessage(error));
+            fail(rootMessage(error), error);
             return;
         }
         if (plan != null && plan.hosted()) pendingPlan = plan;
@@ -913,7 +913,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 notification.update().message("Network Created").description(networkName).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message(operation == null ? hostedCreation ? "Network Progress Unavailable" : "Network Creation Failed" : "Network Needs Recovery")
-                    .description(rootMessage(error)).type(operation == null ? Notification.Type.ERROR : Notification.Type.WARN)
+                    .description(rootMessage(error)).cause(error).type(operation == null ? Notification.Type.ERROR : Notification.Type.WARN)
                     .loading(false).autoSlideOut(true).commit();
             }
             if (closed || requestGeneration != generation) return;
@@ -933,7 +933,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 if (localFailure != null) {
                     recoveryNetworkId = localFailure.networkId();
                     createdHosted = false;
-                } else if (operation == null) fail(rootMessage(error));
+                } else if (operation == null) fail(rootMessage(error), error);
                 else {
                     recoveryNetworkId = host.hostedNetworkViewId(operation.status().networkId());
                     createdHosted = true;
@@ -1003,7 +1003,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             ServerScreenHost.NetworkView network = error == null && networks != null
                 ? networks.stream().filter(candidate -> proxyId.equals(candidate.proxyId())).findFirst().orElse(null) : null;
             if (network == null) {
-                new Notification("Network Created", "Open The Network From Server Manager To View Its Topology", Notification.Type.WARN);
+                new Notification.Builder().message("Network Created").description("Open The Network From Server Manager To View Its Topology").type(Notification.Type.WARN).cause(error).build();
                 refreshHeader();
                 return;
             }
@@ -1026,7 +1026,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 try {
                     if (pending != null) host.discardHostedNetwork(pending.command().requestId(), pending.command().networkId());
                 } catch (RuntimeException error) {
-                    fail(rootMessage(error));
+                    fail(rootMessage(error), error);
                     return;
                 }
                 popup.hide();
@@ -1044,7 +1044,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         try {
             host.acknowledgeHostedNetwork(pendingHosted.command().requestId(), pendingHosted.command().networkId());
         } catch (RuntimeException error) {
-            fail(rootMessage(error));
+            fail(rootMessage(error), error);
             return;
         }
         startNewSetup();
@@ -1152,7 +1152,11 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     }
 
     private void fail(String message) {
-        new Notification("Network Setup", message, Notification.Type.ERROR);
+        fail(message, null);
+    }
+
+    private void fail(String message, Throwable failure) {
+        Notification.error("Network Setup Failed", message, failure);
     }
 
     private void cancel() {

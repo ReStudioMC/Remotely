@@ -127,7 +127,7 @@ class GraphEditorCoreWireMutationTest {
         assertTrue(editor.contains("editable && repeatables.available() ? this::handleCoreRepeatableMutation : null"));
         assertTrue(widget.contains("!isCoreWidget() && isFunctionStartOrEnd() && isBoundaryReadOnly()"));
         assertTrue(widget.contains("functionSignatureUnavailable();"));
-        assertTrue(widget.contains("new Notification(\"Core Graph\", \"Function Signature Unavailable\""));
+        assertTrue(widget.contains("new Notification(\"Core Graph Unavailable\", \"Function Signature Unavailable\""));
     }
 
     @Test

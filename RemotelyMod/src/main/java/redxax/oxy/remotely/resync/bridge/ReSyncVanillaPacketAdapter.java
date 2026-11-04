@@ -129,7 +129,7 @@ public class ReSyncVanillaPacketAdapter {
         if (!CHANNEL.equals(payload.type().id())) {
             return null;
         }
-        new Notification("ReSync", "Bridge Payload Discarded", Notification.Type.WARN);
+        new Notification("ReSync Unavailable", "The Server Sent Data That Could Not Be Read. Reconnect And Try Again", Notification.Type.WARN);
         return null;
     }
     //#endif

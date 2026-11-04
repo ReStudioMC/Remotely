@@ -176,7 +176,7 @@ public class NetworkMigrationScreen extends ReScreen {
         DesktopNetworkAccess.capability(remotelyClient).prepareCreation(request, instances, List.of()).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
             preparing = false;
             if (throwable != null) {
-                notification.update().message("Migration Review Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Migration Review Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             notification.update().message("Migration Review Ready").description(prepared.prepared().plan().changes().size() + " Changes").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();

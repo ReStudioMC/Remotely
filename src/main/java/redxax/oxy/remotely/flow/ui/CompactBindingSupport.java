@@ -114,11 +114,11 @@ final class CompactBindingSupport {
                 coreParameters(functionId, "input", shape.inputs()),
                 coreParameters(functionId, "output", shape.outputs()), signature.unknown()));
             if (!ensureCoreBoundaryConnection(session, boundaryCatalog(serverId), functionId)) {
-                new Notification("Function", "Function Boundary Connection Unavailable", Notification.Type.ERROR);
+                new Notification("Function Unavailable", "Function Boundary Connection Unavailable", Notification.Type.ERROR);
                 return false;
             }
             if (!manager.saveCoreGraph(serverId, ReSyncResourceType.FUNCTION, session)) {
-                new Notification("Function", "Function Signature Save Failed", Notification.Type.ERROR);
+                new Notification("Function Unavailable", "Function Signature Save Failed", Notification.Type.ERROR);
                 return false;
             }
             return true;

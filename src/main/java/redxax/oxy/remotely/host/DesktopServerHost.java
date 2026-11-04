@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.host;
 
 import restudio.rescreen.debug.Profiler;
+import restudio.rescreen.util.NotificationDetails;
 import restudio.rebase.backend.ResourceUsage;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.developer.search.BackupStartSearch;
@@ -699,8 +700,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         composition.owner(source, instance);
         bindCollaboration(instance, source).whenComplete((server, failure) -> {
-            if (failure != null) application().execute(() -> application().notify("Collaboration Unavailable",
-                    failure.getMessage() == null ? "Open This Server And Try Sharing Again" : failure.getMessage(), ReSyncNotificationLevel.WARN));
+            if (failure != null) application().execute(() -> application().notify("Collaboration Unavailable", "Open This Server And Try Sharing Again", ReSyncNotificationLevel.WARN, failure));
         });
         return new ServerCollaborationSettingsProvider(composition.runtime(), source);
     }
@@ -1644,7 +1644,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         loadReProxyTarget(value).thenCompose(ReProxyManager::startServer).whenComplete((ignored, error) -> application().execute(() -> {
-            if (error != null) application().notify("Could Not Connect", ReProxyManager.failureMessage(error), ReSyncNotificationLevel.ERROR);
+            if (error != null) application().notify("ReProxy Connection Failed", ReProxyManager.failureMessage(error), ReSyncNotificationLevel.ERROR, error);
             if (onComplete != null) onComplete.run();
             if (ReProxyManager.missingConnection(error)) openServerReProxySettings(ScreenManager.getInstance().getCurrentScreen(), value);
         }));
@@ -1661,7 +1661,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         ReProxyManager.stopServer(target).whenComplete((ignored, error) -> application().execute(() -> {
-            if (error != null) application().notify("Could Not Disconnect", ReProxyManager.failureMessage(error), ReSyncNotificationLevel.ERROR);
+            if (error != null) application().notify("ReProxy Disconnect Failed", ReProxyManager.failureMessage(error), ReSyncNotificationLevel.ERROR, error);
             if (onComplete != null) onComplete.run();
         }));
     }
@@ -2997,8 +2997,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
                 String detail = Objects.requireNonNullElse(cause.getMessage(), "Request Failed");
                 application().execute(() -> {
-                    if (current.getAsBoolean()) application().notify("Hosted Network Refresh Failed",
-                            "Local Networks Remain Available. " + detail, ReSyncNotificationLevel.WARN);
+                    if (current.getAsBoolean()) application().notify("Hosted Network Refresh Failed", "Local Networks Remain Available. " + detail, ReSyncNotificationLevel.WARN, failure);
                 });
                 return localNetworks;
             }
@@ -3050,7 +3049,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     || !Objects.equals(sessionId, studio.getSessionId()) || !Objects.equals(userId, studio.getUserId())) return;
             ServerModels.ClientServerView server = failure == null ? restudioBridgeViews.get(serverId) : null;
             if (server == null || !mergeServerScreen(current, server, false)) {
-                application().notify("Server Unavailable", "Hosted Server Details Could Not Be Opened", ReSyncNotificationLevel.ERROR);
+                application().notify("Server Unavailable", "Hosted Server Details Could Not Be Opened", ReSyncNotificationLevel.ERROR, failure);
             }
         }));
     }
@@ -3873,7 +3872,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         List<Identifier> images = iconManager.loadIconAssetIds();
         if (images.isEmpty()) {
-            application().notify("Icon Customizer", "Icon Assets Are Unavailable", ReSyncNotificationLevel.WARN);
+            application().notify("Icon Customizer Unavailable", "Icon Assets Are Unavailable", ReSyncNotificationLevel.WARN);
             return;
         }
         List<Integer> tints = iconManager.loadIconTints();
@@ -4110,7 +4109,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (remoteHost.isPanelHost()) {
             Instance selected = resolveRemoteInstance(remoteHost, server);
             if (selected == null) {
-                application().notify("Import Server", "Select A Server First", ReSyncNotificationLevel.WARN);
+                application().notify("Server Import Unavailable", "Select A Server First", ReSyncNotificationLevel.WARN);
                 return;
             }
             openRemoteImportExplorer(current, remoteHost, selected);
@@ -4899,7 +4898,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (!view.current() || guest(server) != guest || !guest.capabilities().action("terminal.sendCommand").available()) return;
                 guest.capabilities().sendCommand(guest.view(), command).whenComplete((ignored, failure) -> {
                     if (failure != null) application().execute(() -> {
-                        if (view.current()) application().notify("Command Failed", failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR);
+                        if (view.current()) application().notify("Command Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
                     });
                 });
             });
@@ -4923,7 +4922,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             execution.sendCommand(command).whenComplete((ignored, failure) -> {
                 if (failure == null) return;
                 application().execute(() -> {
-                    if (view.current()) application().notify("Command Failed", failure.getMessage() == null ? "Command Failed" : failure.getMessage(), ReSyncNotificationLevel.ERROR);
+                    if (view.current()) application().notify("Command Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
                 });
             });
         });
@@ -5222,7 +5221,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         CollaborationGuestTarget guest = guest(server);
         if (guest != null) {
             CollaborationReSyncTransport.open(guest, client.getFlowManager(), client.getComposition().scheduler())
-                    .exceptionally(failure -> { application().notify("ReSync Connection Failed", failure.getMessage(), ReSyncNotificationLevel.ERROR); return null; });
+                    .exceptionally(failure -> { application().notify("ReSync Connection Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure); return null; });
             return;
         }
         Instance instance = resolve(server);
@@ -5279,7 +5278,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 : JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance));
         deletion.whenComplete((ignored, failure) -> application().execute(() -> {
             if (failure != null) {
-                application().notify("Delete Server", failure.getMessage(), ReSyncNotificationLevel.ERROR);
+                application().notify("Server Delete Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
                 return;
             }
             application().notify("Delete Server", "Server Deleted", ReSyncNotificationLevel.SUCCESS);

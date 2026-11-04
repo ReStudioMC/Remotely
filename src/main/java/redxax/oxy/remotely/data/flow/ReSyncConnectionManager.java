@@ -17,6 +17,7 @@ import redxax.oxy.remotely.flow.registry.NodeRegistry;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 import restudio.resync.flow.identity.ServerId;
 
 import java.util.ArrayList;
@@ -1142,7 +1143,7 @@ public class ReSyncConnectionManager {
             if (!connectionLifecycleClosed && isCurrentProfileReplacement(replacement)
                 && replacement.expectedOwner().callbacksSuppressed
                 && isOwner(replacement.serverId(), replacement.expectedOwner())) {
-                new Notification("ReSync", "ReSync Connection Couldn't Be Refreshed. Try Again",
+                new Notification("ReSync Unavailable", "ReSync Connection Couldn't Be Refreshed. Try Again",
                     Notification.Type.ERROR);
             }
         });
@@ -1428,7 +1429,7 @@ public class ReSyncConnectionManager {
                     && !pendingProfileReplacements.containsKey(serverId) && isOwner(serverId, owner)) {
                     traceOwnerLifecycle(serverId, "connection_owner_error_callback_executing", owner,
                         "notification_visible");
-                    notificationSink.show("ReSync", normalized, level);
+                    notificationSink.show("ReSync Unavailable", normalized, level);
                 } else {
                     traceOwnerLifecycle(serverId, "connection_owner_error_callback_dropped", owner,
                         "notification_fence_changed");
@@ -2130,7 +2131,7 @@ public class ReSyncConnectionManager {
             return;
         }
         if (apiClient == null) {
-            ScreenManager.getInstance().execute(() -> new Notification("ReSync", "ReSync Isn't Installed/Enabled", Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> new Notification("ReSync Unavailable", "ReSync Isn't Installed/Enabled", Notification.Type.ERROR));
             if (callback != null) {
                 callback.accept(false);
             }
@@ -2143,7 +2144,7 @@ public class ReSyncConnectionManager {
                     String message = response != null && response.message != null && !response.message.isBlank() ? response.message : "Provision Failed";
                     String normalized = normalizeReSyncNotificationMessage(message);
                     Notification.Type type = "ReSync Connection Timed Out".equals(normalized) ? Notification.Type.WARN : Notification.Type.ERROR;
-                    new Notification("ReSync", normalized, type);
+                    new Notification("ReSync Unavailable", normalized, type);
                 }
             });
             if (callback != null) {
@@ -2151,10 +2152,10 @@ public class ReSyncConnectionManager {
             }
         }).exceptionally(error -> {
             ScreenManager.getInstance().execute(() -> {
-                String reason = error != null && error.getMessage() != null ? error.getMessage() : "ProvisionFailed";
+                String reason = error == null ? "ProvisionFailed" : NotificationDetails.describe(error);
                 String normalized = normalizeReSyncNotificationMessage(reason);
                 Notification.Type type = "ReSync Connection Timed Out".equals(normalized) ? Notification.Type.WARN : Notification.Type.ERROR;
-                new Notification("ReSync", normalized, type);
+                new Notification.Builder().message("ReSync Unavailable").description(normalized).type(type).cause(error).build();
             });
             if (callback != null) {
                 callback.accept(false);
@@ -2171,7 +2172,7 @@ public class ReSyncConnectionManager {
             return;
         }
         if (apiClient == null) {
-            ScreenManager.getInstance().execute(() -> new Notification("ReSync", "ReSync Isn't Installed/Enabled", Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> new Notification("ReSync Unavailable", "ReSync Isn't Installed/Enabled", Notification.Type.ERROR));
             if (callback != null) {
                 callback.accept(false);
             }
@@ -2184,7 +2185,7 @@ public class ReSyncConnectionManager {
                     String message = response != null && response.message != null && !response.message.isBlank() ? response.message : "Update Failed";
                     String normalized = normalizeReSyncNotificationMessage(message);
                     Notification.Type type = "ReSync Connection Timed Out".equals(normalized) ? Notification.Type.WARN : Notification.Type.ERROR;
-                    new Notification("ReSync", normalized, type);
+                    new Notification("ReSync Unavailable", normalized, type);
                 }
             });
             if (callback != null) {
@@ -2192,10 +2193,10 @@ public class ReSyncConnectionManager {
             }
         }).exceptionally(error -> {
             ScreenManager.getInstance().execute(() -> {
-                String reason = error != null && error.getMessage() != null ? error.getMessage() : "UpdateFailed";
+                String reason = error == null ? "UpdateFailed" : NotificationDetails.describe(error);
                 String normalized = normalizeReSyncNotificationMessage(reason);
                 Notification.Type type = "ReSync Connection Timed Out".equals(normalized) ? Notification.Type.WARN : Notification.Type.ERROR;
-                new Notification("ReSync", normalized, type);
+                new Notification.Builder().message("ReSync Unavailable").description(normalized).type(type).cause(error).build();
             });
             if (callback != null) {
                 callback.accept(false);

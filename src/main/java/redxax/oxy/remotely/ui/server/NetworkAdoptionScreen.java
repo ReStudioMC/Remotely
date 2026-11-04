@@ -185,7 +185,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         }
         request.whenComplete((updated, error) -> ScreenManager.getInstance().execute(() -> {
                 notification.update().message(error == null ? "Network Scanned" : "Network Scan Failed")
-                    .description(error == null ? proxy.getName() : rootMessage(error))
+                    .description(error == null ? proxy.getName() : rootMessage(error)).cause(error)
                     .type(error == null ? Notification.Type.SUCCESS : Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 if (closed) return;
                 busy = false;
@@ -209,7 +209,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         }
         request.whenComplete((network, error) -> ScreenManager.getInstance().execute(() -> {
             notification.update().message(error == null ? "Network Imported" : "Import Failed")
-                .description(error == null ? network.name() : rootMessage(error))
+                .description(error == null ? network.name() : rootMessage(error)).cause(error)
                 .type(error == null ? Notification.Type.SUCCESS : Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             if (closed) return;
             busy = false;

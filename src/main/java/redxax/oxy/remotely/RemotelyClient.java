@@ -468,9 +468,9 @@ public class RemotelyClient {
     void notifyCloseFailure(Throwable failure, Runnable retry) {
         ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely")).component(RemotelyClient.class)
                 .operation("Close Client").error("Could Not Close Client Resources", failure);
-        host.execute(() -> new Notification.Builder().message("Could Not Close")
+        host.execute(() -> new Notification.Builder().message("Could Not Close Remotely")
                 .description("Client Cleanup Is Incomplete. Retry Close")
-                .type(Notification.Type.WARN).action(retry).build());
+                .type(Notification.Type.WARN).cause(failure).action("Retry Close", retry).build());
     }
 
     private void closeResources() {

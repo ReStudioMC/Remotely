@@ -226,7 +226,7 @@ public class FlowNodeWidget extends NodeWidget {
     }
 
     private void functionSignatureUnavailable() {
-        new Notification("Core Graph", "Function Signature Unavailable", Notification.Type.ERROR);
+        new Notification("Core Graph Unavailable", "Function Signature Unavailable", Notification.Type.ERROR);
     }
 
     private FlowTypeRef functionParameterTypeRef(String pinName, boolean isInput) {

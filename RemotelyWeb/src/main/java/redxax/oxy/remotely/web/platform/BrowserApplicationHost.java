@@ -193,7 +193,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
             return;
         }
         lastReSyncReadinessMessage = value;
-        notify("ReSync", value, ReSyncNotificationLevel.WARN);
+        notify("ReSync Unavailable", value, ReSyncNotificationLevel.WARN);
     }
 
     @Override
@@ -248,12 +248,12 @@ public final class BrowserApplicationHost implements ApplicationHost {
     public void openRemoteFiles(Object parent, Object target) {
         ServerModels.ClientServerView server = target instanceof ServerModels.ClientServerView view ? view : serverView(target);
         if (server == null) {
-            notify("File Explorer", "Remote Files Are Unavailable For This Item", ReSyncNotificationLevel.WARN);
+            notify("Files Unavailable", "Remote Files Are Unavailable For This Item", ReSyncNotificationLevel.WARN);
             return;
         }
         RemotelyClient client = RemotelyClient.INSTANCE;
         if (client == null) {
-            notify("File Explorer", "Remote Files Are Unavailable", ReSyncNotificationLevel.WARN);
+            notify("Files Unavailable", "Remote Files Are Unavailable", ReSyncNotificationLevel.WARN);
             return;
         }
         Screen current = parent instanceof Screen screen ? screen : getCurrentScreen();
@@ -270,7 +270,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
         }
         ServerModels.ClientServerView server = serverView(instance);
         if (server == null || !serverScreenHost(client).mergeServerScreen(current, server, false)) {
-            notify("Terminal", "Terminal Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
+            notify("Terminal Unavailable", "Terminal Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
         }
     }
 
@@ -290,7 +290,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
         ServerModels.ClientServerView server = serverView(instance);
         Screen current = parent instanceof Screen screen ? screen : getCurrentScreen();
         if (server == null || !serverScreenHost(client).mergeServerScreen(current, server, true)) {
-            notify("Development", "Development Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
+            notify("Development Unavailable", "Development Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
         }
     }
 
@@ -299,7 +299,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
         if (client == null || client.getFlowManager() == null) return;
         ServerModels.ClientServerView server = serverView instanceof ServerModels.ClientServerView value ? value : this.serverView(instance);
         if (server == null) {
-            notify("ReSync", "ReSync Studio Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
+            notify("ReSync Unavailable", "ReSync Studio Is Unavailable For This Server", ReSyncNotificationLevel.WARN);
             return;
         }
         ReSyncServerIdentity identity = ReSyncServerIdentity.from(null, server);
@@ -319,13 +319,18 @@ public final class BrowserApplicationHost implements ApplicationHost {
 
     @Override
     public void notify(String title, String message, ReSyncNotificationLevel level) {
+        notify(title, message, level, null);
+    }
+
+    @Override
+    public void notify(String title, String message, ReSyncNotificationLevel level, Throwable failure) {
         Notification.Type type = switch (level == null ? ReSyncNotificationLevel.INFO : level) {
             case ERROR -> Notification.Type.ERROR;
             case WARN -> Notification.Type.WARN;
             case SUCCESS -> Notification.Type.SUCCESS;
             default -> Notification.Type.INFO;
         };
-        new Notification(title == null ? "Remotely" : title, message == null ? "" : message, type);
+        new Notification.Builder().message(title == null ? "Remotely" : title).description(message == null ? "" : message).type(type).cause(failure).build();
     }
 
     @Override
@@ -360,7 +365,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
         if (client instanceof ReSyncLuckPermsClient permissions) {
             screenManager.setScreen(new LuckPermsDashboardScreen(parent, permissions));
         } else {
-            notify("Permissions", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
+            notify("Permissions Unavailable", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
         }
     }
 

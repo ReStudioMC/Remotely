@@ -894,7 +894,7 @@ public final class StartSources implements AutoCloseable {
             if (!currentStartSearch() || !currentParent(parent) || generation != startNavigationGeneration || startBindings.get(scope) != binding
                     || !authority.equals(startAuthority) || !currentStartSource(current, binding)) return;
             if (failure != null) {
-                new Notification("Log Open Failed", rootMessage(failure), Notification.Type.ERROR);
+                Notification.error("Log Open Failed", rootMessage(failure), failure);
                 return;
             }
             Object context = host.iconTarget(current);
@@ -903,7 +903,7 @@ public final class StartSources implements AutoCloseable {
                     : FileExplorerProviders.EditorOpen.REJECTED;
             if (opened.opened()) return;
             if (opened.failed()) {
-                new Notification("Log Open Failed", rootMessage(opened.failure()), Notification.Type.ERROR);
+                Notification.error("Log Open Failed", rootMessage(opened.failure()), opened.failure());
                 return;
             }
             host.application().setScreen(new FileExplorerScreen(parent, context, path.parent(), files.root(), false, files.provider()));
@@ -1094,7 +1094,7 @@ public final class StartSources implements AutoCloseable {
                     || !authority.equals(currentStartAuthority()) || remotelyClient.getApiClient() != startApi || current == null
                     || !currentStartSource(current, binding)) return;
             if (failure != null) {
-                new Notification("File Open Failed", rootMessage(failure), Notification.Type.ERROR);
+                Notification.error("File Open Failed", rootMessage(failure), failure);
                 return;
             }
             Object context = host.iconTarget(server);
@@ -1103,7 +1103,7 @@ public final class StartSources implements AutoCloseable {
                     : FileExplorerProviders.EditorOpen.REJECTED;
             if (opened.opened()) return;
             if (opened.failed()) {
-                new Notification("File Open Failed", rootMessage(opened.failure()), Notification.Type.ERROR);
+                Notification.error("File Open Failed", rootMessage(opened.failure()), opened.failure());
                 return;
             }
             host.application().setScreen(new FileExplorerScreen(parent, context, entry.path().parent(), files.root(), false, files.provider()));

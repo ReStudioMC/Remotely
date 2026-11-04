@@ -510,7 +510,7 @@ final class AgentDirectoryPanel {
                 preparing = null;
                 displayed = "";
                 if (!active || expected != generation || directoryOwner != owner) return;
-                if (failure != null) { notice("Agent Setup Unavailable", error(failure), true); return; }
+                if (failure != null) { notice("Agent Setup Unavailable", error(failure), failure); return; }
                 operate(() -> {
                     requireCandidate(candidate);
                     requireInstallation(installed);
@@ -720,7 +720,7 @@ final class AgentDirectoryPanel {
         if (!sameOwner(operation)) return;
         if (failure != null) {
             if (sameOperation(operation)) saveOperation = null;
-            notice("Profile Not Saved", error(failure), true);
+            notice("Profile Not Saved", error(failure), failure);
             return;
         }
         if (operation.select() && sameForm(operation) && currentCommit(operation, value)) {
@@ -743,8 +743,8 @@ final class AgentDirectoryPanel {
             edited();
         }
         if (sameOperation(operation)) saveOperation = null;
-        notice("Profile Saved", selectionFailure != null ? "Selection Failed. " + error(selectionFailure)
-                : current && operation.select() ? "Open Conversation To Connect" : operation.profile().title(), selectionFailure != null);
+        notice(selectionFailure == null ? "Profile Saved" : "Agent Selection Failed", selectionFailure != null ? "Selection Failed. " + error(selectionFailure)
+                : current && operation.select() ? "Open Conversation To Connect" : operation.profile().title(), selectionFailure);
         if (current && operation.select() && selectionFailure == null) selectTab.accept("Conversation");
     }
 
@@ -964,7 +964,7 @@ final class AgentDirectoryPanel {
         pending.whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
             finished[0] = true;
             progress.update().message(failure == null ? "Agent Installed" : "Agent Installation Failed")
-                    .description(failure == null ? title + " Is Ready To Select" : error(failure))
+                    .description(failure == null ? title + " Is Ready To Select" : error(failure)).cause(failure)
                     .type(failure == null ? Notification.Type.SUCCESS : Notification.Type.ERROR).loading(false).autoSlideOut(true).progress(-1, -1).commit();
             if (active && expected == generation && directoryOwner == owner) displayed = "";
         }));
@@ -974,16 +974,18 @@ final class AgentDirectoryPanel {
         long expected = generation;
         pending.whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
             if (!active || expected != generation) return;
-            if (failure != null || !success.isBlank()) notice(failure == null ? success : "Agent Action Failed", failure == null ? "" : error(failure), failure != null);
+            if (failure != null || !success.isBlank()) notice(failure == null ? success : "Agent Action Failed", failure == null ? "" : error(failure), failure);
             displayed = "";
         }));
     }
 
     private void operate(Runnable operation) {
-        try { operation.run(); } catch (RuntimeException failure) { notice("Agent Action Failed", error(failure), true); }
+        try { operation.run(); } catch (RuntimeException failure) { notice("Agent Action Failed", error(failure), failure); }
     }
 
-    private static void notice(String title, String detail, boolean failure) { new Notification(title, detail, failure ? Notification.Type.ERROR : Notification.Type.INFO); }
+    private static void notice(String title, String detail, Throwable failure) {
+        new Notification.Builder().message(title).description(detail).type(failure == null ? Notification.Type.INFO : Notification.Type.ERROR).cause(failure).build();
+    }
     private static String error(Throwable failure) {
         Throwable cause = failure;
         while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();

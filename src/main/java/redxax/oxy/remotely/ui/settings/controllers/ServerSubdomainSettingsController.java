@@ -238,12 +238,12 @@ public final class ServerSubdomainSettingsController {
                         value = result.value();
                         member = result.member();
                         loaded = true;
-                        if (member) new Notification("Network Address", "Manage This Address From The Network", Notification.Type.WARN);
+                        if (member) new Notification.Builder().message("Address Managed By Network").description("Manage This Address From The Network").type(Notification.Type.WARN).cause(failure).build();
                         else new Notification("Subdomain Updated", value.fullDomain(), Notification.Type.SUCCESS);
                     } else {
                         error = message(failure);
                         loaded = false;
-                        new Notification("Subdomain Update Failed", error, Notification.Type.ERROR);
+                        Notification.error("Subdomain Update Failed", error, failure);
                     }
                     rows();
                     changed.run();

@@ -70,7 +70,7 @@ public class PackContentSettingsController {
                     new Notification("Pack Content Refreshed", count + " Workspaces", Notification.Type.SUCCESS);
                 })
         ).exceptionally(e -> {
-            ScreenManager.getInstance().execute(() -> new Notification("Refresh Failed", e.getMessage(), Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> Notification.error("Pack Content Refresh Failed", e));
             return null;
         });
     }

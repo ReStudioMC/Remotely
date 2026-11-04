@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
 import redxax.oxy.remotely.collaboration.CollaborationServerSources;
+import restudio.rescreen.util.NotificationDetails;
 
 import restudio.rebase.platform.ExternalOpenResult;
 
@@ -752,7 +753,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         startReProxyOperation(server)
                 .whenComplete((ignored, failure) -> execute(() -> {
                     if (failure != null) {
-                        application.notify("ReProxy Start Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
+                        application.notify("ReProxy Start Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
                         return;
                     }
                     if (onComplete != null) onComplete.run();
@@ -775,7 +776,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         stopReProxyOperation(server)
                 .whenComplete((ignored, failure) -> execute(() -> {
                     if (failure != null) {
-                        application.notify("ReProxy Stop Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
+                        application.notify("ReProxy Stop Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
                         return;
                     }
                     if (onComplete != null) onComplete.run();
@@ -1222,7 +1223,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         ServerIconManager iconManager = new ServerIconManager(iconProvider);
         List<Identifier> icons = iconManager.loadIconAssetIds();
         if (icons.isEmpty()) {
-            application.notify("Icon Customizer", "Icon Assets Are Unavailable", ReSyncNotificationLevel.WARN);
+            application.notify("Icon Customizer Unavailable", "Icon Assets Are Unavailable", ReSyncNotificationLevel.WARN);
             return;
         }
         HostContext context = captureContext();
@@ -1239,7 +1240,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             ServerIconProvider.Customization customization = new ServerIconProvider.Customization(selection.image(), selection.tint(), selection.rendered());
             iconManager.customizeIcon(server, host, customization, guardedCompletion).whenComplete((ignored, failure) -> execute(() -> {
                 if (!isCurrent(context) || failure == null) return;
-                application.notify("Icon Customizer", failureMessage(failure), ReSyncNotificationLevel.WARN);
+                application.notify("Icon Customizer Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
             }));
         });
         current.addDrawableChild(popup);
@@ -1432,7 +1433,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         browserApi.getServer(serverId).whenComplete((server, failure) -> execute(() -> {
             if (!isCurrent(context)) return;
             if (failure != null || server == null) {
-                application.notify("Server", "Server Is Unavailable", ReSyncNotificationLevel.WARN);
+                application.notify("Server Unavailable", "Server Is Unavailable", ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             mergeServerScreen(current, server, false);
@@ -1572,7 +1573,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         restudioServers().whenComplete((servers, failure) -> execute(() -> {
             if (!isCurrent(context)) return;
             if (failure != null) {
-                application.notify("File Explorer", failureMessage(failure), ReSyncNotificationLevel.WARN);
+                application.notify("Files Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             List<ServerModels.ClientServerView> available = servers == null ? List.of() : servers.stream()
@@ -1581,7 +1582,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     .filter(this::isVisibleExplorerServer)
                     .toList();
             if (available.isEmpty()) {
-                application.notify("File Explorer", "No ReStudio Servers Are Available", ReSyncNotificationLevel.WARN);
+                application.notify("Files Unavailable", "No ReStudio Servers Are Available", ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             BrowserRemotelyServerApi browserApi = browserApi();
@@ -1779,7 +1780,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     if (failure == null) return;
                     execute(() -> {
                         if (!view.current() || !isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || collaborationGuest(server) != guest) return;
-                        application.notify("Command Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
+                        application.notify("Command Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
                     });
                 });
             });
@@ -2178,7 +2179,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (shared(server)) {
             CollaborationGuestTarget guest = collaborationGuest(server);
             if (guest != null) CollaborationReSyncTransport.open(guest, flowManager, scheduler)
-                    .exceptionally(failure -> { application.notify("ReSync Connection Failed", failure.getMessage(), ReSyncNotificationLevel.ERROR); return null; });
+                    .exceptionally(failure -> { application.notify("ReSync Connection Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure); return null; });
             return;
         }
         if (demo()) {
@@ -2214,7 +2215,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             HostContext context = captureContext();
             browserApi().demoPreview(serverId(server)).whenComplete((preview, failure) -> execute(() -> {
                 if (!isCurrent(context)) return;
-                if (failure != null) application.notify("Configuration Preview Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN);
+                if (failure != null) application.notify("Configuration Preview Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
                 else openServerConfiguration(current, (Object) server);
             }));
             return;
@@ -2377,8 +2378,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                         throw new IllegalStateException(failure);
                     }
                     if (failure == null || !isCurrent(context)) return null;
-                    application.notify("Server Properties Unavailable", "Could Not Load Server Properties. Existing Values Were Kept.",
-                            ReSyncNotificationLevel.WARN);
+                    application.notify("Server Properties Unavailable", "Could Not Load Server Properties. Existing Values Were Kept.", ReSyncNotificationLevel.WARN, failure);
                     return null;
                 });
     }
@@ -2397,9 +2397,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 throw new IllegalStateException(failure);
             }
             if (!isCurrent(context)) return fallback.get();
-            application.notify("Server Configuration Partially Unavailable",
-                    (operation == null || operation.isBlank() ? "Some Configuration" : operation) + " Could Not Be Loaded. Available Settings Remain Open.",
-                    ReSyncNotificationLevel.WARN);
+            application.notify("Server Configuration Partially Unavailable", (operation == null || operation.isBlank() ? "Some Configuration" : operation) + " Could Not Be Loaded. Available Settings Remain Open.", ReSyncNotificationLevel.WARN, failure);
             return fallback.get();
         });
     }
@@ -2673,8 +2671,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     }
                     if (failure == null) return files == null ? List.<String>of() : files;
                     if (!isCurrent(context)) return List.<String>of();
-                    application.notify("Server File Discovery Unavailable", "Could Not Load The Server File List. Settings Remain Available.",
-                            ReSyncNotificationLevel.WARN);
+                    application.notify("Server File Discovery Unavailable", "Could Not Load The Server File List. Settings Remain Available.", ReSyncNotificationLevel.WARN, failure);
                     return List.<String>of();
                 });
     }
@@ -2828,7 +2825,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 execute(() -> {
                     if (!isCurrent(context)) return;
                     if (failure != null) {
-                        application.notify("Duplicate Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
+                        application.notify("Duplicate Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
                         return;
                     }
                     handleDuplicate(serverId(server), copy, false, context);
@@ -2862,7 +2859,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             serverApi.duplicateStatus(serverId, result.intentId()).whenComplete((next, failure) -> execute(() -> {
                 if (!isCurrent(context)) return;
                 if (failure != null) {
-                    application.notify("Duplicate Status", failureMessage(failure), ReSyncNotificationLevel.WARN);
+                    application.notify("Duplication Status Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
                     return;
                 }
                 handleDuplicate(serverId, next, true, context);
@@ -2878,7 +2875,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 execute(() -> {
                     if (!isCurrent(context)) return;
                     if (failure != null) {
-                        application.notify("Delete Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR);
+                        application.notify("Delete Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
                         return;
                     }
                     ServerUiCapabilityProvider retiredCapabilities = capabilityProviders.remove(serverId(server));
@@ -3259,16 +3256,16 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             provider.refresh(server).whenComplete((ignored, failure) -> execute(() -> {
                 if (!isCurrent(context)) return;
                 if (failure != null) {
-                    application.notify("Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN);
+                    application.notify("Action Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
                     return;
                 }
                 ServerUiCapabilityProvider.Availability refreshed = provider.availability(server, action);
                 if (refreshed.available() && isCurrent(context)) operation.run();
-                else application.notify("Unavailable", refreshed.reason(), ReSyncNotificationLevel.WARN);
+                else application.notify("Action Unavailable", refreshed.reason(), ReSyncNotificationLevel.WARN, failure);
             }));
             return;
         }
-        application.notify("Unavailable", availability.reason(), ReSyncNotificationLevel.WARN);
+        application.notify("Action Unavailable", availability.reason(), ReSyncNotificationLevel.WARN);
     }
 
     private <T> Async<T> capabilityOperation(ServerModels.ClientServerView server, String action, Supplier<Async<T>> operation) {

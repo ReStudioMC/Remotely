@@ -857,9 +857,8 @@ public final class AgentSettingsController {
                         service().directory().save(saved.withToggles(committedProfile), service().directory().snapshot().saved().revision())
                                 .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                                     if (!active || session != owner) return;
-                                    new Notification(failure == null ? "Read Access Saved" : "Read Access Not Saved", failure == null
-                                            ? "Your Read Choices Apply Now" : "The Read Choices Apply To This Conversation. Reload The Profile Before Saving Again",
-                                            failure == null ? Notification.Type.INFO : Notification.Type.ERROR);
+                                    new Notification.Builder().message(failure == null ? "Read Access Saved" : "Read Access Not Saved").description(failure == null
+                                            ? "Your Read Choices Apply Now" : "The Read Choices Apply To This Conversation. Reload The Profile Before Saving Again").type(failure == null ? Notification.Type.INFO : Notification.Type.ERROR).cause(failure).build();
                                 }));
                     }), AgentForm.Role.PRIMARY).onClose(this::closeDetails).build();
             present.accept(detailPopup);
@@ -1083,7 +1082,7 @@ public final class AgentSettingsController {
 
     private void changeAccess(AgentProfile.Access mode) {
         operate(() -> applyAccess(service(), mode, failure -> ScreenManager.getInstance().execute(() -> {
-            if (active) new Notification("Agent Access Not Saved", message(failure), Notification.Type.ERROR);
+            if (active) Notification.error("Agent Access Not Saved", message(failure), failure);
         })));
     }
 
@@ -1111,7 +1110,7 @@ public final class AgentSettingsController {
                 if (saved == null) throw new IllegalStateException("Saved Profile Is Unavailable");
                 service().directory().save(saved.withToggles(profile.toggles()), service().directory().snapshot().saved().revision())
                         .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                            if (failure != null && active) new Notification("Profile Access Not Saved", message(failure), Notification.Type.ERROR);
+                            if (failure != null && active) Notification.error("Profile Access Not Saved", message(failure), failure);
                         }));
             }
             persistConfig();
@@ -1144,7 +1143,7 @@ public final class AgentSettingsController {
             return null;
         }).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             savingConfig = false;
-            if (failure != null && active) new Notification("Agent Preferences Not Saved", message(failure), Notification.Type.ERROR);
+            if (failure != null && active) Notification.error("Agent Preferences Not Saved", message(failure), failure);
             if (configSavePending) persistConfig();
         }));
     }
@@ -1222,7 +1221,7 @@ public final class AgentSettingsController {
         } catch (RuntimeException failure) {
             pendingOpen = null;
             status.setDescription(message(failure));
-            new Notification("Agent Connection Failed", message(failure), Notification.Type.ERROR);
+            Notification.error("Agent Connection Failed", message(failure), failure);
         }
     }
 
@@ -1274,7 +1273,7 @@ public final class AgentSettingsController {
         } catch (RuntimeException failure) {
             packStamp = null;
             grantStamp = null;
-            new Notification("Agent Action Failed", message(failure), Notification.Type.ERROR);
+            Notification.error("Agent Action Failed", message(failure), failure);
         }
         nextRefresh = 0;
     }
@@ -1327,8 +1326,8 @@ public final class AgentSettingsController {
                 if (requireSession() != owner) throw new IllegalStateException("Agent Session Changed");
                 owner.cancel(id).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!active || session != owner) return;
-                    if (failure != null || !Boolean.TRUE.equals(accepted)) new Notification("Task Not Cancelled", failure == null
-                            ? "The Owner Did Not Accept Cancellation" : message(failure), Notification.Type.ERROR);
+                    if (failure != null || !Boolean.TRUE.equals(accepted)) Notification.error("Task Not Cancelled", failure == null
+                            ? "The Owner Did Not Accept Cancellation" : message(failure), failure);
                     nextRefresh = 0;
                 }));
             }));

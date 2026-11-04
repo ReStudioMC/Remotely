@@ -258,7 +258,7 @@ public class ReProxySettingsController {
             loadError = "Load timed out";
             loadStartedAt = 0L;
             ScreenManager.getInstance().execute(() -> {
-                if (!closed) new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                if (!closed) new Notification("ReProxy Addresses Could Not Load", loadError, Notification.Type.ERROR);
             });
             refreshReProxyTab();
         }
@@ -291,7 +291,7 @@ public class ReProxySettingsController {
                         loadError = null;
                     } else {
                         loadError = sanitizeError(error);
-                        new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                        Notification.error("ReProxy Addresses Could Not Load", loadError, error);
                     }
                     loadingData = false;
                     loadStartedAt = 0L;
@@ -453,7 +453,7 @@ public class ReProxySettingsController {
         builder.addTitleAction("Create", () -> {
             String subdomain = normalizeSubdomain(subdomainInput.getText());
             if (subdomain.isBlank()) {
-                new Notification("Create Failed", "Subdomain Required", Notification.Type.ERROR);
+                new Notification("Address Creation Failed", "Enter A Subdomain Before Creating The Address", Notification.Type.ERROR);
                 return;
             }
             playSound(Sound.CREATE);
@@ -507,7 +507,7 @@ public class ReProxySettingsController {
                         loadData();
                     } else {
                         String message = sanitizeError(error);
-                        new Notification(isLimitError(message) ? "Limit Reached" : "Domain Taken", message, Notification.Type.ERROR);
+                        Notification.error(isLimitError(message) ? "Limit Reached" : "Domain Taken", message, error);
                     }
                     refreshReProxyTab();
                 }));
@@ -529,7 +529,7 @@ public class ReProxySettingsController {
                         new Notification("Domain Deleted", safeDomain(domain), Notification.Type.SUCCESS);
                         loadData();
                     } else {
-                        new Notification("Delete Failed", sanitizeError(error), Notification.Type.ERROR);
+                        Notification.error("Address Delete Failed", sanitizeError(error), error);
                     }
                     refreshReProxyTab();
                 }));
@@ -553,7 +553,7 @@ public class ReProxySettingsController {
                         }
                         loadData();
                     } else {
-                        new Notification("Stop Failed", sanitizeError(error), Notification.Type.ERROR);
+                        Notification.error("ReProxy Stop Failed", sanitizeError(error), error);
                     }
                     refreshReProxyTab();
                 }));

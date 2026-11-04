@@ -186,13 +186,13 @@ public class ServerGameRulesSettingsController {
             if (cleaned) return;
             if (!lease.current()) {
                 if (shownLease == lease) { restoreRule(key); refreshRules(); }
-                new Notification("Error", "Connection Changed Before The Rule Was Confirmed", Notification.Type.ERROR);
+                Notification.error("Game Rule Could Not Save", "Connection Changed Before The Rule Was Confirmed", failure);
                 return;
             }
             if (failure != null) {
                 if (shownLease == lease) restoreRule(key);
                 setStatus("Failed To Set " + key);
-                new Notification("Error", "Failed To Set " + key + ": " + failure.getMessage(), Notification.Type.ERROR);
+                Notification.error("Game Rule Could Not Save", failure);
             } else if (shownLease == lease) shownValues.put(key, value);
             refreshRules();
         }));

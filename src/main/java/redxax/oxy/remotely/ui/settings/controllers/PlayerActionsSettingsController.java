@@ -130,7 +130,7 @@ public class PlayerActionsSettingsController {
                 });
             }).exceptionally(e -> {
                 ScreenManager.getInstance().execute(() -> {
-                    if (!closed) new Notification("Error", "Failed To Save Actions: " + e.getMessage(), Notification.Type.ERROR);
+                    if (!closed) Notification.error("Player Actions Could Not Save", e);
                 });
                 return null;
             });
@@ -231,7 +231,7 @@ public class PlayerActionsSettingsController {
             if (closed || deletingAction) return;
             PlayerAction action = findAction(actionUuid);
             if (action == null || !confirmed.name.equals(action.name) || !confirmed.icon.equals(action.icon) || !confirmed.command.equals(action.command)) {
-                new Notification("Error", "Action Changed. Open Delete Again To Confirm.", Notification.Type.ERROR);
+                new Notification("Action Changed Before Deletion", "Action Changed. Open Delete Again To Confirm.", Notification.Type.ERROR);
                 popup.hide();
                 return;
             }
@@ -310,14 +310,14 @@ public class PlayerActionsSettingsController {
             String command = commandField.getText().trim();
 
             if (name.isEmpty() || icon.isEmpty() || command.isEmpty()) {
-                new Notification("Error", "All Fields Are Required.", Notification.Type.ERROR);
+                new Notification("Player Action Incomplete", "All Fields Are Required.", Notification.Type.ERROR);
                 return;
             }
 
             List<PlayerAction> currentActions = new ArrayList<>(loadedActions);
             if (isEditing) {
                 if (!replaceAction(currentActions, actionUuid, name, icon, command)) {
-                    new Notification("Error", "Action No Longer Exists.", Notification.Type.ERROR);
+                    new Notification("Player Action Removed", "Action No Longer Exists.", Notification.Type.ERROR);
                     builder.getWidget().setVisible(false);
                     refreshActions();
                     return;

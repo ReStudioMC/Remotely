@@ -554,8 +554,8 @@ public final class ServerCollaborationSettingsController {
     }
 
     private void failure(String title, Throwable error) {
-        String message = error == null || error.getMessage() == null ? "Collaboration Request Failed" : error.getMessage();
-        new Notification(title + " Failed", message, Notification.Type.ERROR);
+        new Notification.Builder().message(title + " Failed").description("The Collaboration Request Could Not Finish. Refresh And Try Again")
+                .type(Notification.Type.ERROR).cause(error).key("collaboration.request.failed").build();
     }
 
     private void refreshTab() {

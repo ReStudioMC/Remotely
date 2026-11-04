@@ -64,11 +64,11 @@ public final class WorldResourceCreator {
         Runnable create = () -> {
                 String worldName = safeText(worldInput.getText()).trim();
                 if (!WorldUiSupport.isValidSimpleId(worldName)) {
-                    new Notification("World", "Invalid World Name", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Enter A World Name With Letters, Numbers, Underscores Or Hyphens", Notification.Type.ERROR);
                     return;
                 }
                 if (worldExists(manager, serverId, worldName)) {
-                    new Notification("World", "World Exists", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Choose Another World Name", Notification.Type.ERROR);
                     return;
                 }
                 GeneratorOption generatorOption = selectedGenerator[0];
@@ -121,7 +121,7 @@ public final class WorldResourceCreator {
         Runnable delete = () -> {
                 String fallbackWorld = safeText(fallbackInput.getText()).trim();
                 if (!WorldUiSupport.containsIgnoreCase(fallbackOptions, fallbackWorld)) {
-                    new Notification("World", "Unknown Fallback World", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Select A World From The Fallback List", Notification.Type.ERROR);
                     return;
                 }
                 manager.deleteWorld(serverId, worldName, deleteFiles.getValue(), fallbackWorld);

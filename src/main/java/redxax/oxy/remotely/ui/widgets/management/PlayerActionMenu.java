@@ -161,7 +161,7 @@ public final class PlayerActionMenu {
                         target.setDescription(result.outcome() == PlayerActionResult.Outcome.SUBMITTED ? "Sent. Awaiting Confirmation" : "Outcome Unknown");
                     } else {
                         target.setDescription("Command Not Confirmed. Refresh Before Trying Again");
-                        new Notification("Command Not Confirmed", failure != null ? "Refresh Before Trying Again" : result == null ? "No Result Received" : result.reason(), Notification.Type.ERROR);
+                        Notification.error("Command Not Confirmed", failure != null ? "Refresh Before Trying Again" : result == null ? "No Result Received" : result.reason(), failure);
                     }
                 }));
     }
@@ -215,7 +215,7 @@ public final class PlayerActionMenu {
                             target.setDescription(detail);
                             target.setAccent(ThemeManager.getAccent("danger"));
                             submit[0].setActive(false);
-                            new Notification("Action Not Confirmed", detail, Notification.Type.ERROR);
+                            Notification.error("Action Not Confirmed", detail, failure);
                         }
                     }));
         }).build();

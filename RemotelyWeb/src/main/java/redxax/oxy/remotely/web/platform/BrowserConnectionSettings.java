@@ -246,7 +246,7 @@ final class BrowserConnectionSettings {
     }
 
     private static void error(String message) {
-        new Notification("Connection Access", message, Notification.Type.ERROR);
+        new Notification("Connection Access Failed", message, Notification.Type.ERROR);
     }
 
     private record Connection(ServerModels.ClientServerView server, RemotelyServerApi.ServerCapabilities capabilities) {

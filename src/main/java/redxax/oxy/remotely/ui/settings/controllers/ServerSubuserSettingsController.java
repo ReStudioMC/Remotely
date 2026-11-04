@@ -198,7 +198,7 @@ public class ServerSubuserSettingsController {
             loadError = "Load timed out";
             updateLoadingState();
             ScreenManager.getInstance().execute(() -> {
-                if (!closed) new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                if (!closed) new Notification("Server Access Could Not Load", loadError, Notification.Type.ERROR);
             });
         }
         if (!dataLoaded && !loadingData && safe(loadError).isBlank()) {
@@ -225,7 +225,7 @@ public class ServerSubuserSettingsController {
                     loadError = "Load timed out";
                     loadStartedAt = 0L;
                     updateLoadingState();
-                    new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                    new Notification("Server Access Could Not Load", loadError, Notification.Type.ERROR);
                     refreshSubusers();
                 }));
         AsyncTools.withTimeout(AsyncTools.combine(subuserFeature.getSubusers(), subuserFeature.getSystemPermissions(), (subusers, permissions) -> {
@@ -247,7 +247,7 @@ public class ServerSubuserSettingsController {
                         loadError = null;
                     } else {
                         loadError = sanitizeError(error);
-                        new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                        Notification.error("Server Access Could Not Load", loadError, error);
                     }
                     loadingData = false;
                     loadStartedAt = 0L;
@@ -432,7 +432,7 @@ public class ServerSubuserSettingsController {
                 .thenAccept(subuser -> ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
                     if (subuser == null) {
-                        new Notification("Add Failed", "Server returned an error", Notification.Type.ERROR);
+                        new Notification("Subuser Add Failed", "The Server Did Not Confirm This Change. Refresh And Try Again", Notification.Type.ERROR);
                         loadingAction = false;
                         updateLoadingState();
                         return;
@@ -450,7 +450,7 @@ public class ServerSubuserSettingsController {
                 .exceptionally(error -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Add Failed", sanitizeError(error), Notification.Type.ERROR);
+                        Notification.error("Subuser Add Failed", sanitizeError(error), error);
                         loadingAction = false;
                         updateLoadingState();
                     });
@@ -467,7 +467,7 @@ public class ServerSubuserSettingsController {
                 .thenAccept(updated -> ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
                     if (updated == null) {
-                        new Notification("Update Failed", "Server returned an error", Notification.Type.ERROR);
+                        new Notification("Permissions Update Failed", "The Server Did Not Confirm This Change. Refresh And Try Again", Notification.Type.ERROR);
                         loadingAction = false;
                         updateLoadingState();
                         return;
@@ -485,7 +485,7 @@ public class ServerSubuserSettingsController {
                 .exceptionally(error -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Update Failed", sanitizeError(error), Notification.Type.ERROR);
+                        Notification.error("Permissions Update Failed", sanitizeError(error), error);
                         loadingAction = false;
                         updateLoadingState();
                     });
@@ -512,7 +512,7 @@ public class ServerSubuserSettingsController {
                 .exceptionally(error -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Delete Failed", sanitizeError(error), Notification.Type.ERROR);
+                        Notification.error("Subuser Delete Failed", sanitizeError(error), error);
                         loadingAction = false;
                         updateLoadingState();
                     });

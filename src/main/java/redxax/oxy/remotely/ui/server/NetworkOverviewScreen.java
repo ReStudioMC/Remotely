@@ -286,7 +286,7 @@ public class NetworkOverviewScreen extends ReScreen {
         try {
             policy = new NetworkSharedDataPolicy(chatChannelMode, commaSet(chatChannels), chatRetentionMillis, resourceTypeMode, commaSet(resourceTypes), pathSyncs, resourceConflictPolicy, maximumPayloadBytes);
         } catch (IllegalArgumentException exception) {
-            new Notification("Path Sync Invalid", exception.getMessage(), Notification.Type.ERROR);
+            Notification.error("Path Sync Invalid", exception);
             return;
         }
         boolean nameChanged = !name.equals(network.name());
@@ -306,7 +306,7 @@ public class NetworkOverviewScreen extends ReScreen {
         save.whenComplete((updated, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null) {
-                notification.update().message("Save Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Network Settings Save Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refresh();
                 return;
             }
@@ -478,14 +478,14 @@ public class NetworkOverviewScreen extends ReScreen {
                     try {
                         connection = new NetworkEditorConnection(endpoint[0], credential[0], enrollmentToken[0]);
                     } catch (RuntimeException failure) {
-                        new Notification("Connection Details Invalid", rootMessage(failure), Notification.Type.ERROR);
+                        Notification.error("Connection Details Invalid", rootMessage(failure), failure);
                         return;
                     }
                     clear.run();
                     long generation = ++resourceGeneration;
                     provider.configureOperator(networkId, connection).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                         if (generation != resourceGeneration || !networkChangeListenerRegistered) return;
-                        if (failure != null) new Notification("Network Connection Failed", rootMessage(failure), Notification.Type.ERROR);
+                        if (failure != null) Notification.error("Network Connection Failed", rootMessage(failure), failure);
                         if (failure == null) runtimeSnapshot = null;
                         resourceErrors.clear();
                         refresh();
@@ -517,7 +517,7 @@ public class NetworkOverviewScreen extends ReScreen {
                         canonicalId = UUID.fromString(serverId[0].trim()).toString();
                         if (apiKey[0].isBlank()) throw new IllegalArgumentException("ReSync API Key Is Required");
                     } catch (RuntimeException failure) {
-                        new Notification("Connection Details Invalid", rootMessage(failure), Notification.Type.ERROR);
+                        Notification.error("Connection Details Invalid", rootMessage(failure), failure);
                         return;
                     }
                     String key = apiKey[0];
@@ -563,7 +563,7 @@ public class NetworkOverviewScreen extends ReScreen {
                     resourceConnection(nodeId);
                 } else {
                     resourceErrors.put(nodeId, message);
-                    new Notification("Resources Unavailable", message, Notification.Type.ERROR);
+                    Notification.error("Resources Unavailable", message, failure);
                 }
             }
             syncResourceRows();
@@ -636,7 +636,7 @@ public class NetworkOverviewScreen extends ReScreen {
         if (networkSupports(operation)) return true;
         NetworkOverviewProvider.NetworkCapability capability = capabilities.get(operation);
         String reason = capability == null || capability.reason().isBlank() ? "Network Operation Is Unavailable" : capability.reason();
-        new Notification("Unavailable", reason, Notification.Type.WARN);
+        new Notification("Action Unavailable", reason, Notification.Type.WARN);
         return false;
     }
 
@@ -838,7 +838,7 @@ public class NetworkOverviewScreen extends ReScreen {
                 popup[0].hide();
                 syncPathSyncRows();
             } catch (RuntimeException exception) {
-                new Notification("Path Sync Invalid", rootMessage(exception), Notification.Type.ERROR);
+                Notification.error("Path Sync Invalid", rootMessage(exception), exception);
             }
         };
         PopupWidget.Builder builder = new PopupWidget.Builder(existing == null ? "Add Path Sync" : "Edit " + existing.name()).width(360).setResizable(true).setExpandWithDropdowns(true).onClose(() -> popup[0].hide());
@@ -1380,7 +1380,8 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.memberLifecycle(networkId, member.nodeId(), operation, operationProgress(notification, "Server")).whenComplete((job, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null || job == null || job.status() != NetworkLifecycleStatus.SUCCEEDED) {
-                notification.update().message("Server Action Failed").description(throwable == null ? job == null ? "The server action did not finish" : job.message() : rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Server Action Failed").description(throwable == null ? job == null ? "The server action did not finish" : job.message() : rootMessage(throwable)).cause(throwable)
+                        .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message(operation == NetworkLifecycleOperation.START ? "Server Started" : "Server Stopped").description(displayName(member)).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
@@ -1560,7 +1561,7 @@ public class NetworkOverviewScreen extends ReScreen {
             validatePathSyncDraft(draft);
             pathSyncs = draft;
         } catch (RuntimeException exception) {
-            new Notification("Path Sync Invalid", rootMessage(exception), Notification.Type.ERROR);
+            Notification.error("Path Sync Invalid", rootMessage(exception), exception);
         }
         syncPathSyncRows();
     }
@@ -1805,7 +1806,7 @@ public class NetworkOverviewScreen extends ReScreen {
                 popup[0].hide();
                 attachExternal(name[0], address[0], parsePort(port[0]), parseCapacity(capacity[0]), joinRule[0]);
             } catch (RuntimeException exception) {
-                new Notification("Server Details Invalid", rootMessage(exception), Notification.Type.ERROR);
+                Notification.error("Server Details Invalid", rootMessage(exception), exception);
             }
         };
         PopupWidget.Builder builder = new PopupWidget.Builder("Register External Server").width(280).setExpandWithDropdowns(true).onClose(() -> popup[0].hide())
@@ -1896,7 +1897,7 @@ public class NetworkOverviewScreen extends ReScreen {
                 popup[0].hide();
                 syncRoutingRows();
             } catch (RuntimeException exception) {
-                new Notification("Join Rule Invalid", rootMessage(exception), Notification.Type.ERROR);
+                Notification.error("Join Rule Invalid", rootMessage(exception), exception);
             }
         };
         PopupWidget.Builder builder = new PopupWidget.Builder(existing == null ? "Add Join Rule" : "Edit " + existing.name()).width(390).setResizable(true).setExpandWithDropdowns(true).onClose(() -> popup[0].hide());
@@ -2000,7 +2001,7 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.preflight(networkId).whenComplete((report, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null) {
-                notification.update().message("Player Join Check Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Player Join Check Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refresh();
                 return;
             }
@@ -2071,7 +2072,7 @@ public class NetworkOverviewScreen extends ReScreen {
             }
             if (throwable != null) {
                 String message = throwable instanceof HostedNetworkClient.OperationFailure ? "Dissolve Failed" : "Dissolve Not Confirmed";
-                notification.update().message(message).description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message(message).description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refresh();
                 return;
             }
@@ -2118,7 +2119,7 @@ public class NetworkOverviewScreen extends ReScreen {
         request.whenComplete((key, failure) -> ScreenManager.getInstance().execute(() -> {
             if (generation != resourceGeneration || !networkChangeListenerRegistered || network.revision() != revision || !admission.getAsBoolean()) return;
             if (failure != null || key == null || key.isBlank()) {
-                new Notification("Connection Key Unavailable", failure == null ? "Apply Network Settings Before Opening The Connection Key" : rootMessage(failure), Notification.Type.ERROR);
+                Notification.error("Connection Key Unavailable", failure == null ? "Apply Network Settings Before Opening The Connection Key" : rootMessage(failure), failure);
                 return;
             }
             TextInputWidget input = secretInput(256, value -> {});
@@ -2175,7 +2176,7 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.runtimeNodeMode(networkId, member.nodeId(), status).whenComplete((unused, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null) {
-                notification.update().message("Server Update Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Server Update Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             notification.update().message("Server Updated").description(displayName(member) + " • " + titleCase(status.name())).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
@@ -2199,7 +2200,8 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.installReSync(networkId).whenComplete((job, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null || job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
-                notification.update().message("ReSync Installation Failed").description(throwable != null ? rootMessage(throwable) : job == null ? "Network Job Did Not Finish" : job.message()).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("ReSync Installation Failed").description(throwable != null ? rootMessage(throwable) : job == null ? "Network Job Did Not Finish" : job.message()).cause(throwable)
+                        .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refresh();
                 return;
             }
@@ -2216,7 +2218,7 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.executeProxyCommand(networkId, command).whenComplete((unused, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null) {
-                notification.update().message("Proxy Command Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Proxy Command Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             input.setText("");
@@ -2232,7 +2234,7 @@ public class NetworkOverviewScreen extends ReScreen {
         provider.broadcastMessage(networkId, message).whenComplete((unused, throwable) -> ScreenManager.getInstance().execute(() -> {
             setApplyingNetworkChange(false);
             if (throwable != null) {
-                notification.update().message("Broadcast Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Broadcast Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             input.setText("");
@@ -2367,7 +2369,7 @@ public class NetworkOverviewScreen extends ReScreen {
 
     private void finishOperation(Notification notification, NetworkJob job, Throwable throwable, String successMessage) {
         if (throwable != null) {
-            notification.update().message("Network Operation Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+            notification.update().message("Network Operation Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             refresh();
             return;
         }
@@ -2389,7 +2391,7 @@ public class NetworkOverviewScreen extends ReScreen {
 
     private void finishLifecycle(Notification notification, NetworkLifecycleJob job, Throwable throwable) {
         if (throwable != null) {
-            notification.update().message("Network Operation Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+            notification.update().message("Network Operation Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             refresh();
             return;
         }
@@ -2417,7 +2419,7 @@ public class NetworkOverviewScreen extends ReScreen {
             if (throwable != null || state == null || state.network() == null || !networkId.equals(state.network().networkId())) {
                 String message = throwable == null ? "Network Data Is Unavailable" : rootMessage(throwable);
                 if (!contentReady) showNetworkStatus("Network Unavailable", message + ". Select To Retry", true);
-                else new Notification("Refresh Failed", message, Notification.Type.ERROR);
+                else Notification.error("Network Refresh Failed", message, throwable);
                 return;
             }
             applyNetworkState(state);
@@ -2694,7 +2696,7 @@ public class NetworkOverviewScreen extends ReScreen {
                 updatePlayerGroupHeader();
                 return true;
             } catch (RuntimeException exception) {
-                new Notification("Player Group Invalid", rootMessage(exception), Notification.Type.ERROR);
+                Notification.error("Player Group Invalid", rootMessage(exception), exception);
                 return false;
             }
         }

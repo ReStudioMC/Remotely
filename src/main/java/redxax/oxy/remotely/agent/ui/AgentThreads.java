@@ -246,12 +246,13 @@ final class AgentThreads implements AutoCloseable {
                 host.deleteSession(id).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (closed || source.get() != host) return;
                     deleting = false;
-                    if (failure != null) new Notification("Conversation Deletion Not Saved", Objects.requireNonNullElse(failure.getMessage(), "Retry Saving Conversations Before Closing"), Notification.Type.INFO);
+                    if (failure != null) new Notification.Builder().message("Conversation Deletion Not Saved").description(Objects.requireNonNullElse(failure.getMessage(), "Retry Saving Conversations Before Closing"))
+                            .type(Notification.Type.INFO).cause(failure).build();
                 }));
             } catch (RuntimeException unavailable) {
                 deleting = false;
                 button.delete.setActive(!deleteLocked);
-                new Notification("Conversation Not Deleted", Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable"), Notification.Type.INFO);
+                new Notification.Builder().message("Conversation Not Deleted").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable")).type(Notification.Type.INFO).cause(unavailable).build();
             }
         }
 

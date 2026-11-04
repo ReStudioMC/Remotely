@@ -1274,15 +1274,15 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         Double parsedEndScale = parseNullableDouble(endScale.getText());
         Long parsedLockedTime = parseNullableLong(lockedTime.getText());
         if (parsedSpawnX == null || parsedSpawnY == null || parsedSpawnZ == null || parsedSpawnYaw == null || parsedSpawnPitch == null) {
-            new Notification("World", "Invalid Spawn", Notification.Type.ERROR);
+            new Notification("World Action Failed", "Enter Valid Spawn Coordinates And Try Again", Notification.Type.ERROR);
             return;
         }
         if (parsedNetherScale == null || parsedNetherScale <= 0.0 || parsedEndScale == null || parsedEndScale <= 0.0) {
-            new Notification("World", "Invalid Portal Scale", Notification.Type.ERROR);
+            new Notification("World Action Failed", "Enter A Valid Portal Scale And Try Again", Notification.Type.ERROR);
             return;
         }
         if (parsedLockedTime == null || parsedLockedTime < 0L) {
-            new Notification("World", "Invalid Time", Notification.Type.ERROR);
+            new Notification("World Action Failed", "Enter A Valid World Time And Try Again", Notification.Type.ERROR);
             return;
         }
         WorldProfileSettings profile = new WorldProfileSettings();
@@ -1378,11 +1378,11 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .onClick(() -> {
                 String targetWorld = safeText(worldInput.getText()).trim();
                 if (!WorldUiSupport.isValidSimpleId(targetWorld)) {
-                    new Notification("World", "Invalid World Name", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Enter A World Name With Letters, Numbers, Underscores Or Hyphens", Notification.Type.ERROR);
                     return;
                 }
                 if (WorldUiSupport.containsIgnoreCase(worldNameOptions(), targetWorld)) {
-                    new Notification("World", "World Exists", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Choose Another World Name", Notification.Type.ERROR);
                     return;
                 }
                 worldManager().cloneWorld(serverId, sourceWorld, targetWorld, loadAfter.getValue());
@@ -1422,7 +1422,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .onClick(() -> {
                 String fallbackWorld = safeText(fallbackInput.getText()).trim();
                 if (!WorldUiSupport.containsIgnoreCase(fallbackOptions, fallbackWorld)) {
-                    new Notification("World", "Unknown Fallback World", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Select A World From The Fallback List", Notification.Type.ERROR);
                     return;
                 }
                 action.accept(fallbackWorld);
@@ -1467,7 +1467,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .size(110, 20)
             .onClick(() -> {
                 if (!monsters.getValue() && !animals.getValue() && !ambient.getValue() && !misc.getValue() && !vehicles.getValue() && !items.getValue()) {
-                    new Notification("World", "Select Purge Types", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Select Purge Types", Notification.Type.ERROR);
                     return;
                 }
                 worldManager().purgeWorld(serverId, worldName, monsters.getValue(), animals.getValue(), ambient.getValue(), misc.getValue(), vehicles.getValue(), items.getValue());
@@ -1515,7 +1515,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .onClick(() -> {
                 String playerName = safeText(selectedPlayer[0]).trim();
                 if (playerName.isBlank()) {
-                    new Notification("World", "Player Required", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Player Required", Notification.Type.ERROR);
                     return;
                 }
                 worldManager().teleportPlayerToWorldSpawn(serverId, playerName, worldName);
@@ -1533,12 +1533,12 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .onClick(() -> {
                 String playerName = safeText(selectedPlayer[0]).trim();
                 if (playerName.isBlank()) {
-                    new Notification("World", "Player Required", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Player Required", Notification.Type.ERROR);
                     return;
                 }
                 if (!WorldUiSupport.isCompleteOrBlank(xInput.getText(), yInput.getText(), zInput.getText())
                     || !WorldUiSupport.isCompleteOrBlank(yawInput.getText(), pitchInput.getText())) {
-                    new Notification("World", "Complete Coordinates", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Complete Coordinates", Notification.Type.ERROR);
                     return;
                 }
                 worldManager().teleportPlayerToWorld(serverId, playerName, worldName, parseNullableDouble(xInput.getText()),
@@ -1746,15 +1746,15 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
                 String name = safeText(displayName.getText()).trim();
                 String id = editing ? safeText(existingGroup.getGroupId()).trim() : inventoryGroupIdFromName(name);
                 if (!editing && name.isBlank()) {
-                    new Notification("World", "Group Name Required", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Group Name Required", Notification.Type.ERROR);
                     return;
                 }
                 if (!WorldUiSupport.isValidSimpleId(id)) {
-                    new Notification("World", "Invalid Group Name", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Invalid Group Name", Notification.Type.ERROR);
                     return;
                 }
                 if (!editing && manager.getWorldInventoryGroup(serverId, id) != null) {
-                    new Notification("World", "Group Exists", Notification.Type.ERROR);
+                    new Notification("World Action Failed", "Group Exists", Notification.Type.ERROR);
                     return;
                 }
                 WorldInventoryGroup group = new WorldInventoryGroup();

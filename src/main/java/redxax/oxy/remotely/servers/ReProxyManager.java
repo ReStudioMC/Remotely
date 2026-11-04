@@ -1292,7 +1292,7 @@ public final class ReProxyManager {
         setConnection(instance, connection).whenComplete((ignored, error) -> {
             if (error == null) start(instance, onComplete);
             else {
-                try { notify(true, "ReProxy Unavailable", message(error), Notification.Type.ERROR); }
+                try { notify(true, "ReProxy Unavailable", message(error), Notification.Type.ERROR, error); }
                 finally { run(onComplete); }
             }
         });
@@ -2094,7 +2094,7 @@ public final class ReProxyManager {
         if (instance == null || domainId == null) return;
         instance.putSetting(quick(instance) ? "reproxy.quickServerDomainId" : "reproxy.preferredDomainId", domainId);
         instance.save().whenComplete((ignored, error) -> {
-            if (error != null) notify(true, "ReProxy Unavailable", message(error), Notification.Type.ERROR);
+            if (error != null) notify(true, "ReProxy Unavailable", message(error), Notification.Type.ERROR, error);
         });
     }
 
@@ -2178,7 +2178,7 @@ public final class ReProxyManager {
 
     private static void complete(Async<Void> result, Runnable callback, boolean notifications, String success) {
         result.whenComplete((ignored, error) -> {
-            try { notify(notifications, error == null ? success : "ReProxy Unavailable", error == null ? "" : message(error), error == null ? Notification.Type.INFO : Notification.Type.ERROR); }
+            try { notify(notifications, error == null ? success : "ReProxy Unavailable", error == null ? "" : message(error), error == null ? Notification.Type.INFO : Notification.Type.ERROR, error); }
             finally { run(callback); }
         });
     }
@@ -2207,7 +2207,7 @@ public final class ReProxyManager {
         return error.getMessage() == null || error.getMessage().isBlank() ? "Request Failed" : error.getMessage();
     }
 
-    private static void notify(boolean enabled, String title, String description, Notification.Type type) {
-        if (enabled) ScreenManager.getInstance().execute(() -> new Notification(title, description, type));
+    private static void notify(boolean enabled, String title, String description, Notification.Type type, Throwable failure) {
+        if (enabled) ScreenManager.getInstance().execute(() -> new Notification.Builder().message(title).description(description).type(type).cause(failure).build());
     }
 }

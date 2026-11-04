@@ -714,7 +714,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (!snapshot.turn().pending()) { submit(false); return; }
         try { session.cancelPrompt(snapshot.turn().id(), snapshot.turn().generation()); }
         catch (RuntimeException unavailable) {
-            new Notification("Agent Action Failed", Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable"), Notification.Type.INFO);
+            new Notification.Builder().message("Agent Action Failed").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable")).type(Notification.Type.INFO).cause(unavailable).build();
         }
     }
 
@@ -749,7 +749,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             composer.setPrompt(displayedDraft);
             transcript.latest();
         } catch (RuntimeException unavailable) {
-            new Notification("Message Not Sent", Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable"), Notification.Type.INFO);
+            new Notification.Builder().message("Message Not Sent").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable")).type(Notification.Type.INFO).cause(unavailable).build();
         }
     }
 
@@ -836,7 +836,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 composer.refreshTags();
                 bindQueue(owner);
             } catch (RuntimeException unavailable) {
-                new Notification("Queued Message Not Restored", Objects.requireNonNullElse(unavailable.getMessage(), "The Message Is No Longer Queued"), Notification.Type.INFO);
+                new Notification.Builder().message("Queued Message Not Restored").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Message Is No Longer Queued")).type(Notification.Type.INFO).cause(unavailable).build();
                 return;
             }
             composer.focusEditor();
@@ -847,7 +847,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 owner.deleteQueued(value.id());
                 assistant.forgetQueued(owner, value.id());
             } catch (RuntimeException unavailable) {
-                new Notification("Queued Message Not Removed", Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable"), Notification.Type.INFO);
+                new Notification.Builder().message("Queued Message Not Removed").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Conversation Is Unavailable")).type(Notification.Type.INFO).cause(unavailable).build();
             }
         }
     }
@@ -924,7 +924,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             AgentSession.Snapshot captured = owner.snapshot();
             if (owner.recoveryAvailable()) {
                 try { service.continueWithSavedContext(owner, captured.generation()); }
-                catch (RuntimeException unavailable) { new Notification("Conversation Not Continued", Objects.requireNonNullElse(unavailable.getMessage(), "Reconnect To Continue"), Notification.Type.INFO); }
+                catch (RuntimeException unavailable) { new Notification.Builder().message("Conversation Not Continued").description(Objects.requireNonNullElse(unavailable.getMessage(), "Reconnect To Continue"))
+                        .type(Notification.Type.INFO).cause(unavailable).build(); }
                 return;
             }
         }
@@ -1165,7 +1166,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 String token = assistant.mention(sessionId, value);
                 if (!composer.insertMention(token)) assistant.draft(sessionId, displayedDraft);
             } catch (RuntimeException unavailable) {
-                new Notification("Context Not Added", Objects.requireNonNullElse(unavailable.getMessage(), "The Context Is Unavailable"), Notification.Type.INFO);
+                new Notification.Builder().message("Context Not Added").description(Objects.requireNonNullElse(unavailable.getMessage(), "The Context Is Unavailable")).type(Notification.Type.INFO).cause(unavailable).build();
             }
         }
         layoutStamp = "";

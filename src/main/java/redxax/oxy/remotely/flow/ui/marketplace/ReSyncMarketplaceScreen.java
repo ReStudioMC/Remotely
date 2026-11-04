@@ -590,7 +590,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 .exceptionally(error -> {
                     executeOnHost(() -> {
                         setLoading(false);
-                        notify("Update Failed", "Could Not Load Bundle", ReSyncNotificationLevel.ERROR);
+                        notify("Bundle Update Failed", "Could Not Load Bundle", ReSyncNotificationLevel.ERROR, error);
                     });
                     return null;
                 });
@@ -599,7 +599,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
     private void applyInstalledBundleUpdate(ReSyncProjectMetadata.InstalledBundleEntry bundle, MarketplaceUpdate update) {
         setLoading(false);
         if (update == null || update.listing == null || update.version == null) {
-            notify("Update Failed", "No Version Found", ReSyncNotificationLevel.WARN);
+            notify("Bundle Update Failed", "No Version Found", ReSyncNotificationLevel.WARN);
             return;
         }
         if (!bundle.getVersionId().isBlank() && bundle.getVersionId().equals(update.version.id)) {
@@ -612,12 +612,12 @@ public class ReSyncMarketplaceScreen extends ReScreen {
         }
         FlowManager manager = FlowManager.getInstance();
         if (manager == null || payload == null) {
-            notify("Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR);
+            notify("Bundle Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR);
             return;
         }
         manager.installMarketplaceBundle(serverId, update.listing, update.version, payload).whenComplete((applied, failure) -> executeOnHost(() -> {
             if (failure != null || !Boolean.TRUE.equals(applied)) {
-                notify("Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR);
+                notify("Bundle Update Failed", "Content Was Not Applied", ReSyncNotificationLevel.ERROR, failure);
                 return;
             }
             installedBundleUpdates.remove(bundle.key());
@@ -1182,7 +1182,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 })).exceptionally(error -> {
                     executeOnHost(() -> {
                         publishing = false;
-                        notify("Submit Failed", errorMessage(error), ReSyncNotificationLevel.ERROR);
+                        notify("Bundle Submit Failed", errorMessage(error), ReSyncNotificationLevel.ERROR, error);
                     });
                     return null;
                 });
@@ -1291,6 +1291,10 @@ public class ReSyncMarketplaceScreen extends ReScreen {
 
     private void notify(String title, String message, ReSyncNotificationLevel level) {
         if (applicationHost != null) applicationHost.notify(title, message, level);
+    }
+
+    private void notify(String title, String message, ReSyncNotificationLevel level, Throwable failure) {
+        if (applicationHost != null) applicationHost.notify(title, message, level, failure);
     }
 
     private void chooseImage(TextInputWidget imageInput, ApplicationHost.HostImage[] image) {

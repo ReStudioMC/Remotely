@@ -52,6 +52,7 @@ import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 
 import java.io.StringReader;
 import java.util.List;
@@ -399,7 +400,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                         return documents().read("Remotely/player-actions.json").thenApply(ServerSettingsDocumentStore.Document::content)
                                 .whenComplete((content, failure) -> {
                                     if (failure != null) application().execute(() -> new Notification.Builder().message("Player Actions Could Not Load")
-                                            .description(failure.getMessage()).type(Notification.Type.ERROR).build());
+                                            .description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build());
                                 });
                     }
                     public Async<Void> write(String content) {
@@ -413,7 +414,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                 @Override public void connect() {
                     if (connected()) { super.connect(); return; }
                     CollaborationReSyncTransport.open(guest, client.getFlowManager(), client.getComposition().scheduler())
-                            .exceptionally(failure -> { new Notification.Builder().message("ReSync Connection Failed").description(failure.getMessage()).type(Notification.Type.ERROR).build(); return null; });
+                            .exceptionally(failure -> { new Notification.Builder().message("ReSync Connection Failed").description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build(); return null; });
                 }
             }; }
             public ServerExtraSettingsController.DocumentAccess documentAccess() { return access; }

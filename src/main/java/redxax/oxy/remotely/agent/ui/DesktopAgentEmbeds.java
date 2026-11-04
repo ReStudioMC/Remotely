@@ -180,7 +180,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
 
     private static void close(AutoCloseable subscription) {
         try { subscription.close(); }
-        catch (Exception problem) { new Notification("Regen", "Could Not Release A Server Subscription", Notification.Type.ERROR); }
+        catch (Exception problem) { Notification.error("Agent Cleanup Failed", "Could Not Release A Server Subscription", problem); }
     }
 
     private void releaseIndex() {
@@ -501,7 +501,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         RemotelyServerApi client = api.get();
         if (view == null || client == null) return;
         screens.setServerPower(client, view, start ? "start" : "stop").whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (failure != null) new Notification(start ? "Server Start Failed" : "Server Stop Failed", Objects.requireNonNullElse(failure.getMessage(), "The Server Did Not Respond"), Notification.Type.ERROR);
+            if (failure != null) Notification.error(start ? "Server Start Failed" : "Server Stop Failed", failure);
         }));
     }
 
@@ -641,7 +641,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
                 }
                 if (observation != null) {
                     try { observation.close(); }
-                    catch (Exception failure) { new Notification("Resources", Objects.requireNonNullElse(failure.getMessage(), "Resource Updates Could Not Be Closed"), Notification.Type.ERROR); }
+                    catch (Exception failure) { Notification.error("Resource Updates Could Not Close", failure); }
                     observation = null;
                 }
             }

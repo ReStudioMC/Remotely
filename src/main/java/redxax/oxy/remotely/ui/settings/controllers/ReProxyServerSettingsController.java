@@ -632,7 +632,7 @@ public final class ReProxyServerSettingsController {
 
     private void failure(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) if (cause instanceof Async.Cancellation) return;
-        host.application().notify("ReProxy Update Failed", ReProxyManager.failureMessage(failure), ReSyncNotificationLevel.ERROR);
+        host.application().notify("ReProxy Update Failed", ReProxyManager.failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
     }
 
     private static String portAddress(Endpoint endpoint) {

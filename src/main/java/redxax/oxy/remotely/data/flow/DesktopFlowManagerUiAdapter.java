@@ -91,7 +91,7 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
         String actualServerId = ReSyncServerIdentity.from(serverId, server).serverId();
         Instance instance = (Instance) manager.findInstanceByServerId(actualServerId, server);
         if (instance == null) {
-            host.notify("World Map", "Instance Unavailable", ReSyncNotificationLevel.ERROR);
+            host.notify("World Map Unavailable", "Instance Unavailable", ReSyncNotificationLevel.ERROR);
             return true;
         }
         Screen parentScreen = parent instanceof Screen screen ? screen : host.getCurrentScreen();

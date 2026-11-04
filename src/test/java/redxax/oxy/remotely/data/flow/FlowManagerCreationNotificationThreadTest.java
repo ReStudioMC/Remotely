@@ -29,10 +29,10 @@ final class FlowManagerCreationNotificationThreadTest {
     void terminalCreationFailureConstructsItsNotificationOnTheUiOwner() throws IOException {
         String source = Files.readString(FLOW_MANAGER).replace("\r\n", "\n");
         String failure = methodBody(source, "private void failCreation(");
-        String dispatch = "ScreenManager.getInstance().execute(\n            () -> new Notification(\"Create\", notificationMessage, Notification.Type.ERROR))";
+        String dispatch = "ScreenManager.getInstance().execute(\n            () -> new Notification(\"Resource Creation Failed\", notificationMessage, Notification.Type.ERROR))";
 
         assertTrue(failure.contains(dispatch));
-        assertFalse(failure.contains("\n        new Notification(\"Create\""));
+        assertFalse(failure.contains("\n        new Notification(\"Resource Creation Failed\""));
         assertTrue(failure.contains("coreGraphDocumentAuthoring.discard(transaction.locator)"));
         assertTrue(failure.indexOf("coreGraphDocumentAuthoring.discard(transaction.locator)")
             < failure.indexOf(dispatch));

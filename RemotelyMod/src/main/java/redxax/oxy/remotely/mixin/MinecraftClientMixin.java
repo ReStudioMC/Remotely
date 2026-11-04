@@ -94,7 +94,7 @@ public class MinecraftClientMixin {
         RemotelyClient failedClient = remotely$exitClient;
         new Notification.Builder().message("Collaboration Recovery Pending")
                 .description("Server Actions Are Still Settling. Keep Minecraft Open And Retry Close")
-                .type(Notification.Type.WARN).action(() -> ((Minecraft) (Object) this).execute(() -> {
+                .type(Notification.Type.WARN).cause(failure).action("Retry Close", () -> ((Minecraft) (Object) this).execute(() -> {
                     if (remotely$exitDrain != attempt || !attempt.isDone() || attempt.failure() == null) return;
                     remotely$exitDrain = Async.pending();
                     remotely$drainExit(failedClient, remotely$exitDrain);

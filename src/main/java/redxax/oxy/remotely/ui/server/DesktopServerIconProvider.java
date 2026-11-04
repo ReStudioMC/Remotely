@@ -416,7 +416,7 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         }
         BufferedImage icon = ResourceManager.getInstance().resolveImage(iconId);
         if (icon == null) {
-            showErrorNotification("Error", "Failed to resolve icon.");
+            showErrorNotification("Icon Could Not Load", "Choose Another Icon And Try Again");
             return Async.failed(new IllegalArgumentException("Failed To Resolve Icon"));
         }
         icon = centerCrop(icon);
@@ -441,11 +441,11 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
                 Async<Void> result = Async.pending();
                 uploadToRemote(instance, icon).whenComplete((success, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (failure != null) {
-                        showErrorNotification("Upload Error", failure.getMessage());
+                        showErrorNotification("Icon Upload Failed", "Check The Server Connection And Try Again", failure);
                         result.fail(failure);
                     } else if (!Boolean.TRUE.equals(success)) {
-                        String message = "Failed to upload icon to remote server.";
-                        showErrorNotification("Upload Failed", message);
+                        String message = "The Icon Could Not Be Uploaded. Check The Server Connection And Try Again";
+                        showErrorNotification("Icon Upload Failed", message);
                         result.fail(new IllegalStateException(message));
                     } else {
                         showSuccessNotification("Icon Updated", "Custom icon set.");
@@ -456,7 +456,7 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
                 return result;
             }
         } catch (IOException exception) {
-            showErrorNotification("Error", "Failed to save icon: " + exception.getMessage());
+            showErrorNotification("Icon Save Failed", "Check Folder Permissions And Try Again", exception);
             return Async.failed(exception);
         }
     }
@@ -835,6 +835,10 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
 
     private void showErrorNotification(String title, String message) {
         ScreenManager.getInstance().execute(() -> new Notification(title, message, Notification.Type.ERROR));
+    }
+
+    private void showErrorNotification(String title, String message, Throwable failure) {
+        ScreenManager.getInstance().execute(() -> Notification.error(title, message, failure));
     }
 
     private static Instance asInstance(Object server) {

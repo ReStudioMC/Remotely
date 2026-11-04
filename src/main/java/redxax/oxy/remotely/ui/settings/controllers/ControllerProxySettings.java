@@ -19,6 +19,7 @@ import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -154,7 +155,7 @@ public final class ControllerProxySettings implements AutoCloseable {
             busy = false;
             if (closed) return;
             rows();
-            if (failure != null) new Notification.Builder().message("ReProxy Action Failed").description(failure.getMessage()).type(Notification.Type.ERROR).build();
+            if (failure != null) new Notification.Builder().message("ReProxy Action Failed").description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build();
             refresh();
         });
     }

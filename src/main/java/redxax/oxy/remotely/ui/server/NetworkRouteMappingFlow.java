@@ -126,7 +126,7 @@ final class NetworkRouteMappingFlow {
             close.run();
             navigate(mapping, updated);
         } catch (RuntimeException exception) {
-            new Notification("Mapping Failed", rootMessage(exception), Notification.Type.ERROR);
+            Notification.error("Mapping Failed", rootMessage(exception), exception);
         }
     }
 
@@ -209,7 +209,7 @@ final class NetworkRouteMappingFlow {
             NetworkAdoptionReport updated = DesktopNetworkAccess.capability(remotelyClient).resolveAdoptionRoute(mapping.report(), mapping.route().routeName(), instance, instances);
             navigator.accept(mapping.continuation().apply(updated, name));
         } catch (RuntimeException exception) {
-            new Notification("Mapping Failed", rootMessage(exception), Notification.Type.ERROR);
+            Notification.error("Mapping Failed", rootMessage(exception), exception);
             navigator.accept(mapping.continuation().apply(mapping.report(), name));
         }
     }
@@ -222,7 +222,7 @@ final class NetworkRouteMappingFlow {
                     NetworkAdoptionReport updated = DesktopNetworkAccess.capability(remotelyClient).resolveExternalAdoptionRoute(mapping.report(), mapping.route().routeName());
                     navigate(mapping, updated);
                 } catch (RuntimeException exception) {
-                    new Notification("External Registration Failed", rootMessage(exception), Notification.Type.ERROR);
+                    Notification.error("External Registration Failed", rootMessage(exception), exception);
                 }
             }).build();
             PopupWidget.Builder builder = new PopupWidget.Builder("Register External Backend").width(410).onClose(close);

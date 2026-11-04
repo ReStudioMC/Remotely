@@ -2777,7 +2777,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceMutationBackpressure = true;
         requestWorkspaceSnapshot();
         if (issue != null && !issue.isBlank()) {
-            new Notification("Workspace", issue, Notification.Type.ERROR);
+            new Notification("Workspace Needs Attention", issue, Notification.Type.ERROR);
         }
     }
 
@@ -2890,7 +2890,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceMutationBackpressure = true;
         requestWorkspaceSnapshot();
         if (issue != null && !issue.isBlank()) {
-            new Notification("Discard", issue, Notification.Type.ERROR);
+            new Notification("Discard Failed", issue, Notification.Type.ERROR);
         }
     }
 
@@ -4253,7 +4253,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void coreOperationUnavailable(String operation) {
-        new Notification("Core Graph", operation + " Unavailable", Notification.Type.ERROR);
+        new Notification("Core Graph Unavailable", operation + " Unavailable", Notification.Type.ERROR);
     }
 
     private void refreshCoreProjection() {
@@ -8481,7 +8481,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             widget.configureEditAction("Edit Component Builder", () -> {
                 String builderId = widget.inputResourceId("builder");
                 if (builderId == null || builderId.isBlank()) {
-                    new Notification("Component Builder", "Select A Component Builder First", Notification.Type.ERROR);
+                    new Notification("Component Builder Unavailable", "Select A Component Builder First", Notification.Type.ERROR);
                     return;
                 }
                 openComponentBuilderPanel(builderId);
@@ -8926,7 +8926,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return true;
         } catch (IllegalStateException exception) {
             if (!lifecycleClosed) {
-                new Notification("ReSync", "Action Queue Busy", Notification.Type.ERROR);
+                Notification.error("ReSync Unavailable", "Action Queue Busy", exception);
             }
             return false;
         }
@@ -9239,8 +9239,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                         setStartupState(StudioStartupState.MIGRATION_REQUIRED,
                             status.title() + "\n" + status.summary() + "\nYour Existing Files Will Stay Untouched",
                             "stop.png", true);
-                        new Notification("ReSync Data", resolved.failureMessage().isBlank()
-                            ? "Could Not Prepare The Archive" : resolved.failureMessage(), Notification.Type.ERROR);
+                        Notification.error("Archive Preparation Failed", resolved.failureMessage().isBlank()
+                            ? "Could Not Prepare The Archive" : resolved.failureMessage(), failure);
                         return;
                     }
                     setStartupState(StudioStartupState.MIGRATION_PREPARED,
@@ -9309,7 +9309,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return;
             }
             if (reason != null && !reason.isBlank()) {
-                new Notification("ReSync", reason, Notification.Type.ERROR);
+                new Notification("ReSync Unavailable", reason, Notification.Type.ERROR);
             }
             setStartupState(StudioStartupState.LOADING, reason == null || reason.isBlank() ? "ReSync Setup Failed" : reason, "stop.png", true);
             beginStartupProbe(false);
@@ -9365,7 +9365,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return;
             }
             if (reason != null && !reason.isBlank()) {
-                new Notification("ReSync", reason, Notification.Type.ERROR);
+                new Notification("ReSync Unavailable", reason, Notification.Type.ERROR);
             }
             updateReSyncAvailability(true);
         });
@@ -9514,7 +9514,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         JsonObject resource = manager != null
             ? manager.getJsonResource(serverId, ReSyncResourceType.COMPONENT_BUILDER, builderId) : null;
         if (resource == null) {
-            new Notification("Component Builder", "Builder Is Still Loading", Notification.Type.ERROR);
+            new Notification("Component Builder Unavailable", "Builder Is Still Loading", Notification.Type.ERROR);
             return;
         }
         JsonObject draft = resource.deepCopy();
@@ -9782,7 +9782,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             && document.coreSession() == null && document.graph() != null) {
             retireWorkspaceCaptureForDiscard();
             if (workspaceSnapshotPending()) {
-                new Notification("Discard", "Editor Busy, Try Again", Notification.Type.ERROR);
+                new Notification("Discard Failed", "Editor Busy, Try Again", Notification.Type.ERROR);
                 return false;
             }
         }
@@ -9839,7 +9839,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (manager != null && type != null && type.isGraph()) {
                 FlowManager.ResourceReadLease lease = manager.snapshotAuthoritativeResource(serverId, type.typeId(), document.id());
                 if (lease == null || !submitDiscardGraphRestore(document, history, type, lease)) {
-                    new Notification("Discard", "Discard Failed", Notification.Type.ERROR);
+                    new Notification("Discard Failed", "The Changes Could Not Be Discarded. Reopen The Editor And Try Again", Notification.Type.ERROR);
                 }
             }
             return;
@@ -10719,7 +10719,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         if (selectedNodeIds.isEmpty()) {
-            new Notification("Error", "Select Nodes", Notification.Type.ERROR);
+            new Notification("No Nodes Selected", "Select The Nodes To Include And Try Again", Notification.Type.ERROR);
             return;
         }
         PopupWidget.Builder builder = new PopupWidget.Builder("Extract Function").setResizable(false);
@@ -10736,7 +10736,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 .onClick(() -> {
                     String id = idInput.getText() != null ? idInput.getText().trim() : "";
                     if (!id.matches("^[a-zA-Z0-9_]+$")) {
-                        new Notification("Error", "Invalid ID", Notification.Type.ERROR);
+                        new Notification("Function ID Invalid", "Enter A Valid ID And Try Again", Notification.Type.ERROR);
                         return;
                     }
                     if (extractSelectionToFunction(id)) {
@@ -10800,12 +10800,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                         if (error == null && settlement != null && settlement.delivered()) {
                             return;
                         }
-                        ScreenManager.getInstance().execute(() -> new Notification("Function Test",
-                            error != null && error.getMessage() != null ? error.getMessage() : "ReSync Unavailable",
-                            Notification.Type.ERROR));
+                        ScreenManager.getInstance().execute(() -> Notification.error("Function Test Failed", "The Test Could Not Run. Check The Server Connection And Try Again", error));
                     });
                 } catch (RuntimeException exception) {
-                    new Notification("Function Test", exception.getMessage() != null ? exception.getMessage() : "Invalid Fixture", Notification.Type.ERROR);
+                    Notification.error("Function Test Failed", exception);
                 }
             })
             .build();
@@ -10844,12 +10842,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         JsonObject error = response != null && response.has("error") && response.get("error").isJsonObject() ? response.getAsJsonObject("error") : null;
         if (error != null) {
             String message = error.has("message") ? error.get("message").getAsString() : "Function Test Failed";
-            new Notification("Function Test", message, Notification.Type.ERROR);
+            new Notification("Function Test Failed", message, Notification.Type.ERROR);
             return;
         }
         JsonObject result = response != null && response.has("result") && response.get("result").isJsonObject() ? response.getAsJsonObject("result") : null;
         if (result == null) {
-            new Notification("Function Test", "Invalid Test Result", Notification.Type.ERROR);
+            new Notification("Function Test Failed", "Invalid Test Result", Notification.Type.ERROR);
             return;
         }
         boolean passed = result.has("passed") && result.get("passed").getAsBoolean();
@@ -10865,7 +10863,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         PopupWidget popup = builder.build();
         addDrawableChild(popup);
         popup.show();
-        new Notification("Function Test", passed ? "Passed" : "Failed", passed ? Notification.Type.SUCCESS : Notification.Type.ERROR);
+        new Notification(passed ? "Function Test" : "Function Test Failed", passed ? "Passed" : "Failed", passed ? Notification.Type.SUCCESS : Notification.Type.ERROR);
     }
 
     private String jsonValue(JsonObject root, String key) {
@@ -10885,15 +10883,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return false;
         }
         if (flowManager.getGraph(serverId, ReSyncResourceType.FUNCTION, functionId) != null) {
-            new Notification("Error", "Function ID Exists", Notification.Type.ERROR);
+            new Notification("Function ID Already Exists", "Function ID Exists", Notification.Type.ERROR);
             return false;
         }
         if (selectedNodeIds.isEmpty()) {
-            new Notification("Error", "Select Nodes", Notification.Type.ERROR);
+            new Notification("No Nodes Selected", "Select The Nodes To Include And Try Again", Notification.Type.ERROR);
             return false;
         }
         if (selectedNodeIds.stream().anyMatch(nodeId -> !isEditableNode(nodeId))) {
-            new Notification("Error", "Unavailable Nodes Are Read-Only", Notification.Type.ERROR);
+            new Notification("Nodes Are Read Only", "Unavailable Nodes Are Read-Only", Notification.Type.ERROR);
             return false;
         }
         captureSnapshot();
@@ -12038,7 +12036,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowGraph target = workspaceHistoryRestoreTarget;
         workspaceHistoryRestoreTarget = null;
         if (result.failed()) {
-            new Notification("History", "History Restore Failed", Notification.Type.ERROR);
+            new Notification("History Restore Failed", "The History Could Not Be Restored. Reopen The Editor And Try Again", Notification.Type.ERROR);
             return;
         }
         if (result.graph() == null || target == null || request.generation() != workspaceHistoryGeneration
@@ -12058,7 +12056,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return;
             }
         } catch (RuntimeException | Error exception) {
-            new Notification("History", "History Restore Failed", Notification.Type.ERROR);
+            Notification.error("History Restore Failed", "The History Could Not Be Restored. Reopen The Editor And Try Again", exception);
         }
     }
 
@@ -12169,7 +12167,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceResyncPending = false;
         clearWorkspaceUpdates();
         updateWorkspaceConflictUi();
-        new Notification("Workspace", "Conflict: Local Draft Saved", Notification.Type.WARN);
+        new Notification("Workspace Needs Attention", "Conflict: Local Draft Saved", Notification.Type.WARN);
     }
 
     private void prepareWorkspaceInbound(WorkspaceInboundPreparationRequest request) {
@@ -12360,7 +12358,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             DesignerSaveNotifications.failExact(ticket, issue);
             return;
         }
-        new Notification(request.type().displayName(), issue, Notification.Type.ERROR);
+        new Notification.Builder().message(request.type().displayName() + " Save Failed").description(issue).type(Notification.Type.ERROR).key("workspace.save.failed").build();
     }
 
     private void applyWorkspaceFrozenGraphResult() {
@@ -12414,7 +12412,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         workspaceMutationBackpressure = false;
-        new Notification("Workspace", "Editor Busy, Try Again", Notification.Type.ERROR);
+        new Notification("Workspace Needs Attention", "Editor Busy, Try Again", Notification.Type.ERROR);
     }
 
     private boolean hasDeferredWorkspaceInputs() {
@@ -12810,7 +12808,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             && snapshot.mutationVersion() != workspacePublishedMutationVersion) {
             if (!workspacePublicationSettlementBackpressure) {
                 workspacePublicationSettlementBackpressure = true;
-                new Notification("Workspace", "Changes Waiting To Sync", Notification.Type.WARN);
+                new Notification("Workspace Needs Attention", "Changes Waiting To Sync", Notification.Type.WARN);
             }
             return;
         }
@@ -13314,7 +13312,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             clearWorkspaceSnapshotRetry();
             workspaceSnapshotFrozen = false;
             if (workspaceCaptureFailureCount == WORKSPACE_CAPTURE_RETRY_LIMIT + 1) {
-                new Notification("Workspace", "Snapshot Failed, Reopen Editor", Notification.Type.ERROR);
+                new Notification("Workspace Needs Attention", "Snapshot Failed, Reopen Editor", Notification.Type.ERROR);
             }
             return;
         }
@@ -14610,7 +14608,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 : FlowWorkspaceDocument.rebase(conflict.base(), conflict.draft(), conflict.authoritative());
         } catch (FlowWorkspaceDocument.RebaseConflictException exception) {
             enterWorkspaceConflict(conflict.base(), conflict.draft(), conflict.authoritative(), conflict.sequence(), exception.path());
-            new Notification("Workspace", "Conflict Remains", Notification.Type.WARN);
+            new Notification.Builder().message("Workspace Needs Attention").description("Conflict Remains").type(Notification.Type.WARN).cause(exception).build();
             return false;
         } catch (RuntimeException exception) {
             return false;
@@ -14691,7 +14689,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceResyncPending = false;
         clearWorkspaceUpdates();
         updateWorkspaceConflictUi();
-        new Notification("Workspace", "Conflict: Local Draft Saved", Notification.Type.WARN);
+        new Notification("Workspace Needs Attention", "Conflict: Local Draft Saved", Notification.Type.WARN);
     }
 
     private void refreshWorkspaceConflictDraft() {
@@ -18836,7 +18834,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         builder.addTitleAction("Add", () -> {
             String name = nameInput.getText() != null ? nameInput.getText().trim() : "";
             if (name.isBlank() || !name.matches("^[a-zA-Z0-9_]+$")) {
-                new Notification("Function", "Invalid Parameter Name", Notification.Type.ERROR);
+                new Notification("Function Unavailable", "Enter A Valid Parameter Name And Try Again", Notification.Type.ERROR);
                 return;
             }
             String defaultValue = input && defaultInput.getText() != null ? defaultInput.getText().trim() : "";
@@ -18844,8 +18842,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             try {
                 parameter = CompactBindingSupport.coreParameter(name, selectedType[0], "", "", defaultValue);
             } catch (RuntimeException failure) {
-                new Notification("Function", failure.getMessage() == null ? "Invalid Parameter" : failure.getMessage(),
-                    Notification.Type.ERROR);
+                Notification.error("Function Unavailable", failure);
                 return;
             }
             if (addCoreFunctionParameter(widget, parameter, input) && popup[0] != null) {
@@ -20456,7 +20453,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (studioMode && activeStudioDocument != null && ReSyncResourceDragPayload.WORLDGEN.equals(activeStudioDocument.type())) {
             if (!saveCollaborativeWorkspace()) {
-                new Notification("World Generation", "Save Preparation Unavailable", Notification.Type.ERROR);
+                new Notification("World Generation Unavailable", "Save Preparation Unavailable", Notification.Type.ERROR);
             }
             return;
         }
@@ -20471,11 +20468,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             graph = commandGraph;
             if (!applyCommandContext(commandGraph, command)) {
-                new Notification("Command", "Missing Command Start", Notification.Type.ERROR);
+                new Notification("Command Unavailable", "Missing Command Start", Notification.Type.ERROR);
                 return;
             }
             if (flowManager.isCommandFlowIdentityBlocked(serverId, activeStudioDocument.id())) {
-                new Notification("Command", "ID Conflicts With Content", Notification.Type.ERROR);
+                new Notification("Command Unavailable", "ID Conflicts With Content", Notification.Type.ERROR);
                 return;
             }
             queueWorkspaceMutation();
@@ -20643,7 +20640,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         CommandBindingContext next = new CommandBindingContext();
         next.command = normalizeCommandLabel(commandLabelInput != null ? commandLabelInput.getText() : activeStudioDocument.id());
         if (next.command.isBlank()) {
-            new Notification("Command", "Invalid Label", Notification.Type.ERROR);
+            new Notification("Command Unavailable", "Enter A Valid Command Label And Try Again", Notification.Type.ERROR);
             return null;
         }
         next.subcommands = collectCommandPaths();

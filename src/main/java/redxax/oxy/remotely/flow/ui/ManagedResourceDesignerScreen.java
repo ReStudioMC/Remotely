@@ -141,13 +141,13 @@ public class ManagedResourceDesignerScreen extends FocusedJsonResourceDesignerSc
     @Override
     protected void save() {
         if (readOnly()) {
-            new Notification("Save", readOnlyReason(), Notification.Type.ERROR);
+            new Notification("Save Failed", readOnlyReason(), Notification.Type.ERROR);
             return;
         }
         ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
         FlowManager manager = FlowManager.getInstance();
         if (resourceType == null || manager == null || serverId == null) {
-            new Notification("Save", "Managed Resource Transport Unavailable", Notification.Type.ERROR);
+            new Notification("Save Failed", "Managed Resource Transport Unavailable", Notification.Type.ERROR);
             return;
         }
         DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId, resourceType,

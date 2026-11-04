@@ -59,7 +59,7 @@ public final class HistoryTypeDesignerScreen extends FocusedJsonResourceDesigner
         try {
             HistoryTypeDefinition.from(resource);
         } catch (IllegalArgumentException failure) {
-            new Notification("Check History Type", failure.getMessage(), Notification.Type.ERROR);
+            Notification.error("Check History Type", failure);
             return;
         }
         super.save();

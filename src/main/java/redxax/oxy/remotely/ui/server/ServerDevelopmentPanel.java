@@ -273,7 +273,7 @@ final class ServerDevelopmentPanel {
         selected.workspace().devices().whenComplete((devices, error) -> ScreenManager.getInstance().execute(() -> {
             if (disposed || nonce != requestNonce || !sameInstance(source, target)) return;
             if (error != null) {
-                new Notification("Devices Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Devices Could Not Load", message(error), error);
                 return;
             }
             var descriptor = selected.workspace().capabilities().get(CapabilityIds.WORKSPACE);
@@ -284,7 +284,7 @@ final class ServerDevelopmentPanel {
             selected.workspace().current().whenComplete((binding, currentError) -> ScreenManager.getInstance().execute(() -> {
                 if (disposed || nonce != requestNonce || !sameInstance(source, target)) return;
                 if (currentError != null) {
-                    new Notification("Workspace Failed", message(currentError), Notification.Type.ERROR);
+                    Notification.error("Workspace Could Not Load", message(currentError), currentError);
                 } else if (binding == null) {
                     showWorkspaceSelector();
                 } else {
@@ -321,7 +321,7 @@ final class ServerDevelopmentPanel {
         if (developer == null) developer = capabilities.developer(source);
         developer.workspace().devices().whenComplete((devices, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Devices Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Devices Could Not Load", message(error), error);
                 return;
             }
             List<DeveloperCapabilityProvider.Workspace.Device> available = devices == null ? List.of() : devices.stream().filter(DeveloperCapabilityProvider.Workspace.Device::online).toList();
@@ -334,7 +334,7 @@ final class ServerDevelopmentPanel {
     private void showRootSelector(DeveloperCapabilityProvider.Workspace.Device device) {
         developer.workspace().roots(device.id()).whenComplete((roots, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Folders Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Folders Could Not Load", message(error), error);
                 return;
             }
             List<DeveloperCapabilityProvider.Workspace.Root> available = roots == null ? List.of() : roots.stream().filter(DeveloperCapabilityProvider.Workspace.Root::read).toList();
@@ -347,7 +347,7 @@ final class ServerDevelopmentPanel {
     private void bindWorkspace(DeveloperCapabilityProvider.Workspace.Device device, DeveloperCapabilityProvider.Workspace.Root root) {
         Object target = source;
         developer.workspace().bind(device.id(), root.id()).whenComplete((binding, error) -> ScreenManager.getInstance().execute(() -> {
-            if (error != null) new Notification("Workspace Failed", message(error), Notification.Type.ERROR);
+            if (error != null) Notification.error("Workspace Could Not Load", message(error), error);
             else if (target != null && binding != null && sameInstance(source, target)) applyBrowserBinding(target, binding);
         }));
     }
@@ -427,7 +427,7 @@ final class ServerDevelopmentPanel {
             gitPreparing = false;
             if (error != null) {
                 showGitFailure(error);
-                new Notification("Git Setup Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Git Setup Failed", message(error), error);
                 return;
             }
             if (Boolean.TRUE.equals(repaired)) new Notification("Git History Ready", workspace.name, Notification.Type.SUCCESS);
@@ -491,7 +491,7 @@ final class ServerDevelopmentPanel {
                         : Async.completed(GitUnifiedDiffDocument.parse(diff)));
         document.whenComplete((diff, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Diff Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Diff Failed", message(error), error);
                 return;
             }
             showDiffEditor(path.fileName().isBlank() ? file.path() : path.fileName(), path, diff, null);
@@ -532,7 +532,7 @@ final class ServerDevelopmentPanel {
         development.buildChangeDetails(targetWorkspace.id, change.relativePath()).whenComplete((details, error) -> ScreenManager.getInstance().execute(() -> {
             if (!sameWorkspace(target, targetWorkspace)) return;
             if (error != null) {
-                new Notification("Could Not Open Changes", message(error), Notification.Type.ERROR);
+                Notification.error("Could Not Open Changes", message(error), error);
                 return;
             }
             showPreview(target, targetWorkspace, change, details);
@@ -797,7 +797,7 @@ final class ServerDevelopmentPanel {
                 new Notification(success, workspace == null ? "Development" : workspace.name, Notification.Type.SUCCESS);
                 refresh();
             } else {
-                new Notification(failure, message(error), Notification.Type.ERROR);
+                Notification.error(failure, message(error), error);
             }
         }));
     }
@@ -811,7 +811,7 @@ final class ServerDevelopmentPanel {
         GitChangesTreeWidget.RepositoryChanges repository = gitRepository();
         if (repository == null) return;
         repository.api().getBranches().whenComplete((branches, error) -> ScreenManager.getInstance().execute(() -> {
-            if (error != null) new Notification("Branches Failed", message(error), Notification.Type.ERROR);
+            if (error != null) Notification.error("Branches Failed", message(error), error);
             else showBranchSelector(repository, branches);
         }));
     }
@@ -834,7 +834,7 @@ final class ServerDevelopmentPanel {
         if (repository == null) return;
         repository.api().getLog(100, null).whenComplete((commits, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Git Log Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Git Log Failed", message(error), error);
                 return;
             }
             ItemSelectorWidget.Builder builder = gitSelector("Git Log", "No Commits", commits.size());
@@ -853,7 +853,7 @@ final class ServerDevelopmentPanel {
     private void showCommitFiles(GitChangesTreeWidget.RepositoryChanges repository, GitCommit commit) {
         repository.api().getCommitFiles(commit.hash()).whenComplete((files, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Commit Files Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Commit Files Failed", message(error), error);
                 return;
             }
             ItemSelectorWidget.Builder builder = gitSelector(commit.shortHash() + " · Files", "No Files", files.size());
@@ -865,7 +865,7 @@ final class ServerDevelopmentPanel {
     private void openGitCommitDiff(GitChangesTreeWidget.RepositoryChanges repository, GitCommit commit, String file) {
         repository.api().diff(commit.hash(), file).whenComplete((text, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Commit Diff Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Commit Diff Failed", message(error), error);
                 return;
             }
             RemotePath path = RemotePath.of(file);
@@ -879,7 +879,7 @@ final class ServerDevelopmentPanel {
         if (repository == null) return;
         repository.api().listStash().whenComplete((stashes, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Stashes Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Stashes Could Not Load", message(error), error);
                 return;
             }
             ItemSelectorWidget.Builder builder = gitSelector("Stashes", "No Stashes", stashes.size());
@@ -904,7 +904,7 @@ final class ServerDevelopmentPanel {
         if (repository == null) return;
         repository.api().listStash().whenComplete((stashes, error) -> ScreenManager.getInstance().execute(() -> {
             if (error != null) {
-                new Notification("Stashes Failed", message(error), Notification.Type.ERROR);
+                Notification.error("Stashes Could Not Load", message(error), error);
                 return;
             }
             ItemSelectorWidget.Builder builder = gitSelector("Drop Stash", "No Stashes", stashes.size());
@@ -1031,7 +1031,7 @@ final class ServerDevelopmentPanel {
             inspectionLoading = false;
             if (disposed || workspace == null || !Objects.equals(workspace.id, twinId)) return;
             if (error != null) {
-                new Notification("Could Not Check Changes", message(error), Notification.Type.ERROR);
+                Notification.error("Could Not Check Changes", message(error), error);
                 return;
             }
             inspection = result;

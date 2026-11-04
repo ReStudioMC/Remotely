@@ -144,7 +144,7 @@ public class ServerNetworkSettingsController {
             loadError = "Load timed out";
             updateLoadingState();
             ScreenManager.getInstance().execute(() -> {
-                if (!closed) new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                if (!closed) new Notification("Server Ports Could Not Load", loadError, Notification.Type.ERROR);
             });
             refreshNetwork();
         }
@@ -177,7 +177,7 @@ public class ServerNetworkSettingsController {
                         loadError = null;
                     } else {
                         loadError = sanitizeError(error);
-                        new Notification("Load Failed", loadError, Notification.Type.ERROR);
+                        Notification.error("Server Ports Could Not Load", loadError, error);
                     }
                     loadingAllocations = false;
                     loadStartedAt = 0L;
@@ -269,7 +269,7 @@ public class ServerNetworkSettingsController {
                         upsertAllocation(allocation);
                         new Notification("Port Added", formatAllocation(allocation), Notification.Type.SUCCESS);
                     } else {
-                        new Notification("Add Failed", "Server returned an error", Notification.Type.ERROR);
+                        new Notification("Port Add Failed", "The Server Did Not Confirm This Change. Refresh And Try Again", Notification.Type.ERROR);
                     }
                     loadingAction = false;
                     updateLoadingState();
@@ -279,7 +279,7 @@ public class ServerNetworkSettingsController {
                 .exceptionally(e -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Add Failed", sanitizeAllocationError(e), Notification.Type.ERROR);
+                        Notification.error("Port Add Failed", sanitizeAllocationError(e), e);
                         loadingAction = false;
                         updateLoadingState();
                         refreshNetwork();
@@ -304,7 +304,7 @@ public class ServerNetworkSettingsController {
                         upsertAllocation(updated);
                         new Notification("Port Updated", formatAllocation(updated), Notification.Type.SUCCESS);
                     } else {
-                        new Notification("Update Failed", "Server returned an error", Notification.Type.ERROR);
+                        new Notification("Port Update Failed", "The Server Did Not Confirm This Change. Refresh And Try Again", Notification.Type.ERROR);
                     }
                     loadingAction = false;
                     updateLoadingState();
@@ -314,7 +314,7 @@ public class ServerNetworkSettingsController {
                 .exceptionally(e -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Update Failed", sanitizeError(e), Notification.Type.ERROR);
+                        Notification.error("Port Update Failed", sanitizeError(e), e);
                         loadingAction = false;
                         updateLoadingState();
                         refreshNetwork();
@@ -343,7 +343,7 @@ public class ServerNetworkSettingsController {
                 .exceptionally(e -> {
                     ScreenManager.getInstance().execute(() -> {
                     if (closed) return;
-                        new Notification("Delete Failed", sanitizeError(e), Notification.Type.ERROR);
+                        Notification.error("Port Delete Failed", sanitizeError(e), e);
                         loadingAction = false;
                         updateLoadingState();
                         refreshNetwork();

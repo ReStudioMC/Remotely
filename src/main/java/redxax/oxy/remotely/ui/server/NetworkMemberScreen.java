@@ -453,7 +453,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 ScreenManager.getInstance().goBack(this, parent);
             } else {
                 failure = message(error);
-                notice.update().message("Server Addition Failed").description(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notice.update().message("Server Addition Failed").description(failure).cause(error).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 status.setMessage("Server Addition Failed");
                 status.setDescription(failure);
                 if (context.reactor()) {
@@ -487,7 +487,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                     try {
                         host.hostedNetworkPendingStore().discardAttachment(account, selected.command().requestId(), networkId);
                     } catch (RuntimeException error) {
-                        new Notification("Discard Failed", message(error), Notification.Type.ERROR);
+                        Notification.error("Discard Failed", message(error), error);
                         return;
                     }
                     popup.hide();

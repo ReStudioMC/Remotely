@@ -162,7 +162,7 @@ public class NetworkRoutingScreen extends ReScreen {
                 popup[0].hide();
                 refreshDraft();
             } catch (RuntimeException exception) {
-                new Notification("Routing Invalid", rootMessage(exception), Notification.Type.ERROR);
+                Notification.error("Routing Invalid", rootMessage(exception), exception);
             }
         }).build();
         PopupWidget.Builder builder = new PopupWidget.Builder(existing == null ? "Add Routing Group" : "Edit " + existing.name()).size(430, 320).setResizable(true).setExpandWithDropdowns(true).onClose(() -> popup[0].hide());
@@ -269,7 +269,7 @@ public class NetworkRoutingScreen extends ReScreen {
         DesktopNetworkAccess.capability(remotelyClient).prepareRouting(network, groups, instances).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
             preparing = false;
             if (throwable != null) {
-                notification.update().message("Routing Review Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Routing Review Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             notification.update().message("Routing Review Ready").description(prepared.prepared().plan().changes().size() + " Changes").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();

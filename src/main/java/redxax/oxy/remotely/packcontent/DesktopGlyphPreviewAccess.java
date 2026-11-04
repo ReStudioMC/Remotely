@@ -124,7 +124,7 @@ public final class DesktopGlyphPreviewAccess implements GlyphPreviewAccess {
                         ScreenManager.getInstance().setScreen(new FileEditorScreen(parent, instance, fileSystem,
                                 workspaceRoot, target, DesktopRemotelyPaths.appDir().resolve("data")));
                     } else {
-                        new Notification("Open Failed", target.getFileName().toString(), Notification.Type.ERROR);
+                        new Notification("Glyph Preview Could Not Open", target.getFileName().toString(), Notification.Type.ERROR);
                     }
                 }));
             });

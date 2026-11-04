@@ -242,12 +242,17 @@ public class ReScreenApplicationHost implements ApplicationHost {
 
     @Override
     public void notify(String title, String message, ReSyncNotificationLevel level) {
-        sm.execute(() -> new Notification(title, message, switch (level) {
+        notify(title, message, level, null);
+    }
+
+    @Override
+    public void notify(String title, String message, ReSyncNotificationLevel level, Throwable failure) {
+        sm.execute(() -> new Notification.Builder().message(title).description(message).type(switch (level) {
             case WARN -> Notification.Type.WARN;
             case ERROR -> Notification.Type.ERROR;
             case SUCCESS -> Notification.Type.SUCCESS;
             default -> Notification.Type.INFO;
-        }));
+        }).cause(failure).build());
     }
 
     @Override
@@ -259,7 +264,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
     @Override
     public void openPermissionManager(Screen parent, Object client) {
         if (client instanceof ReSyncLuckPermsClient permissions) sm.setScreen(new LuckPermsDashboardScreen(parent, permissions, new DesktopLuckPermsServerIcons()));
-        else notify("Permissions", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
+        else notify("Permissions Unavailable", "Permission Management Unavailable", ReSyncNotificationLevel.WARN);
     }
 
     @Override

@@ -654,7 +654,7 @@ public class PlayerManagerController {
                     if (!current.getAsBoolean()) return;
                     if (failure != null) {
                         if (whitelist) playerFiles.clearWhitelist();
-                        else new Notification("Player File Error", failure.getMessage(), Notification.Type.ERROR);
+                        else Notification.error("Player File Could Not Load", failure);
                     }
                     syncPlayers();
                     if ("server.properties".equals(name) && isWhitelistEnabled() && !playerFiles.snapshot().ready()) refreshWhitelist().exceptionally(error -> null);
@@ -1389,7 +1389,7 @@ public class PlayerManagerController {
     public void kickPlayer(UnifiedPlayer player, String reason) {
         executeOperation(player, PlayerOperation.Type.KICK, reason, false).whenComplete((v, e) -> {
             if (e != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Error", e.getMessage(), Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Player Action Failed", e));
             } else {
                 refreshPlayerState();
             }
@@ -1399,7 +1399,7 @@ public class PlayerManagerController {
     public Async<PlayerOperationResult> banPlayer(UnifiedPlayer player, String reason, boolean ipBan) {
         return executeOperation(player, PlayerOperation.Type.BAN, reason, ipBan).whenComplete((v, e) -> {
             if (e != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Error", e.getMessage(), Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Player Action Failed", e));
             } else {
                 refreshPlayerState();
             }
@@ -1410,7 +1410,7 @@ public class PlayerManagerController {
         boolean ipBan = player.getBan().getValue() != null && "IP Ban".equals(player.getBan().getValue().source());
         executeOperation(player, PlayerOperation.Type.UNBAN, "", ipBan).whenComplete((v, e) -> {
             if (e != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Error", e.getMessage(), Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Player Action Failed", e));
             } else {
                 refreshPlayerState();
             }
@@ -1421,7 +1421,7 @@ public class PlayerManagerController {
         String action = player.isOp() ? "deop" : "op";
         executeOperation(player, player.isOp() ? PlayerOperation.Type.DEOP : PlayerOperation.Type.OP, "", false).whenComplete((v, e) -> {
             if (e != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Error", e.getMessage(), Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Player Action Failed", e));
             } else {
                 refreshPlayerState();
             }
@@ -2056,7 +2056,7 @@ public class PlayerManagerController {
                     if (session != serviceGeneration || provider != capabilities) return;
                     if (failure != null) {
                         refreshWhitelist().exceptionally(error -> null);
-                        ScreenManager.getInstance().execute(() -> new Notification("Whitelist Error", failure.getMessage(), Notification.Type.ERROR));
+                        ScreenManager.getInstance().execute(() -> Notification.error("Whitelist Update Failed", failure));
                     } else {
                         refreshPlayerState();
                     }
@@ -2086,7 +2086,7 @@ public class PlayerManagerController {
         submitPlayerCommands(player, command).whenComplete((result, error) -> {
             if (error != null || result == null || !result.success() && result.outcome() != PlayerActionResult.Outcome.SUBMITTED) {
                 String reason = error != null ? "No Confirmation Received. Refresh Before Trying Again" : result == null ? "No Result Received" : result.reason();
-                ScreenManager.getInstance().execute(() -> new Notification("Commands Not Confirmed", reason, Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Commands Not Confirmed", reason, error));
             } else {
                 refreshPlayerState();
             }

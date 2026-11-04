@@ -60,7 +60,7 @@ final class BrowserGlyphPreviewRuntime implements NexoGlyphPreviewAccess.Runtime
             if (failure == null && can) {
                 manager.setScreen(new FileEditorScreen(parent, server, files, workspaceRoot, path, workspaceRoot));
             } else {
-                new Notification("Open Failed", path.fileName(), Notification.Type.ERROR);
+                Notification.error("Glyph Preview Could Not Open", path.fileName(), failure);
             }
         }));
         return true;

@@ -1871,8 +1871,7 @@ public interface ServerScreenHost {
     }
 
     default void unavailable(Action action) {
-        String label = action == null ? "Action" : action.name().replace('_', ' ');
-        application().notify(label, label + " Is Unavailable", ReSyncNotificationLevel.WARN);
+        application().notify("Server Action Unavailable", "Choose A Supported Action Or Try Again After Connecting", ReSyncNotificationLevel.WARN);
     }
 
     static ServerScreenHost of(ApplicationHost application) {

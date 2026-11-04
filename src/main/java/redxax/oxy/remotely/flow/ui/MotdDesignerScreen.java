@@ -229,7 +229,7 @@ public class MotdDesignerScreen extends FocusedJsonResourceDesignerScreen {
                 save();
             });
         } catch (Exception e) {
-            ScreenManager.getInstance().execute(() -> new Notification("Icon Upload Failed", e.getMessage(), Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> Notification.error("Icon Upload Failed", e));
         }
     }
 

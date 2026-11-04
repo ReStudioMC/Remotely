@@ -673,7 +673,7 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
             } catch (RuntimeException | Error exception) {
                 ReLog.logger(LogTypes.FLOW).source(LogSource.server(serverId, serverId))
                     .component(ContentDesignerScreen.class).operation("Content Save").error(String.valueOf(exception));
-                DesignerSaveNotifications.failExact(ticket, exception.getMessage() == null ? "Content Save Failed" : exception.getMessage());
+                DesignerSaveNotifications.failExact(ticket, "Content Could Not Save. Reopen The Editor And Try Again", exception);
             }
         });
         if (!accepted) {
@@ -1251,7 +1251,8 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
     protected void onSave() {
         if (contentCoreSession == null || !contentCoreIssue.isBlank()) {
             prepareContentCoreSession(true);
-            new Notification(getDesktopAppTitle(), contentCoreIssue.isBlank() ? "Editor Loading" : contentCoreIssue, Notification.Type.ERROR);
+            new Notification.Builder().message(getDesktopAppTitle() + " Unavailable").description(contentCoreIssue.isBlank() ? "The Editor Is Loading. Try Again Shortly" : contentCoreIssue)
+                .type(Notification.Type.ERROR).key("content.editor.unavailable").build();
             return;
         }
         if (quickEditMode) {
@@ -1277,7 +1278,7 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
 
     private void applyQuickEdit() {
         if (quickEditSessionId.isBlank()) {
-            new Notification("Quick Edit", "Apply Failed", Notification.Type.ERROR);
+            new Notification("Quick Edit Failed", "The Changes Could Not Be Applied. Reopen Quick Edit And Try Again", Notification.Type.ERROR);
             return;
         }
         boolean submitted = submitContentGraph(frozenGraph -> {
@@ -1292,10 +1293,10 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
             definition.setGraph(null);
             flowManager.applyQuickEdit(serverId, quickEditSessionId, definition);
             return true;
-        }, applied -> new Notification("Quick Edit", applied ? "Applying" : "Apply Failed",
+        }, applied -> new Notification(applied ? "Quick Edit" : "Quick Edit Failed", applied ? "Applying" : "Apply Failed",
             applied ? Notification.Type.INFO : Notification.Type.ERROR), false);
         if (!submitted) {
-            new Notification("Quick Edit", "Apply Failed", Notification.Type.ERROR);
+            new Notification("Quick Edit Failed", "The Changes Could Not Be Applied. Reopen Quick Edit And Try Again", Notification.Type.ERROR);
         }
     }
 

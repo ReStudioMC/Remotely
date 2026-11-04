@@ -198,7 +198,7 @@ public class NetworkPlanReviewScreen extends ReScreen {
     private void finishApply(Notification notification, NetworkJob job, Throwable throwable) {
         applying = false;
         if (throwable != null) {
-            notification.update().message("Network Apply Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+            notification.update().message("Network Apply Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             return;
         }
         if (job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
@@ -227,7 +227,7 @@ public class NetworkPlanReviewScreen extends ReScreen {
             if (throwable != null || lifecycle == null || lifecycle.status() != NetworkLifecycleStatus.SUCCEEDED) {
                 applying = false;
                 String detail = throwable != null ? rootMessage(throwable) : lifecycle == null ? "Lifecycle job did not finish" : lifecycle.message();
-                notification.update().message("Network Created").description("Startup Needs Attention • " + detail).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Network Startup Failed").description("Startup Needs Attention • " + detail).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 openNetworkManager(network.networkId());
                 return;
             }
@@ -239,7 +239,8 @@ public class NetworkPlanReviewScreen extends ReScreen {
     private void finishCreatedNetwork(Notification notification, String networkId, NetworkPreflightStatus status, String detail, Throwable throwable) {
         applying = false;
         boolean ready = throwable == null && status == NetworkPreflightStatus.SUCCEEDED;
-        notification.update().message(ready ? "Network Ready" : "Network Needs Attention").description(throwable == null ? detail : rootMessage(throwable)).type(ready ? Notification.Type.SUCCESS : Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+        notification.update().message(ready ? "Network Ready" : "Network Needs Attention").description(throwable == null ? detail : rootMessage(throwable)).cause(throwable)
+                .type(ready ? Notification.Type.SUCCESS : Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
         openNetworkManager(networkId);
     }
 

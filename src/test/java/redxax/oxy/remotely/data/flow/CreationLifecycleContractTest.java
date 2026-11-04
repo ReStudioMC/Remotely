@@ -168,7 +168,7 @@ final class CreationLifecycleContractTest {
             "private CoreGraphDocumentAuthoringAdapter.RequestResult requestCoreGraphCreation(");
 
         int deferred = accept.indexOf("deferCoreTemplateRollover");
-        int terminal = accept.indexOf("new Notification(\"Create\", \"Core Template Rejected\"");
+        int terminal = accept.indexOf("new Notification(\"Resource Creation Failed\", \"Core Template Rejected\"");
         int preparing = request.indexOf("preparingCoreTemplateIntents.putIfAbsent");
         int dispatch = request.indexOf("requestCoreGraphTemplate(resource, publication)");
         assertTrue(accept.contains("coreGraphDocumentAuthoring.pending(requestId)"));

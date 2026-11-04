@@ -709,7 +709,7 @@ final class AgentDomainEmbeds {
 
     private static void close(AutoCloseable value) {
         try { value.close(); }
-        catch (Exception problem) { new Notification("Regen", failure(problem), Notification.Type.ERROR); }
+        catch (Exception problem) { Notification.error("Agent Cleanup Failed", failure(problem), problem); }
     }
 
     private void openSettings(ReScreen screen, Instance instance, String tab) {
@@ -807,12 +807,12 @@ final class AgentDomainEmbeds {
             operation.run().whenComplete((result, failure) -> publish(() -> {
                 if (guard != null) guard.finish();
                 if (guard != null ? !guard.owned() : !current.getAsBoolean()) return;
-                if (failure != null) new Notification(title, failure(failure), Notification.Type.ERROR);
+                if (failure != null) Notification.error(title + " Failed", failure(failure), failure);
                 changed.run();
             }));
         } catch (RuntimeException failure) {
             if (guard != null) guard.finish();
-            new Notification(title, failure(failure), Notification.Type.ERROR);
+            Notification.error(title + " Failed", failure(failure), failure);
         }
     }
 

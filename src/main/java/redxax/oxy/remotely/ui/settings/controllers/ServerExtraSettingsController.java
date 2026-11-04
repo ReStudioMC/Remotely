@@ -114,7 +114,7 @@ public class ServerExtraSettingsController {
                         write.thenRun(() ->
                             ScreenManager.getInstance().execute(() -> new Notification("File Saved", fileName + " has been saved.", Notification.Type.SUCCESS))
                         ).exceptionally(ex -> {
-                            ScreenManager.getInstance().execute(() -> new Notification("Save Failed", ex.getMessage(), Notification.Type.ERROR));
+                            ScreenManager.getInstance().execute(() -> Notification.error("Server File Save Failed", ex));
                             return null;
                         });
                     }, PopupWidget.TitleActionRole.PRIMARY);

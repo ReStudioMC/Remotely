@@ -63,7 +63,7 @@ final class StudioCoreActivationStateMachineTest {
         assertTrue(retain.contains("setStudioTabsManagerActiveTab(activeTab)"));
         assertTrue(loading.contains("return false"));
         assertFalse(source.contains("Loading Core Graph"));
-        assertTrue(save.contains("new Notification(\"Core Editor\", \"Editor Loading\""));
+        assertTrue(save.contains("new Notification(\"Core Editor Unavailable\", \"Editor Loading\""));
         assertFalse(save.contains("activeStudioDocument.key(), pendingCoreStudioDocumentKey"));
         assertTrue(bind.contains("if (document.coreSession() == null)"));
         assertTrue(bind.indexOf("if (document.coreSession() == null)")

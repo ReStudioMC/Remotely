@@ -201,7 +201,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                     if (!attached || !terminal.current() || attachment != requestedAttachment || !isCurrentStopRequest(stopOperationId)) return;
                     if (status == null || !status.ok) {
                         LifecycleManager.unconfirmed(instance, stopOperationId, "Process Controller Unavailable");
-                        notifyFailure(terminal, "Server Stop Unconfirmed", exception.getMessage());
+                        notifyFailure(terminal, "Server Stop Unconfirmed", "Refresh The Server Status Before Trying Again", exception);
                         return;
                     }
                     status.apply(instance, () -> {
@@ -215,11 +215,11 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                             LifecycleManager.restoreRunning(instance, stopOperationId, "Could Not Stop Instance");
                             terminal.acceptPlatformState(instance.getState().name());
                             terminal.platformSetDesiredRunning(true);
-                            notifyFailure(terminal, "Server Stop Failed", exception.getMessage());
+                            notifyFailure(terminal, "Server Stop Failed", "The Server Is Still Running. Try Stopping It Again", exception);
                             return;
                         }
                         LifecycleManager.unconfirmed(instance, stopOperationId, "Stop Result Is Unconfirmed");
-                        notifyFailure(terminal, "Server Stop Unconfirmed", exception.getMessage());
+                        notifyFailure(terminal, "Server Stop Unconfirmed", "Refresh The Server Status Before Trying Again", exception);
                     });
                 });
             }
@@ -454,7 +454,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
                 }
                 finishLocalStartGate(terminal, operationId, "Timed Out Preparing Server Start");
             } catch (RuntimeException failure) {
-                finishLocalStartGate(terminal, operationId, failure.getMessage());
+                finishLocalStartGate(terminal, operationId, "Could Not Prepare Server Start. Check The Controller Connection And Retry", failure);
             } finally {
                 localStartGateOperationId.compareAndSet(operationId, "");
             }
@@ -462,6 +462,10 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     }
 
     private void finishLocalStartGate(ServerTerminal terminal, String operationId, String message) {
+        finishLocalStartGate(terminal, operationId, message, null);
+    }
+
+    private void finishLocalStartGate(ServerTerminal terminal, String operationId, String message, Throwable failure) {
         LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
         ScreenManager.getInstance().execute(() -> {
             if (!isStartOperationCurrent(operationId)) return;
@@ -476,7 +480,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
             terminal.acceptPlatformState("crashed");
             terminal.platformSetDesiredRunning(false);
             terminal.platformStopAndShowStopped();
-            notifyFailure(terminal, "Server Start Failed", detail);
+            notifyFailure(terminal, "Server Start Failed", detail, failure);
         });
     }
 
@@ -506,11 +510,15 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     }
 
     private void notifyFailure(ServerTerminal terminal, String title, String message) {
-        String detail = message == null || message.isBlank() ? "No controller details were provided." : message;
+        notifyFailure(terminal, title, message, null);
+    }
+
+    private void notifyFailure(ServerTerminal terminal, String title, String message, Throwable failure) {
+        String detail = message == null || message.isBlank() ? "Check The Server Status And Controller Connection Before Trying Again" : message;
         String key = title + "|" + detail;
         if (key.equals(lastFailureNotice)) return;
         lastFailureNotice = key;
-        new Notification(title, detail, Notification.Type.ERROR);
+        Notification.error(title, detail, failure);
         terminal.appendOutput(title + ": " + detail + System.lineSeparator());
     }
 

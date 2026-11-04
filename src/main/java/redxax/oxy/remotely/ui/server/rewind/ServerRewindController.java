@@ -998,7 +998,7 @@ public final class ServerRewindController implements AutoCloseable {
             draft = new RewindModels.Policy(status.policy().enabled(), rules(includes.getText()), rules(excludes.getText()), days, hours,
                     bytes.toString(), dependencies.getValue());
         } catch (RuntimeException failure) {
-            new Notification("Check Tracking Settings", message(failure), Notification.Type.WARN);
+            new Notification.Builder().message("Check Tracking Settings").description(message(failure)).type(Notification.Type.WARN).cause(failure).build();
             return;
         }
         applyPolicy(draft);

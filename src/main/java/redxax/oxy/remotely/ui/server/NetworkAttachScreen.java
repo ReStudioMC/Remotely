@@ -160,7 +160,7 @@ public class NetworkAttachScreen extends ReScreen {
                     setup.thenCompose(unused -> DesktopNetworkAccess.capability(remotelyClient).prepareAttach(network, instance, requestedRoute, requestedRole, requestedGroup, requestedAddress, preferredPort, resolvedCapacity, installReSync, instances, List.of())).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
                         preparing = false;
                         if (throwable != null) {
-                            notification.update().message("Attach Review Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                            notification.update().message("Attach Review Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                             return;
                         }
                         close.run();
@@ -169,7 +169,7 @@ public class NetworkAttachScreen extends ReScreen {
                     }));
                 } catch (RuntimeException exception) {
                     preparing = false;
-                    new Notification("Attach Settings Invalid", rootMessage(exception), Notification.Type.ERROR);
+                    Notification.error("Attach Settings Invalid", rootMessage(exception), exception);
                 }
             }).build();
             PopupWidget.Builder builder = new SettingsForm.Builder("Add " + instance.getName()).onClose(close);
@@ -213,7 +213,7 @@ public class NetworkAttachScreen extends ReScreen {
                     DesktopNetworkAccess.capability(remotelyClient).prepareExternalAttach(network, route[0], role[0], group[0], address[0], resolvedPort, resolvedCapacity, instances, List.of()).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
                         preparing = false;
                         if (throwable != null) {
-                            notification.update().message("External Review Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                            notification.update().message("External Review Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                             return;
                         }
                         close.run();
@@ -222,7 +222,7 @@ public class NetworkAttachScreen extends ReScreen {
                     }));
                 } catch (RuntimeException exception) {
                     preparing = false;
-                    new Notification("External Settings Invalid", rootMessage(exception), Notification.Type.ERROR);
+                    Notification.error("External Settings Invalid", rootMessage(exception), exception);
                 }
             }).build();
             PopupWidget.Builder builder = new SettingsForm.Builder("Register External Backend").onClose(close);

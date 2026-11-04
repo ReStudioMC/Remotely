@@ -57,7 +57,7 @@ public final class QuickServerSyncManager {
             try {
                 syncBack(instance, stamp);
             } catch (Exception e) {
-                ScreenManager.getInstance().execute(() -> new Notification("Quick Server Sync Failed", cleanMessage(e), Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> Notification.error("Quick Server Sync Failed", cleanMessage(e), e));
             } finally {
                 activeSyncs.remove(stamp.id());
             }

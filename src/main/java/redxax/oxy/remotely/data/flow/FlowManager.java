@@ -1969,7 +1969,7 @@ public class FlowManager {
 
     public void openLiveReSyncStudio(ReSyncLiveServerSession session) {
         if (session == null || session.serverId() == null || session.serverId().isBlank()) {
-            new Notification("ReSync", "ReSync Unavailable", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", "Check The Server Connection And Try Again", Notification.Type.WARN);
             return;
         }
         marketplaceImportServerId = session.serverId();
@@ -3535,7 +3535,7 @@ public class FlowManager {
                     CoreGraphDocumentAuthoringAdapter.RequestResult result = requestCoreGraphCreation(
                         actualServerId, ReSyncResourceType.FLOW, flowId, flowId, branchPin);
                     if (!result.admitted()) {
-                        new Notification("Open Flow", "Core Template Unavailable", Notification.Type.WARN);
+                        new Notification("Flow Could Not Open", "Core Template Unavailable", Notification.Type.WARN);
                     }
                 }
             }
@@ -4018,7 +4018,7 @@ public class FlowManager {
 
         void open(ReSyncLiveServerSession session, StudioEditTarget target, Object parent) {
             if (session == null || session.serverId() == null || session.serverId().isBlank() || target == null || target.type() == null || target.type().isBlank() || target.id() == null || target.id().isBlank()) {
-                new Notification("ReSync", "ReSync Unavailable", Notification.Type.WARN);
+                new Notification("ReSync Unavailable", "Check The Server Connection And Try Again", Notification.Type.WARN);
                 return;
             }
             String serverId = session.serverId();
@@ -5823,7 +5823,7 @@ public class FlowManager {
                     transaction.durableAdmission.complete(false);
                     failCoreCreationDraft(transaction, "Creation Admission Failed");
                     if (!closed) {
-                        ScreenManager.getInstance().execute(() -> new Notification("Create",
+                        ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed",
                             "Creation limit reached or resource already pending", Notification.Type.ERROR));
                     }
                     return;
@@ -5907,7 +5907,7 @@ public class FlowManager {
             return;
         }
         scheduleCreationJournalCleanupRetry();
-        new Notification("Create", message == null || message.isBlank() ? "Creation Unavailable" : message,
+        new Notification("Resource Creation Failed", message == null || message.isBlank() ? "Creation Unavailable" : message,
             Notification.Type.ERROR);
     }
 
@@ -7485,7 +7485,7 @@ public class FlowManager {
         }
         String notificationMessage = message == null || message.isBlank() ? "Creation Failed" : message;
         ScreenManager.getInstance().execute(
-            () -> new Notification("Create", notificationMessage, Notification.Type.ERROR));
+            () -> new Notification("Resource Creation Failed", notificationMessage, Notification.Type.ERROR));
         boolean queued = enqueueCreationJournal(transaction, () -> finalizeCreationFailure(transaction),
             () -> retryTerminalCreationJournal(transaction));
         if (!queued) {
@@ -8965,7 +8965,7 @@ public class FlowManager {
                     coreTemplateResponses.remove(requestId);
                     CoreTemplateIntent rejected = pendingCoreTemplateIntents.remove(requestId);
                     if (rejected != null) {
-                        ScreenManager.getInstance().execute(() -> new Notification("Create", "Core Template Rejected",
+                        ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed", "Core Template Rejected",
                             Notification.Type.ERROR));
                     }
                 }
@@ -8986,7 +8986,7 @@ public class FlowManager {
             coreTemplateResponses.remove(requestId);
             CoreTemplateIntent rejected = pendingCoreTemplateIntents.remove(requestId);
             if (rejected != null) {
-                ScreenManager.getInstance().execute(() -> new Notification("Create", "Core Template Rejected",
+                ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed", "Core Template Rejected",
                     Notification.Type.ERROR));
             }
         }
@@ -9403,7 +9403,7 @@ public class FlowManager {
         if (admission.rejected()) {
             coreGraphDocumentAuthoring.discard(preparation.resource);
             if (preparation.settled != null) ScreenManager.getInstance().execute(() -> preparation.settled.accept(null));
-            ScreenManager.getInstance().execute(() -> new Notification("Create", admission.message(), Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed", admission.message(), Notification.Type.ERROR));
         }
     }
 
@@ -9589,7 +9589,7 @@ public class FlowManager {
         if (admission.rejected()) {
             coreGraphDocumentAuthoring.discard(intent.resource());
             if (intent.observer() != null) intent.observer().accept(null);
-            ScreenManager.getInstance().execute(() -> new Notification("Create", admission.message(), Notification.Type.ERROR));
+            ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed", admission.message(), Notification.Type.ERROR));
         }
     }
 
@@ -9599,7 +9599,7 @@ public class FlowManager {
         coreTemplateResponses.remove(requestId);
         coreGraphDocumentAuthoring.discard(intent.resource());
         if (intent.observer() != null) intent.observer().accept(null);
-        ScreenManager.getInstance().execute(() -> new Notification("Create", reason, Notification.Type.ERROR));
+        ScreenManager.getInstance().execute(() -> new Notification("Resource Creation Failed", reason, Notification.Type.ERROR));
     }
 
     private ServerResourceLocator coreGraphResource(String serverId, ReSyncResourceType type, String id) {
@@ -16827,7 +16827,7 @@ public class FlowManager {
         ApplicationHost host = getApplicationHost();
         Object parent = resolveDesignerParent(null);
         if (!FlowManagerUiAdapter.forHost(host).openWorldMap(this, host, serverId, server, worldName, parent)) {
-            new Notification("WorldMap", "InstanceUnavailable", Notification.Type.ERROR);
+            new Notification("World Map Unavailable", "Open The Server And Try Again", Notification.Type.ERROR);
         }
     }
 
@@ -17017,7 +17017,7 @@ public class FlowManager {
                     if (!hasAuthoritativeState && currentSource) {
                         restoreCommandBinding(serverId, flowId, desiredContext, previous);
                     }
-                    new Notification("Command", "Binding Save Failed", Notification.Type.ERROR);
+                    Notification.error("Command Unavailable", "Binding Save Failed", triggerError);
                 }
                 result.complete(success);
             }));

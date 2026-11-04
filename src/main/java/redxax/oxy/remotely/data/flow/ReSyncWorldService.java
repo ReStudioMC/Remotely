@@ -150,7 +150,7 @@ public class ReSyncWorldService {
         if ("error".equalsIgnoreCase(message.getType())) {
             String text = prettyWorldMessage(message.getMessage());
             if (!failPendingWorldSave(serverId, text)) {
-                ScreenManager.getInstance().execute(() -> new Notification("ReSync", text, Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> new Notification("ReSync Unavailable", text, Notification.Type.ERROR));
             }
             return;
         }
@@ -166,7 +166,7 @@ public class ReSyncWorldService {
         if ("response".equalsIgnoreCase(message.getType()) && !message.isSuccess()) {
             String text = prettyWorldMessage(message.getMessage());
             if (!failPendingWorldSave(serverId, text)) {
-                ScreenManager.getInstance().execute(() -> new Notification("ReSync", text, Notification.Type.ERROR));
+                ScreenManager.getInstance().execute(() -> new Notification("ReSync Unavailable", text, Notification.Type.ERROR));
             }
         }
         if ("response".equalsIgnoreCase(message.getType()) && message.isSuccess() && operationResult != null) {
@@ -200,7 +200,7 @@ public class ReSyncWorldService {
         }
         String issue = flowManager.getFlowAvailabilityIssue(serverId, null);
         boolean loading = issue == null || "ReSyncProfileLoading".equals(issue) || "ReSyncProfileChanged".equals(issue);
-        new Notification("World Map", loading ? "Connection Loading" : flowManager.normalizeReSyncNotificationMessage(issue),
+        new Notification(loading ? "World Map" : "World Map Unavailable", loading ? "Connection Loading" : flowManager.normalizeReSyncNotificationMessage(issue),
             loading ? Notification.Type.INFO : Notification.Type.ERROR);
         flowManager.ensureFlowClientAsync(serverId).whenComplete((resolved, error) ->
             ScreenManager.getInstance().execute(() -> finishWorldMapAdmission(serverId, flowManager, resolved, error, loading)));
@@ -253,7 +253,7 @@ public class ReSyncWorldService {
             String issue = flowManager.getFlowAvailabilityIssue(serverId, null);
             String message = issue == null || "ReSyncProfileLoading".equals(issue) ? "Connection Unavailable"
                 : flowManager.normalizeReSyncNotificationMessage(issue);
-            new Notification("World Map", message, Notification.Type.ERROR);
+            Notification.error("World Map Unavailable", message, error);
         }
     }
 

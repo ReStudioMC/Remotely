@@ -216,13 +216,13 @@ public class ServerLiveSettingsController {
             if (cleaned) return;
             if (!lease.current()) {
                 if (shownLease == lease) { restoreSetting(setting.id()); refreshSettings(); }
-                new Notification("Error", "Connection Changed Before The Setting Was Confirmed", Notification.Type.ERROR);
+                Notification.error("Server Setting Could Not Save", "Connection Changed Before The Setting Was Confirmed", failure);
                 return;
             }
             if (failure != null) {
                 if (shownLease == lease) restoreSetting(setting.id());
                 setStatus("Failed To Set " + setting.name());
-                new Notification("Error", "Failed To Set " + setting.name() + ": " + failure.getMessage(), Notification.Type.ERROR);
+                Notification.error("Server Setting Could Not Save", failure);
             } else if (shownLease == lease) shownValues.put(setting.id(), value);
             refreshSettings();
         }));

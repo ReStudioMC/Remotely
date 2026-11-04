@@ -112,7 +112,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
 
     private void finishForwarding(long generation, Throwable failure) {
         if (cleanedUp || generation != forwardGeneration) return;
-        if (failure != null && !cancelled(failure)) new Notification("Plugin Connection Failed", forwardingFailure(failure), Notification.Type.ERROR);
+        if (failure != null && !cancelled(failure)) Notification.error("Plugin Connection Failed", forwardingFailure(failure), failure);
         if (failure == null) new Notification("Plugin Settings Applied", provider.forwarding().state(resource).hint(), Notification.Type.INFO);
         forwardBusy = false;
         refresh();
@@ -207,7 +207,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
         }
         provider.checkUpdate(resource).whenComplete((update, failure) -> ScreenManager.getInstance().execute(() -> {
             if (failure != null) {
-                new Notification("Check Failed", failure.getMessage(), Notification.Type.ERROR);
+                Notification.error("Resource Update Check Failed", failure);
                 return;
             }
             if (update == null) {
@@ -333,7 +333,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
                     if (failure instanceof ResourceTogglePendingException) {
                         new Notification("Resource Toggle Still Running", "Refresh To Check Its State", Notification.Type.INFO);
                     } else {
-                        new Notification("Failed To Toggle Resource", failure.getMessage(), Notification.Type.ERROR);
+                        Notification.error("Resource Toggle Failed", failure);
                     }
                     toggle.setValue(originalState);
                 });

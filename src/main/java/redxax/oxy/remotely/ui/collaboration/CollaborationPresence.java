@@ -589,7 +589,7 @@ public final class CollaborationPresence implements AutoCloseable {
                 FrameSchedule.deadline(retryAt);
                 if (navigationFailures >= 3 && !navigationWarning) {
                     navigationWarning = true;
-                    new Notification("Follow Unavailable", "This Location Is Not Available In Your Session", Notification.Type.WARN);
+                    new Notification.Builder().message("Follow Unavailable").description("This Location Is Not Available In Your Session").type(Notification.Type.WARN).cause(failure).build();
                 }
             }));
         });

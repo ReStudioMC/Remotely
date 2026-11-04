@@ -243,7 +243,7 @@ class GraphEditorWorkspacePublicationTest {
         assertTrue(source.contains("private static final int WORKSPACE_PENDING_OPERATION_LIMIT = 1;"));
         assertTrue(source.contains("private static final long WORKSPACE_PENDING_RETAINED_BYTE_LIMIT"));
         assertTrue(source.contains("private PendingWorkspaceOperation workspacePendingRepublishQueued;"));
-        assertTrue(source.contains("new Notification(\"Workspace\", \"Changes Waiting To Sync\", Notification.Type.WARN);"));
+        assertTrue(source.contains("new Notification(\"Workspace Needs Attention\", \"Changes Waiting To Sync\", Notification.Type.WARN);"));
         assertTrue(source.contains("retainedBytes > job.retainedByteBudget()"));
         assertTrue(source.contains("workspacePendingNextBaseSequence >= 0L"));
         assertFalse(source.contains("workspacePendingOperations.values().stream().reduce"));

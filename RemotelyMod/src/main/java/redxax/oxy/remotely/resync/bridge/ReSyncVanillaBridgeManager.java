@@ -216,18 +216,18 @@ public class ReSyncVanillaBridgeManager {
     public void openStudioFromKey() {
         InitializationManager.ensureInitialized();
         if (RemotelyClient.INSTANCE == null) {
-            new Notification("ReSync", "Remotely Loading", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", "Remotely Loading", Notification.Type.WARN);
             return;
         }
         if (!authenticated) {
             if (rejectedReason != null) {
                 return;
             }
-            new Notification("ReSync", helloSent ? "Bridge Waiting" : "Bridge Not Ready", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", helloSent ? "Bridge Waiting" : "Bridge Not Ready", Notification.Type.WARN);
             return;
         }
         if (transport == null || !isCanonicalServerId(liveServerId)) {
-            new Notification("ReSync", "Bridge Transport Missing", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", "Reconnect To The Server And Try Again", Notification.Type.WARN);
             return;
         }
         ensureLiveSessionActive();
@@ -289,18 +289,18 @@ public class ReSyncVanillaBridgeManager {
     private boolean isLiveStudioAvailable(String serverId) {
         InitializationManager.ensureInitialized();
         if (RemotelyClient.INSTANCE == null || RemotelyClient.INSTANCE.getFlowManager() == null) {
-            new Notification("ReSync", "Remotely Loading", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", "Remotely Loading", Notification.Type.WARN);
             return false;
         }
         if (!authenticated) {
             if (rejectedReason != null) {
                 return false;
             }
-            new Notification("ReSync", helloSent ? "Bridge Waiting" : "Bridge Not Ready", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", helloSent ? "Bridge Waiting" : "Bridge Not Ready", Notification.Type.WARN);
             return false;
         }
         if (transport == null) {
-            new Notification("ReSync", "Bridge Transport Missing", Notification.Type.WARN);
+            new Notification("ReSync Unavailable", "Reconnect To The Server And Try Again", Notification.Type.WARN);
             return false;
         }
         return isCanonicalServerId(serverId) && serverId.equals(liveServerId);
@@ -457,7 +457,7 @@ public class ReSyncVanillaBridgeManager {
         Minecraft.getInstance().execute(() -> {
             if (generation == bridgeGeneration.get() && sessionId.equals(expectedSession)
                 && reason.equals(terminalMismatchReason)) {
-                new Notification("ReSync", reason, Notification.Type.ERROR);
+                new Notification("ReSync Unavailable", reason, Notification.Type.ERROR);
             }
         });
     }

@@ -1037,7 +1037,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     private void interactionUnavailable() {
         if (!preparationBusyNotified) {
             preparationBusyNotified = true;
-            new Notification("World Generation", "Editor Busy", Notification.Type.WARN);
+            new Notification("World Generation Unavailable", "Editor Busy", Notification.Type.WARN);
         }
     }
 
@@ -1049,7 +1049,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     private void notifyPreparationDelay() {
         if (!preparationBusyNotified) {
             preparationBusyNotified = true;
-            new Notification("World Generation", "Save Delayed", Notification.Type.WARN);
+            new Notification("World Generation Unavailable", "Save Delayed", Notification.Type.WARN);
         }
     }
 
@@ -1059,7 +1059,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         duplicateAfterPreparation = "";
         if (!preparationBusyNotified) {
             preparationBusyNotified = true;
-            new Notification("World Generation", "Save Busy", Notification.Type.WARN);
+            new Notification("World Generation Unavailable", "Save Busy", Notification.Type.WARN);
         }
     }
 
@@ -1783,7 +1783,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     }
 
     private void projectSwitchUnavailable() {
-        new Notification("World Generation", "Open From Resources", Notification.Type.WARN);
+        new Notification("World Generation Unavailable", "Open From Resources", Notification.Type.WARN);
     }
 
     private static String safeProjectId(WorldGenProject project) {

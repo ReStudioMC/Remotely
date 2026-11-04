@@ -374,7 +374,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             lifecycleTargetRequests.remove(key);
             if (closed || !current.getAsBoolean() || !account.equals(serverHealthAccountKey(screenHost().accountIdentity()))) return;
             if (failure != null || resolved == null || !provider.supports(resolved)) {
-                screenHost().application().notify("Server Action", failure == null ? "Server Is Unavailable" : message(failure), ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("Server Action Unavailable", failure == null ? "Server Is Unavailable" : message(failure), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             TabContext context = tabContexts.values().stream().filter(value -> sameInstance(value.instance, resolved)).findFirst().orElse(null);
@@ -385,7 +385,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (context == null) return;
             ServerUiCapabilityProvider.Availability availability = screenHost().lifecycleAvailability(resolved);
             if (!availability.available()) {
-                screenHost().application().notify("Server Action", availability.reason(), ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("Server Action Unavailable", availability.reason(), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             lifecyclePopupHosts.put(context, popupHost);
@@ -957,7 +957,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             request.whenComplete((state, failure) -> screenHost().application().execute(() -> {
                 if (closed || terminalRestoreRequest != request) return;
                 terminalRestoreRequest = null;
-                if (failure != null) host().notify("Terminal", message(failure), ReSyncNotificationLevel.WARN);
+                if (failure != null) host().notify("Terminal Unavailable", message(failure), ReSyncNotificationLevel.WARN, failure);
                 applyTerminalState(targetProvider, failure == null ? state : current);
             }));
         }
@@ -994,7 +994,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (closed || terminalViewGeneration != generation || terminalFilterRequest != request || !tabs().getTabs().isEmpty()) return;
             terminalFilterRequest = null;
             if (failure != null) {
-                host().notify("Terminal", message(failure), ReSyncNotificationLevel.WARN);
+                host().notify("Terminal Unavailable", message(failure), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             for (RestoredTab tab : restored) {
@@ -1768,7 +1768,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 .type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
         resourcePoolController.disable(allocation).whenComplete((progress, failure) -> screenHost().application().execute(() -> {
             if (failure != null) {
-                notice.update().message("Disable Needs Attention").description(ResourcePoolController.message(failure))
+                notice.update().message("Disable Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
                         .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 resourcePoolController.refresh();
                 return;
@@ -1909,7 +1909,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                             tab.setName(previousName);
                             persistTerminalState();
                         }
-                        host().notify("Rename Failed", message(failure), ReSyncNotificationLevel.WARN);
+                        host().notify("Rename Failed", message(failure), ReSyncNotificationLevel.WARN, failure);
                     });
                     return null;
                 });
@@ -2117,7 +2117,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             List<Suffix> domains = catalog.suffixes().stream().filter(suffix -> "READY".equalsIgnoreCase(suffix.readiness()) && "ACTIVE".equalsIgnoreCase(suffix.state()))
                     .filter(suffix -> suffix.transports().contains("TCP") && suffix.routingModes().contains("JAVA_HOSTNAME")).toList();
             if (domains.isEmpty()) {
-                screenHost().application().notify("No Domains Available", "Try Again Shortly", ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("No Domains Available", "Try Again Shortly", ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             String label = target.name().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9-]", "-").replaceAll("-+", "-").replaceAll("^-|-$", "");
@@ -2144,7 +2144,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             popup.addTitleAction("Connect", () -> {
                 String value = name.getText().trim().toLowerCase(Locale.ROOT);
                 if (!value.matches("[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])")) {
-                    screenHost().application().notify("Choose Another Name", "Use 3 To 32 Letters, Numbers Or Hyphens", ReSyncNotificationLevel.WARN);
+                    screenHost().application().notify("Choose Another Name", "Use 3 To 32 Letters, Numbers Or Hyphens", ReSyncNotificationLevel.WARN, failure);
                     return;
                 }
                 hideReProxyControls();
@@ -2204,7 +2204,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void reProxyFailure(Throwable failure) {
-        screenHost().application().notify("Could Not Connect", ReProxyManager.failureMessage(failure), ReSyncNotificationLevel.ERROR);
+        screenHost().application().notify("ReProxy Connection Failed", ReProxyManager.failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
     }
 
     private void hideReProxySelector() {
@@ -2258,7 +2258,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     .filter(host -> host != null && !host.id().isBlank() && "SSH".equalsIgnoreCase(host.type())).toList();
             if (failure != null) {
                 builder.addItem("Hosts Unavailable", message(failure), "remote ssh host", () ->
-                        host().notify("Terminal", message(failure), ReSyncNotificationLevel.WARN));
+                        host().notify("Terminal Unavailable", message(failure), ReSyncNotificationLevel.WARN, failure));
             } else if (sshHosts.isEmpty()) {
                 builder.addItem("No SSH Hosts", "Add A Remote Host In Servers", "remote ssh host", () -> screenHost().openRemoteHost(this));
             } else {
@@ -2268,7 +2268,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                                 NewTerminalTargetProvider.Shell shell = new NewTerminalTargetProvider.Shell(UUID.randomUUID().toString(), host.id(), host.name());
                                 NewTerminalTargetProvider provider = screenHost().newTerminalTargetProvider();
                                 if (!provider.supports(shell)) {
-                                    host().notify("Terminal", "SSH Host Is Unavailable", ReSyncNotificationLevel.WARN);
+                                    host().notify("Terminal Unavailable", "SSH Host Is Unavailable", ReSyncNotificationLevel.WARN, failure);
                                     return;
                                 }
                                 getTabStore().add(shell);
@@ -2299,7 +2299,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 }
                 if (serverFailure != null) {
                     builder.addItem("Servers Unavailable", message(serverFailure), "server console", () ->
-                            host().notify("Terminal", message(serverFailure), ReSyncNotificationLevel.WARN));
+                            host().notify("Terminal Unavailable", message(serverFailure), ReSyncNotificationLevel.WARN, serverFailure));
                 } else if (serverIds.isEmpty()) {
                     builder.addItem("No Servers", "Add A Server In Servers", "server console", () -> screenHost().createServer(this));
                 }
@@ -2339,7 +2339,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (newTerminalTargetRequest != null) return;
         NewTerminalTargetProvider provider = screenHost().newTerminalTargetProvider();
         if (!provider.supports("local")) {
-            host().notify("Terminal", "Local Terminals Require A Connected Desktop Host", ReSyncNotificationLevel.WARN);
+            host().notify("Terminal Unavailable", "Local Terminals Require A Connected Desktop Host", ReSyncNotificationLevel.WARN);
             return;
         }
         long generation = ++newTerminalTargetGeneration;
@@ -2347,11 +2347,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         try {
             request = provider.newTarget(List.copyOf(getTabStore()));
         } catch (RuntimeException exception) {
-            host().notify("Terminal", message(exception), ReSyncNotificationLevel.WARN);
+            host().notify("Terminal Unavailable", message(exception), ReSyncNotificationLevel.WARN, exception);
             return;
         }
         if (request == null) {
-            host().notify("Terminal", "Terminal Target Is Unavailable", ReSyncNotificationLevel.WARN);
+            host().notify("Terminal Unavailable", "Terminal Target Is Unavailable", ReSyncNotificationLevel.WARN);
             return;
         }
         newTerminalTargetRequest = request;
@@ -2369,11 +2369,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (generation != newTerminalTargetGeneration || newTerminalTargetRequest != request || closed) return;
         newTerminalTargetRequest = null;
         if (failure != null) {
-            host().notify("Terminal", message(failure), ReSyncNotificationLevel.WARN);
+            host().notify("Terminal Unavailable", message(failure), ReSyncNotificationLevel.WARN, failure);
             return;
         }
         if (target == null || !provider.supports(target)) {
-            host().notify("Terminal", "Terminal Target Is Unavailable", ReSyncNotificationLevel.WARN);
+            host().notify("Terminal Unavailable", "Terminal Target Is Unavailable", ReSyncNotificationLevel.WARN, failure);
             return;
         }
         if (target instanceof String || target instanceof NewTerminalTargetProvider.Shell) {
@@ -2598,7 +2598,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (isKilling(context.instance)) return;
             ServerUiCapabilityProvider.Availability kill = screenHost().killAvailability(context.instance);
             if (!kill.available()) {
-                screenHost().application().notify("Kill Server", kill.reason().isBlank() ? "Server Kill Is Unavailable" : kill.reason(), ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("Server Kill Failed", kill.reason().isBlank() ? "Server Kill Is Unavailable" : kill.reason(), ReSyncNotificationLevel.WARN);
                 return;
             }
             if (!isKillConfirmationActive(context.instance)) {
@@ -2631,7 +2631,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 if (failure != null && currentLifecycleOperation(context, info, requestedOperationId)) {
                     screenHost().restoreRunning(context.instance, requestedOperationId, message(failure));
                     screenHost().setState(context.instance, priorState);
-                    screenHost().application().notify("Stop Server", message(failure), ReSyncNotificationLevel.ERROR);
+                    screenHost().application().notify("Server Stop Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                 }
                 updateStartButton(context, contextInfos.get(context));
             }));
@@ -2699,11 +2699,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 request.whenComplete((ignored, failure) -> screenHost().application().execute(() -> {
                     if (!restartRequests.remove(key, request) || !isServerContextAvailable(context, info)
                             || !account.equals(serverHealthAccountKey(screenHost().accountIdentity()))) return;
-                    if (failure != null) screenHost().application().notify("Restart Server", message(failure), ReSyncNotificationLevel.ERROR);
+                    if (failure != null) screenHost().application().notify("Server Restart Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                     updateStartButton(context, info);
                 }));
             } catch (RuntimeException failure) {
-                screenHost().application().notify("Restart Server", message(failure), ReSyncNotificationLevel.ERROR);
+                screenHost().application().notify("Server Restart Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
             }
             return;
         }
@@ -2753,7 +2753,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 if (!currentLifecycleOperation(context, info, requestedOperationId)) return;
                 screenHost().restoreRunning(context.instance, requestedOperationId, message(failure));
                 screenHost().setState(context.instance, priorState);
-                screenHost().application().notify("Restart Server", message(failure), ReSyncNotificationLevel.ERROR);
+                screenHost().application().notify("Server Restart Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                 updateStartButton(context, info);
             });
         });
@@ -2776,11 +2776,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (accountGeneration != serverHealthAccountGeneration || !account.equals(serverHealthAccountKey(screenHost().accountIdentity()))
                     || !canContinueServerStart(context, info)) return;
             if (failure != null) {
-                screenHost().application().notify("Health Check Failed", message(failure), ReSyncNotificationLevel.ERROR);
+                screenHost().application().notify("Health Check Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                 return;
             }
             if (health == null) {
-                screenHost().application().notify("Health Check Failed", "Server Health Unavailable", ReSyncNotificationLevel.ERROR);
+                screenHost().application().notify("Health Check Failed", "Server Health Unavailable", ReSyncNotificationLevel.ERROR, failure);
                 return;
             }
             if (!health.healthy()) {
@@ -2856,13 +2856,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         ServerDetailsTarget target = detailsTarget(context.instance);
         ServerUiCapabilityProvider.Availability availability = target.recoveryAvailability();
         if (!availability.available() && !availability.retryable()) {
-            new Notification("Recovery", availability.reason(), Notification.Type.ERROR);
+            new Notification("Recovery Unavailable", availability.reason(), Notification.Type.ERROR);
             return;
         }
         try {
             serverRecovery = new ServerRecovery(this, target, () -> !closed && getActiveContext() == context && tabContexts.containsValue(context));
         } catch (RuntimeException failure) {
-            new Notification("Recovery", availability.reason().isBlank() ? "Recovery Requests Could Not Be Loaded. Try Again" : availability.reason(), Notification.Type.ERROR);
+            Notification.error("Recovery Unavailable", availability.reason().isBlank() ? "Recovery Requests Could Not Be Loaded. Try Again" : availability.reason(), failure);
         }
     }
 
@@ -2970,7 +2970,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         clearKillConfirmation(context.instance);
                         screenHost().restoreRunning(context.instance, requestedOperationId, message(failure));
                         screenHost().setState(context.instance, ServerScreenHost.ServerState.RUNNING);
-                        screenHost().application().notify("Kill Server", message(failure), ReSyncNotificationLevel.ERROR);
+                        screenHost().application().notify("Server Kill Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                     }
                     updateStartButton(context, info);
                 }));
@@ -3153,7 +3153,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 refreshAfterRepair(request, target);
                 return;
             }
-            screenHost().application().notify(title, message(error), ReSyncNotificationLevel.ERROR);
+            screenHost().application().notify(title, message(error), ReSyncNotificationLevel.ERROR, error);
             finishRepair(request, target);
         }
 
@@ -3167,8 +3167,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             screenHost().serverHealth(server).whenComplete((updated, error) -> screenHost().application().execute(() -> {
                 if (!currentRepair(request, target)) return;
                 if (error != null || updated == null) {
-                    screenHost().application().notify("Health Refresh Failed",
-                            error == null ? "Server Health Unavailable" : message(error), ReSyncNotificationLevel.ERROR);
+                    screenHost().application().notify("Health Refresh Failed", error == null ? "Server Health Unavailable" : message(error), ReSyncNotificationLevel.ERROR, error);
                     finishRepair(request, target);
                     return;
                 }
@@ -3291,7 +3290,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         screenHost().failServerOperation(context.instance, requestedOperationId, ServerScreenHost.ServerState.CRASHED, reason);
                         screenHost().setState(context.instance, ServerScreenHost.ServerState.CRASHED);
                         if (lifecycle != null) lifecycle.notifyStopRequested();
-                        screenHost().application().notify("Start Server", reason, ReSyncNotificationLevel.ERROR);
+                        screenHost().application().notify("Server Start Failed", reason, ReSyncNotificationLevel.ERROR, failure);
                     }
                     updateStartButton(context, info);
                 }));
@@ -3721,7 +3720,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (context == null || context.instance == null || event == null) return;
         screenHost().importDroppedFiles(context.instance, event.files()).whenComplete((result, failure) -> screenHost().application().execute(() -> {
             if (failure != null) {
-                screenHost().application().notify("Import Failed", message(failure), ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("Import Failed", message(failure), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             if (result == null) return;
@@ -3735,7 +3734,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             }
             if (result.failed() > 0) {
                 screenHost().application().notify("Import Incomplete", "Could Not Add " + result.failed() + " "
-                        + itemLabel(result.failed()) + ".", ReSyncNotificationLevel.WARN);
+                        + itemLabel(result.failed()) + ".", ReSyncNotificationLevel.WARN, failure);
             }
         }));
     }
@@ -3846,7 +3845,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                             if (localFailure != null) {
                                 String key = detailsTarget(ctx.instance).id() + "|" + message(localFailure);
                                 if (localControllerFailureNotices.add(key)) {
-                                    screenHost().application().notify("Local Controller", message(localFailure), ReSyncNotificationLevel.WARN);
+                                    screenHost().application().notify("Local Controller Unavailable", message(localFailure), ReSyncNotificationLevel.WARN, localFailure);
                                 }
                             } else if (status != null && !screenHost().isStaleLocalStatus(ctx.instance, status)) {
                                 if (status.lastError().isBlank()) clearLocalControllerFailureNotice(ctx.instance);
@@ -3921,7 +3920,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (ctx == null || status == null || status.lastError().isBlank()) return;
         String key = detailsTarget(ctx.instance).id() + "|" + status.lastError();
         if (localControllerFailureNotices.add(key)) {
-            screenHost().application().notify("Server", status.lastError(), ReSyncNotificationLevel.ERROR);
+            screenHost().application().notify("Server Unavailable", status.lastError(), ReSyncNotificationLevel.ERROR);
         }
     }
 
@@ -3967,7 +3966,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         provider.loadForServer(id).whenComplete((state, failure) -> screenHost().application().execute(() -> {
             if (failure != null || state == null || state.network() == null) {
-                screenHost().application().notify("Network", "Network Details Unavailable", ReSyncNotificationLevel.WARN);
+                screenHost().application().notify("Network Unavailable", "Network Details Unavailable", ReSyncNotificationLevel.WARN, failure);
                 return;
             }
             if (networkSummaryPopup != null) networkSummaryPopup.hide();

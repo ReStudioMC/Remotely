@@ -38,7 +38,7 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
     }
 
     private void notifyUnavailable(ApplicationHost host, String message) {
-        host.notify("World Map", message, ReSyncNotificationLevel.WARN);
+        host.notify("World Map Unavailable", message, ReSyncNotificationLevel.WARN);
     }
 
     private long nextWorldMapGeneration() {

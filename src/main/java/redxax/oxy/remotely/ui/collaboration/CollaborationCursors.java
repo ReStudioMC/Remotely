@@ -325,7 +325,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
                     ReLog.logger(LogTypes.NETWORK).source(LogSource.resource(state.view.serverId(), "Shared View"))
                             .component(CollaborationCursors.class).operation("Publish Shared Interaction")
                             .error("Shared interaction publication failed", failure);
-                    new Notification("Collaboration Paused", "Shared Interaction Could Not Be Published", Notification.Type.WARN);
+                    new Notification.Builder().message("Collaboration Paused").description("Shared Interaction Could Not Be Published").type(Notification.Type.WARN).cause(failure).build();
                 });
             });
         }

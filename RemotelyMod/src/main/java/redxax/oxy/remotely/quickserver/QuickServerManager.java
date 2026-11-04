@@ -136,7 +136,7 @@ public final class QuickServerManager {
                 return;
             }
             stateConsumer.accept("Unavailable");
-            Notification notification = new Notification.Builder().message("Quick Server").description("Open A Singleplayer World First").type(Notification.Type.WARN).autoSlideOut(true).build();
+            Notification notification = new Notification.Builder().message("Quick Server Unavailable").description("Open A Singleplayer World First").type(Notification.Type.WARN).autoSlideOut(true).build();
             change(notification, "Quick Server Unavailable", "Open A Singleplayer World First", Notification.Type.WARN, null, false);
             return;
         }
@@ -214,7 +214,7 @@ public final class QuickServerManager {
         if (openConnectedQuickServerTerminal(parent)) {
             return;
         }
-        ScreenManager.getInstance().execute(() -> new Notification("Quick Server", "No Linked Server", Notification.Type.WARN));
+        ScreenManager.getInstance().execute(() -> new Notification("Quick Server Unavailable", "No Linked Server", Notification.Type.WARN));
     }
 
     public static boolean isInQuickServer() {
@@ -303,7 +303,8 @@ public final class QuickServerManager {
                             String address = quickServerAddress(instance);
                             if (forwarded) {
                                 copyAddress(address);
-                                notification.change("Quick Server Online", address, Notification.Type.SUCCESS, () -> copyAddress(address));
+                                notification.change("Quick Server Online", address, Notification.Type.SUCCESS, null);
+                                notification.update().action("Copy Address", () -> copyAddress(address)).commit();
                             } else {
                                 notification.change("Quick Server Online", address, Notification.Type.SUCCESS, null);
                             }
@@ -316,7 +317,7 @@ public final class QuickServerManager {
                 instance.save().join();
             } catch (Exception e) {
                 stateConsumer.accept("Unavailable");
-                change(notification, "Quick Server Failed", cleanMessage(e), Notification.Type.ERROR, null, false);
+                change(notification, "Quick Server Failed", cleanMessage(e), Notification.Type.ERROR, null, false, e);
             } finally {
                 running.set(false);
             }
@@ -372,7 +373,7 @@ public final class QuickServerManager {
 
     private static void reportSyncFailure(Instance instance, Exception failure) {
         RebaseLogger.log("Could not sync quick server " + instance.getName() + ": " + cleanMessage(failure));
-        ScreenManager.getInstance().execute(() -> new Notification("Quick Server Sync Failed", cleanMessage(failure), Notification.Type.ERROR));
+        ScreenManager.getInstance().execute(() -> Notification.error("Quick Server Sync Failed", cleanMessage(failure), failure));
     }
 
     public static WorldContext currentWorld() {
@@ -1989,7 +1990,7 @@ public final class QuickServerManager {
                 pendingOwnerConnectAfterMillis = 0L;
                 ownerConnectStarted.set(false);
                 quickServerJoinCleanupUntilMillis = 0L;
-                ScreenManager.getInstance().execute(() -> new Notification("Quick Server Join Failed", cleanMessage(e), Notification.Type.WARN));
+                ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Quick Server Join Failed").description(cleanMessage(e)).cause(e).type(Notification.Type.WARN).build());
             }
         });
     }
@@ -2075,7 +2076,7 @@ public final class QuickServerManager {
             pendingOwnerConnectAfterMillis = 0L;
             ownerConnectStarted.set(false);
             quickServerJoinCleanupUntilMillis = 0L;
-            ScreenManager.getInstance().execute(() -> new Notification("Quick Server Join Failed", cleanMessage(e), Notification.Type.WARN));
+            ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Quick Server Join Failed").description(cleanMessage(e)).cause(e).type(Notification.Type.WARN).build());
         }
     }
 
@@ -2149,9 +2150,15 @@ public final class QuickServerManager {
     }
 
     private static void change(Notification notification, String message, String description, Notification.Type type, Runnable onClick, boolean loading) {
+        change(notification, message, description, type, onClick, loading, null);
+    }
+
+    private static void change(Notification notification, String message, String description, Notification.Type type, Runnable onClick, boolean loading, Throwable failure) {
         ScreenManager.getInstance().execute(() -> {
-            notification.change(message, description, type, onClick);
-            notification.update().loading(loading).autoSlideOut(!loading);
+            notification.change(message, description, type, null);
+            Notification.Updater update = notification.update().loading(loading).autoSlideOut(!loading).cause(failure);
+            if (onClick != null) update.action("Copy Address", onClick);
+            update.commit();
         });
     }
 

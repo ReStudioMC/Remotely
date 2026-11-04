@@ -29,12 +29,13 @@ public class ReverseProxyManager {
     private record ProxySession(SSHClient client, int allocatedRemotePort) {}
 
     public static void reverse(int localPort, Runnable onComplete) {
-        Notification notification = new Notification.Builder().message("Reversing " + localPort + "...").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
+        Notification notification = new Notification.Builder().message("Reversing " + localPort + "...").key("reverse-proxy.port").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
 
         if (activeSessions.containsKey(localPort)) {
             ProxySession existing = activeSessions.get(localPort);
             if (existing.client.isConnected()) {
-                notification.change("Port " + localPort + " Is Already being forwarded", "Click To Disconnect", Notification.Type.WARN, () -> shutdown(localPort, onComplete));
+                notification.change("Port " + localPort + " Is Already Forwarded", "Disconnect To Stop Forwarding This Port", Notification.Type.WARN, null);
+                notification.update().action("Disconnect", () -> shutdown(localPort, onComplete)).commit();
                 notification.loading = false;
                 return;
             } else {
@@ -69,7 +70,8 @@ public class ReverseProxyManager {
 
             } catch (Exception e) {
                 try { client.disconnect(); } catch (Exception ignored) {}
-                notification.change("Error Setting Up Reverse Proxy: ", e.getMessage(), Notification.Type.ERROR, null);
+                notification.update().message("Reverse Proxy Setup Failed").description("Check The Proxy Connection And Try Again")
+                    .type(Notification.Type.ERROR).cause(e).loading(false).autoSlideOut(true).action(null).commit();
                 notification.loading = false;
                 if (onComplete != null) onComplete.run();
             }
@@ -105,12 +107,14 @@ public class ReverseProxyManager {
 
             activeSessions.put(localPort, new ProxySession(client, allocatedPort));
 
-            notification.change("Reverse Proxy Started on Port " + allocatedPort, "Click To Copy The IP", Notification.Type.SUCCESS, () -> RemotelyClient.INSTANCE.getHost().setClipboard(Config.proxyHost + ":" + allocatedPort));
+            notification.change("Reverse Proxy Started On Port " + allocatedPort, Config.proxyHost + ":" + allocatedPort, Notification.Type.SUCCESS, null);
+            notification.update().action("Copy IP", () -> RemotelyClient.INSTANCE.getHost().setClipboard(Config.proxyHost + ":" + allocatedPort)).commit();
             notification.loading = false;
 
         } catch (Exception e) {
             try { client.disconnect(); } catch (Exception ignored) {}
-            notification.change("Error Setting Up Reverse Proxy: ", e.getMessage(), Notification.Type.ERROR, null);
+            notification.update().message("Reverse Proxy Setup Failed").description("Check The Proxy Connection And Try Again")
+                    .type(Notification.Type.ERROR).cause(e).loading(false).autoSlideOut(true).action(null).commit();
             notification.loading = false;
         } finally {
             if (onComplete != null) onComplete.run();
@@ -135,7 +139,7 @@ public class ReverseProxyManager {
             new Notification("Reverse Proxy for port " + localPort + " shutdown successfully", Notification.Type.INFO);
         } else {
             if (session != null) activeSessions.remove(localPort);
-            new Notification("Port " + localPort + " Isn't Forwarded", Notification.Type.WARN);
+            new Notification.Builder().message("Port " + localPort + " Is Not Forwarded").type(Notification.Type.WARN).key("reverse-proxy.not-forwarded").build();
         }
         if (onComplete != null) onComplete.run();
     }

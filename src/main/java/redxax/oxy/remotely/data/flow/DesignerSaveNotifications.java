@@ -309,6 +309,10 @@ public final class DesignerSaveNotifications {
     }
 
     public static SaveTarget failExact(SaveTicket ticket, String message) {
+        return failExact(ticket, message, null);
+    }
+
+    public static SaveTarget failExact(SaveTicket ticket, String message, Throwable failure) {
         if (ticket == null) {
             return null;
         }
@@ -321,6 +325,7 @@ public final class DesignerSaveNotifications {
                 || ticket.sequence() != pending.sequence) {
                 return null;
             }
+            pending.finalCause = failure;
             return finishExact(exactKey, ticket.type().displayName() + " Save Failed", cleanMessage(message),
                 Notification.Type.ERROR, cleanMessage(message));
         }
@@ -796,6 +801,7 @@ public final class DesignerSaveNotifications {
         private String finalTitle;
         private String finalDescription;
         private Notification.Type finalType;
+        private Throwable finalCause;
         private boolean shouldUpdateResourceState;
 
         private PendingSave(String serverId, ReSyncResourceType type, String id, String resourceKey, long sequence,
@@ -826,6 +832,7 @@ public final class DesignerSaveNotifications {
             if (notification == null) {
                 notification = new Notification.Builder()
                     .message("Saving " + type.displayName())
+                    .key("designer.save")
                     .description(description)
                     .type(Notification.Type.INFO)
                     .loading(true)
@@ -850,10 +857,13 @@ public final class DesignerSaveNotifications {
                     .message(finalTitle)
                     .description(finalDescription)
                     .type(finalType)
+                    .cause(finalCause)
+                    .key("designer.save")
                     .build();
                 return;
             }
             notification.change(finalTitle, finalDescription, finalType, null);
+            notification.update().cause(finalCause).commit();
         }
     }
 }

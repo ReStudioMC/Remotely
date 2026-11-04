@@ -840,7 +840,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 }
             }
         } catch (RuntimeException exception) {
-            new Notification("Inspector", "Invalid Field Value", Notification.Type.ERROR);
+            Notification.error("Invalid Field Value", "Invalid Field Value", exception);
             return;
         }
         if (mutations.isEmpty() || inspectorMutationHandler.apply(new InspectorMutation(identity, mutations))) {
@@ -1415,7 +1415,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                     () -> coreOptionCatalog(input.getOptionSourceRef()), () -> corePinValue(input), value -> {
                         CoreOptionSelection selection = coreOptionSelection(input.getOptionSourceRef()).orElse(null);
                         if (selection == null || !validCoreOption(input, selection.request(), value)) {
-                            new Notification("Options", "Typed Option Is Incompatible", Notification.Type.ERROR);
+                            new Notification("Option Incompatible", "Typed Option Is Incompatible", Notification.Type.ERROR);
                             return;
                         }
                         if (applyCoreTypedNodeValue(input, value)) {
@@ -1537,7 +1537,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                         () -> exactValue.get() != null ? exactValue.get() : original.typedValue(), value -> {
                         CoreOptionSelection selection = coreOptionSelection(field.optionSource()).orElse(null);
                         if (selection == null || !validCoreOption(original.type(), selection.request(), value)) {
-                            new Notification("Options", "Typed Option Is Incompatible", Notification.Type.ERROR);
+                            new Notification("Option Incompatible", "Typed Option Is Incompatible", Notification.Type.ERROR);
                             return;
                         }
                         exactValue.set(value);
@@ -1726,7 +1726,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (screen instanceof StudioScreen studioScreen) {
             studioScreen.openWorkspaceResource(resourceType, id);
         } else {
-            new Notification("Open Resource", "Open ReSync Studio To Configure " + id, Notification.Type.WARN);
+            new Notification("Resource Could Not Open", "Open ReSync Studio To Configure " + id, Notification.Type.WARN);
         }
     }
 
@@ -4459,7 +4459,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 if (screen instanceof StudioScreen studioScreen) {
                     studioScreen.openWorkspaceResource(resourceKind, id);
                 } else {
-                    new Notification("Open Resource", "Open This Flow In ReSync Studio", Notification.Type.ERROR);
+                    new Notification("Resource Could Not Open", "Open This Flow In ReSync Studio", Notification.Type.ERROR);
                 }
             }, hint)
             .addIconItem("Clear Selection", "close.png", () -> clearManagedReference(input), "Use another resource or leave this input empty");
@@ -4554,7 +4554,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (message.length() > 240) {
             message = message.substring(0, 237) + "...";
         }
-        new Notification("Delete", message, Notification.Type.ERROR);
+        Notification.error("Delete Failed", message, failure);
     }
 
     @Override

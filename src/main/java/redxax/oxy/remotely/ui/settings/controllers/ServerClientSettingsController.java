@@ -20,6 +20,7 @@ import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -262,8 +263,8 @@ public class ServerClientSettingsController {
                 if (throwable != null) {
                     Throwable error = throwable.getCause() != null ? throwable.getCause() : throwable;
                     notification.update()
-                        .message("Delete Failed")
-                        .description(error.getMessage() == null ? server.name() : error.getMessage())
+                        .message("Quick Server Delete Failed")
+                        .description(NotificationDetails.describe(error)).cause(error)
                         .type(Notification.Type.ERROR)
                         .loading(false)
                         .autoSlideOut(true)

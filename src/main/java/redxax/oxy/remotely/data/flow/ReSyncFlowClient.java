@@ -11653,8 +11653,8 @@ public class ReSyncFlowClient {
             if (DesignerSaveNotifications.consumeRecentError(serverId, message)) {
                 return;
             }
-            String title = action == null || action.isBlank() ? "ReSync Failed" : action + " Failed";
-            if (!historical) executeCurrentServerUi(manager, token, () -> new Notification(title, message, Notification.Type.ERROR));
+            String title = "Server Action Failed";
+            if (!historical) executeCurrentServerUi(manager, token, () -> new Notification.Builder().message(title).description(message).type(Notification.Type.ERROR).key("resync.server-action.failed").build());
         } else if (isTriggerUpdateAction(action) && isTriggerFailureStatus(status)) {
             settlePendingTriggerUpdate(jobRequestId(data), parseTriggerUpdateOutcome(null, false, false,
                 stringField(data, "message")));
@@ -16295,7 +16295,7 @@ public class ReSyncFlowClient {
     private void showCachedRegistryNotice() {
         FlowManager manager = client != null ? client.getFlowManager() : null;
         executeCurrentServerUi(manager, () ->
-            new Notification("Flow Nodes", "Using cached node definitions for " + serverId, Notification.Type.WARN));
+            new Notification("Flow Nodes Could Not Refresh", "Using Saved Node Definitions. Reconnect To Load The Latest Nodes", Notification.Type.WARN));
     }
 
     private boolean sendCoreGraphLoad(ReSyncResourceType type, String id, boolean openWhenReceived) {

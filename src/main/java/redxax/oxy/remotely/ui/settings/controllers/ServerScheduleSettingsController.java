@@ -21,6 +21,7 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 
 import java.util.UUID;
 import java.util.ArrayList;
@@ -422,7 +423,7 @@ public final class ServerScheduleSettingsController {
             mutation = new ServerScheduleModels.Mutation(scheduleName, enabled.getValue(), selectedTiming, onlyOnline.getValue(), capture(editors));
             summary = timingSummary(recurring, preset.getSelectedItem(), picker, advancedCron.getText(), feature.scheduleCapabilities().timeZone() ? selectedZone.getId() : "Panel Time");
         } catch (RuntimeException failure) {
-            new Notification("Invalid Schedule", failure.getMessage(), Notification.Type.WARN);
+            new Notification.Builder().message("Invalid Schedule").description(NotificationDetails.describe(failure)).type(Notification.Type.WARN).cause(failure).build();
             return;
         }
         action = true;
@@ -436,7 +437,7 @@ public final class ServerScheduleSettingsController {
                 popup.getWidget().hide();
                 upsert(updated);
                 new Notification("Schedule Saved", summary + " · Next " + displayTime(updated.nextRunAt()), Notification.Type.SUCCESS);
-            } else new Notification("Save Failed", error(failure), Notification.Type.ERROR);
+            } else Notification.error("Schedule Save Failed", error(failure), failure);
             refresh();
         }));
     }
@@ -486,7 +487,7 @@ public final class ServerScheduleSettingsController {
             boolean failed = failure != null || run != null && "FAILED".equals(run.status());
             String title = failed ? "Run Failed" : run != null && "COMPLETED".equals(run.status()) ? "Schedule Completed" : "Schedule Started";
             String result = failure != null ? error(failure) : failed && run != null ? run.result() : schedule.name();
-            new Notification(title, result, failed ? Notification.Type.ERROR : Notification.Type.SUCCESS);
+            new Notification.Builder().message(title).description(result).type(failed ? Notification.Type.ERROR : Notification.Type.SUCCESS).cause(failure).build();
             loadError = "";
             loaded = false;
             refresh();
@@ -509,7 +510,7 @@ public final class ServerScheduleSettingsController {
                                     schedules.removeIf(value -> value.id().equals(schedule.id()));
                                     new Notification("Schedule Deleted", schedule.name(), Notification.Type.INFO);
                                 } else {
-                                    new Notification("Delete Failed", error(failure), Notification.Type.ERROR);
+                                    Notification.error("Schedule Delete Failed", error(failure), failure);
                                 }
                                 refresh();
                             }));

@@ -1096,7 +1096,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             }
         } catch (RuntimeException exception) {
             savePending = false;
-            new Notification("Save Refresh Failed", "Reopen The Definition", Notification.Type.ERROR);
+            Notification.error("Save Refresh Failed", "Reopen The Definition", exception);
             updateActionState();
         }
     }
@@ -1230,7 +1230,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             || !manager.isCurrentTypedResourceMembership(expectedMembership)
             || !expectedMembership.contains(type, activeId)) {
             String reason = access != null && !access.reason().isBlank() ? access.reason() : "Delete Is Unavailable";
-            new Notification("Delete", reason, Notification.Type.ERROR);
+            new Notification("Delete Failed", reason, Notification.Type.ERROR);
             refresh();
             return;
         }
@@ -1263,7 +1263,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             String reason = result != null && result.message() != null && !result.message().isBlank()
                 ? result.message() : failure != null && failure.getMessage() != null && !failure.getMessage().isBlank()
                 ? failure.getMessage() : "Delete Failed";
-            new Notification("Delete", reason, Notification.Type.ERROR);
+            Notification.error("Delete Failed", reason, failure);
             if (!disposed) {
                 updateActionState();
             }
@@ -1309,7 +1309,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         if (item == null || !item.lease().isCurrent() || !currentMembership()
             || !membership.contains(type, item.id())) {
             refresh();
-            new Notification(pluralName(type), "Definition Changed. Try Again", Notification.Type.WARN);
+            new Notification("Definition Changed", "Refresh The List And Try Again", Notification.Type.WARN);
             return;
         }
         if (retainCurrent) {
@@ -1855,7 +1855,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             if (!createdSelection) {
                 initialSelectedId = null;
                 bindForm();
-                new Notification(pluralName(type), singularName(type) + " Was Not Found", Notification.Type.WARN);
+                new Notification("Definition Not Found", singularName(type) + " Was Not Found. Refresh The List And Choose Another", Notification.Type.WARN);
             }
             updateActionState();
             return;
@@ -1971,12 +1971,12 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private void showValueTypeSelector(AnimatedButton anchor) {
         ReSyncValueTypeCatalog.Snapshot catalog = currentTypeCatalog();
         if (catalog == null) {
-            new Notification("Value Types", "Value Types Are Still Loading", Notification.Type.WARN);
+            new Notification("Value Types Unavailable", "Value Types Are Still Loading", Notification.Type.WARN);
             return;
         }
         List<String> values = AutomationDefinitionDraft.valueTypeOptions(catalog.dataTypes());
         if (values.isEmpty()) {
-            new Notification("Value Types", "No Value Types Are Available", Notification.Type.WARN);
+            new Notification("Value Types Unavailable", "No Value Types Are Available", Notification.Type.WARN);
             return;
         }
         closeValueTypeSelector();

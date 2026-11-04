@@ -768,7 +768,7 @@ public final class ResourcePoolScreen extends ReScreen {
                     .filter(value -> value != null && allocation.serverId().equals(value.identifier))
                     .findFirst().orElse(null) : null;
             if (server == null) {
-                new Notification("Server Settings Unavailable", "This Server Could Not Be Found", Notification.Type.WARN);
+                new Notification.Builder().message("Server Settings Unavailable").description("This Server Could Not Be Found").type(Notification.Type.WARN).cause(failure).build();
                 return;
             }
             openStorageSettings(allocation, server);
@@ -1181,7 +1181,7 @@ public final class ResourcePoolScreen extends ReScreen {
                     action -> host().application().execute(action), () -> closed, this::submitCheckout);
             show(purchaseFlow.popup());
         } catch (RuntimeException failure) {
-            new Notification("Resource Store Unavailable", ResourcePoolController.message(failure), Notification.Type.WARN);
+            new Notification.Builder().message("Resource Store Unavailable").description(ResourcePoolController.message(failure)).cause(failure).type(Notification.Type.WARN).build();
         }
     }
 
@@ -1201,7 +1201,7 @@ public final class ResourcePoolScreen extends ReScreen {
                         .type(Notification.Type.INFO).loading(false).autoSlideOut(true).commit();
             } else {
                 notice.update().message(failure == null ? "Checkout Updated" : "Checkout Needs Attention")
-                        .description(failure == null ? "Open Resources To View Your Purchase" : ResourcePoolController.message(failure))
+                        .description(failure == null ? "Open Resources To View Your Purchase" : ResourcePoolController.message(failure)).cause(failure)
                         .type(failure == null ? Notification.Type.INFO : Notification.Type.ERROR)
                         .loading(false).autoSlideOut(true).commit();
             }
@@ -1211,7 +1211,7 @@ public final class ResourcePoolScreen extends ReScreen {
     private void finishCheckout(Notification notice, ResourcePoolController.PurchaseResult purchase, Throwable failure,
                                 ResourcePoolModels.Offer offer, ResourcePoolModels.Quote quote) {
         if (failure != null) {
-            notice.update().message("Checkout Needs Attention").description(ResourcePoolController.message(failure))
+            notice.update().message("Checkout Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
                     .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             controller.refresh();
             return;
@@ -1391,7 +1391,7 @@ public final class ResourcePoolScreen extends ReScreen {
                 if (!current()) return;
                 busy = false;
                 update(controller.snapshot());
-                if (failure != null) new Notification("Purchase Needs Attention", ResourcePoolController.message(failure), Notification.Type.ERROR);
+                if (failure != null) Notification.error("Purchase Needs Attention", ResourcePoolController.message(failure), failure);
                 else new Notification("Purchase Updated", released ? "Unpaid Reservation Released. Check Review Status"
                         : "Checkout Recovery Checked. Review Your Purchase Status", Notification.Type.INFO);
             }));
@@ -1670,13 +1670,13 @@ public final class ResourcePoolScreen extends ReScreen {
                 host().application().execute(() -> {
                     if (closed || !accountId.equals(controller.snapshot().accountId())) return;
                     if (failure != null || options == null) {
-                        new Notification("Activation Unavailable", "Could Not Check Setup Requirements", Notification.Type.ERROR);
+                        Notification.error("Activation Unavailable", "Could Not Check Setup Requirements", failure);
                         return;
                     }
                     ResourcePoolController.PoolView current = poolView(draft.poolId());
                     if (current == null || current.drafts().stream().noneMatch(value -> value.id().equals(draft.id())
                             && value.state() == ResourcePoolModels.DraftState.DRAFT)) {
-                        new Notification("Draft Changed", "Refresh Resources And Review The Draft Again", Notification.Type.WARN);
+                        new Notification.Builder().message("Draft Changed").description("Refresh Resources And Review The Draft Again").type(Notification.Type.WARN).cause(failure).build();
                         return;
                     }
                     showDraftActivation(draft, options);
@@ -1781,7 +1781,7 @@ public final class ResourcePoolScreen extends ReScreen {
                                             .type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                                 } else {
                                     notice.update().message("Deletion Needs Attention")
-                                            .description(ResourcePoolController.message(failure)).type(Notification.Type.ERROR)
+                                            .description(ResourcePoolController.message(failure)).cause(failure).type(Notification.Type.ERROR)
                                             .loading(false).autoSlideOut(true).commit();
                                 }
                                 controller.refresh();
@@ -1797,7 +1797,7 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private void finishActivation(Notification notice, ResourcePoolModels.Draft draft, Throwable failure) {
         if (failure != null) {
-            notice.update().message("Activation Needs Attention").description(ResourcePoolController.message(failure))
+            notice.update().message("Activation Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
                     .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             controller.refresh();
             return;
@@ -1815,7 +1815,7 @@ public final class ResourcePoolScreen extends ReScreen {
     private void finishMutation(Notification notice, ResourcePoolModels.Progress progress, Throwable failure, boolean disable) {
         if (failure != null) {
             notice.update().message(disable ? "Disable Needs Attention" : "Resource Change Needs Attention")
-                    .description(ResourcePoolController.message(failure)).type(Notification.Type.ERROR)
+                    .description(ResourcePoolController.message(failure)).cause(failure).type(Notification.Type.ERROR)
                     .loading(false).autoSlideOut(true).commit();
             controller.refresh();
             return;

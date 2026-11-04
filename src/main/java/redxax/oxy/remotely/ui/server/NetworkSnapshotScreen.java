@@ -118,7 +118,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         try {
             parsed = UUID.fromString(rawPlayerId == null ? "" : rawPlayerId.trim());
         } catch (IllegalArgumentException exception) {
-            new Notification("Invalid Player UUID", Notification.Type.ERROR);
+            Notification.error("Invalid Player UUID", exception);
             return;
         }
         loadPage(parsed.toString(), 0, List.of());
@@ -132,7 +132,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         try {
             parsed = UUID.fromString(rawPlayerId == null ? "" : rawPlayerId.trim());
         } catch (IllegalArgumentException exception) {
-            new Notification("Invalid Player UUID", Notification.Type.ERROR);
+            Notification.error("Invalid Player UUID", exception);
             return;
         }
         loading = true;
@@ -140,7 +140,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         DesktopNetworkAccess.manager(remotelyClient).listRuntimeSnapshots(networkId, parsed, offset, 100).whenComplete((loaded, throwable) -> ScreenManager.getInstance().execute(() -> {
             loading = false;
             if (throwable != null) {
-                notification.update().message("Snapshot Load Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Snapshot Load Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             List<NetworkSnapshotMetadata> combined = new ArrayList<>(existing);
@@ -192,7 +192,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         Notification notification = operation("Updating Snapshot", snapshot.snapshotId());
         DesktopNetworkAccess.manager(remotelyClient).pinRuntimeSnapshot(networkId, snapshot.snapshotId(), !snapshot.pinned()).whenComplete((updated, throwable) -> ScreenManager.getInstance().execute(() -> {
             if (throwable != null) {
-                notification.update().message("Snapshot Update Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Snapshot Update Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             List<NetworkSnapshotMetadata> next = new ArrayList<>(snapshots);
@@ -206,7 +206,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         Notification notification = operation("Preparing Restore", target.routeName());
         DesktopNetworkAccess.manager(remotelyClient).restoreRuntimeSnapshot(networkId, snapshot.snapshotId(), target.nodeId()).whenComplete((transfer, throwable) -> ScreenManager.getInstance().execute(() -> {
             if (throwable != null) {
-                notification.update().message("Restore Failed").description(rootMessage(throwable)).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message("Restore Failed").description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             notification.update().message("Restore Ready").description(target.routeName() + " • Player Can Join For 10 Minutes").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
