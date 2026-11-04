@@ -1135,7 +1135,7 @@ public final class CoreGraphUiProjection {
         JsonObject original = object(baseline, "values");
         Map<String, Object> values = current.getInputValues();
         if (original == null || values == null || original.size() != values.size() || !original.keySet().equals(values.keySet())) {
-            return original != null && original.isEmpty() && (values == null || values.isEmpty());
+            return original != null && original.size() == 0 && (values == null || values.isEmpty());
         }
         for (Map.Entry<String, Object> entry : values.entrySet()) {
             JsonElement pinElement = original.get(entry.getKey());

@@ -63,6 +63,7 @@ apply(from = file("../../Rebase/gradle/restudio-workspace.settings.gradle"))
 includeBuild("../../ReScreen") {
     dependencySubstitution {
         substitute(module("dev.restudio:rescreen")).using(project(":"))
+        substitute(module("dev.restudio:rescreen-core")).using(project(":core"))
     }
 }
 

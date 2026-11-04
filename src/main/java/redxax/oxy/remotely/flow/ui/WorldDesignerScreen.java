@@ -346,7 +346,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             return;
         }
         FlowManager manager = worldManager();
-        if (manager == null || semanticSnapshot == null || semanticSnapshot.isEmpty()) {
+        if (manager == null || semanticSnapshot == null || semanticSnapshot.size() == 0) {
             return;
         }
         worldDraft.markMutation();

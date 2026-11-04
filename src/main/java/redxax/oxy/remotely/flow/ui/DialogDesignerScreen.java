@@ -2156,7 +2156,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
 
     private void removeIfEmpty(JsonObject object, String key) {
         JsonObject value = optionalObject(object, key);
-        if (value != null && value.isEmpty()) {
+        if (value != null && value.size() == 0) {
             object.remove(key);
         }
     }

@@ -1878,7 +1878,7 @@ public final class RematrixContext implements ReContext {
         //#endif
     }
 
-    private boolean isValidMinecraftNamespace(String namespace) {
+    private static boolean isValidMinecraftNamespace(String namespace) {
         if (namespace == null || namespace.isBlank()) {
             return false;
         }
@@ -1891,7 +1891,7 @@ public final class RematrixContext implements ReContext {
         return true;
     }
 
-    private boolean isValidMinecraftPath(String path) {
+    private static boolean isValidMinecraftPath(String path) {
         if (path == null || path.isBlank()) {
             return false;
         }

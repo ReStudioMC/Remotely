@@ -173,10 +173,10 @@ public final class MinecraftModels {
 
     private static Result capture(RematrixContext context, Admission admission, int x, int y, int z, int width, int height, float scale,
                                   Supplier<RenderAvailability> render, ClipRect clip) {
-        int left = clip == null ? 0 : (int) Math.clamp(Math.floor(clip.left() - x), 0, width);
-        int top = clip == null ? 0 : (int) Math.clamp(Math.floor(clip.top() - y), 0, height);
-        int right = clip == null ? width : (int) Math.clamp(Math.ceil(clip.right() - x), 0, width);
-        int bottom = clip == null ? height : (int) Math.clamp(Math.ceil(clip.bottom() - y), 0, height);
+        int left = clip == null ? 0 : (int) Math.max(0, Math.min(width, Math.floor(clip.left() - x)));
+        int top = clip == null ? 0 : (int) Math.max(0, Math.min(height, Math.floor(clip.top() - y)));
+        int right = clip == null ? width : (int) Math.max(0, Math.min(width, Math.ceil(clip.right() - x)));
+        int bottom = clip == null ? height : (int) Math.max(0, Math.min(height, Math.ceil(clip.bottom() - y)));
         int croppedWidth = right - left, croppedHeight = bottom - top;
         if (croppedWidth <= 0 || croppedHeight <= 0) return new Result(ModelStatus.READY, admission, null);
         Owner owner = admission.owner();

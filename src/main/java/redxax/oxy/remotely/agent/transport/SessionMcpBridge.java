@@ -836,8 +836,8 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             JsonElement value = result.remove(key);
             merge(List.of("targetId", "mutationId", "expectedRevision").contains(key) ? identity : domain, key, value);
         }
-        if (!result.has("arguments") || result.get("arguments") instanceof JsonObject || !domain.isEmpty()) result.add("arguments", domain);
-        if (!identity.isEmpty()) result.add("invocation", identity);
+        if (!result.has("arguments") || result.get("arguments") instanceof JsonObject || domain.size() > 0) result.add("arguments", domain);
+        if (identity.size() > 0) result.add("invocation", identity);
         return result;
     }
 

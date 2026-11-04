@@ -2936,7 +2936,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 inputs.remove(key);
             }
         }
-        if (inputs.isEmpty()) {
+        if (inputs.size() == 0) {
             call.remove("inputs");
         }
     }
@@ -3077,7 +3077,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 continue;
             }
             JsonObject child = parent.getAsJsonObject(parts[length - 1]);
-            if (!child.isEmpty()) {
+            if (child.size() > 0) {
                 break;
             }
             parent.remove(parts[length - 1]);

@@ -1284,7 +1284,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
 
     private void removeIfEmpty(JsonObject object, String key) {
         JsonObject value = optionalObject(object, key);
-        if (value != null && value.isEmpty()) {
+        if (value != null && value.size() == 0) {
             object.remove(key);
         }
     }
@@ -1537,7 +1537,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         if (mode != GuiActionMode.COMMAND && selectedElement.getCommand() != null && !selectedElement.getCommand().isBlank()) {
             changed = true;
         }
-        if (mode != GuiActionMode.FUNCTIONS && selectedElement.getAction() != null && !selectedElement.getAction().isEmpty()) {
+        if (mode != GuiActionMode.FUNCTIONS && selectedElement.getAction() != null && selectedElement.getAction().size() > 0) {
             changed = true;
         }
         if (!changed) {

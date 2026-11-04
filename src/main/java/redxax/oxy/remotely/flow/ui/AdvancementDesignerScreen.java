@@ -2743,7 +2743,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 criteria.remove("requirement");
                 node.add("requirements", new JsonArray());
             }
-            if (criteria.isEmpty()) {
+            if (criteria.size() == 0) {
                 if ("root".equals(entry.getKey())) {
                     node.add("requirements", new JsonArray());
                 } else {
@@ -2752,7 +2752,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     criteria.add("requirement", criterion);
                 }
             }
-            if (!criteria.isEmpty()) {
+            if (criteria.size() > 0) {
                 String criterion = criteria.keySet().stream().findFirst().orElse("requirement");
                 ensureRequirements(node, criterion);
             }
@@ -3163,7 +3163,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         } else {
             conditions.remove(conditionKey);
         }
-        if (conditions.isEmpty()) {
+        if (conditions.size() == 0) {
             criterion.remove("conditions");
         }
     }
@@ -4452,7 +4452,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void removeIfEmpty(JsonObject value, String key) {
         JsonObject object = optionalObject(value, key);
-        if (object != null && object.isEmpty()) {
+        if (object != null && object.size() == 0) {
             value.remove(key);
         }
     }

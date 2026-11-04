@@ -11962,7 +11962,7 @@ public class ReSyncFlowClient {
         JsonElement snapshot = value.get("snapshot");
         if (snapshot == null || snapshot.isJsonNull()) {
             JsonElement state = value.get("state");
-            if (state != null && state.isJsonObject() && state.getAsJsonObject().isEmpty()) collaborationSnapshots.departed(
+            if (state != null && state.isJsonObject() && state.getAsJsonObject().size() == 0) collaborationSnapshots.departed(
                 new WorkspaceTarget(FlowJson.string(value, "type", ""), FlowJson.string(value, "resourceId", "")), FlowJson.string(value, "authorSessionId", ""));
             return false;
         }

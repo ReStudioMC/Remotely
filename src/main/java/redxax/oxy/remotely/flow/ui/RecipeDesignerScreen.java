@@ -963,7 +963,7 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
 
     protected void normalizeShapedRecipe() {
         boolean validShape = resource.has("shape") && resource.get("shape").isJsonArray() && !resource.getAsJsonArray("shape").isEmpty();
-        boolean validKeys = resource.has("keys") && resource.get("keys").isJsonObject() && !resource.getAsJsonObject("keys").isEmpty();
+        boolean validKeys = resource.has("keys") && resource.get("keys").isJsonObject() && resource.getAsJsonObject("keys").size() > 0;
         if (!validShape || !validKeys) {
             JsonArray ingredients = resource.has("ingredients") && resource.get("ingredients").isJsonArray()
                 ? compactRecipeIngredients(resource.getAsJsonArray("ingredients"))
@@ -1027,7 +1027,7 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         if (ingredient.isJsonPrimitive() && ingredient.getAsJsonPrimitive().isString()) {
             return ingredient.getAsString().isBlank();
         }
-        return ingredient.isJsonObject() && ingredient.getAsJsonObject().isEmpty();
+        return ingredient.isJsonObject() && ingredient.getAsJsonObject().size() == 0;
     }
 
     protected int recipeSlotAmount(int row, int column) {

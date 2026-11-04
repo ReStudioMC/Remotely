@@ -14515,7 +14515,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (isOwnWorkspaceActor(awareness.authorSessionId())) {
             return;
         }
-        if (awareness.state() == null || awareness.state().isEmpty()) {
+        if (awareness.state() == null || awareness.state().size() == 0) {
             workspaceAwareness.remove(awareness.authorSessionId());
             WorkspacePresentation previous = workspacePresentations.remove(awareness.authorSessionId());
             if (previous != null) previous.close();
