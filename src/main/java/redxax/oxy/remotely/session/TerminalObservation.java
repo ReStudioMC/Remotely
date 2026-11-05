@@ -416,11 +416,13 @@ public final class TerminalObservation implements AutoCloseable {
             if (!current() || generation != expected) result.fail(new SecurityException("Terminal Target Authority Changed"));
             else if (failure != null) result.fail(failure);
             else {
-                synchronized (TerminalObservation.this) {
-                    if (current() && generation == expected && value != null && value.current()) {
-                        latest = new View(latest.revision() + 1, latest.lineNumber(), latest.line(), ServerScreenHost.ServerState.parse(value.state()), latest.failure());
+                if (value != null) value.apply(() -> {
+                    synchronized (TerminalObservation.this) {
+                        if (current() && generation == expected) {
+                            latest = new View(latest.revision() + 1, latest.lineNumber(), latest.line(), ServerScreenHost.ServerState.parse(value.state()), latest.failure());
+                        }
                     }
-                }
+                });
                 result.complete(value);
             }
         });
