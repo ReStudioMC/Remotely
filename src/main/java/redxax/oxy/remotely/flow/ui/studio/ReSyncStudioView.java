@@ -44,6 +44,10 @@ public interface ReSyncStudioView extends StudioResourceRenameAware {
         return false;
     }
 
+    default boolean startsTouchDrag(double x, double y) {
+        return false;
+    }
+
     default void mouseMoved(ReMouseEvent event) {
     }
 

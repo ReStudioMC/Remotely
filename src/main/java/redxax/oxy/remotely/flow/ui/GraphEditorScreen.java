@@ -249,7 +249,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private static final double FUZZY_WIRE_PIN_RADIUS = 42.0;
     private static final int WIRE_OUT_OFFSET = 26;
     private static final int CONNECTION_PAN_EDGE = 56;
-    private static final float CONNECTION_PAN_SPEED = 14.0F;
+    private static final float CONNECTION_PAN_SPEED = 240.0F;
     private static final int GRAPH_RENDER_CELL_SIZE = 512;
     private static final int GRAPH_RENDER_COARSE_CELL_SIZE = 1_048_576;
     private static final int GRAPH_RENDER_MAX_WIRE_CELLS = 4_096;
@@ -9991,7 +9991,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         StudioViewportState viewport = graphViewport();
         viewport.zoomLevel = zoomLevel;
-        viewport.targetZoomLevel = graphZoom(targetZoomLevel, false);
+        viewport.targetZoomLevel = targetZoomLevel;
         viewport.panX = panX;
         viewport.panY = panY;
         viewport.targetPanX = targetPanX;
@@ -10003,7 +10003,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         zoomLevel = viewport.zoomLevel;
-        targetZoomLevel = graphZoom(viewport.targetZoomLevel, false);
+        targetZoomLevel = Math.clamp(viewport.targetZoomLevel, minZoom, maxZoom);
         panX = viewport.panX;
         panY = viewport.panY;
         targetPanX = viewport.targetPanX;
@@ -15508,7 +15508,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected void updateTransforms(float delta) {
-        targetZoomLevel = graphZoom(targetZoomLevel, false);
         float elapsed = Float.isFinite(delta) ? Math.max(0f, delta) : 0f;
         float zoomBlend = Config.animationsEnabled ? Math.min(1f, zoomSpeed * elapsed) : 1f;
         float panBlend = Config.animationsEnabled ? Math.min(1f, panSpeed * elapsed) : 1f;
@@ -15626,11 +15625,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         double[] undistortedCoords = unDistortMouse(mouseX, mouseY);
         int undistortedMouseX = (int) undistortedCoords[0];
         int undistortedMouseY = (int) undistortedCoords[1];
-
-        if (dragState.isDragging) {
-            dragMouseX = undistortedMouseX;
-            dragMouseY = undistortedMouseY;
-        }
 
         ReSyncStudioView activeView = activeStudioView();
         boolean fullEditorView = activeView instanceof ScreenBackedStudioView screenView && screenView.fullEditor();
@@ -16180,7 +16174,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void renderWires(IDrawContext context, WorldBounds renderBounds, Collection<FlowNodeWidget> visibleNodes) {
-        updateConnectionAutoPan();
         GraphRenderIndex index = visibleGraphRenderIndex();
         if (index != null) {
             for (WireRenderGroup group : visibleWireGroups(index, renderBounds, visibleNodes)) {
@@ -17142,6 +17135,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void renderWireCompatibilityPreview(IDrawContext context, int worldMouseX, int worldMouseY) {
+        if (dragState.isDragging) {
+            double[] point = screenToWorld(dragMouseX, dragMouseY);
+            worldMouseX = (int) point[0];
+            worldMouseY = (int) point[1];
+        }
         WirePreviewTarget target = findWirePreviewTarget(worldMouseX, worldMouseY);
         if (target == null) {
             return;
@@ -17260,10 +17258,33 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (horizontal == 0.0 && vertical == 0.0) {
             return;
         }
-        float scale = CONNECTION_PAN_SPEED / Math.max(zoomLevel, 0.1F);
+        float scale = CONNECTION_PAN_SPEED * Math.clamp(Config.deltaTime, 0f, 0.05f) / Math.max(zoomLevel, 0.1F);
         targetPanX += (float) (horizontal * scale);
         targetPanY += (float) (vertical * scale);
         isZoomingToMouse = false;
+    }
+
+    @Override
+    protected void advanceFrame(float delta) {
+        updateConnectionAutoPan();
+        super.advanceFrame(delta);
+    }
+
+    @Override
+    public boolean startsTouchDrag(double x, double y) {
+        if (super.startsTouchDrag(x, y)) return true;
+        if (studioMode && startupState != StudioStartupState.READY) return false;
+        for (SidePanel panel : sidePanelList) {
+            if (isSidePanelShown(panel) && panel.isSheet() && panel.isMouseOver(x, y)) return false;
+        }
+        ReSyncStudioView view = activeStudioView();
+        if (view != null) return view.startsTouchDrag(x, y);
+        double[] point = unDistortMouse(x, y);
+        double[] world = screenToWorld(point[0], point[1]);
+        for (FlowNodeWidget widget : graphPointCandidates(world[0], world[1])) {
+            if (widget.isMouseOverPin((int) world[0], (int) world[1]) && canMutateWidgetStructure(widget)) return true;
+        }
+        return false;
     }
 
     private double edgePanPressure(double position, double start, double end) {
@@ -21613,7 +21634,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             && itemComponentEditor.sidePanel().mouseScrolled(event.retarget(itemComponentEditor.sidePanel(), mouseX, mouseY))) {
             return true;
         }
-        if (dragState.isDragging && panFromScroll(horizontalAmount, verticalAmount, event.modifiers().shift())) {
+        if (dragState.isDragging && panFromScroll(event)) {
             cancelInitialViewportFit();
             return true;
         }

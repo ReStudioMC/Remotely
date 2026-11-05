@@ -436,6 +436,11 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     @Override
+    public boolean startsTouchDrag(double x, double y) {
+        return initialized && withInputScope(() -> screen.startsTouchDrag(x, y));
+    }
+
+    @Override
     public void mouseMoved(ReMouseEvent event) {
         if (initialized) {
             withInputScope(() -> {
