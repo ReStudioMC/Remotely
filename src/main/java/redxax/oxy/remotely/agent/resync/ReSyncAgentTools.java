@@ -481,6 +481,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
         String next = "";
         boolean complete = true;
         for (CatalogRow row : definitions) {
+            if (!exact && row.hidden) continue;
             if (exact ? !row.key.equals(text(args, "definition", "")) : row.key.compareTo(after) <= 0 || !row.search.contains(query)) continue;
             if (rows.size() == limit) { complete = false; break; }
             JsonObject value = new JsonObject();
@@ -613,6 +614,12 @@ public final class ReSyncAgentTools implements AutoCloseable {
                     if (aliases.containsKey(ref)) throw new IllegalArgumentException("Node refs must be unique within the edit request");
                     ContractRef<NodeId> definition = ContractRef.parseCanonicalText(op.get("definition").getAsString(), NodeId::of);
                     var descriptor = catalog.definition(definition);
+                    if (descriptor.descriptor().get("metadata") instanceof Map<?, ?> metadata && Boolean.TRUE.equals(metadata.get("hidden"))) {
+                        Object canonical = metadata.get("canonicalId");
+                        throw new IllegalArgumentException(canonical instanceof String id && !id.isBlank()
+                            ? "This compatibility node cannot be added. Use its canonical definition: " + id
+                            : "This hidden definition is unavailable for new nodes");
+                    }
                     if (protectedNode(type, catalog, definition)) throw new IllegalArgumentException("Resource entry and boundary nodes are managed by their resource template");
                     Map<String, Object> values = new LinkedHashMap<>();
                     if (op.has("valuesJson")) {
@@ -642,23 +649,18 @@ public final class ReSyncAgentTools implements AutoCloseable {
                     FunctionParameterContract parameter = parameter(session, catalog, node, pin, true);
                     Object input = CanonicalJson.parseTree(op.get("valueJson").getAsString(), READ_LIMITS).toJava();
                     PinId identity = PinId.of(pin);
-                    TypedValue typed;
-                    if (parameter != null) typed = literal(parameter.type(), input);
-                    else {
+                    if (parameter == null) {
                         requirePin(descriptor, pin, true);
-                        Map<String, Object> values = new LinkedHashMap<>();
-                        values.put(pin, input);
-                        GraphNode material = adapter.createNode(node.instanceId(), new FlowNode(flowType(node.definition()), node.x(), node.y(), values), authoring);
-                        PinValue value = material.values().get(identity);
-                        if (value == null) throw new IllegalArgumentException("The catalog could not author this input value");
-                        typed = value.value();
+                        boolean linkedProperty = draftGraph(session).connections().stream().anyMatch(connection ->
+                            connection.target().nodeId().equals(node.instanceId()) && connection.target().pinId().canonicalText().equals("property"));
+                        GraphNode material = adapter.updateNodeValue(node, pin, input, authoring, linkedProperty);
+                        session.setNodeValues(node.instanceId(), material.values());
+                    } else {
+                        TypedValue typed = literal(parameter.type(), input);
+                        PinValue previous = node.values().get(identity);
+                        if (previous != null) typed = new TypedValue(typed.type(), typed.state(), typed.variantId(), typed.value(), typed.locator(), previous.value().unknown());
+                        session.setNodeValue(node.instanceId(), identity, typed);
                     }
-                    PinValue previous = node.values().get(identity);
-                    if (previous != null) {
-                        if (parameter == null && !previous.value().type().equals(typed.type())) throw new Rejected(AgentResult.Status.STALE, "The input type changed. Refresh the graph before editing it.");
-                        typed = new TypedValue(typed.type(), typed.state(), typed.variantId(), typed.value(), typed.locator(), previous.value().unknown());
-                    }
-                    session.setNodeValue(node.instanceId(), identity, typed);
                 }
                 case "connect" -> {
                     GraphEndpoint source = draftEndpoint(session, aliases, catalog, op.getAsJsonObject("source"), false);
@@ -922,13 +924,15 @@ public final class ReSyncAgentTools implements AutoCloseable {
         private String path() { return presentation == null ? "" : presentation.path(); }
     }
 
-    private record CatalogRow(String key, String search, String name, String description, CatalogCachePublication.Entry entry) {
+    private record CatalogRow(String key, String search, String name, String description, boolean hidden, CatalogCachePublication.Entry entry) {
         private static CatalogRow of(CatalogCachePublication.Entry entry) {
             JsonObject descriptor = JsonParser.parseString(entry.data().canonicalText()).getAsJsonObject();
             String key = entry.definitionKey().canonicalText();
             String name = text(descriptor, "displayName", key);
             String description = text(descriptor, "description", "");
-            return new CatalogRow(key, (key + " " + name + " " + description).toLowerCase(Locale.ROOT), name, description, entry);
+            JsonObject metadata = descriptor.getAsJsonObject("metadata");
+            boolean hidden = metadata != null && metadata.has("hidden") && metadata.get("hidden").getAsBoolean();
+            return new CatalogRow(key, (key + " " + name + " " + description).toLowerCase(Locale.ROOT), name, description, hidden, entry);
         }
     }
 
@@ -1777,7 +1781,7 @@ public final class ReSyncAgentTools implements AutoCloseable {
 
     private enum Tool {
         SEARCH("resync.resources.search", "Find ReSync Resources", "Find registered typed resources, including flows, functions, commands, GUIs, recipes, scoreboards and custom content. Filter by type when known. Copy resourceKey and its numeric revision. Shared server and catalog identity appears once in the response header. Empty query or * lists resources."),
-        CATALOG("resync.catalog.search", "Find ReSync Nodes", "Search acknowledged node definitions by identity, name and description before creating a graph."),
+        CATALOG("resync.catalog.search", "Find ReSync Nodes", "Search visible acknowledged node definitions by identity, name and description before creating a graph. Hidden compatibility nodes remain readable by exact definition identity."),
         DEFINITION("resync.catalog.schema", "Read ReSync Definition", "Read an acknowledged node definition, pin types and editor contract. Large definitions return a field index with JSON pointers. Use pointer /pins with offset and limit to page pins, or /pins/0 for one exact pin. Follow returned pointers for nested fields."),
         TEMPLATE("resync.graph.template", "Create ReSync Draft", "Request a server-owned create template for a registered resource, including graphs, GUIs, custom content, scoreboards, dialogs and automation definitions. Supply the intended resourceKey even when no resource of that type exists. Returns a complete document and the canonical create path. Replace any declared template input placeholders before planning. This does not persist a resource."),
         EDIT("resync.graph.edit", "Edit ReSync Draft", "Edit Flow, Function, Command or embedded custom-content graphs with addNode, setInput, connect, removeNode and disconnect. For custom_content, use its aggregate resourceKey and revision, and pass the complete resource-document or omit document for its saved copy. The returned resource-document preserves enclosing fields, ability bindings and the embedded flow ID. Entry nodes stay managed. Edit custom-content properties and trigger rules in the enclosing document. Parameter operations addParameter, setParameter and removeParameter apply only to functions. Returned parameters give exact nodeId and pin IDs. addNode aliases work within the request. Use exact acknowledged definitions and pins. This changes only a draft. Pass its complete document to plan, validate and apply."),

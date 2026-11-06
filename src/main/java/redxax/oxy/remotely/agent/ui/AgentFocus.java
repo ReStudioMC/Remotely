@@ -75,6 +75,7 @@ public record AgentFocus(String kind, String serverId, String path, String resou
 
     public String detail() {
         if (kind.equals("resync")) {
+            if (resourceType.isBlank() || resourceId.isBlank()) return label.isBlank() ? "ReSync Studio" : label;
             ReSyncResourceType type = ReSyncResourceType.byTypeId(resourceType);
             FlowManager manager = FlowManager.getInstance();
             String owner = facts.getOrDefault("reSyncServerId", serverId);
