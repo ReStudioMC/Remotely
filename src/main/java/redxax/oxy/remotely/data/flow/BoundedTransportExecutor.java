@@ -173,14 +173,18 @@ final class BoundedTransportExecutor {
     }
 
     public boolean awaitTermination(long timeoutMillis) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + Math.max(0L, timeoutMillis);
+        long remaining = Math.max(0L, timeoutMillis);
+        long observed = System.nanoTime();
         synchronized (lock) {
             while (!terminated) {
-                long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0L) {
                     return false;
                 }
                 lock.wait(remaining);
+                long now = System.nanoTime();
+                long elapsed = Math.max(0L, (now - observed) / 1_000_000L);
+                remaining -= Math.min(remaining, elapsed);
+                if (elapsed > 0L) observed += elapsed * 1_000_000L;
             }
             return true;
         }
