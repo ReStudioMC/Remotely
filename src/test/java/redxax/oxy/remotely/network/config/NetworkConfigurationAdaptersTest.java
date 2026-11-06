@@ -1,7 +1,7 @@
 package redxax.oxy.remotely.network.config;
 
 import org.junit.jupiter.api.Test;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -11,9 +11,9 @@ class NetworkConfigurationAdaptersTest {
     @Test
     void preparedReadersKeepTheirDocumentSnapshotAcrossEdits() {
         assertPrepared(new PropertiesConfigurationAdapter(), "name=first\nname=second\n", "name", "second", "name=third\n");
-        assertPrepared(new TomlConfigurationAdapter(BrowserSafeYaml::parse),
+        assertPrepared(new TomlConfigurationAdapter(PortableYaml::parse),
                 "[server]\nname = \"first\"\nname = \"second\"\n", "server.name", "\"first\"", "[server]\nname = \"third\"\n");
-        assertPrepared(new YamlConfigurationAdapter(BrowserSafeYaml::parse),
+        assertPrepared(new YamlConfigurationAdapter(PortableYaml::parse),
                 "server:\n  name: first\n  name: second\n", "server.name", "first", "server:\n  name: third\n");
     }
 
@@ -34,14 +34,14 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void preparedReadersPreserveSectionAndWildcardBoundaries() {
-        TomlConfigurationAdapter toml = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter toml = new TomlConfigurationAdapter(PortableYaml::parse);
         String tomlText = "[servers]\ntry = [\n[other]\nname = \"keep\"\n";
         NetworkConfigurationAdapter.Reader tomlReader = toml.prepare(tomlText);
         assertEquals(toml.read(tomlText, "servers.try"), tomlReader.read("servers.try"));
         assertEquals(toml.read(tomlText, "other.name"), tomlReader.read("other.name"));
         assertEquals(toml.contains(tomlText, "servers.*"), tomlReader.contains("servers.*"));
 
-        YamlConfigurationAdapter yaml = new YamlConfigurationAdapter(BrowserSafeYaml::parse);
+        YamlConfigurationAdapter yaml = new YamlConfigurationAdapter(PortableYaml::parse);
         String yamlText = "world-settings:\n  default:\n    verbose: false\n  world:\n    verbose: true\n";
         NetworkConfigurationAdapter.Reader yamlReader = yaml.prepare(yamlText);
         assertEquals(yaml.read(yamlText, "world-settings.*"), yamlReader.read("world-settings.*"));
@@ -114,7 +114,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlUpdatesSectionsAndQuotesForcedHosts() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = "bind = \"0.0.0.0:25565\"\n\n[servers]\nlobby = \"127.0.0.1:25566\"\ntry = [\"lobby\"]\n\n[advanced]\ncompression-threshold = 256\n";
 
         String updated = adapter.apply(source, "servers.lobby", "\"127.0.0.1:25570\"");
@@ -129,7 +129,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlReadsQuotedHashesAndPreservesTrailingComments() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = """
                 [servers]
                 lobby = "127.0.0.1:25566 # internal" # Keep lobby route
@@ -154,7 +154,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlReplacesDynamicSectionsWithQuotedHashes() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = """
                 [servers]
                 lobby = "127.0.0.1:25566 # internal" # Keep lobby route
@@ -172,7 +172,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlReplacesAndRemovesWholeMultilineArrays() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = """
                 [servers]
                 lobby = "127.0.0.1:30066"
@@ -197,7 +197,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlClearsManagedSectionsWithoutLeavingMultilineValues() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = """
                 [servers]
                 lobby = "127.0.0.1:30066"
@@ -220,7 +220,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlCreatesExplicitEmptySectionWhenClearingMissingDefaults() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = "config-version = \"2.8\"\n\n[servers]\nlobby = \"127.0.0.1:25566\"\n";
 
         String updated = adapter.remove(source, "forced-hosts.*");
@@ -235,7 +235,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void tomlReadsAndReplacesWholeSectionsAsStructuredMaps() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = "# Proxy\n[servers]\nlobby = \"127.0.0.1:25566\"\ntry = [\"lobby\"]\n\n[advanced]\ncompression-threshold = 256\n";
 
         assertEquals("{lobby: \"127.0.0.1:25566\", try: [\"lobby\"]}", adapter.read(source, "servers.*"));
@@ -257,7 +257,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void yamlUpdatesNestedValuesWithoutRewritingDocument() {
-        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(BrowserSafeYaml::parse);
+        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(PortableYaml::parse);
         String source = "settings:\n  bungeecord: true # Keep Note\nworld-settings:\n  default:\n    verbose: false\n";
 
         String updated = adapter.apply(source, "settings.bungeecord", "false");
@@ -274,7 +274,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void yamlSupportsEscapedDottedKeysAndDynamicWorldSections() {
-        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(BrowserSafeYaml::parse);
+        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(PortableYaml::parse);
         String source = "world-settings:\n  default:\n    keep: true # Keep default\n  world.one:\n    value: 1\n  world-two:\n    value: 2\nserver-settings:\n  keep: true\n";
 
         assertEquals("true", adapter.read(source, "world-settings.default.keep"));
@@ -297,7 +297,7 @@ class NetworkConfigurationAdaptersTest {
 
     @Test
     void yamlTreatsNamespacedKeysAsWholeKeysInsideDynamicMaps() {
-        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(BrowserSafeYaml::parse);
+        YamlConfigurationAdapter adapter = new YamlConfigurationAdapter(PortableYaml::parse);
         String source = "packet-limiter:\n  overrides:\n    minecraft:place_recipe:\n      action: DROP\n      interval: 4.0\n    'minecraft:elytra':\n      action: KICK\n      interval: 8.0\n";
 
         assertEquals("DROP", adapter.read(source, "packet-limiter.overrides.minecraft:place_recipe.action"));

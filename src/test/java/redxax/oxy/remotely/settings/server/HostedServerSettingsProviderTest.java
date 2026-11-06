@@ -132,7 +132,7 @@ class HostedServerSettingsProviderTest {
     }
 
     private static final class CountingParser implements ServerSettingsMetadataReader {
-        private final ServerSettingsMetadataReader delegate = new BrowserSafeYamlServerSettingsMetadataParser();
+        private final ServerSettingsMetadataReader delegate = new PortableYamlServerSettingsMetadataParser();
         private int reads;
 
         @Override

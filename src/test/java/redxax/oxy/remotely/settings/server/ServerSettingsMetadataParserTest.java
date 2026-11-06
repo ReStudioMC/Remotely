@@ -18,7 +18,7 @@ class ServerSettingsMetadataParserTest {
     void browserSafeParserLoadsCanonicalBundledMetadata() {
         ServerSettingsRegistry registry = ServerSettingsRegistry.empty();
 
-        BundledServerSettingsRegistry.loadInto(registry, new BrowserSafeYamlServerSettingsMetadataParser());
+        BundledServerSettingsRegistry.loadInto(registry, new PortableYamlServerSettingsMetadataParser());
 
         assertTrue(registry.snapshot().packs().size() >= 7);
         assertTrue(registry.snapshot().packs().stream().flatMap(pack -> pack.documents().stream())

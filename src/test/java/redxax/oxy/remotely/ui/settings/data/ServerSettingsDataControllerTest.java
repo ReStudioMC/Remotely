@@ -5,7 +5,7 @@ import org.junit.jupiter.api.BeforeAll;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 import redxax.oxy.remotely.settings.server.ServerSettingsField;
 import redxax.oxy.remotely.settings.server.ServerSettingsFieldType;
 import redxax.oxy.remotely.settings.server.ServerSettingsFormat;
@@ -89,7 +89,7 @@ class ServerSettingsDataControllerTest {
         };
 
         ServerSettingsDocumentDataController controller = new ServerSettingsDocumentDataController(target,
-                new ServerSettingsSnapshot(List.of(pack)), store, BrowserSafeYaml::parse);
+                new ServerSettingsSnapshot(List.of(pack)), store, PortableYaml::parse);
         controller.load().join();
 
         assertEquals("true", properties.get("online-mode"));
@@ -119,7 +119,7 @@ class ServerSettingsDataControllerTest {
         };
 
         ServerSettingsDocumentDataController ready = new ServerSettingsDocumentDataController(target,
-                new ServerSettingsSnapshot(List.of(pack)), store, BrowserSafeYaml::parse, null, tasks::add);
+                new ServerSettingsSnapshot(List.of(pack)), store, PortableYaml::parse, null, tasks::add);
         assertFalse(ready.load().isDone());
         while (!tasks.isEmpty()) tasks.removeFirst().run();
         assertTrue(ready.load().isDone());
@@ -127,7 +127,7 @@ class ServerSettingsDataControllerTest {
         assertEquals("before", textOption(ready, "Server").get());
 
         ServerSettingsDocumentDataController closed = new ServerSettingsDocumentDataController(target,
-                new ServerSettingsSnapshot(List.of(pack)), store, BrowserSafeYaml::parse, null, tasks::add);
+                new ServerSettingsSnapshot(List.of(pack)), store, PortableYaml::parse, null, tasks::add);
         closed.close();
         while (!tasks.isEmpty()) tasks.removeFirst().run();
         assertTrue(closed.tabNames().isEmpty());

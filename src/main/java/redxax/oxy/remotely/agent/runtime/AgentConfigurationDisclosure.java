@@ -3,8 +3,8 @@ package redxax.oxy.remotely.agent.runtime;
 import redxax.oxy.remotely.network.ConfigurationFormat;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapter;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapters;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
-import redxax.oxy.remotely.settings.server.BrowserSafeYamlServerSettingsMetadataParser;
+import redxax.oxy.remotely.settings.server.PortableYaml;
+import redxax.oxy.remotely.settings.server.PortableYamlServerSettingsMetadataParser;
 import redxax.oxy.remotely.settings.server.BundledServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
 import redxax.oxy.remotely.settings.server.ServerSettingsField;
@@ -41,7 +41,7 @@ public final class AgentConfigurationDisclosure {
         Map<String, Map<String, Field>> documents = new LinkedHashMap<>();
         Map<String, ServerSettingsFormat> formats = new LinkedHashMap<>();
         try (ServerSettingsRegistry registry = ServerSettingsRegistry.empty()) {
-            BundledServerSettingsRegistry.loadInto(registry, new BrowserSafeYamlServerSettingsMetadataParser());
+            BundledServerSettingsRegistry.loadInto(registry, new PortableYamlServerSettingsMetadataParser());
             for (ServerSettingsPack pack : registry.snapshot().packs()) {
                 for (ServerSettingsDocument document : pack.documents()) {
                     if (!PATHS.contains(document.path())) continue;
@@ -60,7 +60,7 @@ public final class AgentConfigurationDisclosure {
             throw new IllegalStateException("Bundled Server Configuration Metadata Is Unavailable");
         }
         Map<String, AgentFileDisclosure.ConfigurationView> views = new LinkedHashMap<>();
-        NetworkConfigurationAdapters adapters = new NetworkConfigurationAdapters(BrowserSafeYaml::parse);
+        NetworkConfigurationAdapters adapters = new NetworkConfigurationAdapters(PortableYaml::parse);
         documents.forEach((path, fields) -> {
             ServerSettingsFormat format = formats.get(path);
             NetworkConfigurationAdapter adapter = adapters.get(format == ServerSettingsFormat.PROPERTIES ? ConfigurationFormat.PROPERTIES : ConfigurationFormat.YAML);
@@ -135,7 +135,7 @@ public final class AgentConfigurationDisclosure {
                 }
                 document = values;
             } else {
-                Object parsed = BrowserSafeYaml.parse(content);
+                Object parsed = PortableYaml.parse(content);
                 if (parsed == null) return Map.of();
                 if (!(parsed instanceof Map<?, ?> values)) throw new IllegalArgumentException("Configuration Must Be A YAML Map");
                 document = values;
@@ -192,7 +192,7 @@ public final class AgentConfigurationDisclosure {
 
         private static Object decode(String value) {
             if (value.isEmpty() || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0 || value.chars().anyMatch(Character::isISOControl)) return null;
-            Object parsed = BrowserSafeYaml.parse("value: " + value);
+            Object parsed = PortableYaml.parse("value: " + value);
             return parsed instanceof Map<?, ?> map && map.size() == 1 ? map.get("value") : null;
         }
 

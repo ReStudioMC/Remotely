@@ -3,7 +3,7 @@ package redxax.oxy.remotely.network;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapters;
 import redxax.oxy.remotely.network.config.TomlConfigurationAdapter;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.loaders.ModLoader;
 
@@ -67,7 +67,7 @@ class NetworkForwardingPlannerTest {
 
     @Test
     void browserParserAppliesForcedHostSection() {
-        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(BrowserSafeYaml::parse);
+        TomlConfigurationAdapter adapter = new TomlConfigurationAdapter(PortableYaml::parse);
         String source = "[forced-hosts]\n\"old.example.com\" = [\"old\"]\n";
         String desired = "{'play.example.com': [\"lobby\"]}";
 
@@ -286,7 +286,7 @@ class NetworkForwardingPlannerTest {
         NetworkReconciliationPlan plan = new NetworkDesiredStatePlanner().plan(DesktopNetworkPlanInput.from(discovery(network, proxy, backend)), secrets());
         NetworkConfigDocumentKey key = new NetworkConfigDocumentKey(proxy.getInstanceId(), "velocity.toml");
         String source = "config-version = \"2.8\"\nforced-hosts = {}\n\n[servers]\nlobby = \"127.0.0.1:40001\"\ntry = []\n\n[advanced]\ncompression-threshold = 256\n";
-        NetworkMutationEngine engine = new NetworkMutationEngine(new NetworkConfigurationAdapters(BrowserSafeYaml::parse));
+        NetworkMutationEngine engine = new NetworkMutationEngine(new NetworkConfigurationAdapters(PortableYaml::parse));
         NetworkReconciliationPlan resolved = engine.resolveCurrentValues(plan, Map.of(key, source));
         List<NetworkConfigMutation> changes = resolved.changes().stream().filter(mutation -> mutation.instanceId().equals(proxy.getInstanceId()) && mutation.path().equals("velocity.toml")).toList();
 

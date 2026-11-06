@@ -10,12 +10,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-public final class BrowserSafeYaml {
+public final class PortableYaml {
     private static final int MAX_DEPTH = 64;
     private static final Pattern INTEGER = Pattern.compile("[-+]?\\d+");
     private static final Pattern DECIMAL = Pattern.compile("[-+]?(?:\\d+\\.\\d*|\\d*\\.\\d+)(?:[eE][-+]?\\d+)?");
     private static final Pattern EXPONENT = Pattern.compile("[-+]?\\d+[eE][-+]?\\d+");
-    private BrowserSafeYaml() {
+    private PortableYaml() {
     }
 
     public static Object parse(String source) {

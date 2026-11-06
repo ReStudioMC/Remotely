@@ -21,7 +21,7 @@ public final class HostedServerSettingsProvider implements AutoCloseable {
     private boolean closed;
 
     public HostedServerSettingsProvider(ServerSettingsRegistry registry) {
-        this(registry, new BrowserSafeYamlServerSettingsMetadataParser());
+        this(registry, new PortableYamlServerSettingsMetadataParser());
     }
 
     public HostedServerSettingsProvider(ServerSettingsRegistry registry, ServerSettingsMetadataReader parser) {

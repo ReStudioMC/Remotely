@@ -8,7 +8,7 @@ import redxax.oxy.remotely.network.ConfigurationFormat;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapter;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapters;
 import redxax.oxy.remotely.network.config.StructuredDocumentParser;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
 import redxax.oxy.remotely.settings.server.ServerSettingsField;
 import redxax.oxy.remotely.settings.server.ServerSettingsFieldType;
@@ -84,7 +84,7 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
 
     public ServerSettingsDocumentDataController(ServerSettingsDocumentTarget source, ServerSettingsSnapshot snapshot,
                                                  ServerSettingsDocumentStore store) {
-        this(source, snapshot, store, BrowserSafeYaml::parse);
+        this(source, snapshot, store, PortableYaml::parse);
     }
 
     public ServerSettingsDocumentDataController(ServerSettingsDocumentTarget source, ServerSettingsSnapshot snapshot,

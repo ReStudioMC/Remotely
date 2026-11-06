@@ -6,7 +6,7 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.network.ConfigurationFormat;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapter;
 import redxax.oxy.remotely.network.config.NetworkConfigurationAdapters;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 import restudio.rebase.resource.ResourceType;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rescreen.platform.Sha256;
@@ -174,7 +174,7 @@ public final class ReProxyIntegrations {
 
     private static final When ALWAYS = new When(List.of(), List.of(), List.of(), false);
     private static volatile Catalog current = new Catalog("", "", List.of(), Map.of(), Map.of(), Map.of());
-    private static final NetworkConfigurationAdapters ADAPTERS = new NetworkConfigurationAdapters(BrowserSafeYaml::parse);
+    private static final NetworkConfigurationAdapters ADAPTERS = new NetworkConfigurationAdapters(PortableYaml::parse);
     private static final NetworkConfigurationAdapter HOCON = new ReProxyHocon();
 
     private ReProxyIntegrations() {

@@ -22,7 +22,7 @@ public final class ServerSettingsMetadataParser {
     private final StructuredDocumentParser yamlParser;
 
     public ServerSettingsMetadataParser() {
-        this(BrowserSafeYaml::parse);
+        this(PortableYaml::parse);
     }
 
     public ServerSettingsMetadataParser(StructuredDocumentParser yamlParser) {
