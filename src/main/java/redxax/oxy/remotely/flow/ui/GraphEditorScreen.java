@@ -8089,7 +8089,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     public String getDesktopAppTitle() {
         if (studioMode) {
-            String title = !serverTitle.isBlank() ? serverTitle : safeText(serverId);
+            FlowManager manager = FlowManager.getInstance();
+            String title = manager == null ? "" : manager.studioServerName(serverId);
+            if (title.isBlank() && !serverTitle.equals(serverId)) title = serverTitle;
             return title.isBlank() ? "ReSync Studio" : "ReSync Studio - " + title;
         }
         return "Flow Editor";

@@ -1305,6 +1305,20 @@ public class FlowManager {
         return connectionManager.getFlowClient(serverId);
     }
 
+    public String studioServerName(String serverId) {
+        return studioServerTitles.getOrDefault(serverId, "");
+    }
+
+    public void nameStudioServer(String serverId, String name) {
+        if (serverId == null || serverId.isBlank() || name == null || name.isBlank() || name.equals(serverId)
+            || name.equals(studioServerTitles.get(serverId))) return;
+        studioServerTitles.put(serverId, name);
+        ScreenManager.getInstance().execute(() -> {
+            FlowEditorScreen screen = FlowEditorScreen.getStudioScreen(serverId);
+            if (screen != null) screen.invalidateScene();
+        });
+    }
+
     public Async<ReSyncFlowClient.ReadinessState> awaitFlowClientConnected(String serverId, boolean initiate) {
         ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
         if (flowClient != null && flowClient.isConnectedState()) {
@@ -1334,6 +1348,7 @@ public class FlowManager {
 
     public ReSyncFlowClient existingFlowClient(String serverId) {
         ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
+        if (flowClient == null) return null;
         return attachCoreGraphListener(flowClient) ? flowClient : null;
     }
 
@@ -1841,7 +1856,7 @@ public class FlowManager {
                                           String serverTitle, boolean network) {
         marketplaceImportServerId = actualServerId;
         if (actualServerId != null && !actualServerId.isBlank() && serverTitle != null && !serverTitle.isBlank()) {
-            studioServerTitles.put(actualServerId, serverTitle);
+            nameStudioServer(actualServerId, serverTitle);
         }
         FlowEditorScreen existingScreen = FlowEditorScreen.getStudioScreen(actualServerId);
         if (existingScreen != null) {
@@ -2027,7 +2042,7 @@ public class FlowManager {
         }
         marketplaceImportServerId = session.serverId();
         if (session.displayName() != null && !session.displayName().isBlank()) {
-            studioServerTitles.put(session.serverId(), session.displayName());
+            nameStudioServer(session.serverId(), session.displayName());
         }
         ReSyncFlowClient flowClient = connectionManager.activateLiveSession(session);
         return attachCoreGraphListener(flowClient) ? flowClient : null;
@@ -3817,7 +3832,7 @@ public class FlowManager {
         FlowEditorScreen studioScreen = FlowEditorScreen.getStudioScreen(serverId);
         boolean created = studioScreen == null;
         if (studioScreen == null) {
-            String serverTitle = studioServerTitles.getOrDefault(serverId, serverId.startsWith("live:") ? "Live Server" : serverId);
+            String serverTitle = studioServerTitles.getOrDefault(serverId, "Live Server");
             studioScreen = new FlowEditorScreen(new FlowGraph(), serverId, ScreenManager.getInstance().getCurrentScreen(), null, "", serverTitle).enableStudioMode();
         }
         if (studioScreen.isStudioWorkspaceReady()) {
@@ -14977,21 +14992,23 @@ public class FlowManager {
         }
     }
 
+    public Optional<String> projectResourceName(String serverId, ReSyncResourceType type, String id) {
+        if (serverId == null || serverId.isBlank() || type == null || id == null || id.isBlank()) return Optional.empty();
+        ProjectMetadataSnapshot.Resource resource = currentProjectMetadataSnapshot(serverId).resource(type.typeId(), id);
+        return resource != null && resource.displayName() != null && !resource.displayName().isBlank()
+            ? Optional.of(resource.displayName()) : Optional.empty();
+    }
+
     private String getGraphName(String serverId, ReSyncResourceType type, String id) {
+        Optional<String> name = projectResourceName(serverId, type, id);
+        if (name.isPresent() && (coreGraphUiProjection.authoritative(serverId, type, id) || coreGraphAuthorityEnabled(serverId))) {
+            return name.orElseThrow();
+        }
         hydrateCoreGraphProjection(serverId, type, id);
-        if (!coreGraphUiProjection.authoritative(serverId, type, id)) {
-            if (coreGraphAuthorityEnabled(serverId)) {
-                return id;
-            }
+        if (!coreGraphUiProjection.authoritative(serverId, type, id) && !coreGraphAuthorityEnabled(serverId)) {
             return flowStore.getName(serverId, type, id);
         }
-        ProjectMetadataSnapshot metadata = projectMetadataStore.getFromDraft(serverId, serverId);
-        if (metadata == null) {
-            metadata = projectMetadataStore.getFromCache(serverId, serverId);
-        }
-        ProjectMetadataSnapshot.Resource entry = metadata != null ? metadata.resource(type.typeId(), id) : null;
-        return entry != null && entry.displayName() != null && !entry.displayName().isBlank()
-            ? entry.displayName() : id;
+        return projectResourceName(serverId, type, id).orElse(id);
     }
     public String getGuiName(String serverId, String guiId) { return guiStore.getName(serverId, guiId); }
     public void setGuiName(String serverId, String guiId, String name) { guiStore.putName(serverId, guiId, name); }

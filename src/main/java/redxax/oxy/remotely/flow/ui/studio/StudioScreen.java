@@ -1145,6 +1145,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     public void refreshStudioWorkspace(boolean rebuildContentBrowser) {
+        refreshStudioCoreDocumentNames();
         if (rebuildContentBrowser) {
             refreshStudioContentBrowser();
         }
@@ -1152,7 +1153,27 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     public void refreshStudioContentBrowserOnly() {
+        refreshStudioCoreDocumentNames();
         refreshStudioContentBrowser();
+    }
+
+    private void refreshStudioCoreDocumentNames() {
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null) return;
+        boolean changed = false;
+        for (int index = 0; index < studioDocuments.size(); index++) {
+            StudioDocument document = studioDocuments.get(index);
+            ReSyncResourceType type = ReSyncResourceType.byTypeId(document.type());
+            if (type == null) continue;
+            String name = manager.projectResourceName(studioServerId(), type, document.id()).orElse(null);
+            if (name == null || name.equals(document.title())) continue;
+            StudioDocument named = new StudioDocument(document.type(), document.id(), name, document.graph(),
+                document.coreSession(), document.view(), document.viewport());
+            studioDocuments.set(index, named);
+            if (activeStudioDocument == document) activeStudioDocument = named;
+            changed = true;
+        }
+        if (changed) syncStudioDocumentTabs();
     }
 
     protected String studioServerId() {
@@ -2187,7 +2208,11 @@ public class StudioScreen extends StudioInfiniteScreen {
         String key = ReSyncProjectMetadata.resourceKey(type, id);
         terminalCoreStudioRebinds.remove(key);
         installCoreGraphSaveHandler();
-        String documentTitle = title == null || title.isBlank() ? id : title;
+        StudioDocument existing = findStudioDocument(key);
+        String suppliedTitle = title == null || title.isBlank() ? id : title;
+        if (suppliedTitle.equals(id) && existing != null && existing.coreSession() == session
+            && existing.title() != null && !existing.title().isBlank()) suppliedTitle = existing.title();
+        String documentTitle = manager.projectResourceName(studioServerId(), resourceType, id).orElse(suppliedTitle);
         for (int i = 0; i < studioDocuments.size(); i++) {
             StudioDocument document = studioDocuments.get(i);
             if (!document.key().equals(key)) {
@@ -2737,6 +2762,10 @@ public class StudioScreen extends StudioInfiniteScreen {
             diagnosedLegacyCoreConflicts.remove(key);
         }
         String documentTitle = persistDocument ? studioDocumentTitle(id, title) : title == null || title.isBlank() ? id : title;
+        FlowManager names = FlowManager.getInstance();
+        if (persistDocument && resourceType != null && names != null) {
+            documentTitle = names.projectResourceName(studioServerId(), resourceType, id).orElse(documentTitle);
+        }
         for (int i = 0; i < studioDocuments.size(); i++) {
             StudioDocument document = studioDocuments.get(i);
             if (document.key().equals(key)) {
@@ -2797,10 +2826,10 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected String studioDocumentTitle(String id, String title) {
-        if (id != null && !id.isBlank()) {
-            return id;
+        if (title != null && !title.isBlank()) {
+            return title;
         }
-        return title == null || title.isBlank() ? "" : title;
+        return id == null ? "" : id;
     }
 
     protected FlowGraph detachedGraph(FlowGraph graph) {
