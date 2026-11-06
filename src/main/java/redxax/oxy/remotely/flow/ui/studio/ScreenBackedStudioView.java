@@ -163,6 +163,11 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     @Override
+    public void rebaseCollaborationHistory(JsonObject before, JsonObject after, List<WorkspacePatch<JsonElement>> patches) {
+        if (screen instanceof ReSyncCollaborativeView collaborative) collaborative.rebaseCollaborationHistory(before, after, patches);
+    }
+
+    @Override
     public List<AnimatedWidget> headerButtons() {
         init();
         exposingHeaderButtons = true;

@@ -573,7 +573,8 @@ public final class DesignerSaveNotifications {
             pendingKeyByMutation.values().removeIf(finishedKey::equals);
             pending.finished = true;
             pending.finalTitle = title;
-            pending.finalDescription = description;
+            pending.finalDescription = pending.type == ReSyncResourceType.HOLOGRAM_DEFINITION && type == Notification.Type.SUCCESS
+                ? cleanName(pending.name, "Hologram") : description;
             pending.finalType = type;
             pending.completion.complete(type == Notification.Type.SUCCESS);
             if (handledError != null && !handledError.isBlank()) {

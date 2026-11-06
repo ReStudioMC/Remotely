@@ -3662,7 +3662,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             case ReSyncResourceDragPayload.DIALOG -> "dialog_id";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade_profile_id";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "npc_id";
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "nametag_id";
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "nametag_id";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "loot_table_id";
             case ReSyncResourceDragPayload.WORLDGEN -> "worldgen_id";
             case ReSyncResourceDragPayload.WORLD -> "world";

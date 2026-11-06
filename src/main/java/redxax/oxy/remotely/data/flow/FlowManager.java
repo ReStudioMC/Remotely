@@ -73,7 +73,7 @@ import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.util.Notification;
-import restudio.resync.nametag.NametagDefinition;
+import restudio.resync.hologram.HologramDefinition;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.contract.canonical.CanonicalUuids;
@@ -8266,7 +8266,7 @@ public class FlowManager {
             handleDialogDataReceived(serverId, dialog);
         } else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION
             || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION
-            || type == ReSyncResourceType.NAMETAG_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) {
+            || type == ReSyncResourceType.HOLOGRAM_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) {
             handleFocusedJsonResourceDataReceived(serverId, type, resource);
         }
         if (!deferWorkspaceRefresh && type.isGraph() && item instanceof FlowGraph graph) {
@@ -11548,7 +11548,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE, ReSyncResourceDragPayload.MESSAGE_RULE,
                  ReSyncResourceDragPayload.RECIPE_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
+                 ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
                 if (resourceType != null) {
                     deleteJsonResource(serverId, resourceType, id);
@@ -11851,7 +11851,7 @@ public class FlowManager {
             case ReSyncResourceDragPayload.DIALOG -> "Dialogs";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trades";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPCs";
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametags";
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "Holograms";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Types";
             case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Tables";
@@ -11888,7 +11888,7 @@ public class FlowManager {
             || type == ReSyncResourceType.TRADE_PROFILE
             || type == ReSyncResourceType.NPC_DEFINITION
             || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION
-            || type == ReSyncResourceType.NAMETAG_DEFINITION
+            || type == ReSyncResourceType.HOLOGRAM_DEFINITION
             || type == ReSyncResourceType.LOOT_TABLE
             || type == ReSyncResourceType.VARIABLE_DEFINITION
             || type == ReSyncResourceType.TIMER_DEFINITION
@@ -12063,8 +12063,8 @@ public class FlowManager {
                 resource.addProperty("displayName", "History Type");
                 resource.addProperty("description", "");
             }
-            case NAMETAG_DEFINITION -> {
-                JsonObject defaults = NametagDefinition.defaults(id);
+            case HOLOGRAM_DEFINITION -> {
+                JsonObject defaults = HologramDefinition.defaults(id);
                 defaults.entrySet().forEach(entry -> resource.add(entry.getKey(), entry.getValue()));
             }
             case NPC_DEFINITION -> {

@@ -100,6 +100,7 @@ import static restudio.rescreen.config.Config.desktopMode;
 
 public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, ReSyncStudioView, ReSyncCollaborativeView, ReSyncEditorDiagnosticView, StudioSelectorView, StudioOverlayView, StudioCatalogRefreshView, StudioPriorityInputView, StudioHeaderProvider, StudioSaveProvider {
     private static final Set<FocusedJsonResourceDesignerScreen> OPEN_SCREENS = BrowserSafeState.set();
+    private static final Set<String> HOLOGRAM_HISTORY_ARRAYS = Set.of("sections", "sections/*/lines", "pages", "placements");
     protected final String type;
     protected String id;
     protected JsonObject resource;
@@ -115,9 +116,9 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private final Map<String, ToggleWidget> resourceToggleFieldInputs = new LinkedHashMap<>();
     private final Map<String, DropDownWidget<String>> resourceDropdownFieldInputs = new LinkedHashMap<>();
     private final Map<String, AnimatedWidget> resourceSelectorButtons = new LinkedHashMap<>();
-    private final List<CompactBindingWidget> resourceBindingWidgets = new ArrayList<>();
     private final Map<String, ItemSelection> resourceItemSelections = new LinkedHashMap<>();
     private record ItemSelection(String value, ItemIconPreview.Stamp stamp) {}
+    protected final List<CompactBindingWidget> resourceBindingWidgets = new ArrayList<>();
     private final Map<AnimatedWidget, Accent> diagnosticAccents = new LinkedHashMap<>();
     private EditorError activeEditorError;
     private boolean resourcePanelMounted;
@@ -264,6 +265,63 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             FlowWorkspaceDocument.apply(historic, copiedPatches);
             return gson.toJson(gson.fromJson(gson.toJson(historic), JsonObject.class));
         });
+    }
+
+    @Override
+    public void rebaseCollaborationHistory(JsonObject before, JsonObject after, List<WorkspacePatch<JsonElement>> patches) {
+        if (!ReSyncResourceType.HOLOGRAM_DEFINITION.typeId().equals(type)) {
+            rebaseCollaborationHistory(patches);
+            return;
+        }
+        if (!hasResourceHistory() || patches == null || patches.isEmpty()) return;
+        resourceHistoryRebase.request(patches, ignored -> snapshot -> gson.toJson(rebaseHologramHistory(
+            gson.fromJson(snapshot, JsonObject.class), before, after, "")));
+    }
+
+    private static JsonElement rebaseHologramHistory(JsonElement historic, JsonElement before, JsonElement after, String field) {
+        if (Objects.equals(before, after)) return historic;
+        if (after == null) return null;
+        if (before != null && before.isJsonObject() && after.isJsonObject()) {
+            JsonObject result = historic != null && historic.isJsonObject() ? historic.getAsJsonObject().deepCopy() : new JsonObject();
+            Set<String> keys = new LinkedHashSet<>(before.getAsJsonObject().keySet());
+            keys.addAll(after.getAsJsonObject().keySet());
+            for (String key : keys) {
+                JsonElement value = rebaseHologramHistory(result.get(key), before.getAsJsonObject().get(key), after.getAsJsonObject().get(key), field.isEmpty() ? key : field + '/' + key);
+                if (value == null) result.remove(key); else result.add(key, value);
+            }
+            return result;
+        }
+        if (HOLOGRAM_HISTORY_ARRAYS.contains(field) && before != null && before.isJsonArray() && after.isJsonArray()) {
+            Map<String, JsonObject> previous = hologramHistoryEntries(before.getAsJsonArray());
+            Map<String, JsonObject> next = hologramHistoryEntries(after.getAsJsonArray());
+            Map<String, JsonObject> values = historic != null && historic.isJsonArray() ? hologramHistoryEntries(historic.getAsJsonArray()) : new LinkedHashMap<>();
+            if (previous != null && next != null && values != null) {
+                for (String id : previous.keySet()) if (!next.containsKey(id)) values.remove(id);
+                for (var entry : next.entrySet()) {
+                    String id = entry.getKey();
+                    if (!previous.containsKey(id)) values.put(id, entry.getValue().deepCopy());
+                    else if (values.containsKey(id)) values.put(id, rebaseHologramHistory(values.get(id), previous.get(id), entry.getValue(), field + "/*").getAsJsonObject());
+                }
+                JsonArray result = new JsonArray();
+                if (!List.copyOf(previous.keySet()).equals(List.copyOf(next.keySet()))) {
+                    for (String id : next.keySet()) if (values.containsKey(id)) result.add(values.remove(id));
+                }
+                values.values().forEach(result::add);
+                return result;
+            }
+        }
+        return after.deepCopy();
+    }
+
+    private static Map<String, JsonObject> hologramHistoryEntries(JsonArray array) {
+        Map<String, JsonObject> result = new LinkedHashMap<>();
+        for (JsonElement value : array) {
+            if (!value.isJsonObject()) return null;
+            JsonObject object = value.getAsJsonObject();
+            JsonElement id = object.get("id");
+            if (id == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString() || result.put(id.getAsString(), object) != null) return null;
+        }
+        return result;
     }
 
     public static void refreshCatalogForServer(String serverId) {
@@ -1344,18 +1402,13 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         if (field == null || field.isBlank()) {
             return resource;
         }
-        String[] parts = field.split("\\.");
-        JsonObject current = resource;
-        for (String part : parts) {
-            if (part.isBlank()) {
-                continue;
-            }
-            if (!current.has(part) || !current.get(part).isJsonObject()) {
-                current.add(part, new JsonObject());
-            }
-            current = current.getAsJsonObject(part);
-        }
-        return current;
+        JsonObject current = jsonPathObject(field);
+        if (current != null) return current;
+        JsonPathParent parent = jsonPathParent(field, true);
+        if (parent == null) throw new IllegalArgumentException("Resource Field Is Unavailable: " + field);
+        JsonObject object = new JsonObject();
+        jsonPathSet(parent, object);
+        return object;
     }
 
     protected boolean jsonPathHas(String field) {
@@ -1476,7 +1529,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 case "Worlds" -> "World filter.\nEmpty means every world.\nSelected worlds scope this resource.";
                 case "Icon" -> "Preview icon or uploaded image.\nUsed by browser and editor previews.";
                 case "Provider" -> "Value resolver.\nDifferent providers map ids to different assets or runtime behavior.";
-                default -> "JSON resource field.\nValue must match the selected resource type and runtime schema.";
+                default -> "";
             };
         };
     }
@@ -3263,7 +3316,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "Chat Designer";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade Designer";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC Designer";
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametag Designer";
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "Hologram Designer";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type Designer";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table Designer";
             default -> "Resource Designer";
@@ -3279,7 +3332,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             case ReSyncResourceDragPayload.CHAT -> "chat.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "text.png";
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "text.png";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "resources.png";
             default -> "edit.png";

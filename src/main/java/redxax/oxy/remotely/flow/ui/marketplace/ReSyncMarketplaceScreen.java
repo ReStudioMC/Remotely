@@ -725,7 +725,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.DIALOG -> "VanillaButton.png";
             case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
             case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE -> "text.png";
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE -> "text.png";
             case ReSyncResourceDragPayload.LOOT_TABLE -> "resources.png";
             case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
             default -> "flow.png";
@@ -744,7 +744,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 || ReSyncResourceDragPayload.TRADE_PROFILE.equals(type)
                 || ReSyncResourceDragPayload.NPC_DEFINITION.equals(type)
                 || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(type)
-                || ReSyncResourceDragPayload.NAMETAG_DEFINITION.equals(type)
+                || ReSyncResourceDragPayload.HOLOGRAM_DEFINITION.equals(type)
                 || ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(type)
                 || ReSyncResourceDragPayload.LOOT_TABLE.equals(type);
     }
@@ -818,7 +818,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
     private Map<String, List<String>> buildIdIndex() {
         Map<String, List<String>> index = new HashMap<>();
         for (AssetEntry asset : assets.values()) {
-            if (ReSyncResourceDragPayload.NAMETAG_DEFINITION.equals(asset.type) || ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(asset.type)
+            if (ReSyncResourceDragPayload.HOLOGRAM_DEFINITION.equals(asset.type) || ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(asset.type)
                 || ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION.equals(asset.type)) {
                 continue;
             }
@@ -842,7 +842,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.GUI -> collectGuiDependencies(manager.getGuisForServer(serverId).get(asset.id), idIndex, result);
             case ReSyncResourceDragPayload.SCOREBOARD -> collectJsonDependencies(scoreboardJson(manager.getScoreboardsForServer(serverId).get(asset.id)), idIndex, result);
             case ReSyncResourceDragPayload.TAB -> collectJsonDependencies(tabJson(manager.getTabsForServer(serverId).get(asset.id)), idIndex, result);
-            case ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE ->
+            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE ->
                 collectTextDependencies(manager.getJsonResourcesForServer(serverId, ReSyncResourceType.byTypeId(asset.type)).get(asset.id), result);
             case ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
                  ReSyncResourceDragPayload.LOOT_TABLE -> {
@@ -926,7 +926,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 if ("nametag".equals(child.getKey()) && child.getValue().isJsonPrimitive() && child.getValue().getAsJsonPrimitive().isString()) {
                     String id = child.getValue().getAsString();
                     if (!"none".equalsIgnoreCase(id)) {
-                        includeResource(ReSyncResourceDragPayload.NAMETAG_DEFINITION, id, result);
+                        includeResource(ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, id, result);
                     }
                 } else {
                     collectJsonDependencies(child.getValue(), idIndex, result);
@@ -1237,7 +1237,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             case ReSyncResourceDragPayload.SCOREBOARD -> scoreboardJson(manager.getScoreboardsForServer(serverId).get(asset.id));
             case ReSyncResourceDragPayload.TAB -> tabJson(manager.getTabsForServer(serverId).get(asset.id));
             case ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
+                 ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> {
                 ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(asset.type);
                 yield resourceType != null ? manager.getJsonResourcesForServer(serverId, resourceType).get(asset.id) : null;
             }
@@ -1549,7 +1549,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 case ReSyncResourceDragPayload.DIALOG -> "Dialog";
                 case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trade";
                 case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPC";
-                case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametag";
+                case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "Hologram";
                 case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Type";
                 case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
                 case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Table";
@@ -1568,7 +1568,7 @@ public class ReSyncMarketplaceScreen extends ReScreen {
                 case ReSyncResourceDragPayload.DIALOG -> "Dialogs";
                 case ReSyncResourceDragPayload.TRADE_PROFILE -> "Trades";
                 case ReSyncResourceDragPayload.NPC_DEFINITION -> "NPCs";
-                case ReSyncResourceDragPayload.NAMETAG_DEFINITION -> "Nametags";
+                case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "Holograms";
                 case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "History Types";
                 case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "Text";
                 case ReSyncResourceDragPayload.LOOT_TABLE -> "Loot Tables";

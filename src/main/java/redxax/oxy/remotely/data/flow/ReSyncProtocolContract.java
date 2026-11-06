@@ -87,6 +87,7 @@ public final class ReSyncProtocolContract {
     public static final byte FLOW_PACKET_CATALOG_PUBLICATION_CHUNK = ReSyncCoreProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION_CHUNK;
     public static final byte FLOW_PACKET_OPTION_CATALOG_REQUEST = ReSyncCoreProtocolContract.FLOW_PACKET_OPTION_CATALOG_REQUEST;
     public static final byte FLOW_PACKET_OPTION_CATALOG = ReSyncCoreProtocolContract.FLOW_PACKET_OPTION_CATALOG;
+    public static final int FLOW_TEXT_PREVIEW_OPTIONS_LIMIT = ReSyncCoreProtocolContract.FLOW_TEXT_PREVIEW_OPTIONS_LIMIT;
     public static final byte FLOW_PACKET_PLACEHOLDER_PREVIEW_REQUEST = ReSyncCoreProtocolContract.FLOW_PACKET_PLACEHOLDER_PREVIEW_REQUEST;
     public static final byte FLOW_PACKET_PLACEHOLDER_PREVIEW = ReSyncCoreProtocolContract.FLOW_PACKET_PLACEHOLDER_PREVIEW;
     public static final byte FLOW_PACKET_TRACE_TOGGLE = ReSyncCoreProtocolContract.FLOW_PACKET_TRACE_TOGGLE;

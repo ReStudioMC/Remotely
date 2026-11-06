@@ -2062,7 +2062,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             .addItem("New Trade", "trade.png", "Create Trade", "trade profile merchant", () -> showCreateResourcePopup(ReSyncResourceDragPayload.TRADE_PROFILE, targetFolder))
             .addItem("New NPC", "steve.png", "Create NPC", "npc entity", () -> showCreateResourcePopup(ReSyncResourceDragPayload.NPC_DEFINITION, targetFolder))
             .addItem("New History Type", "history.png", "Create History Type", "history player event activity type", () -> showCreateResourcePopup(ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, targetFolder))
-            .addItem("New Nametag", "text.png", "Create Nametag", "nametag entity label text", () -> showCreateResourcePopup(ReSyncResourceDragPayload.NAMETAG_DEFINITION, targetFolder))
+            .addItem("New Hologram", "text.png", "Create Hologram", "nametag entity label text", () -> showCreateResourcePopup(ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, targetFolder))
             .addItem("New Loot Table", "resources.png", "Create Loot Table", "loot table drops", () -> showCreateResourcePopup(ReSyncResourceDragPayload.LOOT_TABLE, targetFolder))
             .addItem("New Text", "text.png", "Create Text", "text template", () -> showCreateResourcePopup(ReSyncResourceDragPayload.TEXT_TEMPLATE, targetFolder))
             .addItem("New Variable", "snippets.png", "Create Variable", "variable reusable value", () -> showCreateResourcePopup(ReSyncResourceDragPayload.VARIABLE_DEFINITION, targetFolder))
@@ -2459,7 +2459,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             }
             case ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD, ReSyncResourceDragPayload.TAB, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE, ReSyncResourceDragPayload.NPC_DEFINITION,
-                 ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> screen.openStudioDesigner(type, id);
+                 ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE -> screen.openStudioDesigner(type, id);
             case ReSyncResourceDragPayload.CUSTOM_CONTENT -> {
                 if (resource instanceof CustomContentDefinition definition && definition.getGraph() != null) {
                     FlowGraph graph = definition.getGraph();
@@ -2629,7 +2629,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.MESSAGE_RULE, ReSyncResourceDragPayload.RECIPE_DEFINITION,
                  ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE,
-                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
+                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
                  ReSyncResourceDragPayload.VARIABLE_DEFINITION, ReSyncResourceDragPayload.TIMER_DEFINITION,
                  ReSyncResourceDragPayload.SCHEDULE_DEFINITION, ReSyncResourceDragPayload.WORLDGEN -> true;
             default -> false;
@@ -2645,7 +2645,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                  ReSyncResourceDragPayload.MESSAGE_RULE, ReSyncResourceDragPayload.RECIPE_DEFINITION,
                  ReSyncResourceDragPayload.TEXT_TEMPLATE, ReSyncResourceDragPayload.ADVANCEMENT_TREE,
                  ReSyncResourceDragPayload.DIALOG, ReSyncResourceDragPayload.TRADE_PROFILE,
-                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.NAMETAG_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
+                 ReSyncResourceDragPayload.NPC_DEFINITION, ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION, ReSyncResourceDragPayload.LOOT_TABLE,
                  ReSyncResourceDragPayload.WORLDGEN, ReSyncResourceDragPayload.WORLD,
                  ReSyncResourceDragPayload.VARIABLE_DEFINITION, ReSyncResourceDragPayload.TIMER_DEFINITION,
                  ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> true;

@@ -155,7 +155,7 @@ public enum ReSyncResourceType {
             ReSyncResourceType::renameJsonObject, ReSyncResourceType::jsonObjectId, ReSyncResourceType::jsonObjectName
     ),
 
-    NAMETAG_DEFINITION(
+    HOLOGRAM_DEFINITION(
             ReSyncResourceType::serializeJsonObject, ReSyncResourceType::deserializeJsonObject,
             ReSyncResourceType::renameJsonObject, ReSyncResourceType::jsonObjectId, ReSyncResourceType::jsonObjectName
     ),
@@ -216,7 +216,7 @@ public enum ReSyncResourceType {
     ReSyncResourceType(Serializer serializer, Deserializer deserializer,
                        BiConsumer<Object, String> renameApplier,
                        IdExtractor idExtractor, IdExtractor nameExtractor) {
-        this.typeId = name().toLowerCase(Locale.ROOT);
+        this.typeId = "HOLOGRAM_DEFINITION".equals(name()) ? "nametag_definition" : name().toLowerCase(Locale.ROOT);
         ReSyncProtocolContract.ResourceContract resource = ReSyncProtocolContract.resource(typeId);
         ReSyncProtocolContract.ResourceFlowPackets packets = resource != null ? resource.flowPackets() : null;
         this.flowPackets = packets != null;

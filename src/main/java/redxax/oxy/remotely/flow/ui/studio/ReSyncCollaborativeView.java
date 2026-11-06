@@ -151,4 +151,8 @@ public interface ReSyncCollaborativeView {
 
     default void rebaseCollaborationHistory(List<WorkspacePatch<JsonElement>> patches) {
     }
+
+    default void rebaseCollaborationHistory(JsonObject before, JsonObject after, List<WorkspacePatch<JsonElement>> patches) {
+        rebaseCollaborationHistory(patches);
+    }
 }

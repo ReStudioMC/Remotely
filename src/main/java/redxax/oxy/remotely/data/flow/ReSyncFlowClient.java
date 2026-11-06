@@ -13907,7 +13907,7 @@ public class ReSyncFlowClient {
                             }
                             fm.openStudioDocument(serverId, ReSyncProjectMetadata.resourceKey(type.typeId(), itemId),
                                 screen -> screen.openWorkspaceDesigner(type.typeId(), itemId, false));
-                        } else if (type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.NAMETAG_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE
+                        } else if (type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.HOLOGRAM_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE
                             || type == ReSyncResourceType.VARIABLE_DEFINITION || type == ReSyncResourceType.TIMER_DEFINITION || type == ReSyncResourceType.SCHEDULE_DEFINITION
                             || item instanceof JsonObject) {
                             fm.openStudioDocument(serverId, ReSyncProjectMetadata.resourceKey(type.typeId(), itemId),
@@ -13985,7 +13985,7 @@ public class ReSyncFlowClient {
         else if (type == ReSyncResourceType.TAB) fm.handleTabDataReceived(serverId, (TabDefinition) item);
         else if (type == ReSyncResourceType.ADVANCEMENT_TREE && item instanceof JsonObject tree) fm.handleAdvancementTreeDataReceived(serverId, tree);
         else if (type == ReSyncResourceType.DIALOG && item instanceof JsonObject dialog) fm.handleDialogDataReceived(serverId, dialog);
-        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.NAMETAG_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) fm.handleFocusedJsonResourceDataReceived(serverId, type, resource);
+        else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION || type == ReSyncResourceType.HOLOGRAM_DEFINITION || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) fm.handleFocusedJsonResourceDataReceived(serverId, type, resource);
     }
 
     private void markResourceSaved(FlowManager fm, ReSyncResourceType type, String id) {
@@ -18234,32 +18234,57 @@ public class ReSyncFlowClient {
     }
 
     public void requestPlaceholderPreview(String text, boolean usePapi, Consumer<String> callback) {
-        if (shutdownRequested) return;
+        requestPlaceholderPreviewTask(text, usePapi, callback);
+    }
+
+    public Runnable requestPlaceholderPreviewTask(String text, boolean usePapi, Consumer<String> callback) {
+        return requestPlaceholderPreviewTask(text, usePapi, -1, callback);
+    }
+
+    public Runnable requestPlaceholderPreviewTask(String text, boolean usePapi, long timeMillis, Consumer<String> callback) {
+        return requestPlaceholderPreviewTask(text, usePapi, timeMillis, true, callback);
+    }
+
+    public Runnable requestPlaceholderPreviewTask(String text, boolean usePapi, long timeMillis, boolean useLinkedPlayer, Consumer<String> callback) {
+        return requestPlaceholderPreviewTask(text, usePapi, timeMillis, useLinkedPlayer, null, callback);
+    }
+
+    public Runnable requestPlaceholderPreviewTask(String text, boolean usePapi, long timeMillis, boolean useLinkedPlayer, String options, Consumer<String> callback) {
+        if (shutdownRequested) return () -> { };
         String value = text != null ? text : "";
         if (callback == null) {
-            return;
+            return () -> { };
         }
         if (!isConnected()) {
             callback.accept(value);
             ensureConnected();
-            return;
+            return () -> { };
         }
         int requestId;
         synchronized (outboundLock) {
             if (shutdownRequested) {
-                return;
+                return () -> { };
             }
             requestId = placeholderRequestCounter.getAndIncrement();
             placeholderPreviewCallbacks.put(requestId, callback);
         }
         byte[] valueBytes = value.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(1 + 4 + 1 + 4 + valueBytes.length);
+        byte[] optionBytes = options == null ? null : options.getBytes(StandardCharsets.UTF_8);
+        if (optionBytes != null && (timeMillis < 0 || optionBytes.length > ReSyncProtocolContract.FLOW_TEXT_PREVIEW_OPTIONS_LIMIT)) {
+            placeholderPreviewCallbacks.remove(requestId, callback);
+            throw new IllegalArgumentException("Text preview options are too long");
+        }
+        ByteBuffer buffer = ByteBuffer.allocate(1 + 4 + 1 + 4 + valueBytes.length + (timeMillis >= 0 ? Long.BYTES + 1 : 0)
+            + (optionBytes == null ? 0 : Integer.BYTES + optionBytes.length));
         buffer.put(ReSyncProtocolContract.FLOW_PACKET_PLACEHOLDER_PREVIEW_REQUEST);
         buffer.putInt(requestId);
         buffer.put((byte) (usePapi ? 1 : 0));
         buffer.putInt(valueBytes.length);
         buffer.put(valueBytes);
+        if (timeMillis >= 0) { buffer.putLong(timeMillis); buffer.put((byte) (useLinkedPlayer ? 1 : 0)); }
+        if (optionBytes != null) { buffer.putInt(optionBytes.length); buffer.put(optionBytes); }
         sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID));
+        return () -> placeholderPreviewCallbacks.remove(requestId, callback);
     }
 
     public void requestFunctionTest(String graphId, String name, Map<String, Object> inputs, Map<String, Object> expectedOutputs,

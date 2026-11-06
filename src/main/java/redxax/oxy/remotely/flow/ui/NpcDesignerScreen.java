@@ -124,7 +124,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     protected List<String> customSelectorOptions(String field) {
         return switch (field) {
             case "entityType" -> entityTypeOptions();
-            case "nametag" -> jsonResourceOptions(ReSyncResourceType.NAMETAG_DEFINITION);
+            case "nametag" -> jsonResourceOptions(ReSyncResourceType.HOLOGRAM_DEFINITION);
             default -> null;
         };
     }
@@ -139,7 +139,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     @Override
     protected String selectorCreateResourceType(String field) {
-        return "nametag".equals(field) ? ReSyncResourceDragPayload.NAMETAG_DEFINITION : super.selectorCreateResourceType(field);
+        return "nametag".equals(field) ? ReSyncResourceDragPayload.HOLOGRAM_DEFINITION : super.selectorCreateResourceType(field);
     }
 
     @Override
@@ -185,7 +185,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     protected String fieldLabel(String field) {
         return switch (field) {
             case "skin.username" -> "Username";
-            case "nametag" -> "Nametag";
+            case "nametag" -> "Hologram";
             default -> super.fieldLabel(field);
         };
     }
