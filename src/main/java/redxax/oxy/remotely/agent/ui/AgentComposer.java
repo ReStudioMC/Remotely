@@ -58,7 +58,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private static final int PAD = 8;
     private static final int ROW_HEIGHT = 18;
     private static final int ROW_GAP = 5;
-    private static final Pattern MENTION = Pattern.compile("@\\{[^{}\\r\\n|]+\\|[^{}\\r\\n]+}");
+    private static final Pattern MENTION = Pattern.compile("@\\{[^{}\\r\\n|]+\\|[^{}\\r\\n]+\\}");
     private final TextAreaWidget editor;
     private final Chips chips = new Chips();
     private AgentPrompt payload = AgentPrompt.EMPTY;

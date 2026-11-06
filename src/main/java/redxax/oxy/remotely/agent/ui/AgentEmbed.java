@@ -9,8 +9,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public record AgentEmbed(String kind, String label, Map<String, String> attributes) {
-    private static final Pattern DIRECTIVE = Pattern.compile("(?<![\\w:\\\\])(::?)([a-z][a-z0-9-]{0,31})\\[([^\\]\\n]{0,256})]\\{([^}\\n]{0,1024})}");
-    private static final Pattern PARTIAL = Pattern.compile("(?<![\\w:\\\\])(::?[a-z][a-z0-9-]{0,31}(\\[[^\\]\\n]{0,256}(]\\{[^}\\n]{0,1024})?)?|::)$");
+    private static final Pattern DIRECTIVE = Pattern.compile("(?<![\\w:\\\\])(::?)([a-z][a-z0-9-]{0,31})\\[([^\\]\\n]{0,256})\\]\\{([^}\\n]{0,1024})\\}");
+    private static final Pattern PARTIAL = Pattern.compile("(?<![\\w:\\\\])(::?[a-z][a-z0-9-]{0,31}(\\[[^\\]\\n]{0,256}(\\]\\{[^}\\n]{0,1024})?)?|::)$");
     private static final Pattern ATTRIBUTE = Pattern.compile("([a-zA-Z][a-zA-Z0-9_-]{0,31})=(\"([^\"]*)\"|'([^']*)'|(\\S+))");
     private static final List<String> LISTS = List.of("id", "name", "path", "uuid");
 
