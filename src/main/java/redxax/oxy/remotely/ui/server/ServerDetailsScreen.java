@@ -421,7 +421,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (!backgroundLifecycleOwner) return;
         for (Map.Entry<TabsManager.Tab, TabContext> entry : new ArrayList<>(tabContexts.entrySet())) {
             TabContext context = entry.getValue();
-            if (targets.stream().anyMatch(target -> sameInstance(context.instance, target))) continue;
+            if (lifecyclePending(context.instance) || targets.stream().anyMatch(target -> sameInstance(context.instance, target))) continue;
             removeRestartListener(context.instance);
             clearPerServerState(context.instance);
             if (serverHealthPopupContext == context) hideServerHealthPopup();

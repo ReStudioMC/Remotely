@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import restudio.rescreen.util.Notification;
@@ -170,23 +171,39 @@ public final class ServerStartActions implements AutoCloseable {
             new Notification("Server Action Unavailable", "Open A Supported Screen First", Notification.Type.WARN);
             return;
         }
-        ServerDetailsScreen owner = owner(binding.source.target(), current);
-        owner.requestLifecycle(binding.source.target(), operation, current,
+        requestLifecycle(binding.source.target(), operation, current,
                 () -> !closed && bindings.get(binding.source.id()) == binding && parent.get() == current);
     }
 
-    private ServerDetailsScreen owner(Object target, ReScreen current) {
+    void requestLifecycle(Object target, LifecycleButtonWidget.Operation operation, ReScreen current, BooleanSupplier guard) {
+        if (closed || target == null || !guard.getAsBoolean() || !ScreenManager.getInstance().isScreenActive(current)) return;
+        ServerDetailsScreen owner = findOwner(target);
+        if (owner == null) {
+            backgroundOwner = ServerDetailsScreen.lifecycleOwner(current, client);
+            owner = backgroundOwner;
+        }
+        owner.requestLifecycle(target, operation, current, () -> !closed && guard.getAsBoolean());
+    }
+
+    boolean lifecyclePending(Object target) {
+        ServerDetailsScreen owner = findOwner(target);
+        return owner != null && owner.lifecyclePending(target);
+    }
+
+    private ServerDetailsScreen findOwner(Object target) {
         if (backgroundOwner != null && backgroundOwner.lifecyclePending(target)) return backgroundOwner;
         ScreenManager screens = ScreenManager.getInstance();
-        if (screens.getCurrentScreen() instanceof ServerDetailsScreen details && details.servesLifecycle(client)) return details;
+        ServerDetailsScreen selected = screens.getCurrentScreen() instanceof ServerDetailsScreen details && details.servesLifecycle(client) ? details : null;
+        if (selected != null && selected.lifecyclePending(target)) return selected;
         var desktop = screens.getDesktopWindowsOverlay();
         if (desktop != null) {
             for (var window : desktop.getWindows()) {
-                if (!window.isClosing() && window.getScreen() instanceof ServerDetailsScreen details && details.servesLifecycle(client)) return details;
+                if (window.isClosing() || !(window.getScreen() instanceof ServerDetailsScreen details) || !details.servesLifecycle(client)) continue;
+                if (details.lifecyclePending(target)) return details;
+                if (selected == null) selected = details;
             }
         }
-        if (backgroundOwner == null) backgroundOwner = ServerDetailsScreen.lifecycleOwner(current, client);
-        return backgroundOwner;
+        return selected == null ? backgroundOwner : selected;
     }
 
     private static LifecycleButtonWidget.Operation operation(String query) {

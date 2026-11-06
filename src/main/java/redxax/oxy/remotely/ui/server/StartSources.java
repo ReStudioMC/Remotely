@@ -21,6 +21,7 @@ import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.restudio.live.LiveFileIndex;
 import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
+import restudio.rebase.ui.widgets.LifecycleButtonWidget;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.StartCatalog;
@@ -35,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -256,15 +258,9 @@ public final class StartSources implements AutoCloseable {
 
     private void refreshState() {
         start();
-        String authority = authority();
-        Object api = remotelyClient.getApiClient();
-        if (!startAuthority.equals(authority) || startApi != api) {
-            resetStartSearch();
-            startAuthority = authority;
-            startApi = api;
-            inventory = null;
-            inventoryDirty = true;
-        }
+        refreshAuthority();
+        String authority = startAuthority;
+        Object api = startApi;
         if (!startCatalogDirty && !inventoryDirty && inventory != null) return;
         Inventory contribution = manager == null ? null : manager.startInventory();
         if (contribution != null) {
@@ -279,6 +275,30 @@ public final class StartSources implements AutoCloseable {
         }
         if (inventoryDirty || inventory == null) loadInventory();
         if (inventory != null) rebuild();
+    }
+
+    private void refreshAuthority() {
+        String authority = authority();
+        Object api = remotelyClient.getApiClient();
+        if (!startAuthority.equals(authority) || startApi != api) {
+            resetStartSearch();
+            startAuthority = authority;
+            startApi = api;
+            inventory = null;
+            inventoryDirty = true;
+        }
+    }
+
+    void requestLifecycle(ServerModels.ClientServerView server, LifecycleButtonWidget.Operation operation, ReScreen popupHost, BooleanSupplier current) {
+        if (closed || server == null) return;
+        start();
+        refreshAuthority();
+        serverActions().requestLifecycle(Objects.requireNonNullElse(host.iconTarget(server), server), operation, popupHost, current);
+    }
+
+    boolean lifecyclePending(ServerModels.ClientServerView server) {
+        return !closed && startServerActions != null && server != null
+                && startServerActions.lifecyclePending(Objects.requireNonNullElse(host.iconTarget(server), server));
     }
 
     private void loadInventory() {
@@ -843,16 +863,7 @@ public final class StartSources implements AutoCloseable {
                 updateStartLoading();
             });
         }
-        if (startServerActions == null) {
-            ServerStartActions search = new ServerStartActions(this::presentation, remotelyClient, action -> ScreenManager.getInstance().execute(action));
-            startServerActions = search;
-            search.onEntries(entries -> {
-                if (startServerActions != search || !currentStartSearch() || startActionEntries.equals(entries)) return;
-                startActionEntries = List.copyOf(entries);
-                startSpecialRevision++;
-                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
-            });
-        }
+        serverActions();
         startBackups.entrySet().removeIf(entry -> startBindings.get(entry.getKey()) != entry.getValue().stamp());
         List<LogStartSearch.Source> logs = new ArrayList<>();
         List<BackupStartSearch.Source> backups = new ArrayList<>();
@@ -879,6 +890,20 @@ public final class StartSources implements AutoCloseable {
         startBackupSearch.setSources(backups);
         startServerActions.setSources(actions);
         searchStart(startSearch);
+    }
+
+    private ServerStartActions serverActions() {
+        if (startServerActions == null) {
+            ServerStartActions search = new ServerStartActions(this::presentation, remotelyClient, action -> ScreenManager.getInstance().execute(action));
+            startServerActions = search;
+            search.onEntries(entries -> {
+                if (startServerActions != search || !currentStartSearch() || startActionEntries.equals(entries)) return;
+                startActionEntries = List.copyOf(entries);
+                startSpecialRevision++;
+                publishStartEntries(startFileIndex == null ? null : startFileIndex.snapshot());
+            });
+        }
+        return startServerActions;
     }
 
     private void openStartLog(String scope, StartFileBinding binding, RemotePath path, int line) {

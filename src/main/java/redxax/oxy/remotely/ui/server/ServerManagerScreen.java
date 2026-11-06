@@ -1859,7 +1859,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 default -> InstanceState.STOPPED;
             };
             lifecycle.update(state);
-            lifecycle.setActive(state != InstanceState.STOPPING && state != InstanceState.INSTALLING);
+            boolean pending = searchSources != null && searchSources.lifecyclePending(widget.getItem());
+            lifecycle.setBusy(pending ? "Preparing Server" : "");
+            lifecycle.setActive(!pending && state != InstanceState.STOPPING && state != InstanceState.INSTALLING);
         });
         widget.addTileAction(() -> "File Explorer", () -> filesIcon,
                 () -> serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.FILE_EXPLORER).available(),
@@ -2845,14 +2847,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void setServerPower(ServerModels.ClientServerView instance, boolean start) {
         long generation = callbackGeneration;
-        serverHost().setServerPower(remotelyClient.getApiClient(), instance, start ? "start" : "stop").whenComplete((ignored, throwable) -> ScreenManager.getInstance().execute(() -> {
-            if (!isCurrentCallback(generation)) {
-                return;
-            }
-            if (throwable != null) Notification.error(start ? "Server Start Failed" : "Server Stop Failed", rootMessage(throwable), throwable);
-            else new Notification(start ? "Server Started" : "Server Stopped", serverName(instance), Notification.Type.SUCCESS);
-            loadServersForCurrentTab();
-        }));
+        startSources().requestLifecycle(instance, start ? LifecycleButtonWidget.Operation.START : LifecycleButtonWidget.Operation.STOP,
+                this, () -> isCurrentCallback(generation));
     }
 
     private void duplicateInstance(ServerModels.ClientServerView instance) {
