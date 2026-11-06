@@ -39,6 +39,8 @@ import java.util.function.BooleanSupplier;
 
 final class DesktopAgentFiles {
     static final long MAX_FILE = 512L * 1024 * 1024;
+    private static final int RESIDENT_STAMPS = 64;
+    private static final Map<String, String> STAMPS = new LinkedHashMap<>(16, 0.75f, true);
     static final String INVENTORY_FILE = "payload.inventory";
     private static final long MAX_PAYLOAD = 2L * 1024 * 1024 * 1024;
     private static final int MAX_INVENTORY = 16 * 1024 * 1024;
@@ -165,12 +167,22 @@ final class DesktopAgentFiles {
     static String stamp(Path path) throws IOException {
         Path target = path.toRealPath();
         BasicFileAttributes before = Files.readAttributes(target, BasicFileAttributes.class);
+        String identity = target + "\n" + before.size() + "\n" + before.lastModifiedTime() + "\n" + before.fileKey();
+        synchronized (STAMPS) {
+            String resident = STAMPS.get(identity);
+            if (resident != null) return resident;
+        }
         String digest = fileDigest(target);
         BasicFileAttributes after = Files.readAttributes(target, BasicFileAttributes.class);
         if (before.size() != after.size() || !before.lastModifiedTime().equals(after.lastModifiedTime()) || !String.valueOf(before.fileKey()).equals(String.valueOf(after.fileKey()))) {
             throw new IOException("Agent File Changed During Discovery");
         }
-        return digest(target + "\n" + after.size() + "\n" + after.lastModifiedTime() + "\n" + after.fileKey() + "\n" + digest);
+        String stamp = digest(identity + "\n" + digest);
+        synchronized (STAMPS) {
+            STAMPS.put(identity, stamp);
+            if (STAMPS.size() > RESIDENT_STAMPS) STAMPS.remove(STAMPS.keySet().iterator().next());
+        }
+        return stamp;
     }
 
     private static MessageDigest sha() {
