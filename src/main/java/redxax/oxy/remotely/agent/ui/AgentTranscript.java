@@ -55,9 +55,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class AgentTranscript extends AnimatedWidget implements WidgetComposite, WidgetCleanup, IControlledScroll {
-    private static final Pattern TOKEN = Pattern.compile("@\\{([^{}|]+)\\|[^{}]+}");
+    private static final Pattern TOKEN = Pattern.compile("@\\{([^{}|]+)\\|[^{}]+\\}");
     private final ScrollController scroll = new ScrollController();
-    private final ScrollbarController scrollbar = new ScrollbarController();
+    private final ScrollbarController scrollbar = new ScrollbarController(scroll);
     private final Map<String, Item> residents = new LinkedHashMap<>();
     private final List<Segment> segments = new ArrayList<>();
     private final List<Row> rows = new ArrayList<>();
@@ -78,7 +78,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     private boolean inspecting;
     private boolean running = true;
     private boolean pendingSnap = true;
+    private float pendingShift;
     private int laidWidth = -1;
+    private int laidX;
+    private int laidY;
+    private int laidHeight = -1;
     private int contentHeight;
     private int statusTop;
     private String status = "";
@@ -168,6 +172,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             inspecting = false;
             follow = true;
             pendingSnap = true;
+            pendingShift = 0;
             scroll.snap(0);
         }
         int from = switched ? 0 : firstChange(admitted, history);
@@ -179,7 +184,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             buildRows();
             return;
         }
-        if (!switched && builder != null && !builder.done && from >= builder.position) {
+        if (!switched && builder != null && !builder.staged && !builder.done && from >= builder.position) {
             builder.remaining = Math.max(0, builder.remaining + (history.size() - oldSize) * 24);
             buildRows();
             return;
@@ -193,18 +198,21 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         int oldStart = rowStart < rows.size() ? rows.get(rowStart).top : oldEnd;
         int estimate = switched ? history.size() * 24 : oldEnd - oldStart + (builder == null || builder.done ? 0 : builder.estimate())
                 + Math.max(0, history.size() - oldSize) * 24;
-        while (segments.size() > drop) released.addAll(segments.removeLast().retained);
-        for (int i = rowStart; i < rows.size(); i++) pending.remove(rows.get(i));
-        rows.subList(rowStart, rows.size()).clear();
-        visible = List.of();
-        children = List.of();
-        Activity previous = latestActivityItem();
-        if (previous != null && previous.latest) {
-            previous.latest = false;
-            previous.refresh();
+        boolean staged = !switched && !rows.isEmpty();
+        if (!staged) {
+            while (segments.size() > drop) released.addAll(segments.removeLast().retained);
+            for (int i = rowStart; i < rows.size(); i++) pending.remove(rows.get(i));
+            rows.subList(rowStart, rows.size()).clear();
+            visible = List.of();
+            children = List.of();
+            Activity previous = latestActivityItem();
+            if (previous != null && previous.latest) {
+                previous.latest = false;
+                previous.refresh();
+            }
         }
-        builder = new Builder(restart, animateNew, estimate);
-        statusLabel.setVisible(!status.isEmpty());
+        builder = new Builder(restart, animateNew, estimate, drop, rowStart, staged);
+        statusLabel.setVisible(!status.isEmpty() && !latestActivity());
         buildRows();
     }
 
@@ -241,7 +249,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     private Row nextPending() {
         if (pending.isEmpty()) return null;
         int viewport = Math.max(1, getHeight());
-        float origin = follow ? Math.max(0, contentHeight - viewport) : scroll.offset();
+        float origin = follow ? Math.max(0, contentHeight - viewport) : scroll.offset() + pendingShift;
         int index = firstVisible(follow ? origin + viewport - 1 : origin);
         if (index >= rows.size()) return pending.last();
         Row anchor = rows.get(index);
@@ -257,12 +265,12 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
 
     private boolean materializeVisible() {
         int viewport = Math.max(1, getHeight());
-        float origin = follow ? Math.max(0, contentHeight - viewport) : scroll.offset();
+        float origin = follow ? Math.max(0, contentHeight - viewport) : scroll.offset() + pendingShift;
         int first = firstVisible(origin);
         int last = Math.min(rows.size() - 1, firstVisible(origin + viewport - 1));
         for (int index = follow ? last : first; follow ? index >= first : index <= last; index += follow ? -1 : 1) {
             Row row = rows.get(index);
-            if (row.group != null && row.item == null && pending.contains(row)
+            if (row.group != null && pending.contains(row)
                     && row.top + row.extent > origin && row.top < origin + viewport) {
                 materialize(row);
                 return true;
@@ -302,6 +310,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
 
     private final class Builder {
         private final boolean animate;
+        private final boolean staged;
+        private final int segmentStart;
+        private final int rowStart;
+        private final List<Segment> built = new ArrayList<>();
+        private int parsing;
         private Segment segment;
         private String turn = "opening";
         private String role = "";
@@ -311,17 +324,64 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         private int position;
         private int remaining;
 
-        private Builder(int position, boolean animate, int estimate) {
+        private Builder(int position, boolean animate, int estimate, int segmentStart, int rowStart, boolean staged) {
             this.position = position;
             this.animate = animate;
+            this.staged = staged;
+            this.segmentStart = segmentStart;
+            this.rowStart = rowStart;
             remaining = Math.max(0, estimate);
         }
 
-        private int estimate() { return remaining; }
+        private int estimate() { return staged ? 0 : remaining; }
+
+        private void commit() {
+            int anchorIndex = firstVisible(scroll.offset() + pendingShift);
+            Row anchor = !follow && anchorIndex < rows.size() ? rows.get(anchorIndex) : null;
+            Activity previous = latestActivityItem();
+            for (int index = rowStart; index < rows.size(); index++) pending.remove(rows.get(index));
+            rows.subList(rowStart, rows.size()).clear();
+            for (int index = segmentStart; index < segments.size(); index++) released.addAll(segments.get(index).retained);
+            segments.subList(segmentStart, segments.size()).clear();
+            segments.addAll(built);
+            int top = rows.isEmpty() ? 0 : rows.getLast().top + rows.getLast().extent + gap(rows.getLast());
+            for (Segment next : built) {
+                next.staged = false;
+                next.rowStart = rows.size();
+                for (Row row : next.stagedRows) {
+                    row.item = residents.get(row.key);
+                    row.extent = row.item != null && row.item.measuredWidth >= 0 ? row.item.getHeight() : row.estimate(Math.max(1, getWidth() - 10));
+                    row.top = top;
+                    top += row.extent + gap(row);
+                    if (row.item instanceof Activity activity) next.activity = activity;
+                    rows.add(row);
+                    pending.add(row);
+                    if (anchor != null && row.key.equals(anchor.key)) pendingShift += row.top - anchor.top;
+                }
+                released.removeAll(next.retained);
+                next.stagedRows = List.of();
+            }
+            Activity latest = latestActivityItem();
+            if (previous != null && previous != latest) {
+                previous.latest = false;
+                previous.refresh();
+            }
+            if (latest != null) {
+                latest.latest = true;
+                latest.refresh();
+            }
+            statusLabel.setVisible(!status.isEmpty() && !latestActivity());
+            done = true;
+        }
 
         private void step() {
             if (position >= admitted.size()) {
-                done = true;
+                if (!staged) done = true;
+                else if (parsing < built.size()) {
+                    Segment next = built.get(parsing);
+                    if (next.parser == null) next.parser = new Parser(next);
+                    if (next.parser.step()) parsing++;
+                } else commit();
                 return;
             }
             AgentUpdate update = admitted.get(position);
@@ -336,12 +396,16 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             }
             if (segment == null) {
                 segment = new Segment(position, rows.size(), turn, animate);
+                segment.staged = staged;
                 Row row = new Row(segment, "", null, 0, animate);
                 row.top = rows.isEmpty() ? 0 : rows.getLast().top + rows.getLast().extent + gap(rows.getLast());
                 segment.placeholder = row;
-                segments.add(segment);
-                rows.add(row);
-                pending.add(row);
+                if (staged) built.add(segment);
+                else {
+                    segments.add(segment);
+                    rows.add(row);
+                    pending.add(row);
+                }
             }
             position++;
             segment.end = position;
@@ -500,10 +564,13 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     }
 
     private void publish(Segment segment, List<Row> found) {
+        if (segment.staged) {
+            segment.stagedRows = List.copyOf(found);
+            return;
+        }
         int start = segment.rowStart;
         Row placeholder = segment.placeholder;
-        float oldOffset = scroll.offset();
-        float oldTarget = scroll.target();
+        float oldOffset = scroll.offset() + pendingShift;
         float fraction = placeholder.extent == 0 ? 0 : Math.clamp((oldOffset - placeholder.top) / placeholder.extent, 0f, 1f);
         pending.remove(placeholder);
         rows.remove(start);
@@ -524,8 +591,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             for (Row row : found) height += row.extent + gap(row);
             int shift = oldOffset >= placeholder.top + placeholder.extent + gap(placeholder) ? height - placeholder.extent - gap(placeholder)
                     : oldOffset >= placeholder.top ? Math.round(fraction * height) - Math.round(oldOffset - placeholder.top) : 0;
-            scroll.setOffset(oldOffset + shift);
-            scroll.setTarget(oldTarget + shift);
+            pendingShift += shift;
         }
     }
 
@@ -543,6 +609,8 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         private final Set<String> retained = new LinkedHashSet<>();
         private Activity activity;
         private Parser parser;
+        private boolean staged;
+        private List<Row> stagedRows = List.of();
         private Row placeholder;
         private int rowStart;
         private int end;
@@ -622,6 +690,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     }
 
     private int gap(Row row) { return row.group == null ? 0 : row.group.role.equals("Activity") ? 6 : 12; }
+    private int gap(Item item) { return item instanceof Message message && message.role.equals("Assistant") ? 12 : 4; }
 
     private int firstVisible(float y) {
         int low = 0;
@@ -640,7 +709,6 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         if (builder != null && !builder.done) total += builder.estimate();
         statusTop = total;
         contentHeight = total + (statusLabel.isVisible() ? statusLabel.getHeight() + 12 : 4) + 4;
-        scroll.setExtent(contentHeight, Math.max(1, getHeight()));
     }
 
     private void layoutItems(boolean tickItems) {
@@ -653,10 +721,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         }
         Row anchor = null;
         int anchorTop = 0;
-        float anchorOffset = scroll.offset();
-        float anchorTarget = scroll.target();
+        float anchorOffset = scroll.offset() + pendingShift;
+        float anchorTarget = scroll.target() + pendingShift;
+        pendingShift = 0;
         if (!follow && !rows.isEmpty()) {
-            int first = firstVisible(scroll.offset());
+            int first = firstVisible(anchorOffset);
             if (first < rows.size()) {
                 anchor = rows.get(first);
                 anchorTop = anchor.top;
@@ -672,7 +741,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         updateExtent();
         boolean changed = false;
         for (int pass = 0; pass < 3; pass++) {
-            float origin = follow ? Math.max(0, contentHeight - viewport) : scroll.offset();
+            float origin = follow ? Math.max(0, contentHeight - viewport) : anchorOffset;
             float windowTop = origin - viewport;
             float windowBottom = origin + viewport * 2f;
             boolean measured = false;
@@ -681,10 +750,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 if (row.top > windowBottom) break;
                 Item item = row.item;
                 if (item == null) continue;
-                if (pass == 0 && tickItems) item.tick();
                 int before = row.extent;
                 boolean fresh = item.measuredWidth != width || item.stale;
                 item.setWidth(width);
+                item.setPosition(getX() + 4, getY() + 4 + row.top - Math.round(follow ? scroll.offset() : anchorOffset));
+                if (tickItems) item.advance();
                 item.position();
                 item.measuredWidth = width;
                 item.stale = false;
@@ -702,6 +772,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             changed |= measured;
             if (!measured) break;
         }
+        scroll.setExtent(contentHeight, viewport);
         if (follow) {
             if (pendingSnap) {
                 scroll.snap(scroll.maximum());
@@ -734,6 +805,19 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             visible = List.copyOf(shown);
             children = List.copyOf(shown);
         }
+        laidX = getX();
+        laidY = getY();
+        laidHeight = getHeight();
+    }
+
+    @Override protected void prepareContent(int mouseX, int mouseY) {
+        if (laidX != getX() || laidY != getY() || laidWidth != Math.max(1, getWidth() - 10) || laidHeight != getHeight()) layoutItems(false);
+    }
+
+    @Override protected void prepareChildren(IDrawContext context, int mouseX, int mouseY, float delta) {
+        super.prepareChildren(context, mouseX, mouseY, delta);
+        layoutItems(false);
+        commitPaintChildren(children);
     }
 
     @Override public void tick() {
@@ -755,10 +839,9 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         }
         statusLabel.setTextColor(statusColor);
         workingColor = statusColor;
-        statusLabel.tick();
+        statusLabel.advance();
         scroll.tick(Config.animationsEnabled, Config.globalScrollSpeed, Config.deltaTime);
         layoutItems(true);
-        if (!follow && !inspecting && scroll.maximum() - scroll.target() <= 2 && !scrollbar.isDragging()) follow = true;
     }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
@@ -784,10 +867,14 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             message.readingAnchor = null;
             message.readingBody = null;
         }
-        if (event.verticalAmount() != 0) inspecting = false;
-        if (event.verticalAmount() > 0) { follow = false; pendingSnap = false; }
+        if (event.verticalAmount() != 0) {
+            inspecting = false;
+            follow = false;
+            pendingSnap = false;
+        }
         if (event.isDirect()) scroll.snap(DirectScroll.apply(scroll.target(), event.verticalAmount(), scroll.maximum()).offset());
         else scroll.move(-(float) event.verticalAmount() * 22);
+        if (event.verticalAmount() < 0 && scroll.maximum() - scroll.target() <= 2) follow = true;
         return true;
     }
 
@@ -818,6 +905,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
 
     @Override public boolean mouseReleased(ReMouseEvent event) {
         boolean handled = scrollbar.handleMouseReleased();
+        if (handled && !inspecting && scroll.maximum() - scroll.target() <= 2) follow = true;
         for (Item item : visible) handled |= item.mouseReleased(event);
         return handled;
     }
@@ -1074,6 +1162,14 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             return estimated;
         }
 
+        private void height(int value) {
+            for (AnimatedWidget part : sequence) if (part instanceof MarkdownWidget markdown && markdown.isContentBuilding()) {
+                setHeight(Math.max(getHeight(), value));
+                return;
+            }
+            setHeight(value);
+        }
+
         @Override void position() {
             load();
             boolean user = role.equals("You");
@@ -1099,7 +1195,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                         y += markdown.getHeight();
                     }
                 }
-                setHeight(Math.max(12, y - getY()));
+                height(Math.max(12, y - getY()));
                 return;
             }
             int limit = Math.max(1, user ? Math.min(560, getWidth() * 4 / 5) : getWidth());
@@ -1136,7 +1232,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             body.setPosition(bubbleX + padding, textTop);
             surface.setPosition(bubbleX, getY());
             int bottom = body.isVisible() ? body.getY() + body.getHeight() - (user ? 4 : 0) : textTop;
-            setHeight(Math.max(user ? 18 : 12, bottom - getY() + (user ? PAD_Y : 0)));
+            height(Math.max(user ? 18 : 12, bottom - getY() + (user ? PAD_Y : 0)));
             surface.setSize(bubbleWidth, getHeight());
         }
 
@@ -1144,14 +1240,14 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             super.tick();
             int color = ThemeManager.getColor(progress ? ThemeColor.textDark : ThemeColor.text);
             body.setTextColor(color);
-            body.tick();
+            body.advance();
             for (AnimatedWidget part : sequence) {
                 if (part == body) continue;
                 if (part instanceof MarkdownWidget markdown) markdown.setTextColor(color);
-                part.tick();
+                part.advance();
             }
-            surface.tick();
-            for (IconButton chip : chips) chip.tick();
+            surface.advance();
+            for (IconButton chip : chips) chip.advance();
         }
 
         @Override public Collection<? extends Widget> getChildWidgets() { return widgets; }
@@ -1267,6 +1363,11 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 } else {
                     Item retained = residents.get(key);
                     Message message = retained instanceof Message existing ? existing : new Message(entry.role, false);
+                    if (expanded && retained != null && retained.measuredWidth >= 0 && !message.progress) {
+                        revealed += message.getHeight() + gap(message);
+                        detailHeight += message.getHeight() + gap(message);
+                        setHeight(18 + Math.round(revealed));
+                    }
                     message.progress = true;
                     message.entranceAnimationEnabled = false;
                     message.text(entry.text.toString());
@@ -1315,7 +1416,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                     row.setWidth(Math.max(1, getWidth() - 10));
                     row.position();
                 }
-                top += row.getHeight() + 4;
+                top += row.getHeight() + gap(row);
             }
             detailHeight = Math.max(0, top - getY() - 18);
             setHeight(18 + Math.round(revealed));
@@ -1323,8 +1424,8 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
 
         @Override public void tick() {
             super.tick();
-            toggle.tick();
-            if (expanded || revealed > 0) for (Item row : rows) if (row.shown()) row.tick();
+            toggle.advance();
+            if (expanded || revealed > 0) for (Item row : rows) if (row.shown()) row.advance();
             float target = expanded ? detailHeight : 0;
             revealed += (target - revealed) * (Config.animationsEnabled ? Math.min(1, Config.globalExpandSpeed * Config.deltaTime) : 1);
             if (Math.abs(target - revealed) < 0.5f) revealed = target;
@@ -1484,9 +1585,9 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
 
         @Override public void tick() {
             super.tick();
-            toggle.tick();
+            toggle.advance();
             if (expanded || revealed > 0) {
-                body.tick();
+                body.advance();
             }
             float target = expanded ? detailHeight : 0;
             revealed += (target - revealed) * (Config.animationsEnabled ? Math.min(1, Config.globalExpandSpeed * Config.deltaTime) : 1);
@@ -1619,8 +1720,8 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
         @Override public void tick() {
             super.tick();
             position();
-            chevron.tick();
-            label.tick();
+            chevron.advance();
+            label.advance();
         }
 
         @Override public void renderHintOverlay(IDrawContext context) {
