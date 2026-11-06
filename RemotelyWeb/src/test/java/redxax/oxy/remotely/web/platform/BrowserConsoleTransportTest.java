@@ -1,9 +1,13 @@
 package redxax.oxy.remotely.web.platform;
 
 import org.junit.jupiter.api.Test;
+import restudio.rebase.restudio.live.LiveSession;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.websocket.BinaryWebSocket;
 import restudio.rescreen.platform.websocket.BinaryWebSocketListener;
+import restudio.rescreen.platform.websocket.WebSocketOptions;
+import restudio.rescreen.platform.websocket.WebSocketTransport;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -20,32 +24,34 @@ class BrowserConsoleTransportTest {
     void authenticatesBeforeLineInputAndUsesTheConsoleProtocol() throws IOException {
         Socket socket = new Socket();
         List<String> output = new ArrayList<>();
-        BrowserConsoleTransport transport = new BrowserConsoleTransport(listener -> {
-            listener.onOpen(socket);
-            return Async.completed(socket);
-        }, () -> {});
+        LiveSession session = session(socket);
+        BrowserConsoleTransport transport = new BrowserConsoleTransport(session, () -> {});
         transport.start(output::add, ignored -> {});
 
         assertFalse(transport.capability().supportsLineInput());
         assertThrows(IOException.class, () -> transport.write("list\r"));
-        transport.onText("{\"event\":\"auth success\",\"args\":[]}");
+        socket.listener.onText("{\"event\":\"auth success\",\"args\":[]}");
         assertTrue(transport.isConnected());
         assertTrue(transport.capability().supportsLineInput());
         assertFalse(transport.capability().supportsControlInput());
         assertFalse(transport.capability().supportsResize());
+        socket.messages.clear();
         transport.write("li");
         transport.write("st\r\nversion\n");
         assertEquals(List.of("list", "version"), socket.messages.stream()
                 .map(BrowserJson::object).map(value -> value.getAsJsonArray("args").get(0).getAsString()).toList());
         assertTrue(socket.messages.stream().allMatch(value -> "send command".equals(BrowserJson.string(BrowserJson.object(value), "event"))));
-        transport.onText("{\"event\":\"console output\",\"args\":[\"Paper Ready\"]}");
+        socket.listener.onText("{\"event\":\"console output\",\"args\":[\"Paper Ready\"]}");
         assertEquals(List.of("Paper Ready\r\n"), output);
+        transport.close();
+        session.close();
     }
 
     @Test
     void rejectsControlInputAndBoundsUnterminatedCommandsWithoutDispatch() throws IOException {
         Socket socket = new Socket();
-        BrowserConsoleTransport transport = connected(socket);
+        LiveSession session = session(socket);
+        BrowserConsoleTransport transport = connected(session, socket);
 
         assertThrows(IOException.class, () -> transport.write("list\n\u0003"));
         assertTrue(socket.messages.isEmpty());
@@ -56,57 +62,80 @@ class BrowserConsoleTransportTest {
         assertEquals(4096, BrowserJson.object(socket.messages.getFirst()).getAsJsonArray("args").get(0).getAsString().length());
         transport.close();
         assertThrows(IOException.class, () -> transport.write("list\n"));
+        session.close();
     }
 
     @Test
-    void closeCancelsAdmissionAndFencesLateSocketAndOutput() {
+    void closeFencesLateOutputAndPreservesSharedAdmission() {
         Async<BinaryWebSocket> pending = Async.pending();
         AtomicReference<BinaryWebSocketListener> listener = new AtomicReference<>();
         List<String> output = new ArrayList<>();
-        BrowserConsoleTransport transport = new BrowserConsoleTransport(value -> {
+        LiveSession session = session((uri, headers, value) -> {
             listener.set(value);
             return pending;
-        }, () -> {});
+        });
+        BrowserConsoleTransport transport = new BrowserConsoleTransport(session, () -> {});
         transport.start(output::add, ignored -> {});
         transport.close();
         Socket late = new Socket();
         listener.get().onOpen(late);
+        pending.complete(late);
+        listener.get().onText("{\"event\":\"auth success\",\"args\":[]}");
         listener.get().onText("{\"event\":\"console output\",\"args\":[\"Old Lease Output\"]}");
 
-        assertTrue(pending.isCancelled());
-        assertFalse(late.isOpen());
+        assertFalse(pending.isCancelled());
+        assertTrue(late.isOpen());
+        assertTrue(session.connected());
         assertFalse(transport.isConnected());
         assertTrue(output.isEmpty());
+        session.close();
     }
 
     @Test
     void failedSendAndMalformedOutputCloseTheConsole() throws IOException {
         Socket socket = new Socket();
-        BrowserConsoleTransport transport = connected(socket);
+        LiveSession session = session(socket);
+        BrowserConsoleTransport transport = connected(session, socket);
         socket.failSend = true;
         transport.write("list\n");
         assertFalse(transport.isConnected());
         assertFalse(socket.isOpen());
+        session.close();
 
         Socket other = new Socket();
-        BrowserConsoleTransport malformed = connected(other);
-        malformed.onText("{\"event\":\"console output\",\"args\":{}}");
+        LiveSession shared = session(other);
+        BrowserConsoleTransport malformed = connected(shared, other);
+        other.listener.onText("{\"event\":\"console output\",\"args\":[{}]}");
         assertFalse(malformed.isConnected());
-        assertFalse(other.isOpen());
+        assertTrue(other.isOpen());
+        assertTrue(shared.connected());
+        shared.close();
     }
 
-    private BrowserConsoleTransport connected(Socket socket) {
-        BrowserConsoleTransport transport = new BrowserConsoleTransport(listener -> {
+    private BrowserConsoleTransport connected(LiveSession session, Socket socket) {
+        BrowserConsoleTransport transport = new BrowserConsoleTransport(session, () -> {});
+        transport.start(ignored -> {}, ignored -> {});
+        socket.listener.onText("{\"event\":\"auth success\",\"args\":[]}");
+        socket.messages.clear();
+        return transport;
+    }
+
+    private LiveSession session(Socket socket) {
+        return session((uri, headers, listener) -> {
+            socket.listener = listener;
             listener.onOpen(socket);
             return Async.completed(socket);
-        }, () -> {});
-        transport.start(ignored -> {}, ignored -> {});
-        transport.onText("{\"event\":\"auth success\",\"args\":[]}");
-        return transport;
+        });
+    }
+
+    private LiveSession session(WebSocketTransport transport) {
+        return new LiveSession(() -> Async.completed(new LiveSession.Endpoint("wss://example.test/live", WebSocketOptions.empty(), "")),
+                transport, TaskScheduler.direct(), () -> "account-a");
     }
 
     private static final class Socket implements BinaryWebSocket {
         private final List<String> messages = new ArrayList<>();
+        private BinaryWebSocketListener listener;
         private boolean open = true;
         private boolean failSend;
 

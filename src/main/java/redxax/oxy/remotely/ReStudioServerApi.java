@@ -3,6 +3,8 @@ package redxax.oxy.remotely;
 import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 
 import redxax.oxy.remotely.network.HostedNetworkClient;
+import redxax.oxy.remotely.network.HostedNetworkPendingStore;
+import redxax.oxy.remotely.network.protocol.NetworkOperationStatus;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
@@ -14,9 +16,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
-import restudio.rebase.Rebase;
 import restudio.rebase.backend.feature.BackupOperations;
-import restudio.rebase.minecraft.GameVersion;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rebase.restudio.ReStudioEnvironment;
@@ -54,13 +54,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
 
-public final class DesktopRemotelyServerApi implements RemotelyServerApi {
+public class ReStudioServerApi implements RemotelyServerApi {
     private static final Duration MODPACK_JOB_TIMEOUT = Duration.ofMinutes(30);
     private static final Duration DELETION_RECOVERY_TIMEOUT = Duration.ofMinutes(2);
     private static final Gson GSON = new Gson();
     private final ReStudioApiClient delegate;
+    private final Supplier<List<String>> localMinecraftVersions;
     private final HostedNetworkClient networks;
     private final Map<String, PendingNetworkMutation> pendingNetworkMutations = new ConcurrentHashMap<>();
     private final Set<Runnable> networkListeners = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -83,8 +85,13 @@ public final class DesktopRemotelyServerApi implements RemotelyServerApi {
         networkListeners.remove(listener);
     }
 
-    public DesktopRemotelyServerApi(ReStudioApiClient delegate) {
+    public ReStudioServerApi(ReStudioApiClient delegate) {
+        this(delegate, List::of);
+    }
+
+    public ReStudioServerApi(ReStudioApiClient delegate, Supplier<List<String>> localMinecraftVersions) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.localMinecraftVersions = Objects.requireNonNull(localMinecraftVersions, "localMinecraftVersions");
         this.networks = new HostedNetworkClient(delegate.async()::hostedNetworkRequest);
     }
 
@@ -106,6 +113,22 @@ public final class DesktopRemotelyServerApi implements RemotelyServerApi {
     @Override
     public HostedNetworkClient hostedNetworks() {
         return networks;
+    }
+
+    public Async<NetworkOperationStatus> executeHostedNetwork(HostedNetworkPendingStore store, HostedNetworkPendingStore.Pending pending,
+                                                              String account, TaskScheduler scheduler, BooleanSupplier current,
+                                                              Consumer<NetworkOperationStatus> progress) {
+        if (!current.getAsBoolean()) return Async.failed(new IllegalStateException("Sign In To Create A Reactor Network"));
+        Async<NetworkOperationStatus> request = networks.execute(pending.command(), pending.body(), scheduler, current, progress);
+        return request.thenApply(status -> {
+            store.clearTerminal(account, pending.command().requestId(), pending.command().networkId());
+            return status;
+        }).exceptionallyCompose(failure -> {
+            if (failure instanceof HostedNetworkClient.OperationFailure terminal) {
+                store.markTerminal(account, pending.command().requestId(), pending.command().networkId(), terminal.status().state());
+            }
+            return Async.failed(failure);
+        });
     }
 
     @Override
@@ -844,8 +867,7 @@ public final class DesktopRemotelyServerApi implements RemotelyServerApi {
 
             @Override
             public List<String> localMinecraftVersions() {
-                if (Rebase.get() == null) return List.of();
-                return Rebase.get().getLocalBaseVersions().stream().map(GameVersion::getId).toList();
+                return List.copyOf(localMinecraftVersions.get());
             }
 
             @Override

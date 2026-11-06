@@ -2,7 +2,7 @@ package redxax.oxy.remotely.web.platform;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
-import redxax.oxy.remotely.settings.server.BrowserSafeYamlServerSettingsMetadataParser;
+import redxax.oxy.remotely.settings.server.PortableYamlServerSettingsMetadataParser;
 import redxax.oxy.remotely.settings.server.BundledServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
@@ -174,7 +174,7 @@ class BrowserServerSoftwareCatalogSerializationTest {
         server.software = "PAPER";
         var target = new BrowserServerConfigurationTarget(server);
         var registry = ServerSettingsRegistry.empty();
-        BundledServerSettingsRegistry.loadInto(registry, new BrowserSafeYamlServerSettingsMetadataParser());
+        BundledServerSettingsRegistry.loadInto(registry, new PortableYamlServerSettingsMetadataParser());
         ServerSettingsDocumentStore store = new ServerSettingsDocumentStore() {
             @Override
             public Async<Document> read(String relativePath) {

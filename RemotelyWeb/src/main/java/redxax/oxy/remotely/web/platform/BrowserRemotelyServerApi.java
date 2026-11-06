@@ -23,6 +23,7 @@ import org.teavm.jso.JSFunctor;
 import org.teavm.jso.JSObject;
 import redxax.oxy.remotely.RemotelyCapabilityException;
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.hosted.HostedResourceApi;
 import redxax.oxy.remotely.ResourceTogglePendingException;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceApi;
@@ -111,7 +112,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-public final class BrowserRemotelyServerApi implements RemotelyServerApi, BrowserServerFileTransfer.UploadApi {
+public final class BrowserRemotelyServerApi implements RemotelyServerApi, HostedResourceApi, BrowserServerFileTransfer.UploadApi {
     @FunctionalInterface
     private interface BrowserJsonDecoder<T> {
         T decode(JsonObject value);
@@ -1297,7 +1298,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                 : getFileContentAllowMissing(serverId, relativePath);
     }
 
-    Async<String> resourceProfile(String serverId) {
+    public Async<String> resourceProfile(String serverId) {
         return sessionSource.get().demo() ? demoPreview(serverId).thenApply(ignored -> null)
                 : getFileContentAllowMissing(serverId, ".meta/modpack-profile.json");
     }
@@ -1319,7 +1320,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
                         BrowserJson.bool(value, "truncated", false)));
     }
 
-    Async<String> getFileContentAllowMissing(String serverId, String path) {
+    public Async<String> getFileContentAllowMissing(String serverId, String path) {
         return requestAllowMissingContent("GET", "/servers/" + path(serverId) + "/files/content?path=" + query(path), null);
     }
 
@@ -1803,7 +1804,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
 
     @Override
     public Async<Void> updateServerStartupVariable(String serverId, String key, String value) {
-        return RemotelyServerApi.super.updateServerStartupVariable(serverId, key, value);
+        return HostedResourceApi.super.updateServerStartupVariable(serverId, key, value);
     }
 
     @Override
@@ -5549,24 +5550,6 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Browse
     public record HostedServerCatalog(String serverId, Integer eggId, String currentRuntimeImage, Map<String, String> runtimeImages,
                                       List<HostedStartupVariable> startup, boolean reinstallRequired,
                                       String reinstallReason) {
-    }
-
-    public record HostedModpackRequest(String provider, String projectId, String versionId, String fileId,
-                                       String versionNumber, String downloadUrl, String minecraftVersion,
-                                       String software, String modpackResolutionId, String javaDockerImage,
-                                       String idempotencyKey) {
-    }
-
-    public record HostedModpackAvailability(boolean supported, String reason, String transport) {
-    }
-
-    public record HostedModpackCapabilities(String serverId, String provider, boolean active,
-                                            HostedModpackAvailability preflight, HostedModpackAvailability install,
-                                            HostedModpackAvailability change, HostedModpackAvailability unlock) {
-    }
-
-    public record HostedModpackJob(String id, String serverId, String operation, String status, int progress,
-                                   Map<String, Object> result, String error, long createdAt, long completedAt) {
     }
 
     public record ConsoleSession(UUID id, String serverId, long expiresAt, String output, boolean closed) {

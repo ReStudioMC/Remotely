@@ -37,6 +37,7 @@ import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.server.DesktopTerminalSessionLifecycle;
 import restudio.rebase.Rebase;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.minecraft.GameVersion;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.platform.jvm.DesktopControllerUpdates;
 import restudio.rebase.platform.jvm.JvmClock;
@@ -243,7 +244,7 @@ public final class DesktopRemotelyComposition {
             ReStudio studio = ReStudio.getInstance();
             if (studio == null) return null;
             ReStudioApiClient api = studio.getApi();
-            return api == null ? null : new DesktopRemotelyServerApi(api);
+            return api == null ? null : new ReStudioServerApi(api, () -> Rebase.get() == null ? List.of() : Rebase.get().getLocalBaseVersions().stream().map(GameVersion::getId).toList());
         } catch (RuntimeException ignored) {
             return null;
         }

@@ -11,7 +11,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import redxax.oxy.remotely.DesktopRemotelyServerApi;
+import redxax.oxy.remotely.ReStudioServerApi;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.host.ApplicationHost;
@@ -219,7 +219,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
     @Test
     void shutdownClientCannotStartAnotherConnection() {
         AtomicInteger requests = new AtomicInteger();
-        ReSyncFlowClient client = new ReSyncFlowClient("live:proxy:test", new DesktopRemotelyServerApi(new FailingApi(requests)), null);
+        ReSyncFlowClient client = new ReSyncFlowClient("live:proxy:test", new ReStudioServerApi(new FailingApi(requests)), null);
 
         client.shutdown();
         client.connect().join();
@@ -303,7 +303,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
         AtomicInteger requests = new AtomicInteger();
         AtomicInteger notifications = new AtomicInteger();
         CountDownLatch notified = new CountDownLatch(1);
-        ReSyncFlowClient client = new ReSyncFlowClient("server", new DesktopRemotelyServerApi(new FailingApi(requests)), null);
+        ReSyncFlowClient client = new ReSyncFlowClient("server", new ReStudioServerApi(new FailingApi(requests)), null);
         client.setErrorListener((nodeId, message) -> {
             notifications.incrementAndGet();
             notified.countDown();

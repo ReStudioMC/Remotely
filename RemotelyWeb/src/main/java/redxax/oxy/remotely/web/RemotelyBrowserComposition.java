@@ -49,7 +49,7 @@ import restudio.rescreen.platform.browser.BrowserWebSocketTransport;
 import restudio.rescreen.platform.browser.BrowserRenderAssetResolver;
 import restudio.rescreen.platform.browser.BrowserKeyValueStore;
 import redxax.oxy.remotely.util.TaskSchedulers;
-import redxax.oxy.remotely.settings.server.BrowserSafeYamlServerSettingsMetadataParser;
+import redxax.oxy.remotely.settings.server.PortableYamlServerSettingsMetadataParser;
 import redxax.oxy.remotely.settings.server.BundledServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import restudio.rescreen.platform.browser.BrowserReScreenClient;
@@ -293,7 +293,7 @@ public final class RemotelyBrowserComposition {
                 .build();
             client = new RemotelyClient(composition);
             closeState.client(client);
-            BundledServerSettingsRegistry.loadInto(composition.serverSettingsRegistry(), new BrowserSafeYamlServerSettingsMetadataParser());
+            BundledServerSettingsRegistry.loadInto(composition.serverSettingsRegistry(), new PortableYamlServerSettingsMetadataParser());
             if (developerAdapter != null) {
                 RemotelyClient activeClient = client;
                 developerAdapter.collaboration(value -> {

@@ -51,7 +51,7 @@ import restudio.rebase.controller.ControllerOwner;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rescreen.platform.Clock;
 import redxax.oxy.remotely.RemotelyServerApi;
-import redxax.oxy.remotely.DesktopRemotelyServerApi;
+import redxax.oxy.remotely.ReStudioServerApi;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
@@ -315,7 +315,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Set<Runnable> instanceListeners = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Runnable, Consumer<List<NetworkDefinition>>> networkListeners = new IdentityHashMap<>();
     private final Map<Runnable, DesktopNetworkManager> networkListenerOwners = new IdentityHashMap<>();
-    private final Map<Runnable, DesktopRemotelyServerApi> hostedNetworkListeners = new IdentityHashMap<>();
+    private final Map<Runnable, ReStudioServerApi> hostedNetworkListeners = new IdentityHashMap<>();
     private final Map<Runnable, Consumer<NetworkRuntimeSnapshot>> runtimeListeners = new IdentityHashMap<>();
     private final Map<Instance, Map<Consumer<ServerScreenHost.ServerState>, Consumer<InstanceState>>> stateListeners = new IdentityHashMap<>();
     private final Map<Runnable, AuthStateListener> authStateListeners = new IdentityHashMap<>();
@@ -381,7 +381,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private record PluginPort(NetworkDefinition network, String nodeId, int port) { }
     private NetworkPluginForwarding.Coordinator pluginChanges = new NetworkPluginForwarding.Coordinator();
     private DesktopNetworkManager pluginNetworks;
-    private DesktopRemotelyServerApi pluginHostedApi;
+    private ReStudioServerApi pluginHostedApi;
     private final Runnable pluginHostedChanged = () -> networkPluginForwarding.values().forEach(NetworkPluginForwarding::invalidate);
     private final Consumer<List<NetworkDefinition>> pluginNetworkListener = ignored -> networkPluginForwarding.values().forEach(NetworkPluginForwarding::invalidate);
     private record PluginOwner(ReStudio studio, ReStudioApiClient api, ReStudioEnvironment environment, String user, UUID session) { }
@@ -2850,8 +2850,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void addNetworkChangeListener(Runnable listener) {
         if (listener == null) return;
-        if (client.getApiClient() instanceof DesktopRemotelyServerApi api && hostedNetworkListeners.get(listener) != api) {
-            DesktopRemotelyServerApi previous = hostedNetworkListeners.put(listener, api);
+        if (client.getApiClient() instanceof ReStudioServerApi api && hostedNetworkListeners.get(listener) != api) {
+            ReStudioServerApi previous = hostedNetworkListeners.put(listener, api);
             if (previous != null) previous.removeNetworkChangeListener(listener);
             api.addNetworkChangeListener(listener);
         }
@@ -2869,7 +2869,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void removeNetworkChangeListener(Runnable listener) {
-        DesktopRemotelyServerApi api = hostedNetworkListeners.remove(listener);
+        ReStudioServerApi api = hostedNetworkListeners.remove(listener);
         if (api != null) api.removeNetworkChangeListener(listener);
         DesktopNetworkManager manager = networkListenerOwners.remove(listener);
         Consumer<List<NetworkDefinition>> callback = networkListeners.remove(listener);
@@ -2983,7 +2983,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         } catch (RuntimeException exception) {
             return Async.failed(exception);
         }
-        if (!(client.getApiClient() instanceof DesktopRemotelyServerApi api) || !authenticated()) return Async.completed(local);
+        if (!(client.getApiClient() instanceof ReStudioServerApi api) || !authenticated()) return Async.completed(local);
         List<ServerScreenHost.NetworkView> localNetworks = local;
         ReStudio studio = ReStudio.getInstance();
         UUID session = studio.getSessionId();
@@ -3036,8 +3036,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private NetworkOverviewProvider hostedNetworkOverviewProvider() {
-        if (!(client.getApiClient() instanceof DesktopRemotelyServerApi api)) return NetworkOverviewProvider.unavailableProvider();
-        return new DesktopHostedNetworkOverviewProvider(api, client, this::openHostedNetworkServer);
+        if (!(client.getApiClient() instanceof ReStudioServerApi api)) return NetworkOverviewProvider.unavailableProvider();
+        return new ReStudioNetworkOverviewProvider(api, client, this::openHostedNetworkServer);
     }
 
     private void openHostedNetworkServer(Screen current, String serverId) {
@@ -3115,31 +3115,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private Async<Void> hostedNetworkAction(String networkId, String action) {
-        if (networkId.isBlank()) return Async.failed(new IllegalArgumentException("Hosted Network Is Unavailable"));
-        NetworkOverviewProvider provider = hostedNetworkOverviewProvider();
-        String rawAction = action == null ? "" : action.trim();
-        String normalized = rawAction.toLowerCase(Locale.ROOT);
-        return switch (normalized) {
-            case "start" -> provider.lifecycle(networkId, NetworkLifecycleOperation.START).thenApply(ignored -> null);
-            case "stop" -> provider.lifecycle(networkId, NetworkLifecycleOperation.STOP).thenApply(ignored -> null);
-            case "restart" -> provider.lifecycle(networkId, NetworkLifecycleOperation.RESTART).thenApply(ignored -> null);
-            case "rolling-restart" -> provider.lifecycle(networkId, NetworkLifecycleOperation.ROLLING_RESTART).thenApply(ignored -> null);
-            case "sync", "reconcile" -> provider.reconcile(networkId).thenApply(ignored -> null);
-            case "dissolve" -> provider.dissolve(networkId).thenApply(ignored -> null);
-            case "preflight" -> provider.preflight(networkId).thenApply(ignored -> null);
-            case "resume", "recover", "rollback" -> provider.load(networkId).thenCompose(state -> {
-                NetworkJob job = state.jobs().stream().filter(candidate -> normalized.equals("rollback")
-                        ? candidate.canRollback() : candidate.canResume()).findFirst().orElse(null);
-                if (job == null) return Async.failed(new IllegalStateException("Hosted Network Has No Recoverable Job"));
-                return (normalized.equals("rollback") ? provider.rollbackJob(networkId, job.jobId())
-                        : provider.resumeJob(networkId, job.jobId())).thenApply(ignored -> null);
-            });
-            default -> normalized.startsWith("rename:")
-                    ? provider.load(networkId).thenCompose(state -> provider.save(networkId,
-                            new NetworkOverviewProvider.SaveRequest(rawAction.substring("rename:".length()), state.network().routingGroups(),
-                                    state.network().syncRealms(), state.network().features(), state.network().sharedDataPolicy()))).thenApply(ignored -> null)
-                    : Async.failed(new UnsupportedOperationException("Hosted Network Action Is Unavailable"));
-        };
+        if (!(client.getApiClient() instanceof ReStudioServerApi api)) return Async.failed(new IllegalStateException("Hosted Network API Is Unavailable"));
+        return new ReStudioNetworkOverviewProvider(api, client, this::openHostedNetworkServer).action(networkId, action);
     }
 
     @Override
@@ -3406,20 +3383,11 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         UUID session = studio.getSessionId();
         String subject = studio.getUserId();
-        RemotelyServerApi api = client.getApiClient();
-        Async<NetworkOperationStatus> request = api.hostedNetworks().execute(
-                pending.command(), pending.body(), client.getComposition().scheduler(),
+        if (!(client.getApiClient() instanceof ReStudioServerApi api)) return Async.failed(new IllegalStateException("Hosted Network API Is Unavailable"));
+        return api.executeHostedNetwork(pendingHostedNetworks, pending, account, client.getComposition().scheduler(),
                 () -> ReStudio.getInstance() == studio && studio.isAuthenticated() && client.getApiClient() == api
-                        && session.equals(studio.getSessionId()) && subject.equals(studio.getUserId()), progress);
-        request.whenComplete((status, error) -> {
-            if (status != null) {
-                pendingHostedNetworks.clearTerminal(account, pending.command().requestId(), pending.command().networkId());
-            } else if (error instanceof HostedNetworkClient.OperationFailure terminal) {
-                pendingHostedNetworks.markTerminal(account, pending.command().requestId(), pending.command().networkId(),
-                        terminal.status().state());
-            }
-        });
-        return request.thenApply(status -> hostedNetworkViewId(status.networkId()));
+                        && session.equals(studio.getSessionId()) && subject.equals(studio.getUserId()), progress)
+                .thenApply(status -> hostedNetworkViewId(status.networkId()));
     }
 
     @Override
@@ -3564,6 +3532,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> networkServerAction(String networkId, String serverId, String action, boolean installReSync) {
+        if (networkId != null && networkId.startsWith(HOSTED_NETWORK_PREFIX) && client.getApiClient() instanceof ReStudioServerApi api) {
+            return new ReStudioNetworkOverviewProvider(api, client, this::openHostedNetworkServer)
+                    .memberAction(networkId.substring(HOSTED_NETWORK_PREFIX.length()), serverId, action, installReSync);
+        }
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
         if (manager == null) {
             return Async.failed(new IllegalStateException("Network Manager Is Unavailable"));
@@ -4368,7 +4340,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private ResourceForwarding pluginForwarding(Instance instance) {
         PluginForwarding forwarding = pluginConnection(instance);
         if (forwarding == null) return ResourceForwarding.none();
-        if (client.getApiClient() instanceof DesktopRemotelyServerApi api && api != pluginHostedApi) {
+        if (client.getApiClient() instanceof ReStudioServerApi api && api != pluginHostedApi) {
             if (pluginHostedApi != null) pluginHostedApi.removeNetworkChangeListener(pluginHostedChanged);
             pluginHostedApi = api;
             api.addNetworkChangeListener(pluginHostedChanged);

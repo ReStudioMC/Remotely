@@ -21,7 +21,7 @@ class DesktopHostedModpackJobTest {
     @Test
     void waitsForDurableInstallAndKeepsDraftIdentity() {
         FakeClient client = new FakeClient();
-        DesktopRemotelyServerApi api = new DesktopRemotelyServerApi(client);
+        ReStudioServerApi api = new ReStudioServerApi(client);
         UUID jobId = UUID.randomUUID();
         client.submissions.add(CompletableFuture.completedFuture(job(jobId, "PENDING", null)));
         client.observations.add(CompletableFuture.completedFuture(job(jobId, "COMPLETED", null)));
@@ -38,7 +38,7 @@ class DesktopHostedModpackJobTest {
     @Test
     void failsWhenDurableInstallFails() {
         FakeClient client = new FakeClient();
-        DesktopRemotelyServerApi api = new DesktopRemotelyServerApi(client);
+        ReStudioServerApi api = new ReStudioServerApi(client);
         client.submissions.add(CompletableFuture.completedFuture(job(UUID.randomUUID(), "FAILED", "Install Failed")));
 
         assertThrows(RuntimeException.class, () -> api.installHostedModpack("server", selection(), "draft:request-123").join());
@@ -48,7 +48,7 @@ class DesktopHostedModpackJobTest {
     @Test
     void retriesTransportLossWithSameKeyButNotLocalValidation() {
         FakeClient client = new FakeClient();
-        DesktopRemotelyServerApi api = new DesktopRemotelyServerApi(client);
+        ReStudioServerApi api = new ReStudioServerApi(client);
         client.submissions.add(CompletableFuture.failedFuture(new IOException("Connection Lost")));
         client.submissions.add(CompletableFuture.completedFuture(job(UUID.randomUUID(), "COMPLETED", null)));
 

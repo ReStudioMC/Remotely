@@ -16,6 +16,7 @@ import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.browser.BrowserMinecraftGameAssets;
 import restudio.rescreen.platform.browser.BrowserClipboardHandler;
 import restudio.rescreen.platform.browser.BrowserHostActionHandler;
@@ -265,6 +266,7 @@ public final class BrowserApplicationHost implements ApplicationHost {
         if (client == null) return;
         Screen current = parent instanceof Screen screen ? screen : getCurrentScreen();
         if (instance == null) {
+            if (!Config.desktopMode && ServerDetailsScreen.reuse(current, client, null, false)) return;
             setScreen(new ServerDetailsScreen(current, client));
             return;
         }

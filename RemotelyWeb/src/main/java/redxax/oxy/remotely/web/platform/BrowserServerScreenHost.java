@@ -22,6 +22,12 @@ import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsPr
 import redxax.oxy.remotely.ui.server.NetworkCreationPlan;
 import restudio.rebase.resource.ResourcePoolClient;
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.hosted.HostedSettingsDocuments;
+import redxax.oxy.remotely.hosted.HostedModpackSettings;
+import redxax.oxy.remotely.hosted.HostedResources;
+import redxax.oxy.remotely.hosted.HostedResourceProvider;
+import redxax.oxy.remotely.hosted.HostedResourceSessions;
+import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore.Entry;
 import redxax.oxy.remotely.RemotelyCapabilityException;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.servers.ReProxyManager;
@@ -67,8 +73,6 @@ import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ClientServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
-import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentDataController;
-import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsFileProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PortManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
@@ -84,10 +88,6 @@ import redxax.oxy.remotely.ui.settings.controllers.UnavailableServerLiveSettings
 import redxax.oxy.remotely.ui.settings.controllers.UnavailablePlayerActionsFileProvider;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.widgets.InstanceResourceWidget;
-import redxax.oxy.remotely.settings.server.BundledServerSettingsRegistry;
-import redxax.oxy.remotely.settings.server.BrowserSafeYamlServerSettingsMetadataParser;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
-import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.FileExplorerRuntime;
@@ -234,7 +234,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private final Runnable pluginNetworkChanged = () -> networkPluginForwarding.values().forEach(NetworkPluginForwarding::invalidate);
     private boolean pluginNetworkListening;
     private ResourceIdentifier resourceIdentifier;
-    private final Set<HostedResourceContext> resourceContexts = Collections.newSetFromMap(new IdentityHashMap<>());
+    private HostedResourceSessions resourceSessions;
+    private final Set<HostedResources> resourceContexts = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Consumer<BrowserRemotelyServerApi.ManagerSnapshot> browserInstanceChangeListener = this::handleBrowserInstanceChange;
     private final Consumer<BrowserRemotelyServerApi.ManagerSnapshot> browserNetworkChangeListener = this::handleBrowserNetworkChange;
     private final Consumer<BrowserRemotelyServerApi.ManagerSnapshot> browserRuntimeChangeListener = this::handleBrowserRuntimeChange;
@@ -615,6 +616,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     private void retainTerminalSources(List<ServerModels.ClientServerView> servers) {
         terminalInventoryGeneration++;
+        if (resourceSessions != null) resourceSessions.retain(servers);
         Map<String, TerminalSource> selections = new LinkedHashMap<>();
         Set<String> ambiguous = new HashSet<>();
         List<ServerUiCapabilityProvider> retired = new ArrayList<>();
@@ -790,7 +792,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<ServerScreenHost.ServerMetrics> metrics(RemotelyServerApi api, Object target) {
-        if (shared(target)) return Async.failed(new UnsupportedOperationException("Server Statistics Are Unavailable In Collaboration"));
+        if (shared(target)) return ServerScreenHost.super.metrics(api, target);
         HostContext context = captureContext();
         ServerModels.ClientServerView server = serverView(target);
         BrowserRemotelyServerApi browserApi = browserApi();
@@ -1415,11 +1417,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             application.activateReSyncServerContext(serverId(server));
             recordRecentRestudioServer(serverId(server), serverId(server), server.name);
         }
-        if (current instanceof ServerDetailsScreen details) {
-            details.addInstanceTab(server);
-            if (openDevelopment) details.openDevelopment(server);
-            return true;
-        }
+        if (ServerDetailsScreen.reuse(current, remotelyClient, server, openDevelopment)) return true;
         application.setScreen(new ServerDetailsScreen(current, remotelyClient, server, openDevelopment));
         return true;
     }
@@ -1634,9 +1632,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             if (guest != null) {
                 Grant grant = guest.admittedGrant();
                 TerminalPartition partition = TerminalPartition.guest(grant);
+                var matcher = partition.matcher();
                 BooleanSupplier current = () -> isCurrent(context) && authority.equals(BrowserLaunchSession.authorityKey())
                         && endpoint.equals(BrowserLaunchSession.apiBaseUrl()) && collaborationGuest(target) == guest && guest.active()
-                        && partition.matches(guest.admittedGrant());
+                        && matcher.test(guest.admittedGrant());
                 return Async.completed(admitTerminal(List.of("guest", guest.sessionId(), guest.id()), partition, current, changed -> {
                     guest.capabilities().addCapabilityListener(changed);
                     addAuthStateListener(changed);
@@ -1818,8 +1817,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         String id = server == null ? "" : serverId(server);
         BrowserRemotelyServerApi api = browserApi();
         if (target != null && (api == null || id.isBlank())) return null;
-        return new HostedResourceContext(adapter, api, id, server == null ? null : server.version, server == null ? null : server.loader,
-                this, configStore(), server == null ? null : capabilities(server), server);
+        return server == null || adapter != resourceMarketplace()
+                ? new HostedResourceContext(adapter, api, id, server == null ? null : server.version, server == null ? null : server.loader,
+                        this, configStore(), server == null ? null : capabilities(server), server)
+                : resourceSessions().context(server, capabilities(server));
     }
 
     @Override
@@ -1847,10 +1848,9 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             return null;
         }
         ResourceMarketplaceProviderAdapter marketplace = resourceMarketplace();
-        HostedResourceContext context = new HostedResourceContext(marketplace, browserApi, id,
-                server == null ? null : server.version, server == null ? null : server.loader, this, configStore(), capabilities(server), server);
+        HostedResources context = resourceSessions().context(server, capabilities(server));
         ResourceForwarding forwarding = networkForwarding(server);
-        return new HostedResourceContainerProvider(this, server, marketplace, context, forwarding);
+        return new HostedResourceProvider(new BrowserResourceHost(this), server, marketplace, context, forwarding);
     }
 
     private PluginForwarding forwarding(ServerModels.ClientServerView server) {
@@ -2422,63 +2422,20 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (!(value instanceof BrowserServerConfigurationTarget target) || browserApi() == null || target.id().isBlank()) {
             return ServerSettingsDataController.unavailable();
         }
-        ServerSettingsRegistry registry = ServerSettingsRegistry.getInstance();
-        if (registry.snapshot().packs().isEmpty()) BundledServerSettingsRegistry.loadInto(registry, new BrowserSafeYamlServerSettingsMetadataParser());
-        BrowserRemotelyServerApi api = browserApi();
-        ServerSettingsDocumentStore store = new ServerSettingsDocumentStore() {
-            @Override
-            public Async<Document> read(String relativePath) {
-                HostContext context = captureContext();
-                if (!isCurrent(context)) return Async.failed(new IllegalStateException("Browser Session Expired"));
-                return observeSessionFailure(api.readConfiguration(target.id(), relativePath)
-                        .thenApply(content -> content == null ? Document.missing() : new Document(true, content)), context);
-            }
-
-            @Override
-            public Async<Void> write(String relativePath, String content) {
-                HostContext context = captureContext();
-                if (!isCurrent(context)) return Async.failed(new IllegalStateException("Browser Session Expired"));
-                return observeSessionFailure(api.writeConfiguration(target.id(), relativePath, content), context);
-            }
-
-            @Override
-            public Async<List<Entry>> list(String relativePath) {
-                HostContext context = captureContext();
-                if (!isCurrent(context)) return Async.failed(new IllegalStateException("Browser Session Expired"));
-                String directory = relativePath == null || relativePath.isBlank() || relativePath.equals(".") ? "/" : relativePath;
-                return observeSessionFailure(api.listFiles(target.id(), directory).thenApply(files -> files == null ? List.of()
-                        : files.stream().filter(Objects::nonNull)
-                        .map(file -> new Entry(file.name, !file.isFile))
-                        .filter(entry -> !entry.name().isBlank()).toList()), context);
-            }
-        };
+        HostedSettingsDocuments documents = configurationDocuments(target, false);
         var catalogs = remotelyClient == null ? null : remotelyClient.getComposition().serverSettingsCatalogService();
         var token = flowManager == null ? null : flowManager.currentServerConnectionToken(target.id());
         var view = catalogs == null ? null : catalogs.open(target.id(), token == null ? 0L : token.generation(), target.minecraftVersion());
-        return new ServerSettingsDocumentDataController(target, registry.snapshot(target), store, BrowserSafeYaml::parse, view,
-                ScreenManager.getInstance()::execute);
+        return documents.controller(target, view, ScreenManager.getInstance()::execute);
     }
 
     @Override
     public ServerSettingsDataController createNewServerSettingsController(Object value, ServerSettingsSnapshot snapshot) {
         if (!(value instanceof BrowserServerConfigurationTarget target)) return ServerSettingsDataController.unavailable();
-        ServerSettingsRegistry registry = ServerSettingsRegistry.getInstance();
-        if (registry.snapshot().packs().isEmpty()) BundledServerSettingsRegistry.loadInto(registry, new BrowserSafeYamlServerSettingsMetadataParser());
-        ServerSettingsDocumentStore store = new ServerSettingsDocumentStore() {
-            @Override
-            public Async<Document> read(String relativePath) {
-                return Async.completed(Document.missing());
-            }
-
-            @Override
-            public Async<Void> write(String relativePath, String content) {
-                return Async.failed(new IllegalStateException("New Server Settings Must Be Included In Creation"));
-            }
-        };
+        HostedSettingsDocuments documents = HostedSettingsDocuments.fresh();
         var catalogs = remotelyClient == null ? null : remotelyClient.getComposition().serverSettingsCatalogService();
         var view = catalogs == null ? null : catalogs.open(target.id(), 0L, target.minecraftVersion());
-        return new ServerSettingsDocumentDataController(target, registry.snapshot(target), store, BrowserSafeYaml::parse, view,
-                ScreenManager.getInstance()::execute);
+        return documents.controller(target, view, ScreenManager.getInstance()::execute);
     }
 
     @SuppressWarnings("unchecked")
@@ -2542,22 +2499,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             @Override public void set(String key, String value) { target.property(key, value); }
             @Override public void remove(String key) { target.removeProperty(key); }
         };
-        ServerExtraSettingsController.DocumentAccess documents = new ServerExtraSettingsController.DocumentAccess() {
-            @Override public Async<String> read(String relativePath) {
-                return capabilityOperation(target.view(), "files.read", () -> api.readConfiguration(target.id(), relativePath));
-            }
-            @Override public Async<Void> write(String relativePath, String content) {
-                return capabilityOperation(target.view(), "files.write", () -> api.writeConfiguration(target.id(), relativePath, content));
-            }
-            @Override public Async<Void> write(String relativePath, String expectedContent, String content) {
-                return capabilityOperation(target.view(), "files.read", () -> api.readConfiguration(target.id(), relativePath)).thenCompose(current -> {
-                    if (!Objects.equals(current, expectedContent)) {
-                        return Async.failed(new IllegalStateException("Configuration File Changed. Reopen It And Try Again"));
-                    }
-                    return capabilityOperation(target.view(), "files.write", () -> api.writeConfiguration(target.id(), relativePath, content));
-                });
-            }
-        };
+        HostedSettingsDocuments documents = configurationDocuments(target, true);
         ServerLiveSettingsProvider liveSettings = browserLiveSettingsProvider(target);
         ServerConfigurationUiPlatform platform = new ServerConfigurationUiPlatform() {
             @Override public Object target() { return target; }
@@ -2604,55 +2546,41 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 reloadDataDrivenSettings, allowServerSoftwareChange, defaultInstanceLocation(), platform);
     }
 
+    private HostedSettingsDocuments configurationDocuments(BrowserServerConfigurationTarget target, boolean enforceCapabilities) {
+        BrowserRemotelyServerApi api = browserApi();
+        HostContext context = captureContext();
+        return new HostedSettingsDocuments(
+                path -> configurationOperation(context, target, enforceCapabilities, "files.read", () -> api.readConfiguration(target.id(), path)),
+                (path, content) -> configurationOperation(context, target, enforceCapabilities, "files.write", () -> api.writeConfiguration(target.id(), path, content)),
+                path -> configurationOperation(context, target, enforceCapabilities, "files.list", () -> api.listFiles(target.id(), path)).thenApply(files -> files == null ? List.of()
+                        : files.stream().filter(Objects::nonNull).map(file -> new Entry(file.name, !file.isFile))
+                        .filter(entry -> !entry.name().isBlank()).toList()));
+    }
+
+    private <T> Async<T> configurationOperation(HostContext context, BrowserServerConfigurationTarget target, boolean enforceCapabilities, String action,
+                                               Supplier<Async<T>> operation) {
+        if (!isCurrent(context)) return Async.failed(new IllegalStateException("Browser Session Expired"));
+        return observeSessionFailure(enforceCapabilities ? capabilityOperation(target.view(), action, operation) : operation.get(), context);
+    }
+
     private ServerLiveSettingsProvider browserLiveSettingsProvider(BrowserServerConfigurationTarget target) {
         return new ServerLiveSettingsAuthority(new ReSyncServerLiveSettingsProvider(flowManager, target.id()),
                 new UnavailableServerLiveSettingsProvider("MSMP Requires A Direct Authenticated Management Connection"));
     }
 
     private ModpackSettingsProvider browserModpackProvider(BrowserServerConfigurationTarget serverTarget) {
-        ResourceMarketplaceProviderAdapter marketplace = resourceMarketplace();
-        return new ModpackSettingsProvider() {
-            @Override public Async<Resource> resource(String provider, String projectId) {
-                if (provider == null || provider.isBlank() || projectId == null || projectId.isBlank()) return Async.completed(null);
-                return marketplace.details(provider, projectId).thenApply(details -> details == null || details.card() == null
-                        ? null : new Resource(provider, marketplace.online(details.card())));
-            }
-
-            @Override public Profile localProfile(ModpackSettingsTarget target) { return null; }
-
-            @Override public void openOverview(Screen parent, ModpackSettingsTarget target, Resource resource, boolean replaceable, Runnable changed) {
-                if (resource == null || resource.value() == null) return;
-                marketplace.details(resource.provider(), resource.value().id).thenAccept(details -> execute(() -> {
-                    if (details == null || details.card() == null) return;
-                    HostedResourceContext context = modpackContext(browserModpackTarget(target, serverTarget));
-                    context.openResource(parent, marketplace, details.card(), ResourceType.MODPACK, true,
-                            BrowserServerScreenHost.this, true, replaceable, changed);
-                }));
-            }
-
-            @Override public void openBrowser(Screen parent, ModpackSettingsTarget target, Runnable changed) {
-                application.setScreen(ResourceBrowserScreen.forModpackReplacement(parent, marketplace,
-                        modpackContext(browserModpackTarget(target, serverTarget)), changed));
-            }
-
-            @Override public Async<Void> unlock(ModpackSettingsTarget target) {
-                String provider = target.modpackProvider();
-                if (provider == null || provider.isBlank()) return Async.failed(new IllegalStateException("Linked Modpack Provider Is Unavailable"));
-                return modpackContext(browserModpackTarget(target, serverTarget)).unlockModpack(provider);
-            }
-
-            @Override public void invalidate(ModpackSettingsTarget target) {
-            }
-        };
+        return new HostedModpackSettings(resourceMarketplace(), target -> modpackContext(browserModpackTarget(target, serverTarget)),
+                application::setScreen, this::execute);
     }
 
     private BrowserServerConfigurationTarget browserModpackTarget(ModpackSettingsTarget target, BrowserServerConfigurationTarget fallback) {
         return target instanceof BrowserServerConfigurationTarget browser ? browser : fallback;
     }
 
-    private HostedResourceContext modpackContext(BrowserServerConfigurationTarget target) {
-        return new HostedResourceContext(resourceMarketplace(), browserApi(), target.id(), target.version(), target.software(), this,
+    private HostedResources modpackContext(BrowserServerConfigurationTarget target) {
+        if (target.id().isBlank()) return new HostedResourceContext(resourceMarketplace(), browserApi(), "", target.version(), target.software(), this,
                 configStore(), capabilities(target.view()), target.view());
+        return resourceSessions().context(target.view(), capabilities(target.view()), target.version(), target.software());
     }
 
     @Override
@@ -3020,8 +2948,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             return;
         }
         ResourceMarketplaceProviderAdapter marketplace = resourceMarketplace();
-        ResourceBrowserContext context = new HostedResourceContext(marketplace, api, id, server.version, server.loader, this,
-                configStore(), capabilities(server), server);
+        ResourceBrowserContext context = resourceSessions().context(server, capabilities(server));
         application.setScreen(ResourceBrowserScreen.createCached(current, marketplace, context,
                 type == null ? ResourceType.MODPACK : type, true, null, true, null));
     }
@@ -3480,22 +3407,14 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             for (ServerModels.ClientServerView server : targets) {
                 sequence = sequence.thenCompose(ignored -> {
                     if (!isCurrent(owner)) return Async.failed(new Async.Cancellation());
-                    List<HostedResourceContext> contexts;
+                    HostedResources resident = resourceSessions().context(server, capabilities(server));
+                    List<HostedResources> contexts;
                     synchronized (resourceContexts) {
-                        contexts = resourceContexts.stream().filter(context -> serverId(server).equals(context.instanceId()) && context.activeInventory()).toList();
+                        contexts = resourceContexts.stream().filter(context -> serverId(server).equals(context.instanceId())
+                                && (context == resident || context.activeInventory())).toList();
                     }
-                    boolean temporary = contexts.isEmpty();
-                    if (temporary) contexts = List.of(new HostedResourceContext(resourceMarketplace(), browserApi(), serverId(server), server.version,
-                            server.loader, this, configStore(), capabilities(server), server));
                     Async<Void> refresh = Async.completed(null);
-                    for (HostedResourceContext context : contexts) {
-                        refresh = refresh.thenCompose(value -> context.maintainIndex(purge && !instanceId.isBlank())).whenComplete((value, failure) -> {
-                            if (temporary) {
-                                context.invalidate();
-                                synchronized (resourceContexts) { resourceContexts.remove(context); }
-                            }
-                        });
-                    }
+                    for (HostedResources context : contexts) refresh = refresh.thenCompose(value -> context.maintainIndex(purge && !instanceId.isBlank()));
                     return refresh;
                 }).handle((ignored, failure) -> {
                     if (failure != null) failures.add(server.name + ": " + failureMessage(failure));
@@ -3507,7 +3426,16 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         });
     }
 
-    void registerResourceContext(HostedResourceContext context) {
+    private HostedResourceSessions resourceSessions() {
+        if (resourceSessions == null) resourceSessions = new HostedResourceSessions(new BrowserResourceHost(this), resourceMarketplace(), configStore());
+        return resourceSessions;
+    }
+
+    void unregisterResourceContext(HostedResources context) {
+        synchronized (resourceContexts) { resourceContexts.remove(context); }
+    }
+
+    void registerResourceContext(HostedResources context) {
         if (context == null || closed) return;
         synchronized (resourceContexts) {
             resourceContexts.add(context);
@@ -3515,11 +3443,13 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     private void retireResourceContexts() {
-        List<HostedResourceContext> contexts;
+        List<HostedResources> contexts;
         synchronized (resourceContexts) {
             contexts = List.copyOf(resourceContexts);
+            resourceContexts.clear();
         }
-        contexts.forEach(HostedResourceContext::invalidateForResourceSession);
+        contexts.forEach(HostedResources::invalidateForResourceSession);
+        if (resourceSessions != null) resourceSessions.clear();
     }
 
     private HostContext captureContext() {
