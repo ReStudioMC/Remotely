@@ -805,7 +805,7 @@ public class FlowManager {
     private final Set<String> scheduledCoreUiTransitions = new HashSet<>();
     private final Map<String, ServerConnectionToken> coreUiTransitionGenerations = new HashMap<>();
     private final Map<String, Integer> activeCoreEffectsByServer = new HashMap<>();
-    private final Set<String> closingCoreServers = new HashSet<>();
+    private final Set<String> closingCoreServers = BrowserSafeState.set();
     private final Object coreUiTransitionLock = new Object();
     private final Object coreLifecycleLock = new Object();
     private final ThreadLocal<CoreGraphHandoff> coreGraphHandoff = new ThreadLocal<>();

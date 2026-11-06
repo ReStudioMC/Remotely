@@ -76,6 +76,7 @@ public class RemotelyClient {
     private record Prepared(RemotelyConfigStore config, String platform, ThemeManager.Prepared appearance, NodeRegistry nodes) { }
     private boolean closeRunning;
     private Async<Void> closeAttempt;
+    private volatile String closeStage = "Active";
     private final Set<String> closedResources = new HashSet<>();
 
     public StorageBreakdownIndex storageBreakdownIndex() {
@@ -369,6 +370,7 @@ public class RemotelyClient {
             closeAttempt = attempt;
             closeRunning = true;
             stopping = true;
+            closeStage = "Startup Settlement";
             prepared = null;
             work = startupWork;
         }
@@ -389,6 +391,8 @@ public class RemotelyClient {
         return result;
     }
 
+    public String closeStage() { return closeStage; }
+
     private void invalidateAppearance() {
         ThemeManager.Prepared current = appearance;
         if (current != null) ThemeManager.invalidatePrepared(current);
@@ -398,8 +402,12 @@ public class RemotelyClient {
         CollaborationComposition current = collaboration;
         Async<Void> drain;
         try {
+            closeStage = "Collaboration Settlement";
             drain = (current == null ? Async.<Void>completed(null) : current.drainedClose())
-                .thenCompose(ignored -> flowManager == null ? Async.completed(null) : flowManager.drainedShutdown());
+                .thenCompose(ignored -> {
+                    closeStage = "ReSync Settlement";
+                    return flowManager == null ? Async.completed(null) : flowManager.drainedShutdown();
+                });
         } catch (Throwable failure) {
             failClose(attempt, failure);
             return;
@@ -411,15 +419,18 @@ public class RemotelyClient {
             }
             Runnable detach = () -> {
                 try {
+                    closeStage = "UI Detachment";
                     detachUi();
                     Runnable release = () -> {
                         try {
+                            closeStage = "Resource Release";
                             closeResources();
                             synchronized (this) {
                                 resourcesClosed = true;
                                 closeRunning = false;
                                 if (collaboration == current) collaboration = null;
                             }
+                            closeStage = "Complete";
                             attempt.complete(null);
                         } catch (Throwable error) {
                             failClose(attempt, error);
@@ -436,6 +447,7 @@ public class RemotelyClient {
                 }
             };
             try {
+                closeStage = "UI Dispatch";
                 host.execute(detach);
             } catch (Throwable error) {
                 failClose(attempt, error);

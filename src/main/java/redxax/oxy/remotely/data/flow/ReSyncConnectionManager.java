@@ -1886,34 +1886,35 @@ public class ReSyncConnectionManager {
     }
 
     private Async<Void> drainShutdownRetirements() {
-        List<Async<RuntimeException>> work = new ArrayList<>();
+        Async<RuntimeException> work = Async.completed(null);
         for (String serverId : shutdownServerIds()) {
-            try {
-                Async<RuntimeException> retirement = Async.supplyAsync(() -> {
-                    RuntimeException failure = null;
-                    try {
-                        for (int attempt = 0; attempt < SHUTDOWN_DRAIN_ATTEMPTS && hasShutdownState(serverId); attempt++) {
-                            RetirementProgress progress = pendingRetirements.get(serverId);
-                            RetirementKind kind = progress == null ? RetirementKind.SERVER : progress.kind;
-                            try {
-                                closeRetirement(serverId, kind, null, null, Long.MAX_VALUE, true);
-                            } catch (Throwable error) {
-                                failure = mergeFailure(failure, error);
+            work = work.thenCompose(previous -> {
+                try {
+                    Async<RuntimeException> retirement = Async.supplyAsync(() -> {
+                        RuntimeException failure = null;
+                        try {
+                            for (int attempt = 0; attempt < SHUTDOWN_DRAIN_ATTEMPTS && hasShutdownState(serverId); attempt++) {
+                                RetirementProgress progress = pendingRetirements.get(serverId);
+                                RetirementKind kind = progress == null ? RetirementKind.SERVER : progress.kind;
+                                try {
+                                    closeRetirement(serverId, kind, null, null, Long.MAX_VALUE, true);
+                                } catch (Throwable error) {
+                                    failure = mergeFailure(failure, error);
+                                }
                             }
+                        } catch (Throwable error) {
+                            failure = mergeFailure(failure, error);
                         }
-                    } catch (Throwable error) {
-                        failure = mergeFailure(failure, error);
-                    }
-                    return failure;
-                });
-                work.add(retirement.handle((failure, error) -> error == null ? failure : asFailure(error)));
-            } catch (Throwable error) {
-                work.add(Async.completed(asFailure(error)));
-            }
+                        return failure;
+                    });
+                    return retirement.handle((failure, error) -> mergeFailure(previous,
+                        error == null ? failure : asFailure(error)));
+                } catch (Throwable error) {
+                    return Async.completed(mergeFailure(previous, error));
+                }
+            });
         }
-        return Async.allOf(work.toArray(Async<?>[]::new)).thenRun(() -> {
-            RuntimeException failure = null;
-            for (Async<RuntimeException> retirement : work) failure = mergeFailure(failure, retirement.value());
+        return work.thenAccept(failure -> {
             if (failure != null) throw failure;
         });
     }
