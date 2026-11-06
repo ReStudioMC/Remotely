@@ -467,6 +467,10 @@ public final class CollaborationComposition implements AutoCloseable {
         return closed || cursors == null ? "" : cursors.reSyncSession(source);
     }
 
+    public synchronized boolean overridesReSyncCursor(ReSyncFlowClient source, String session) {
+        return !closed && cursors != null && cursors.overridesReSyncCursor(source, session);
+    }
+
     private synchronized void notifyOwner(RemotelyClient client, Snapshot snapshot) {
         if (closed || !authority.equals(currentAuthority())) return;
         snapshot = ownerSnapshot(snapshot);

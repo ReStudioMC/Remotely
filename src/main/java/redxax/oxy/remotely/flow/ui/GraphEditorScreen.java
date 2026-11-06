@@ -123,6 +123,7 @@ import restudio.resync.flow.type.TypedValue;
 import redxax.oxy.remotely.flow.ui.studio.TabStudioPreviewView;
 import redxax.oxy.remotely.ui.collaboration.CollaborationOverlay;
 import redxax.oxy.remotely.ui.collaboration.CollaborationPoint;
+import redxax.oxy.remotely.ui.collaboration.CollaborationPointer;
 import redxax.oxy.remotely.ui.collaboration.CollaborationVisuals;
 import redxax.oxy.remotely.ui.collaboration.CollaborationCursors;
 import restudio.rebase.collaboration.CollaborationPublication;
@@ -156,6 +157,7 @@ import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.theme.Accent;
+import restudio.rescreen.ui.collaboration.CollaborationAnchor;
 import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
@@ -191,7 +193,7 @@ import static restudio.rescreen.config.Config.shadow;
 import static restudio.rescreen.render.TextRenderer.tr;
 
 public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvider, DesktopWindowBehaviorProvider,
-    StudioResourceRenameAware, StudioSaveProvider {
+    StudioResourceRenameAware, StudioSaveProvider, CollaborationAnchor, CollaborationPointer.Surface {
     private static final String CUSTOM_FUNCTION_NODE_PREFIX = "custom_function:";
     private static final Gson GSON = new Gson();
     private static final Object GRAPH_SAVE_AUTHORITY_LOCK = new Object();
@@ -341,7 +343,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private final Map<String, Runnable> workspaceAwarenessUpdates = BrowserSafeState.map();
     private volatile boolean workspaceUpdateOverflow;
     private final Map<String, ReSyncWorkspaceClient.Awareness> workspaceAwareness = BrowserSafeState.map();
-    private final Map<String, WorkspacePoint> workspaceCursorPositions = new HashMap<>();
+    private final Map<String, WorkspaceCursor> workspaceCursorPositions = new HashMap<>();
     private final Map<String, WorkspacePointer> workspaceDesignerCursorPositions = new HashMap<>();
     private final Map<String, WorkspacePoint> workspaceNodePositions = new HashMap<>();
     private final Map<String, String> workspaceNodeAuthors = new HashMap<>();
@@ -717,12 +719,31 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private static final class WorkspacePoint extends CollaborationPoint {
     }
 
-    private static final class WorkspacePointer extends CollaborationPoint {
+    private static final class WorkspaceCursor extends CollaborationPointer {
+        private double worldX;
+        private double worldY;
+
+        private boolean move(GraphEditorScreen editor, Screen screen, double nextX, double nextY, long sampledAt) {
+            if (!Double.isFinite(nextX) || !Double.isFinite(nextY)
+                || Math.abs(nextX) > 1_000_000_000 || Math.abs(nextY) > 1_000_000_000) { reset(); return false; }
+            double[] next = editor.worldToScreen(nextX, nextY);
+            double[] previous = editor.worldToScreen(worldX, worldY);
+            if (!Double.isFinite(next[0]) || !Double.isFinite(next[1])
+                || Math.abs(next[0]) > Integer.MAX_VALUE || Math.abs(next[1]) > Integer.MAX_VALUE) { reset(); return false; }
+            boolean visible = project(screen, new CollaborationPresentation.Pointer((int) Math.round(next[0]), (int) Math.round(next[1])),
+                new CollaborationPresentation.Pointer((int) Math.round(previous[0]), (int) Math.round(previous[1])),
+                nextX == worldX && nextY == worldY, sampledAt, Config.deltaTime);
+            worldX = nextX;
+            worldY = nextY;
+            return visible;
+        }
+    }
+
+    private static final class WorkspacePointer extends CollaborationPointer {
         private ReSyncWorkspaceClient.Awareness publication;
         private JsonObject state;
         private long snapshots;
         private CollaborationPresentation.PointerState pointer;
-        private boolean presented;
 
         private CollaborationPresentation.PointerState accept(ReSyncWorkspaceClient.Awareness publication, JsonObject state, long snapshots) {
             if (this.publication != publication || this.state != state || this.snapshots != snapshots) {
@@ -12710,8 +12731,48 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return viewScreen != null ? viewScreen : this;
     }
 
+    @Override
+    public Screen collaborationPointerScreen() {
+        return workspaceScreen();
+    }
+
+    @Override
+    public String collaborationPointerChannel() {
+        return workspacePresentationChannel;
+    }
+
     private boolean isWorkspaceGraphView() {
         return workspaceEditor() != this || activeStudioView() == null;
+    }
+
+    @Override
+    public JsonObject collaborationAnchor(int mouseX, int mouseY) {
+        if (!isWorkspaceGraphView()) return null;
+        ItemSelectorWidget selector = activeWorkspaceSelector();
+        if (CollaborationPresentation.hit(workspaceScreen(), mouseX, mouseY, selector) != null
+            || selector != null && selector.isMouseOver(mouseX, mouseY)) return null;
+        GraphEditorScreen editor = workspaceEditor();
+        double[] undistorted = editor.unDistortMouse(mouseX, mouseY);
+        double[] world = editor.targetScreenToWorld(undistorted[0], undistorted[1]);
+        if (!Double.isFinite(world[0]) || !Double.isFinite(world[1])
+            || Math.abs(world[0]) > 1_000_000_000 || Math.abs(world[1]) > 1_000_000_000) return null;
+        JsonObject anchor = new JsonObject();
+        anchor.addProperty("space", "graph");
+        anchor.addProperty("x", world[0]);
+        anchor.addProperty("y", world[1]);
+        return anchor;
+    }
+
+    @Override
+    public CollaborationPresentation.Pointer collaborationAnchorPosition(JsonObject anchor) {
+        if (!isWorkspaceGraphView() || anchor == null || !"graph".equals(stringValue(anchor.get("space")))) return null;
+        double x = numberValue(anchor.get("x"), Double.NaN);
+        double y = numberValue(anchor.get("y"), Double.NaN);
+        if (!Double.isFinite(x) || !Double.isFinite(y) || Math.abs(x) > 1_000_000_000 || Math.abs(y) > 1_000_000_000) return null;
+        double[] point = workspaceEditor().worldToScreen(x, y);
+        if (!Double.isFinite(point[0]) || !Double.isFinite(point[1])
+            || Math.abs(point[0]) > Integer.MAX_VALUE || Math.abs(point[1]) > Integer.MAX_VALUE) return null;
+        return new CollaborationPresentation.Pointer((int) Math.round(point[0]), (int) Math.round(point[1]));
     }
 
     private GraphEditorScreen activeWorkspaceEditor() {
@@ -15994,9 +16055,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     @Override
-    protected boolean rendersWorkspaceCursors() {
-        return activeCoreGraphSession() != null
-            || activeStudioDocument != null && supportsWorkspace(activeStudioDocument.type());
+    protected boolean rendersWorkspaceCursor(String sessionId) {
+        ReSyncWorkspaceClient.Awareness awareness = (delegatedWorkspaceAwareness == null ? workspaceAwareness : delegatedWorkspaceAwareness).get(sessionId);
+        if (awareness == null || !sharesWorkspaceScope(awareness)) return false;
+        JsonObject state = workspaceState(awareness);
+        if (state == null) return false;
+        if (booleanValue(state.get("graphPointer")) && state.has("x") && state.has("y")) return true;
+        WorkspacePointer pointer = workspaceDesignerCursorPositions.get(sessionId);
+        return booleanValue(state.get("designer")) && state.has("pointer") && state.get("pointer").isJsonObject()
+            && pointer != null && pointer.presented();
     }
 
     @Override
@@ -16167,16 +16234,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         for (ReSyncWorkspaceClient.Awareness awareness : awarenessValues) {
             JsonObject state = workspaceState(awareness);
             ReSyncCollaborationClient.Presence presence = presenceBySession.get(awareness.authorSessionId());
-            if (state == null || presence == null || !booleanValue(state.get("graphPointer")) || !state.has("x") || !state.has("y")) {
+            if (state == null || presence == null || !presence.active() || collaboration.isSelf(presence)
+                || overridesReSyncCursor(awareness.authorSessionId())
+                || System.currentTimeMillis() - presence.updatedAt() > 5000
+                || !booleanValue(state.get("graphPointer")) || !state.has("x") || !state.has("y")) {
                 continue;
             }
             workspaceDesignerCursorPositions.remove(awareness.authorSessionId());
             activeSessions.add(awareness.authorSessionId());
-            WorkspacePoint position = workspaceCursorPositions.computeIfAbsent(awareness.authorSessionId(), ignored -> new WorkspacePoint());
-            position.target(state.get("x").getAsDouble(), state.get("y").getAsDouble());
-            position.update(Config.deltaTime);
-            double[] screen = editor.worldToScreen(position.x, position.y);
-            renderCollaborationCursor(context, presence, (int) Math.round(screen[0]), (int) Math.round(screen[1]));
+            WorkspaceCursor position = workspaceCursorPositions.computeIfAbsent(awareness.authorSessionId(), ignored -> new WorkspaceCursor());
+            if (!position.move(editor, this, numberValue(state.get("x"), Double.NaN), numberValue(state.get("y"), Double.NaN), awareness.updatedAt())) continue;
+            renderCollaborationCursor(context, presence, (int) Math.round(position.x), (int) Math.round(position.y));
         }
         workspaceCursorPositions.keySet().removeIf(sessionId -> !activeSessions.contains(sessionId));
     }
@@ -16193,27 +16261,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 continue;
             }
             String sessionId = awareness.authorSessionId();
+            ReSyncCollaborationClient.Presence presence = collaborationPresence(sessionId);
+            if (presence == null || !presence.active() || overridesReSyncCursor(sessionId)
+                || System.currentTimeMillis() - presence.updatedAt() > 5000) continue;
             workspaceCursorPositions.remove(sessionId);
             activeSessions.add(sessionId);
             WorkspacePointer position = workspaceDesignerCursorPositions.computeIfAbsent(sessionId, ignored -> new WorkspacePointer());
             WorkspacePresence owner = workspacePresence;
             CollaborationPresentation.PointerState retained = position.accept(awareness, state, owner == null ? -1 : owner.revision);
-            CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(screen, retained, workspacePresentationChannel, sessionId);
-            if (pointer == null) {
-                position.presented = false;
-                continue;
-            }
-            ReSyncCollaborationClient.Presence presence = collaborationPresence(sessionId);
-            if (presence != null) {
-                if (position.presented) position.target(pointer.x(), pointer.y());
-                else position.start(pointer.x(), pointer.y());
-                position.presented = true;
-                position.update(Config.deltaTime);
-                if (!CollaborationPresentation.isPointerPublic(screen, (int) Math.round(position.x), (int) Math.round(position.y))) {
-                    position.start(pointer.x(), pointer.y());
-                }
+            if (position.resolve(screen, retained, workspacePresentationChannel, sessionId, awareness.updatedAt(), Config.deltaTime)) {
                 renderCollaborationCursor(context, presence, (int) Math.round(position.x), (int) Math.round(position.y));
-            } else position.presented = false;
+            }
         }
         workspaceDesignerCursorPositions.keySet().removeIf(sessionId -> !activeSessions.contains(sessionId));
     }

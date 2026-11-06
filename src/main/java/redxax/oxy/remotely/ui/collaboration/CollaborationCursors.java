@@ -62,6 +62,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
 
     public void bind(Screen screen, Supplier<View> view) { if (!closed) bindings.put(screen, view); }
     public String reSyncSession(ReSyncFlowClient source) { return closed ? "" : locations.reSyncSession(source); }
+    public boolean overridesReSyncCursor(ReSyncFlowClient source, String session) { return !closed && locations.overridesReSyncCursor(source, session); }
 
     public void bind(Screen screen, Supplier<View> view, Supplier<List<Channel>> sources) {
         bind(screen, view);
@@ -112,7 +113,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
     }
 
     @Override public void render(Screen screen, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (closed) return;
+        if (closed || screen.isOverlayPassDeferred()) return;
         ScreenManager manager = ScreenManager.getInstance();
         boolean active = manager.isScreenActive(screen);
         var desktop = manager.getDesktopWindowsOverlay();
@@ -126,7 +127,10 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         CollaborationService service = view == null ? null : locations.service(target, view.serverId(), active);
         locations.render(screen, view, service, active);
         State state = states.get(screen);
-        boolean navigationOnly = supplied != null && supplied.stream().noneMatch(Channel::presentation);
+        ScreenRoute route = screen.screenRoute();
+        boolean cursorOnly = route != null && route.target() instanceof ReSyncFlowClient
+            || supplied != null && supplied.stream().noneMatch(Channel::presentation);
+        Screen pointerScreen = cursorOnly && screen instanceof CollaborationPointer.Surface surface ? surface.collaborationPointerScreen() : screen;
         if (view == null || service == null || !service.channel().available()) {
             if (state != null) clear(screen, state);
             if (active) stopPublishing();
@@ -148,7 +152,8 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
             }
             states.put(screen, state);
         }
-        if (active) {
+        boolean navigationOnly = locations.services(view.serverId()).stream().noneMatch(locations::presents);
+        if (active && !navigationOnly) {
             if (publishing != state) {
                 if (publishing != null && publishing.service == state.service) {
                     publishing.publishers.values().forEach(CollaborationPublication::handOff);
@@ -168,9 +173,9 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
             }
             boolean pointer = ownedPopup ? manager.cursorHandler().pointerAvailable()
                     : manager.isRenderingPointerAvailable() && mouseX >= 0 && mouseY >= 0 && mouseX < screen.width && mouseY < screen.height;
-            publish(screen, state, mouseX, mouseY, pointer && !navigationOnly, navigationOnly);
+            publish(screen, state, mouseX, mouseY, pointer, cursorOnly);
             if (publishing == state) FrameSchedule.deadline(Math.max(state.capturedAt + 35, Math.min(state.capturedAt + 500, state.publishedAt + 750)));
-        }
+        } else if (active) stopPublishing();
         if (navigationOnly) {
             CollaborationPresentation.clear(screen, "remotely");
             return;
@@ -184,7 +189,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         boolean participants = screen instanceof CollaborationParticipantState;
         String followed = "";
         for (CollaborationService source : locations.services(view.serverId())) for (Presence presence : locations.snapshot(source)) {
-            if (!locations.presents(source) || locations.isSelf(source, presence) || !presence.active() || presence.identity() == null || now - presence.updatedAt() > 5000
+            if (!locations.presents(source) || !source.channel().available() || locations.isSelf(source, presence) || !presence.active() || presence.identity() == null || now - presence.updatedAt() > 5000
                     || !presence.resourceType().equals(view.type()) || !presence.resourceId().equals(view.type().equals("file") ? view.path() : locations.roomId(source))
                     || !(state.place.view().startsWith("route:") ? state.place.view().equals(presence.viewId()) : state.place.view().equalsIgnoreCase(presence.viewId()))) continue;
             FrameSchedule.deadline(presence.updatedAt() + 5001);
@@ -196,16 +201,16 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
             remote.accept(presence.awareness(), awareness, presence, locations.roomId(source));
             CollaborationPresentation.Frame frame = locations.frame(source, presence);
             int color = state.overlay.color(presence);
-            frames.add(new CollaborationPresentation.RemoteFrame(participant, color, presence.updatedAt(), frame, remote.name(presence),
-                    participants && "file".equals(view.type()) && source.writes(presence, view.path())));
+            if (!cursorOnly) frames.add(new CollaborationPresentation.RemoteFrame(participant, color, presence.updatedAt(), frame, remote.name(presence),
+                participants && "file".equals(view.type()) && source.writes(presence, view.path())));
             if (screen instanceof ServerDetailsScreen && presence.typing() && typists.size() < 32) {
                 typists.add(new TerminalWidget.CollaborationTypist(remote.name(presence), color));
             }
-            if (remote.pointer == null || !remote.scope.equals(screen.collaborationScope()) || !remote.scopeKey.equals(screen.collaborationScopeKey())) {
+            if (remote.pointer == null || !remote.scope.equals(pointerScreen.collaborationScope()) || !remote.scopeKey.equals(pointerScreen.collaborationScopeKey())) {
                 remote.resetProjection();
                 continue;
             }
-            cursors.add(new Cursor(remote, locations.display(source, presence), participant));
+            cursors.add(new Cursor(remote, locations.display(source, presence), participant, locations.reSyncSession(source, presence)));
         }
         state.remotes.keySet().retainAll(visible);
         state.overlay.retainCursors(visible);
@@ -213,62 +218,34 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         CollaborationPresentation.submit(screen, "remotely", frames, null);
         for (Cursor cursor : cursors) {
             Remote remote = cursor.remote();
-            CollaborationPresentation.Pointer pointer;
-            CollaborationPresentation.PointerState shown = remote.pointer;
-            try {
-                pointer = CollaborationPresentation.resolvePointer(screen, shown, "remotely", cursor.participant());
-                if (pointer == null && remote.presented && remote.projectedPointer != null) {
-                    shown = remote.projectedPointer;
-                    pointer = CollaborationPresentation.resolvePointer(screen, shown, "remotely", cursor.participant());
-                }
-            }
-            catch (RuntimeException invalid) { remote.resetProjection(); continue; }
-            if (pointer == null) { remote.resetProjection(); continue; }
-            if (remote.presented && remote.projectedPointer != null && remote.projectedPosition != null) {
-                CollaborationPresentation.Pointer previous;
-                try {
-                    previous = shown == remote.projectedPointer ? pointer
-                            : CollaborationPresentation.resolvePointer(screen, remote.projectedPointer, "remotely", cursor.participant());
-                } catch (RuntimeException invalid) { previous = null; }
-                if (previous == null) remote.position.start(pointer.x(), pointer.y());
-                else {
-                    CollaborationPresentation.Pointer translated = shown.sameInputPosition(remote.projectedPointer) ? pointer : previous;
-                    double dx = (double) translated.x() - remote.projectedPosition.x();
-                    double dy = (double) translated.y() - remote.projectedPosition.y();
-                    if (CollaborationPresentation.isPointerPublic(screen, (int) Math.round(remote.position.x + dx), (int) Math.round(remote.position.y + dy))) {
-                        remote.position.translate(dx, dy);
-                    } else remote.position.start(pointer.x(), pointer.y());
-                }
-                remote.position.target(pointer.x(), pointer.y(), cursor.presence().updatedAt());
-            } else remote.position.start(pointer.x(), pointer.y());
-            remote.presented = true;
-            remote.projectedPointer = shown;
-            remote.projectedPosition = pointer;
-            remote.position.update(delta);
-            if (!CollaborationPresentation.isPointerPublic(screen, (int) Math.round(remote.position.x), (int) Math.round(remote.position.y))) {
-                remote.position.start(pointer.x(), pointer.y());
-            }
-            if (!remote.position.settled()) FrameSchedule.animate();
+            String channel = cursorOnly && screen instanceof CollaborationPointer.Surface surface ? surface.collaborationPointerChannel() : null;
+            boolean workspace = channel != null && !cursor.reSyncSession().isBlank();
+            if (!remote.position.resolve(pointerScreen, remote.pointer, workspace ? channel : "remotely",
+                workspace ? cursor.reSyncSession() : cursor.participant(), cursor.presence().updatedAt(), delta)) continue;
             state.overlay.renderCursor(context, cursor.participant(), cursor.presence(), (int) Math.round(remote.position.x), (int) Math.round(remote.position.y), screen.width, screen.height);
         }
         if (screen instanceof ServerDetailsScreen details) details.collaborationTypists(typists);
     }
 
-    private void publish(Screen screen, State state, int x, int y, boolean available, boolean navigationOnly) {
+    private void publish(Screen screen, State state, int x, int y, boolean available, boolean cursorOnly) {
         long now = System.currentTimeMillis();
         if (now - state.capturedAt < 35) { FrameSchedule.deadline(state.capturedAt + 35); return; }
+        Screen pointerScreen = cursorOnly && screen instanceof CollaborationPointer.Surface surface ? surface.collaborationPointerScreen() : screen;
         int pointerX = available ? x : -1;
         int pointerY = available ? y : -1;
         long interaction = ScreenManager.getInstance().interactionRevision();
         long focus = screen.getFocusRevision();
-        Object participant = !navigationOnly && screen instanceof CollaborationParticipantState owner ? owner.collaborationParticipantState() : null;
-        String scope = screen.collaborationScope();
-        String scopeKey = screen.collaborationScopeKey();
-        long structure = navigationOnly ? 0 : CollaborationPresentation.structureStamp(screen);
+        Object participant = !cursorOnly && screen instanceof CollaborationParticipantState owner ? owner.collaborationParticipantState() : null;
+        String scope = pointerScreen.collaborationScope();
+        String scopeKey = pointerScreen.collaborationScopeKey();
+        long structure = cursorOnly ? 0 : CollaborationPresentation.structureStamp(screen);
         boolean capture = !scope.equals(state.scope) || !scopeKey.equals(state.scopeKey) || structure != state.structure || state.capture == null || interaction != state.interaction || focus != state.focus || participant != state.participant || now - state.fullCapturedAt >= 500;
-        JsonArray viewports = navigationOnly ? new JsonArray() : CollaborationPresentation.scrollViewports(screen);
-        JsonObject pointer = available ? CollaborationPresentation.pointer(screen, pointerX, pointerY, null) : null;
-        if (!capture && Objects.equals(viewports, state.viewports) && Objects.equals(pointer, state.pointerCapture) && now - state.publishedAt < 750) return;
+        JsonArray viewports = CollaborationPresentation.scrollViewports(pointerScreen);
+        JsonObject pointer = available ? CollaborationPresentation.pointer(pointerScreen, pointerX, pointerY, null) : null;
+        ScreenRoute route = screen.screenRoute();
+        String reSyncSession = route != null && route.target() instanceof ReSyncFlowClient source ? source.collaboration().sessionId() : "";
+        if (!capture && Objects.equals(viewports, state.viewports) && Objects.equals(pointer, state.pointerCapture)
+            && reSyncSession.equals(state.reSyncSession) && now - state.publishedAt < 750) return;
         state.capturedAt = now;
         state.pointerX = pointerX;
         state.pointerY = pointerY;
@@ -280,23 +257,24 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         state.structure = structure;
         state.viewports = viewports;
         state.pointerCapture = pointer;
+        state.reSyncSession = reSyncSession;
         JsonObject awareness;
         if (capture) {
-            awareness = navigationOnly ? new JsonObject() : CollaborationPresentation.capture(screen, pointerX, pointerY, null);
+            awareness = cursorOnly ? new JsonObject() : CollaborationPresentation.capture(screen, pointerX, pointerY, null);
             state.capture = awareness;
             state.fullCapturedAt = now;
         } else {
             awareness = new JsonObject();
             state.capture.entrySet().forEach(entry -> awareness.add(entry.getKey(), entry.getValue()));
-            CollaborationPresentation.capturePointer(awareness, pointer);
         }
+        CollaborationPresentation.capturePointer(awareness, pointer);
         awareness.add("scrollViewports", viewports);
         if (!available) { awareness.remove("pointer"); awareness.remove("hover"); }
         awareness.addProperty("scope", scope);
         awareness.addProperty("scopeKey", scopeKey);
         awareness.add("location", state.location);
-        ScreenRoute route = screen.screenRoute();
-        if (navigationOnly && route != null && route.target() instanceof ReSyncFlowClient source) awareness.addProperty("resyncSession", source.collaboration().sessionId());
+        if (!reSyncSession.isBlank()) awareness.addProperty("resyncSession", reSyncSession);
+        else awareness.remove("resyncSession");
         awareness.remove("typing");
         awareness.remove("following");
         boolean typing = screen instanceof ServerDetailsScreen details && details.collaborationTyping();
@@ -401,6 +379,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         private Object participant;
         private String scope = "";
         private String scopeKey = "";
+        private String reSyncSession = "";
         private State(CollaborationService service, View view, CollaborationOverlay overlay) {
             this.service = service;
             serviceGeneration = service.generation();
@@ -413,7 +392,7 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         }
     }
 
-    private record Cursor(Remote remote, Presence presence, String participant) { }
+    private record Cursor(Remote remote, Presence presence, String participant, String reSyncSession) { }
 
     private static final class Remote {
         private String encoded;
@@ -421,17 +400,12 @@ public final class CollaborationCursors implements ScreenManager.ScreenLayer, Au
         private String scopeKey = "";
         private CollaborationPresentation.PointerState pointer;
         private JsonObject pointerValue;
-        private CollaborationPresentation.PointerState projectedPointer;
-        private CollaborationPresentation.Pointer projectedPosition;
-        private boolean presented;
         private String displayName;
         private String name;
-        private final CollaborationPoint position = new CollaborationPoint();
+        private final CollaborationPointer position = new CollaborationPointer();
 
         private void resetProjection() {
-            presented = false;
-            projectedPointer = null;
-            projectedPosition = null;
+            position.reset();
         }
 
         private void resetPointer() {

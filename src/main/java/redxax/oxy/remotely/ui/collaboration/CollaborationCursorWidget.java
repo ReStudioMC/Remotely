@@ -3,8 +3,6 @@ package redxax.oxy.remotely.ui.collaboration;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.ui.core.WidgetCleanup;
-import restudio.rescreen.ui.core.Screen;
-import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconButton;
@@ -78,11 +76,8 @@ public final class CollaborationCursorWidget {
     }
 
     public void render(IDrawContext context, int x, int y, int screenWidth, int screenHeight) {
-        ScreenManager manager = ScreenManager.getInstance();
-        Screen current = manager.getCurrentScreen();
-        long frame = manager.frameRevision();
         context.drawCursorOverlay(overlay -> {
-            if (closed || current != manager.getCurrentScreen() || frame != manager.frameRevision()) return;
+            if (closed) return;
             overlay.pushScissorState();
             try {
                 boolean depth = overlay.disableDepthTest();

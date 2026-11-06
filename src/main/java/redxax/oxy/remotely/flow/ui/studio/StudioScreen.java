@@ -47,12 +47,14 @@ import redxax.oxy.remotely.flow.ui.WorldDesignerScreen;
 import redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceScreen;
 import redxax.oxy.remotely.ui.collaboration.CollaborationAvatarResolver;
 import redxax.oxy.remotely.ui.collaboration.CollaborationOverlay;
+import redxax.oxy.remotely.ui.collaboration.CollaborationPointer;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
 import redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -65,6 +67,7 @@ import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation.Pointer;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.Container;
@@ -120,22 +123,20 @@ public class StudioScreen extends StudioInfiniteScreen {
     private final PaintFragment studioOverlayPaint = new PaintFragment();
     private final PaintFragment studioLivePaint = new PaintFragment();
     private final Map<String, CursorPosition> studioCursorPositions = new HashMap<>();
+    private final Set<String> studioCursorSessions = new HashSet<>();
     private String studioCursorDocumentKey;
 
-    private static final class CursorPosition {
-        private double x;
-        private double y;
-        private boolean initialized;
+    private static final class CursorPosition extends CollaborationPointer {
+        private double normalizedX;
+        private double normalizedY;
 
-        private void moveTo(double targetX, double targetY) {
-            if (!initialized) {
-                x = targetX;
-                y = targetY;
-                initialized = true;
-            }
-            double factor = 1.0 - Math.exp(-22.0 * Math.max(0.0F, deltaTime));
-            x += (targetX - x) * factor;
-            y += (targetY - y) * factor;
+        private boolean moveTo(Screen screen, double nextX, double nextY, long sampledAt) {
+            Pointer next = new Pointer((int) Math.round(nextX * screen.width), (int) Math.round(nextY * screen.height));
+            Pointer previous = new Pointer((int) Math.round(normalizedX * screen.width), (int) Math.round(normalizedY * screen.height));
+            boolean visible = project(screen, next, previous, nextX == normalizedX && nextY == normalizedY, sampledAt, deltaTime);
+            normalizedX = nextX;
+            normalizedY = nextY;
+            return visible;
         }
     }
 
@@ -989,7 +990,6 @@ public class StudioScreen extends StudioInfiniteScreen {
                 collaborationChatInput.tick();
             }
         }
-        collaborationOverlay.tick();
     }
 
     public void openWorkspaceResource(String type, String id) {
@@ -4836,14 +4836,19 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void prepareStudioOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
+        updateStudioPresence(mouseX, mouseY);
         studioOverlayPaint.prepare(context, ownerRevision(), 0, 0, width, height,
             paint -> prepareStudioOverlayOwner(paint, mouseX, mouseY, delta));
         if (!isOverlayPassDeferred()) {
-            studioLivePaint.prepare(context, ownerRevision(), 0, 0, width, height, paint -> {
+            studioLivePaint.prepare(context, ScreenManager.getInstance().frameRevision(), 0, 0, width, height, paint -> {
                 paint.pushScissorState();
                 paint.clearScissor();
                 try {
+                    studioCursorSessions.clear();
+                    collaborationOverlay.tick();
+                    renderStudioCollaboration(paint);
                     renderStudioCollaborationOverlay(paint);
+                    collaborationOverlay.retainCursors(studioCursorSessions);
                 } finally {
                     paint.popScissorState();
                 }
@@ -4856,7 +4861,6 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     private void prepareStudioOverlayOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
-        updateStudioPresence(mouseX, mouseY);
         if (studioMode) {
             updateStudioTabStates();
             renderDesktopChromeBackground(context, mouseX, mouseY, delta);
@@ -4899,7 +4903,6 @@ public class StudioScreen extends StudioInfiniteScreen {
             }
         }
         renderStudioResourceDrag(context, mouseX, mouseY, delta);
-        renderStudioCollaboration(context);
         renderCollaborationChatInput(context, mouseX, mouseY, delta);
     }
 
@@ -4956,9 +4959,11 @@ public class StudioScreen extends StudioInfiniteScreen {
         long now = System.currentTimeMillis();
         if (mouseX == lastPresenceX && mouseY == lastPresenceY && document.equals(lastPresenceDocument)
             && typing == lastPresenceTyping && active == lastPresenceActive && now - lastPresenceAt < 1000L) {
+            if (active) FrameSchedule.deadline(lastPresenceAt + 1000L);
             return;
         }
         if (document.equals(lastPresenceDocument) && typing == lastPresenceTyping && active == lastPresenceActive && now - lastPresenceAt < 35L) {
+            FrameSchedule.deadline(lastPresenceAt + 35L);
             return;
         }
         lastPresenceX = mouseX;
@@ -4976,6 +4981,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             activeStudioDocument == null ? "studio-home" : view != null ? TaskIdentities.typeName(view) : "",
             width > 0 ? (double) mouseX / width : 0.0, height > 0 ? (double) mouseY / height : 0.0,
             typing);
+        if (active) FrameSchedule.deadline(now + 1000L);
     }
 
     private void renderStudioCollaboration(IDrawContext context) {
@@ -5058,37 +5064,47 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     private void renderRemoteCursors(IDrawContext context, ReSyncCollaborationClient collaboration,
                                      List<ReSyncCollaborationClient.Presence> collaborators) {
-        if (activeStudioDocument == null || rendersWorkspaceCursors()) {
+        String document = activeStudioDocument == null ? "studio-home" : activeStudioDocument.key();
+        String type = activeStudioDocument == null ? "" : activeStudioDocument.type();
+        String id = activeStudioDocument == null ? "" : activeStudioDocument.id();
+        if (!Objects.equals(studioCursorDocumentKey, document)) {
             studioCursorPositions.clear();
-            studioCursorDocumentKey = null;
-            return;
-        }
-        if (!Objects.equals(studioCursorDocumentKey, activeStudioDocument.key())) {
-            studioCursorPositions.clear();
-            studioCursorDocumentKey = activeStudioDocument.key();
+            studioCursorDocumentKey = document;
         }
         Set<String> activeSessions = new HashSet<>();
         for (ReSyncCollaborationClient.Presence presence : collaborators) {
             if (collaboration.isSelf(presence) || !presence.active() || presence.identity() == null
-                || !Objects.equals(activeStudioDocument.type(), presence.resourceType())
-                || !Objects.equals(activeStudioDocument.id(), presence.resourceId())) {
+                || !Double.isFinite(presence.x()) || !Double.isFinite(presence.y())
+                || System.currentTimeMillis() - presence.updatedAt() > 5000 || overridesReSyncCursor(presence.sessionId())
+                || !Objects.equals(type, presence.resourceType()) || !Objects.equals(id, presence.resourceId())
+                || activeStudioDocument == null && !"studio-home".equals(presence.viewId())
+                || rendersWorkspaceCursor(presence.sessionId())) {
                 continue;
             }
             activeSessions.add(presence.sessionId());
             CursorPosition position = studioCursorPositions.computeIfAbsent(presence.sessionId(), ignored -> new CursorPosition());
-            position.moveTo(presence.x(), presence.y());
-            int cursorX = Math.clamp((int) Math.round(position.x * width), 0, Math.max(0, width - 1));
-            int cursorY = Math.clamp((int) Math.round(position.y * height), 0, Math.max(0, height - 1));
+            if (!position.moveTo(this, presence.x(), presence.y(), presence.updatedAt())) continue;
+            int cursorX = Math.clamp((int) Math.round(position.x), 0, Math.max(0, width - 1));
+            int cursorY = Math.clamp((int) Math.round(position.y), 0, Math.max(0, height - 1));
             renderCollaborationCursor(context, presence, cursorX, cursorY);
         }
         studioCursorPositions.keySet().retainAll(activeSessions);
     }
 
-    protected boolean rendersWorkspaceCursors() {
+    protected boolean rendersWorkspaceCursor(String sessionId) {
         return false;
     }
 
+    protected boolean overridesReSyncCursor(String sessionId) {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient source = manager == null ? null : manager.existingFlowClient(studioServerId());
+        RemotelyClient application = manager == null ? null : manager.getClient();
+        return source != null && application != null && application.collaboration() != null
+            && application.collaboration().overridesReSyncCursor(source, sessionId);
+    }
+
     protected void renderCollaborationCursor(IDrawContext context, ReSyncCollaborationClient.Presence presence, int cursorX, int cursorY) {
+        studioCursorSessions.add(presence.sessionId());
         collaborationOverlay.renderCursor(context, presence, cursorX, cursorY, width, height);
     }
 
