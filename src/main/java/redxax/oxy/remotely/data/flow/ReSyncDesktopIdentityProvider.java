@@ -1,7 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
 import restudio.rebase.restudio.ReStudio;
-import redxax.oxy.remotely.DesktopRemotelyPaths;
+import restudio.rescreen.config.AppStoragePaths;
 import restudio.rebase.collaboration.CollaborationService;
 
 import java.io.IOException;
@@ -26,13 +26,13 @@ public final class ReSyncDesktopIdentityProvider implements ReSyncIdentityProvid
         applicationId = applicationId(ReStudio.getInstance().getClientId());
     }
 
-    ReSyncDesktopIdentityProvider(Path identityFile, String applicationId) {
+    public ReSyncDesktopIdentityProvider(Path identityFile, String applicationId) {
         installationIdentity = readIdentity(identityFile);
         this.applicationId = applicationId(applicationId);
     }
 
     public static synchronized void initialize(Path applicationDirectory) {
-        Path file = DesktopRemotelyPaths.dataDir(applicationDirectory).resolve("resync-client-id").toAbsolutePath().normalize();
+        Path file = AppStoragePaths.data(applicationDirectory).resolve("resync-client-id").toAbsolutePath().normalize();
         if (resident != null) {
             if (!resident.path().equals(file)) throw new IllegalStateException("ReSync desktop identity directory changed");
             return;
@@ -58,7 +58,7 @@ public final class ReSyncDesktopIdentityProvider implements ReSyncIdentityProvid
             try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                  var ignored = channel.lock()) {
                 if (Files.exists(identityFile)) {
-                    String stored = Files.readString(identityFile, StandardCharsets.UTF_8);
+                    String stored = new String(Files.readAllBytes(identityFile), StandardCharsets.UTF_8);
                     if (stored.length() != 36) throw new IllegalStateException("ReSync desktop identity is invalid");
                     UUID parsed = UUID.fromString(stored);
                     if (!parsed.toString().equals(stored)) throw new IllegalStateException("ReSync desktop identity is invalid");

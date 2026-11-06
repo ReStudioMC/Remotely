@@ -45,6 +45,7 @@ import java.util.function.Supplier;
 public final class RemotelyComposition {
     public enum Environment {
         DESKTOP,
+        ANDROID,
         BROWSER
     }
 
@@ -280,7 +281,7 @@ public final class RemotelyComposition {
     }
 
     public boolean assistantVisible() {
-        return environment != Environment.BROWSER;
+        return environment != Environment.BROWSER && environment != Environment.ANDROID;
     }
 
     public ApplicationHost host() {
