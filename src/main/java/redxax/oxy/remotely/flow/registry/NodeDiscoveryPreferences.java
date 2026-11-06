@@ -109,7 +109,9 @@ public final class NodeDiscoveryPreferences {
     }
 
     private static final class ConfigRecentNodeStore implements RecentNodeStore {
+        private static final String KEY = "remotely.flow.nodeRecents";
         private final RemotelyConfigStore config;
+        private volatile Resident resident = new Resident(null, List.of());
 
         private ConfigRecentNodeStore(RemotelyConfigStore config) {
             this.config = config;
@@ -117,13 +119,21 @@ public final class NodeDiscoveryPreferences {
 
         @Override
         public List<String> read() {
-            return config.getRecentFlowNodes();
+            String value = config.get(KEY, "");
+            Resident current = resident;
+            if (value.equals(current.value())) return current.recent();
+            List<String> recent = List.copyOf(config.getRecentFlowNodes());
+            resident = new Resident(value, recent);
+            return recent;
         }
 
         @Override
         public void write(List<String> nodeIds) {
             config.recordRecentFlowNodes(nodeIds);
         }
+    }
+
+    private record Resident(String value, List<String> recent) {
     }
 
     private static void prepend(List<String> target, List<String> nodeIds) {
