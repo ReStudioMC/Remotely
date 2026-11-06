@@ -15,6 +15,7 @@ import java.io.StringReader;
 import java.util.Set;
 import java.util.Map;
 import java.util.List;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Collections;
@@ -72,6 +73,31 @@ public record AgentUpdate(long sequence, long generation, String type, String te
     }
 
     public int weight() { return text.length() + payload.size(); }
+
+    boolean renamesThread() {
+        if (!Set.of("tool_call", "tool_call_update").contains(type)) return false;
+        if (renameTool(payload.toolName()) || renameTool(payload.title())) return true;
+        if (payload.toolName().isBlank() && payload.title().equals("Rename Thread") && payload.input() instanceof ObjectValue input
+                && input.fields().keySet().equals(Set.of("title")) && input.fields().get("title") instanceof ScalarValue title && title.type().equals("string")) return true;
+        String tool = payload.toolName().toLowerCase(Locale.ROOT);
+        return (tool.isBlank() || tool.contains("mcp") || tool.contains("restudio")) && renameCall(payload.input(), 0);
+    }
+
+    private static boolean renameTool(String value) {
+        String name = value.strip().toLowerCase(Locale.ROOT).replace(" ", "").replace("__", ".").replace('_', '.').replace('/', '.').replace(':', '.');
+        return name.equals(AgentSession.RENAME_TOOL) || name.equals("restudio." + AgentSession.RENAME_TOOL) || name.equals("mcp.restudio." + AgentSession.RENAME_TOOL);
+    }
+
+    private static boolean renameCall(Value value, int depth) {
+        if (depth > 3 || !(value instanceof ObjectValue object)) return false;
+        if (object.fields().get("arguments") instanceof ObjectValue) {
+            for (String key : List.of("name", "tool", "toolName")) {
+                if (object.fields().get(key) instanceof ScalarValue name && name.type().equals("string") && renameTool(name.value())) return true;
+            }
+        }
+        for (String key : List.of("input", "params", "request")) if (renameCall(object.fields().get(key), depth + 1)) return true;
+        return false;
+    }
 
     static final int MAX_TEXT = 16384;
     private static final int MAX_BYTES = 65536;

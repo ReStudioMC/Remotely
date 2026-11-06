@@ -21,7 +21,7 @@ import java.util.function.Consumer;
 public final class AgentThreadStore {
     private static final String KEY = "remotely.agent.threads.v1";
     private static final int MAX_BODY = 16 * 1024 * 1024;
-    private static final Set<String> THREAD_FIELDS = Set.of("user", "realm", "id", "profile", "title", "agent", "packs", "application", "product", "session", "targets", "targetPacks", "updates", "started", "conversation");
+    private static final Set<String> THREAD_FIELDS = Set.of("user", "realm", "id", "profile", "title", "name", "agent", "packs", "application", "product", "session", "targets", "targetPacks", "updates", "started", "conversation");
     private static final Set<String> CONVERSATION_FIELDS = Set.of("sessionId", "scope");
     private static final Set<String> UPDATE_FIELDS = Set.of("sequence", "generation", "turnId", "elapsedMillis", "type", "text", "toolCallId", "status", "truncated", "payload");
     private static final Set<String> PAYLOAD_FIELDS = Set.of("size", "title", "kind", "name", "messageId", "content", "locations", "rawInput", "rawOutput", "structured");
@@ -48,10 +48,15 @@ public final class AgentThreadStore {
     }
 
     public record Thread(Owner owner, String id, String profileId, String title, String agentId, AgentToggles toggles,
-                         AgentSession.Settings settings, List<AgentUpdate> updates, AgentTransport.Conversation conversation) {
+                         AgentSession.Settings settings, List<AgentUpdate> updates, AgentTransport.Conversation conversation, String name) {
         public Thread(Owner owner, String id, String profileId, String title, String agentId, AgentToggles toggles,
                       AgentSession.Settings settings, List<AgentUpdate> updates) {
-            this(owner, id, profileId, title, agentId, toggles, settings, updates, null);
+            this(owner, id, profileId, title, agentId, toggles, settings, updates, null, "");
+        }
+
+        public Thread(Owner owner, String id, String profileId, String title, String agentId, AgentToggles toggles,
+                      AgentSession.Settings settings, List<AgentUpdate> updates, AgentTransport.Conversation conversation) {
+            this(owner, id, profileId, title, agentId, toggles, settings, updates, conversation, "");
         }
 
         public Thread {
@@ -59,9 +64,15 @@ public final class AgentThreadStore {
             if (id == null || id.isBlank() || id.length() > 256 || id.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("Conversation ID Is Invalid");
             new AgentProfile(profileId, title, agentId, toggles);
             Objects.requireNonNull(settings, "settings");
+            name = threadName(name);
             updates = List.copyOf(updates);
             if (updates.size() > 256 || updates.stream().mapToInt(AgentUpdate::weight).sum() > 262144) throw new IllegalArgumentException("Conversation Exceeds Its Limit");
         }
+    }
+
+    static String threadName(String value) {
+        if (value == null || value.length() > 96 || value.codePoints().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("Thread Title Must Be A Single Line Of Up To 96 Characters");
+        return value.strip();
     }
 
     public AgentThreadStore(RemotelyConfigStore config, Consumer<Runnable> worker) {
@@ -144,7 +155,7 @@ public final class AgentThreadStore {
     }
 
     private static void shape(JsonObject value) {
-        fields(value, THREAD_FIELDS, "user", "realm", "id", "profile", "title", "agent", "application");
+        fields(value, THREAD_FIELDS, "user", "realm", "id", "profile", "title", "name", "agent", "application");
         for (String name : List.of("packs", "product", "session")) packShape(value.getAsJsonObject(name));
         for (Map.Entry<String, JsonElement> packs : value.getAsJsonObject("targetPacks").entrySet()) packShape(packs.getValue().getAsJsonObject());
         for (JsonElement target : value.getAsJsonArray("targets")) requireString(target);
@@ -262,6 +273,7 @@ public final class AgentThreadStore {
         value.addProperty("started", true);
         value.addProperty("profile", thread.profileId());
         value.addProperty("title", thread.title());
+        if (!thread.name().isEmpty()) value.addProperty("name", thread.name());
         value.addProperty("agent", thread.agentId());
         if (thread.conversation() != null) {
             JsonObject conversation = new JsonObject();
@@ -302,7 +314,7 @@ public final class AgentThreadStore {
         AgentSession.Settings settings = new AgentSession.Settings(text(value, "application"), AgentContext.Runtime.DESKTOP,
                 packs(value.getAsJsonObject("product")), packs(value.getAsJsonObject("session")), selected, scoped);
         return new Thread(new Owner(text(value, "user"), text(value, "realm")), text(value, "id"), text(value, "profile"),
-                text(value, "title"), text(value, "agent"), packs(value.getAsJsonObject("packs")), settings, history, conversation);
+                text(value, "title"), text(value, "agent"), packs(value.getAsJsonObject("packs")), settings, history, conversation, value.has("name") ? text(value, "name") : "");
     }
 
     private static JsonObject packs(AgentToggles toggles) {

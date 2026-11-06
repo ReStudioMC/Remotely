@@ -68,7 +68,7 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
     @Override
     public AgentMcpEndpoint.Catalog catalog() {
         EffectiveCapabilityCatalog catalog = session.catalog();
-        return new AgentMcpEndpoint.Catalog("routers:7", ROUTERS, catalog.context().authority());
+        return new AgentMcpEndpoint.Catalog("routers:8", ROUTERS, catalog.context().authority());
     }
 
     @Override
@@ -78,7 +78,7 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
                     && arguments.get("action").isJsonPrimitive() && "get".equals(arguments.get("action").getAsString());
             boolean cancellation = "capabilities.request".equals(name) && arguments.has("taskId") && arguments.has("action")
                     && arguments.get("action").isJsonPrimitive() && "cancel".equals(arguments.get("action").getAsString());
-            AgentContext captured = observation ? session.responseContext() : cancellation ? session.cancellationContext() : session.context();
+            AgentContext captured = observation || AgentSession.RENAME_TOOL.equals(name) ? session.responseContext() : cancellation ? session.cancellationContext() : session.context();
             return dispatch(name, arguments, request, captured).thenApply(value -> new AgentMcpEndpoint.Reply(value, captured.authority()));
         } catch (RuntimeException unavailable) {
             return Async.failed(unavailable);
@@ -95,6 +95,11 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
             }
             AgentSchema schema = ROUTER_INPUTS.get(name);
             if (schema != null) arguments = schema.restore(arguments).getAsJsonObject();
+            if (AgentSession.RENAME_TOOL.equals(name)) {
+                JsonObject renamed = new JsonObject();
+                renamed.addProperty("title", session.renameThread(AgentMcpEndpoint.string(arguments, "title"), captured));
+                return Async.completed(result(AgentResult.success(renamed), null));
+            }
             if ("capabilities.search".equals(name)) return Async.completed(search(arguments));
             if ("capabilities.describe".equals(name)) return Async.completed(describe(arguments));
             if ("capabilities.request".equals(name)) return request(arguments, captured);
@@ -652,6 +657,16 @@ public final class SessionMcpBridge implements AgentMcpEndpoint.Bridge, AgentTra
 
     private static JsonArray routers() {
         JsonArray tools = new JsonArray();
+        JsonObject title = new JsonObject();
+        title.add("title", textSchema(96));
+        JsonObject rename = router(AgentSession.RENAME_TOOL, "Rename Thread", "Set A Short Title For This Conversation. Call Before Other Tools Or Your Reply When The Conversation Has No Title. Base It Only On The First User Message. Keep It Unless The User Explicitly Requests A Rename. This Updates Conversation Metadata Without A Visible Tool Call", schema(title, "title"));
+        JsonObject annotations = new JsonObject();
+        annotations.addProperty("readOnlyHint", false);
+        annotations.addProperty("destructiveHint", false);
+        annotations.addProperty("idempotentHint", true);
+        annotations.addProperty("openWorldHint", false);
+        rename.add("annotations", annotations);
+        tools.add(rename);
         JsonObject search = new JsonObject();
         JsonObject query = textSchema(2048);
         query.addProperty("minLength", 0);

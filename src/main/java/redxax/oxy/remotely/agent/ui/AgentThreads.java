@@ -176,7 +176,8 @@ final class AgentThreads implements AutoCloseable {
             boolean readable = owner.transcriptCurrent(projection);
             if (!readable) clearTitle();
             else {
-                if (projection.updates() != history) title = title(projection.updates());
+                if (!projection.name().isBlank()) title = projection.name();
+                else if (projection.updates() != history) title = title(projection.updates());
                 admitted = projection;
                 history = projection.updates();
             }

@@ -510,7 +510,7 @@ public final class AgentService implements AutoCloseable {
                     AgentSession.Settings old = thread.settings();
                     AgentSession.Settings settings = new AgentSession.Settings(application, runtime, old.product(), old.session(), old.targets(), old.targetPacks());
                     restored = createSession(thread.id(), profile, settings, owner);
-                    restored.restore(thread.updates(), thread.conversation());
+                    restored.restore(thread.updates(), thread.conversation(), thread.name());
                     authenticated = historyAccess(owner);
                     synchronized (this) {
                         accepted = !closed && !closing && authenticated && journals.containsKey(new JournalKey(owner, thread.id())) && !sessions.containsKey(thread.id());
@@ -546,7 +546,7 @@ public final class AgentService implements AutoCloseable {
         if (captured == null) return;
         AgentProfile profile = captured.profile();
         AgentThreadStore.Thread next = new AgentThreadStore.Thread(owner, captured.transcript().sessionId(), profile.id(), profile.title(), profile.agentId(), profile.toggles(),
-                captured.settings(), AgentThreadStore.retained(captured.transcript().updates()), captured.conversation());
+                captured.settings(), AgentThreadStore.retained(captured.transcript().updates()), captured.conversation(), captured.transcript().name());
         synchronized (this) {
             SessionEntry entry = sessions.get(next.id());
             if (closed || entry == null || entry.session() != value || !entry.owner().equals(owner)
