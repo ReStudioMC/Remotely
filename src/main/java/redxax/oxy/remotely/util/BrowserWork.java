@@ -2,6 +2,9 @@ package redxax.oxy.remotely.util;
 
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.logging.LogSource;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -18,8 +21,14 @@ public final class BrowserWork {
             return;
         }
         Async.supplyAsync(() -> {
-            task.run();
-            return null;
+            try {
+                task.run();
+                return null;
+            } catch (RuntimeException | Error failure) {
+                ReLog.logger(LogTypes.APPLICATION).source(LogSource.application("Remotely"))
+                    .component(BrowserWork.class).error("Background Work Failed", failure);
+                throw failure;
+            }
         });
     }
 
@@ -143,6 +152,19 @@ public final class BrowserWork {
         }
 
         private void drain() {
+            try {
+                drainTasks();
+            } catch (Error failure) {
+                try {
+                    resumeAfterFailure();
+                } catch (RuntimeException | Error schedulingFailure) {
+                    if (schedulingFailure != failure) failure.addSuppressed(schedulingFailure);
+                }
+                throw failure;
+            }
+        }
+
+        private void drainTasks() {
             while (true) {
                 Runnable next;
                 synchronized (this) {
@@ -181,6 +203,26 @@ public final class BrowserWork {
                     } catch (RuntimeException ignored) {
                     }
                 }
+            }
+        }
+
+        private void resumeAfterFailure() {
+            synchronized (this) {
+                active = 0;
+                if (shutdown || pending.isEmpty()) {
+                    running = false;
+                    notifyAll();
+                    return;
+                }
+            }
+            try {
+                BrowserWork.execute(this::drain);
+            } catch (RuntimeException | Error failure) {
+                synchronized (this) {
+                    running = false;
+                    notifyAll();
+                }
+                throw failure;
             }
         }
 

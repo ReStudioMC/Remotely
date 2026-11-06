@@ -17,6 +17,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BrowserWorkSerialExecutorTest {
     @Test
+    void failedTaskDoesNotStrandQueuedWorkOrLaterSubmissions() {
+        Async.Snapshot platform = Async.snapshot();
+        ArrayDeque<Runnable> turns = new ArrayDeque<>();
+        try {
+            Async.installExecutor(turns::addLast, ignored -> { });
+            for (BrowserWork.Executor worker : List.of(BrowserWork.serialExecutor(), BrowserWork.serialYieldingExecutor())) {
+                List<Integer> completed = new ArrayList<>();
+                try {
+                    worker.execute(() -> { throw new AssertionError("Task Failed"); });
+                    worker.execute(() -> completed.add(1));
+                    while (!turns.isEmpty()) turns.removeFirst().run();
+                    assertEquals(List.of(1), completed);
+                    worker.execute(() -> { throw new AssertionError("Last Task Failed"); });
+                    while (!turns.isEmpty()) turns.removeFirst().run();
+                    worker.execute(() -> completed.add(2));
+                    while (!turns.isEmpty()) turns.removeFirst().run();
+                    assertEquals(List.of(1, 2), completed);
+                    worker.shutdown();
+                    assertTrue(worker.isTerminated());
+                } finally {
+                    worker.shutdownNow();
+                    turns.clear();
+                }
+            }
+        } finally {
+            Async.restore(platform);
+        }
+    }
+
+    @Test
     void yieldingSerialExecutorReturnsToTheSchedulerBetweenQueuedTasks() {
         Async.Snapshot platform = Async.snapshot();
         ArrayDeque<Runnable> turns = new ArrayDeque<>();
