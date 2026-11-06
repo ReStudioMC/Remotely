@@ -110,7 +110,7 @@ public class DesktopIconWidget extends AnimatedWidget implements WidgetCleanup {
     public boolean mouseReleased(ReMouseEvent event) {
         if (isMouseOver(event.x(), event.y())) {
             if (onClick != null) {
-                onClick.accept(this, event.nativeButton());
+                onClick.accept(this, event.button().code());
             }
             return true;
         }
