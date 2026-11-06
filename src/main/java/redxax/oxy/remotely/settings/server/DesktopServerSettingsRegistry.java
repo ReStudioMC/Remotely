@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.settings.server;
 
+import redxax.oxy.remotely.StartupLane;
 import restudio.rescreen.util.WatchServiceManager;
 
 import java.io.IOException;
@@ -30,6 +31,7 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
     private static final Logger LOGGER = Logger.getLogger(DesktopServerSettingsRegistry.class.getName());
 
     private final ServerSettingsRegistry registry;
+    private StartupLane.Item builtins;
     private final DesktopServerSettingsMetadataParser parser = new DesktopServerSettingsMetadataParser();
     private final ServerSettingsMetadataFileReader fileReader = new ServerSettingsMetadataFileReader(parser);
     private final Map<String, ServerSettingsMetadata> loadedExternal = new LinkedHashMap<>();
@@ -51,6 +53,18 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
     public DesktopServerSettingsRegistry(ServerSettingsRegistry registry, Path externalDirectory) {
         this(registry);
         watchExternalDirectory(externalDirectory);
+    }
+
+    public DesktopServerSettingsRegistry(ServerSettingsRegistry registry, Path externalDirectory, StartupLane lane) {
+        this(registry, lane == null);
+        if (lane != null) builtins = lane.defer(2, "settings", this::loadBuiltIns);
+        watchExternalDirectory(externalDirectory);
+    }
+
+    @Override
+    public void prepare() {
+        StartupLane.Item preparation = builtins;
+        if (preparation != null) preparation.prepare();
     }
 
     @Override
@@ -150,23 +164,24 @@ public final class DesktopServerSettingsRegistry implements ServerSettingsRegist
         stopWatchingExternalDirectory();
     }
 
-    private void loadBuiltIns() {
-        boolean loaded = false;
+    private synchronized void loadBuiltIns() {
+        if (closed) throw new IllegalStateException("Server Settings Storage Is Closed");
+        Map<String, ServerSettingsMetadata> loaded = new LinkedHashMap<>();
         for (String resource : BUILTIN_RESOURCES) {
             try (InputStream input = DesktopServerSettingsRegistry.class.getResourceAsStream(resource)) {
                 if (input == null) {
                     continue;
                 }
-                loaded = true;
                 ServerSettingsMetadata metadata = parser.parse(input, resource);
-                registry.registerBuiltin("builtin:" + resource.toLowerCase(Locale.ROOT), metadata);
+                loaded.put("builtin:" + resource.toLowerCase(Locale.ROOT), metadata);
             } catch (IOException | RuntimeException exception) {
                 throw new IllegalStateException("Could not load built-in server settings metadata: " + resource, exception);
             }
         }
-        if (!loaded) {
+        if (loaded.isEmpty()) {
             throw new IllegalStateException("Built-in server settings metadata is unavailable: " + BUILTIN_RESOURCE);
         }
+        registry.registerBuiltins(loaded);
     }
 
     private void loadExternalFile(Path path, Map<String, ServerSettingsMetadata> discovered) {

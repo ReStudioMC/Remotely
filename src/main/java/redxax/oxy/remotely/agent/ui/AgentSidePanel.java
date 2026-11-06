@@ -145,6 +145,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private String layoutStamp = "";
     private String composerBounds = "";
     private boolean compactScrolling;
+    private boolean activated;
     private IntSupplier contentTop;
     private IntSupplier bottomReserve;
     private AgentSession popupSession;
@@ -327,10 +328,13 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             if (panel.isVisible()) panel.collapse(); else panel.expand();
         });
         screen.header().addRight(toggle);
-        controls.activate(screen, this::refreshDetails);
-        connection.activate(screen);
-        directory.activate(screen);
-        tick();
+        try {
+            tick();
+        } catch (RuntimeException | Error failure) {
+            try { close(); }
+            catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 
     public AnimatedWidget toggleButton() { return toggle; }
@@ -471,6 +475,13 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (closed) return;
         if (!screen.isSidePanelShown(panel) && composer.isFocused()) composer.setFocused(false);
         if (!screen.header().rightButtons.contains(toggle)) { screen.header().addRight(toggle); screen.header().build(); }
+        if (!activated) {
+            if (!screen.isSidePanelShown(panel) && !assistant.prepared()) return;
+            activated = true;
+            controls.activate(screen, this::refreshDetails);
+            connection.activate(screen);
+            directory.activate(screen);
+        }
         assistant.refresh();
         String user = assistant.user();
         AgentThreadStore.Owner draftOwner = assistant.owner();
@@ -1202,6 +1213,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (closed) return;
         closed = true;
         toggle.setActive(false);
+        screen.header().remove(toggle);
         screen.removeSidePanel(panel);
         if (popup != null) popup.hideImmediately();
         controls.cleanup();

@@ -35,6 +35,7 @@ public class RemotelyEntry extends ReStudioEntry {
     private List<WindowTitleExtension> windowTitleExtensions = List.of();
     private volatile RemotelySession session;
     private volatile DesktopStartup startup;
+    private final StartupLane lane = new StartupLane();
     private volatile MinecraftAssetSource assets;
     private volatile boolean closing;
     private boolean fallbackStarting;
@@ -50,6 +51,7 @@ public class RemotelyEntry extends ReStudioEntry {
         CompletableFuture<Void> attempt;
         synchronized (this) {
             closing = true;
+            lane.close();
             if (fallbackStartup != null) fallbackStartup.cancel();
             if (exitAttempt != null && !exitAttempt.isCompletedExceptionally()) return observeExit(exitAttempt);
             attempt = new CompletableFuture<>();
@@ -94,7 +96,10 @@ public class RemotelyEntry extends ReStudioEntry {
     private Async<Void> start(DesktopStartup task) {
         startup = task;
         StartupTiming.mark("remotely.entry.init.begin");
-        Thread.ofPlatform().daemon().name("Remotely Warmup").priority(Thread.MIN_PRIORITY).start(RemotelyEntry::warm);
+        task.result().whenComplete((result, failure) -> {
+            if (failure == null && result.outcome() == DesktopStartup.Outcome.READY && !closing) lane.start();
+            else lane.close();
+        });
         return task.background("Preparing Storage", () -> {
             RemotelyInit.prepareDesktopStorage();
             return null;
@@ -182,7 +187,8 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     private RemotelySession createSession() {
-        RemotelyComposition.Builder builder = DesktopRemotelyComposition.create(new ReScreenApplicationHost(), startup);
+        lane.defer(1, "warmup", RemotelyEntry::warm);
+        RemotelyComposition.Builder builder = DesktopRemotelyComposition.create(new ReScreenApplicationHost(), startup, lane);
         StartupTiming.mark("remotely.composition.build.begin");
         RemotelyComposition composition = builder.build();
         StartupTiming.mark("remotely.composition.build.ready");
@@ -212,7 +218,7 @@ public class RemotelyEntry extends ReStudioEntry {
                 screenReady = true;
             }
             showProfile(generation);
-        }
+        } else lane.start();
     }
 
     private void closeTitleExtensions() {

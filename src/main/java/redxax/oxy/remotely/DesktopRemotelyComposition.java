@@ -79,9 +79,14 @@ public final class DesktopRemotelyComposition {
     }
 
     public static RemotelyComposition.Builder create(ApplicationHost host, DesktopStartup startup) {
+        return create(host, startup, null);
+    }
+
+    static RemotelyComposition.Builder create(ApplicationHost host, DesktopStartup startup, StartupLane lane) {
+        DesktopReStudioHost.install();
         StartupTiming.mark("remotely.composition.create.begin");
         DesktopMemory.configure();
-        DesktopState desktop = new DesktopState(startup);
+        DesktopState desktop = new DesktopState(startup, lane);
         DesktopTaskIdentities.install();
         CodeCompletionRegistry.installDefaults();
         ReSyncFlowClientFactory flowClientFactory = DesktopReSyncFlowClientFactory.create();
@@ -91,7 +96,8 @@ public final class DesktopRemotelyComposition {
         ReSyncStorage.installDesktop(DesktopReSyncStorage::fromKey);
         Path applicationDirectory = DesktopRemotelyPaths.appDir();
         Path flowDirectory = applicationDirectory.resolve("data").resolve("flow");
-        OptionCatalogCache.install(DesktopReSyncStorage.fromKey(flowDirectory.resolve("option_catalog_cache.json")), new DesktopReSyncClock());
+        OptionCatalogCache.install(DesktopReSyncStorage.fromKey(flowDirectory.resolve("option_catalog_cache.json")), new DesktopReSyncClock(), lane != null);
+        if (lane != null) lane.defer(3, "option-catalogs", OptionCatalogCache.getInstance()::prepare);
         JvmTaskScheduler scheduler = new JvmTaskScheduler();
         RemotelyComposition.Builder builder = RemotelyComposition.builder(host)
                 .application(RemotelyApplication.APP)
@@ -115,12 +121,13 @@ public final class DesktopRemotelyComposition {
                 .nodeRegistryFactory(NodeRegistry::new)
                 .serverSettingsRegistryStorage(registry -> {
                     StartupTiming.mark("remotely.settings.storage.begin");
-                    DesktopServerSettingsRegistry storage = new DesktopServerSettingsRegistry(registry, AppStoragePaths.config(applicationDirectory).resolve("server-settings"));
+                    DesktopServerSettingsRegistry storage = new DesktopServerSettingsRegistry(registry, AppStoragePaths.config(applicationDirectory).resolve("server-settings"), lane);
                     StartupTiming.mark("remotely.settings.storage.ready");
                     return storage;
                 })
                 .apiClientFactory(DesktopRemotelyComposition::apiClient)
-                .agentServiceFactory(DesktopAgentRuntime::create)
+                .agentServiceFactory(client -> DesktopAgentRuntime.create(client, lane != null))
+                .agentPreparationHook(desktop::promoteAgents)
                 .agentEmbedsFactory(client -> new DesktopAgentEmbeds(client.getComposition()::createInstanceManager, host.serverScreenHost(client),
                         client::getApiClient, () -> client.getComposition().agents(client).targets()))
                 .collaboration(DesktopRemotelyComposition::collaboration)
@@ -196,6 +203,8 @@ public final class DesktopRemotelyComposition {
 
     private static final class DesktopState {
         private final DesktopStartup startup;
+        private final StartupLane lane;
+        private StartupLane.Item agents;
         private InstanceManager instances;
         private Runnable networksChanged;
         private Runnable rpcChanged;
@@ -205,8 +214,19 @@ public final class DesktopRemotelyComposition {
         private Runnable controllerObserved;
         private volatile boolean closed;
 
-        private DesktopState(DesktopStartup startup) {
+        private DesktopState(DesktopStartup startup, StartupLane lane) {
             this.startup = startup;
+            this.lane = lane;
+        }
+
+        private void promoteAgents(RemotelyClient client) {
+            StartupLane.Item preparation;
+            synchronized (this) {
+                if (closed || lane == null) return;
+                if (agents == null) agents = lane.defer(0, "agents", () -> client.getComposition().prepareAgents(client));
+                preparation = agents;
+            }
+            preparation.prepare();
         }
 
         private void prepare(RemotelyClient client) {
@@ -230,14 +250,15 @@ public final class DesktopRemotelyComposition {
                     StartupTiming.mark("remotely.desktop.instances.settled");
                 }
                 if (instances == null) return;
-                long agents = Profiler.start();
-                StartupTiming.mark("remotely.agents.prepare.begin");
-                try { client.getComposition().agents(client); }
-                catch (RuntimeException failure) {
-                    ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Regen Preparation Failed", failure);
-                } finally {
-                    Profiler.end("remotely.agents.prepare", agents);
-                    StartupTiming.mark("remotely.agents.prepare.settled");
+                if (lane != null) {
+                    synchronized (this) {
+                        if (agents == null) agents = lane.defer(0, "agents", () -> client.getComposition().prepareAgents(client));
+                    }
+                } else {
+                    try { client.getComposition().agents(client); }
+                    catch (RuntimeException failure) {
+                        ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Regen Preparation Failed", failure);
+                    }
                 }
                 long networking = Profiler.start();
                 StartupTiming.mark("remotely.desktop.network.begin");
@@ -326,6 +347,7 @@ public final class DesktopRemotelyComposition {
 
         private void close(RemotelyClient client) {
             closed = true;
+            if (lane != null) lane.close();
             if (controllerObserved != null) controllerObserved.run();
             if (controllerUpdates != null) controllerUpdates.close();
             if (instances != null) {

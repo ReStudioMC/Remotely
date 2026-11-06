@@ -59,11 +59,13 @@ import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFileRegistry, AutoCloseable {
     private final InstanceManager instances;
+    private final Executor worker;
     private final OwnerPublications authority = new OwnerPublications();
     private final Object publicationLock = new Object();
     private final Runnable invalidation = this::refresh;
@@ -79,6 +81,11 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private final Map<String, ControllerObservation> controllerObservations = new LinkedHashMap<>();
 
     public DesktopAgentRegistry(InstanceManager instances) {
+        this(instances, Executors.IO);
+    }
+
+    DesktopAgentRegistry(InstanceManager instances, Executor worker) {
+        this.worker = Objects.requireNonNull(worker, "worker");
         this.instances = Objects.requireNonNull(instances, "instances");
         instances.addCatalogListener(invalidation);
         refresh();
@@ -215,7 +222,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
     private void submitAdmission() {
         try {
-            Executors.IO.execute(this::admit);
+            worker.execute(this::admit);
         } catch (RejectedExecutionException failure) {
             AdmissionCompletion completion;
             synchronized (publicationLock) {

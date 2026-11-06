@@ -67,7 +67,7 @@ public final class AgentLaunchSettings implements AgentDirectory.Store {
         this(config, scheduler::execute);
     }
 
-    private AgentLaunchSettings(RemotelyConfigStore config, Consumer<Runnable> worker) {
+    public AgentLaunchSettings(RemotelyConfigStore config, Consumer<Runnable> worker) {
         this.config = Objects.requireNonNull(config, "config");
         this.worker = Objects.requireNonNull(worker, "worker");
     }

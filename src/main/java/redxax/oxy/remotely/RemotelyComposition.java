@@ -139,10 +139,12 @@ public final class RemotelyComposition {
     private final int storageBreakdownMaxChars;
     private final Function<RemotelyClient, CollaborationComposition> collaborationFactory;
     private final Function<RemotelyClient, AgentService> agentServiceFactory;
+    private final Consumer<RemotelyClient> agentPreparationHook;
     private final Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory;
-    private AgentService agentService;
+    private volatile AgentService agentService;
+    private final Object agentLock = new Object();
     private AgentAssistant assistant;
-    private boolean agentsClosed;
+    private volatile boolean agentsClosed;
 
     private RemotelyComposition(Builder builder) {
         application = builder.application;
@@ -180,6 +182,7 @@ public final class RemotelyComposition {
         storageBreakdownMaxChars = builder.storageBreakdownMaxChars;
         collaborationFactory = builder.collaborationFactory;
         agentServiceFactory = builder.agentServiceFactory;
+        agentPreparationHook = builder.agentPreparationHook;
         agentEmbedsFactory = builder.agentEmbedsFactory;
     }
 
@@ -427,15 +430,35 @@ public final class RemotelyComposition {
         return storageBreakdownMaxChars;
     }
 
-    public synchronized AgentService agents(RemotelyClient client) {
+    public AgentService agents(RemotelyClient client) {
+        if (agentPreparationHook != null) agentPreparationHook.accept(client);
+        return prepareAgents(client);
+    }
+
+    AgentService prepareAgents(RemotelyClient client) {
         if (agentsClosed || agentServiceFactory == null) return null;
-        if (agentService == null) agentService = Objects.requireNonNull(agentServiceFactory.apply(client), "agentService");
-        return agentService;
+        AgentService current = agentService;
+        if (current != null) return current;
+        synchronized (agentLock) {
+            synchronized (this) {
+                if (agentsClosed) return null;
+                if (agentService != null) return agentService;
+            }
+            AgentService created = Objects.requireNonNull(agentServiceFactory.apply(client), "agentService");
+            synchronized (this) {
+                if (!agentsClosed) {
+                    agentService = created;
+                    return created;
+                }
+            }
+            created.close();
+            return null;
+        }
     }
 
     public StartCatalog startCatalog() { return startCatalog; }
 
-    public synchronized boolean searchClosed() { return agentsClosed; }
+    public boolean searchClosed() { return agentsClosed; }
 
     public synchronized StartSources startSources(RemotelyClient client) {
         if (agentsClosed) throw new IllegalStateException("Workspace Search Is Closed");
@@ -464,7 +487,7 @@ public final class RemotelyComposition {
         if (assistant == null) {
             ServerScreenHost screens = host.serverScreenHost(client);
             assistant = new AgentAssistant(() -> agents(client), configManager(), target -> screens.detailsTarget(target).id(), startCatalog, screen -> searchContext(client, screen), this::refreshSearch)
-                    .visible(assistantVisible()).embeds(agentEmbedsFactory.apply(client));
+                    .visible(assistantVisible()).prepared(() -> agentService != null).embeds(agentEmbedsFactory.apply(client));
         }
         return assistant;
     }
@@ -537,6 +560,7 @@ public final class RemotelyComposition {
         private int storageBreakdownMaxChars = 1_500_000;
         private Function<RemotelyClient, CollaborationComposition> collaborationFactory;
         private Function<RemotelyClient, AgentService> agentServiceFactory;
+        private Consumer<RemotelyClient> agentPreparationHook;
         private Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory = client -> AgentEmbeds.CARDS;
 
         private Builder(ApplicationHost host) {
@@ -635,6 +659,11 @@ public final class RemotelyComposition {
         public Builder storageBreakdownStore(KeyValueStore store, int maxChars) {
             storageBreakdownStore = store;
             storageBreakdownMaxChars = Math.max(1, maxChars);
+            return this;
+        }
+
+        public Builder agentPreparationHook(Consumer<RemotelyClient> hook) {
+            agentPreparationHook = Objects.requireNonNull(hook, "agentPreparationHook");
             return this;
         }
 

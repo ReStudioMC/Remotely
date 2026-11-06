@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Consumer;
 
@@ -62,6 +63,7 @@ public final class AgentAssistant implements AutoCloseable {
             Owning servers are listed once in servers. A mention with currentScreen:true points to currentScreen. ReSync mentions identify resources without embedding their documents. Current screen facts may include an unsaved editor draft. Use typed ReSync tools when another resource body is needed.
             """;
     private final Supplier<AgentService> services;
+    private BooleanSupplier prepared = () -> true;
     private final RemotelyConfigStore config;
     private final StartCatalog catalog;
     private final Consumer<ReScreen> contextOwner;
@@ -139,6 +141,8 @@ public final class AgentAssistant implements AutoCloseable {
 
     AgentService service() { return closed ? null : services.get(); }
     public AgentAssistant embeds(AgentEmbeds value) { embeds = value == null ? AgentEmbeds.CARDS : value; return this; }
+    public AgentAssistant prepared(BooleanSupplier value) { prepared = Objects.requireNonNull(value); return this; }
+    boolean prepared() { return prepared.getAsBoolean(); }
     public AgentAssistant visible(boolean value) { visible = value; return this; }
     AgentEmbeds embeds() { return embeds; }
     RemotelyConfigStore config() { return config; }

@@ -135,6 +135,17 @@ public final class ServerSettingsRegistry implements AutoCloseable {
         registerLoaded(sourceKey, metadata, ProviderSource.BUILTIN);
     }
 
+    void registerBuiltins(Map<String, ServerSettingsMetadata> sources) {
+        List<ProviderRegistration> loaded = sources.entrySet().stream().map(entry -> new ProviderRegistration(
+                requiredProvider(entry.getValue().providerId()), entry.getValue().priority(), validatePacks(entry.getValue().packs()),
+                ProviderSource.BUILTIN, entry.getKey())).toList();
+        synchronized (this) {
+            for (ProviderRegistration provider : loaded) providers.put(provider.sourceKey(), provider);
+            rebuildLocked();
+        }
+        notifyListeners();
+    }
+
     public void registerExternal(String sourceKey, ServerSettingsMetadata metadata) {
         registerLoaded(sourceKey, metadata, ProviderSource.EXTERNAL);
     }
@@ -243,6 +254,7 @@ public final class ServerSettingsRegistry implements AutoCloseable {
     }
 
     public ServerSettingsSnapshot snapshot() {
+        storage().prepare();
         return currentSnapshot;
     }
 
@@ -263,7 +275,7 @@ public final class ServerSettingsRegistry implements AutoCloseable {
     }
 
     public List<ServerSettingsPack> packs() {
-        return currentSnapshot.packs();
+        return snapshot().packs();
     }
 
     public List<ServerSettingsPack> packs(Object target) {

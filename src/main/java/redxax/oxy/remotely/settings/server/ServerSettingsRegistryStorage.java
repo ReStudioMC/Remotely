@@ -1,6 +1,9 @@
 package redxax.oxy.remotely.settings.server;
 
 public interface ServerSettingsRegistryStorage extends AutoCloseable {
+    default void prepare() {
+    }
+
     void loadExternalFile(String file);
 
     void watchExternalDirectory(String directory);
