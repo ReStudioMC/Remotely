@@ -6,6 +6,8 @@ import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rebase.ui.worldmap.WorldMapSource;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.packcontent.ServerPackContent;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.player.PlayerStreamStatus;
@@ -46,6 +48,7 @@ import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Identifier;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -77,13 +80,13 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private final Map<String, Setting> facets = new LinkedHashMap<>();
     private final Map<String, MountableButtonWidget> facetRows = new LinkedHashMap<>();
     private final Map<String, PopupWidget.PopupRow> facetEntries = new LinkedHashMap<>();
+    private final MountableButtonWidget dataNotice = line("Loading Player Data", "", "info.png");
     private final MountableButtonWidget extensionNotice = line("Loading Player Extensions", "Waiting For Player Data", "manager.png");
     private List<UnifiedPlayer> players = List.of();
     private SidePanel roster;
     private IconButton serverOverview;
     private IconButton title;
     private IconButton connectionStatus;
-    private IconButton historySize;
     private long historySizeAt;
     private IPlayerHistoryProvider historySizeOwner;
     private long connectionHintAt;
@@ -121,10 +124,14 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private long analyticsAt;
     private boolean connected;
     private boolean disposed;
+    private boolean suspended;
+    private boolean uiActive;
+    private boolean presentationListening;
+    private final Runnable presentationListener = this::syncPresentation;
     private ServerPackContent.Lease renderScopeLease;
     private ScreenWindowWidget window;
     private final BiConsumer<ScreenWindowWidget, Boolean> windowVisibility = (source, minimized) -> {
-        if (!disposed && source == window && profile != null) profile.active(!minimized && overviewActive());
+        if (!disposed && source == window) syncPresentation();
     };
     private String rosterQuery = "";
     private String inventoryQuery = "";
@@ -169,6 +176,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     @Override public void init() {
         super.init();
         disposed = false;
+        suspended = false;
         Object routeTarget = controller.getInstance();
         if (routeTarget != null && screenRoute() == null) screenRoute(new ScreenRoute(routeTarget, "player", player.getUuid().toString()));
         if (renderScopeLease == null && RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
@@ -182,22 +190,17 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         title = new IconButton.Builder().label(PlayerDetails.name(player)).imagePath("steve.png").size(120, 18).autoWidthOnTextChange(true).onClick(this::copyUuid).build();
         connectionStatus = new IconButton.Builder().label("Disconnected").imagePath("ReSync.png").size(104, 18).autoWidthOnTextChange(true).enableHoverColors(false).animateElevation(false).build();
         connectionStatus.setRestartHintOnChange(false);
-        historySize = new IconButton.Builder().label("History · Loading").transparent(true).active(false).size(112, 18)
-                .autoWidthOnTextChange(true).animateElevation(false).build();
         historySizeAt = 0;
         historySizeOwner = null;
         connectionHintState = "";
         connectionHintAt = 0L;
-        header().size(28).addLeft(title).addLeft(connectionStatus)
-                .addRight(historySize)
-                .addRight("close.png", this::close, "Close").addRight("reload.png", this::refresh, "Refresh Players").build();
+        header().size(28).addLeft(title).addLeft(connectionStatus).addRight("close.png", this::close, "Close").addRight("reload.png", this::refresh, "Refresh Players").build();
         roster = createSidePanel("player-roster").collapsible("Players").left().y(54).width(208).minWidth(208).maxWidth(280).maxWidthRatio(45).padding(3).gap(0).scrolling(true).show();
         roster.container().enableSelecting(false);
         rosterSearch = new TextInputWidget.Builder().placeholder("Find Players").search(true).size(150, 18).build();
         rosterSearch.onChange = () -> { rosterQuery = rosterSearch.getText().toLowerCase(Locale.ROOT); renderRoster(); roster.container().resetScroll(); };
         loadServerIcon();
-        serverOverview = new IconButton.Builder().label("Server Overview").identifier(serverIcon).size(148, 18)
-                .onClick(this::selectServer).build();
+        serverOverview = new IconButton.Builder().label("Server Overview").identifier(serverIcon).size(148, 18).onClick(this::selectServer).build();
         serverOverview.selectable = true;
         overview = content("player_overview", null);
         inventory = content("player_inventory", inventorySearch);
@@ -227,7 +230,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         inventoryView.build();
         setupPlayer();
         activateTab(overview);
-        controller.addPlayerListener(rosterListener);
+        bindWindow();
+        syncPresentation();
         updatePositions();
         if (pendingRoute != null) {
             String route = pendingRoute;
@@ -276,6 +280,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private void setupPlayer() {
         if (profile == null) profile = new PlayerOverviewSection(this, overview);
         else profile.retarget(player);
+        if (!overview.getWidgets().contains(dataNotice)) overview.addWidget(dataNotice);
         if (inventorySections == null) inventorySections = new PlayerInventorySections(player, controller, this::canEditInventory, () -> { }, delay -> refreshAt = System.currentTimeMillis() + Math.max(1, delay), description -> line("Inventory", description, "armor.png"));
         else inventorySections.retarget(player);
         if (!extensions.getWidgets().contains(extensionNotice)) extensions.addWidget(extensionNotice);
@@ -284,11 +289,13 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             snapshot = null;
             pending = null;
         }
+        updateDataNotice(snapshot);
         updateTitle();
         bind();
     }
 
     private void bind() {
+        if (!uiActive) return;
         PlayerManagementService nextOwner = controller.getPlayerManagementService();
         boolean nextConnected = controller.isReSyncPlayerManagementAvailable();
         if (subscription != null && owner == nextOwner && player.getUuid().equals(boundPlayer)) {
@@ -310,9 +317,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         rosterPreviews.values().forEach(preview -> preview.setVisualsActive(false));
         if (subscription != null) subscription.close();
         closeWatch();
-        snapshot = null;
-        pending = null;
-        displayedInventory = null;
+        if (owner != nextOwner || !player.getUuid().equals(boundPlayer)) {
+            snapshot = null;
+            pending = null;
+            displayedInventory = null;
+        }
         if (inventorySections != null && (owner != nextOwner || connected != nextConnected)) {
             inventorySections.suspend();
             inventorySections.retarget(player);
@@ -320,10 +329,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         owner = nextOwner;
         boundPlayer = player.getUuid();
         subscription = owner.subscribe(player, value -> {
-            if (!disposed && generation == ticket && value != null) {
+            if (!disposed && uiActive && generation == ticket && owner == nextOwner && owner == controller.getPlayerManagementService() && value != null) {
                 snapshot = value;
                 pending = value;
                 profile.update(value);
+                updateDataNotice(value);
                 dashboard.playerData(value);
                 PlayerModelPreviewWidget preview = rosterPreviews.get(player.getUuid());
                 if (preview != null) preview.update(value);
@@ -338,23 +348,28 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private final Object rosterDeliveryLock = new Object();
     private PlayerManagerController.PlayerListSnapshot pendingRoster;
+    private PlayerManagementService pendingRosterOwner;
     private boolean rosterDeliveryQueued;
 
     private void acceptRoster(PlayerManagerController.PlayerListSnapshot value) {
         synchronized (rosterDeliveryLock) {
-            if (disposed) return;
+            if (disposed || !uiActive) return;
             pendingRoster = value;
+            pendingRosterOwner = controller.getPlayerManagementService();
             if (rosterDeliveryQueued) return;
             rosterDeliveryQueued = true;
         }
         ScreenManager.getInstance().execute(() -> {
             PlayerManagerController.PlayerListSnapshot latest;
+            PlayerManagementService source;
             synchronized (rosterDeliveryLock) {
                 latest = pendingRoster;
+                source = pendingRosterOwner;
                 pendingRoster = null;
+                pendingRosterOwner = null;
                 rosterDeliveryQueued = false;
             }
-            if (disposed || latest == null) return;
+            if (disposed || !uiActive || latest == null || source != controller.getPlayerManagementService()) return;
             players = latest.players().stream().sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed().thenComparing(entry -> entry.getName() == null ? "" : entry.getName(), String.CASE_INSENSITIVE_ORDER).thenComparing(entry -> entry.getUuid().toString())).toList();
             UnifiedPlayer current = players.stream().filter(valuePlayer -> valuePlayer.getUuid().equals(player.getUuid())).findFirst().orElse(player);
             if (current != player) adoptPlayer(current);
@@ -374,8 +389,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 IconButton status = new IconButton.Builder().label("Offline").transparent(true).enableHoverColors(false).centered(true)
                         .animateElevation(false).size(38, 14).onClick(() -> selectPlayer(id)).build();
                 rosterStatus.put(id, status);
-                MountableButtonWidget entry = new MountableButtonWidget.Builder(PlayerDetails.name(current)).iconPath("steve.png").iconInset(0)
-                        .headerPadding(2).mountedGap(2).addWidget(status).onClick(() -> selectPlayer(id)).build();
+                MountableButtonWidget entry = new MountableButtonWidget.Builder(PlayerDetails.name(current)).iconPath("steve.png").headerPadding(2).mountedGap(2).addWidget(status).onClick(() -> selectPlayer(id)).build();
                 entry.setHeight(18);
                 entry.selectable = true;
                 return entry;
@@ -456,10 +470,16 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private void adoptPlayer(UnifiedPlayer selected) {
         boolean changed = !player.getUuid().equals(selected.getUuid());
+        boolean sourceChanged = player.presence() != selected.presence() || !Objects.equals(player.getName(), selected.getName());
         player = selected;
         if (changed) serverSelected = false;
         dashboard.selectionChanged();
-        setupPlayer();
+        if (changed || sourceChanged) setupPlayer();
+        else {
+            if (profile != null) profile.retarget(player);
+            if (inventorySections != null) inventorySections.retarget(player);
+            updateTitle();
+        }
         if (changed) renderExtensions();
         renderRoster();
         if (changed) activateTab(playerTabs.getOrDefault(player.getUuid(), analyticsTab() ? analytics : overview));
@@ -486,8 +506,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         else setActiveContainer(tab.getContainer());
         if (inventoryView != null) inventoryView.getWidget().setVisible(inventoryTab());
         dashboard.rangeControl().setVisible(analyticsTab());
-        dashboard.active(analyticsTab() && (window == null || !window.isMinimized()));
-        if (analyticsTab()) {
+        dashboard.active(uiActive && analyticsTab());
+        if (uiActive && analyticsTab()) {
             restoreSearchText(dashboard.searchText());
             dashboard.refresh(false);
             analyticsAt = System.currentTimeMillis() + 2000;
@@ -514,12 +534,14 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private boolean previewActive(UUID id) {
         MountableButtonWidget row = rosterRows.get(id);
-        return !disposed && !serverSelected && connected && roster != null && roster.isVisible() && row != null && row.isVisible()
+        return uiActive && !disposed && !serverSelected && connected && roster != null && roster.isVisible() && row != null && row.isVisible()
                 && id.equals(expandedPlayer) && id.equals(player.getUuid()) && (window == null || !window.isMinimized());
     }
 
     private void renderInventory() {
-        if (snapshot == null || inventorySections == null) return;
+        if (inventorySections == null) return;
+        if (snapshot == null && owner != null) snapshot = owner.getSnapshot(player);
+        if (snapshot == null) return;
         String nextInventoryOwner = snapshot.inventoryStreamId(PlayerSection.INVENTORY);
         String nextEnderOwner = snapshot.inventoryStreamId(PlayerSection.ENDER_CHEST);
         boolean ownerChanged = !Objects.equals(inventoryOwner, nextInventoryOwner) || !Objects.equals(enderOwner, nextEnderOwner);
@@ -547,20 +569,32 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         pending = null;
     }
 
+    private void updateDataNotice(PlayerManagementSnapshot value) {
+        PlayerSectionState<?> state = value == null ? null : value.section(PlayerSection.OVERVIEW);
+        String message = state == null ? "" : state.message();
+        boolean loading = state == null || state.status() == PlayerSectionState.Status.LOADING;
+        boolean visible = loading || message != null && !message.isBlank();
+        dataNotice.setName(loading ? "Loading Player Data" : value.playerData() == null ? "Player Data Unavailable" : "Partial Player Data");
+        dataNotice.setDescription(message == null ? "" : message.replace("\n", " · "));
+        dataNotice.setVisible(visible);
+        overview.updateWidgetPositions();
+    }
+
     private static boolean sameState(PlayerSectionState<?> first, PlayerSectionState<?> second) {
         return first != null && second != null && first.status() == second.status() && first.writable() == second.writable()
                 && first.revision() == second.revision() && Objects.equals(first.source(), second.source()) && Objects.equals(first.message(), second.message());
     }
 
     private String inventoryFeedback(PlayerSectionState<?> state) {
+        if (state.status() == PlayerSectionState.Status.LOADING && state.value() == null) return "Loading Player Data";
         if (state.status() != PlayerSectionState.Status.UNSUPPORTED && state.status() != PlayerSectionState.Status.FAILED) return null;
-        return state.message() == null || state.message().isBlank() ? "No Player Data Source Is Available" : state.message();
+        return state.message() == null || state.message().isBlank() ? "Saved Data Or ReSync Is Needed" : state.message();
     }
 
     private void renderExtensions() {
         facets.values().forEach(section -> section.setVisible(false));
-        extensionNotice.setName(snapshot == null ? "Loading Player Extensions" : "No Player Extensions");
-        extensionNotice.setDescription(snapshot == null ? "Waiting For Player Data" : "Server Features Work Without Extensions");
+        extensionNotice.setName("No Player Extensions");
+        extensionNotice.setDescription(connected ? "No Extensions Were Shared" : "Player Extensions Need ReSync");
         extensionNotice.setVisible(snapshot == null || snapshot.extensionFacets().isEmpty());
         if (snapshot == null) { extensions.updateWidgetPositions(); return; }
         for (PlayerFacetState facet : snapshot.extensionFacets().values()) {
@@ -591,8 +625,10 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     @Override public void tick() {
         super.tick();
-        if (disposed || owner == null) return;
+        if (disposed) return;
         bindWindow();
+        syncPresentation();
+        if (!uiActive || owner == null) return;
         if (owner != controller.getPlayerManagementService() || connected != controller.isReSyncPlayerManagementAvailable()) bind();
         rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
         if (pendingInventoryIndex >= 0 && !interacting()) {
@@ -602,7 +638,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         }
         if (pending != null) renderInventory();
         if (refreshAt > 0 && refreshAt <= System.currentTimeMillis() && !interacting()) { refreshAt = 0; owner.refresh(player, true); }
-        boolean analyticsVisible = analyticsTab() && (window == null || !window.isMinimized());
+        boolean analyticsVisible = analyticsTab();
         dashboard.active(analyticsVisible);
         if (analyticsVisible && System.currentTimeMillis() >= analyticsAt) { analyticsAt = System.currentTimeMillis() + 2000; dashboard.refresh(false); }
         updateHistorySize();
@@ -616,7 +652,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (changedFace) updateTitle();
         if (inventorySections != null) inventorySections.updateFeedback();
         if (profile != null) {
-            profile.active(overviewActive() && (window == null || !window.isMinimized()));
+            profile.active(overviewActive());
             profile.tick();
         }
         updateConnectionStatus();
@@ -627,23 +663,21 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     private void updateHistorySize() {
-        if (historySize == null) return;
+        if (title == null) return;
         IPlayerHistoryProvider source = controller.getHistoryProvider();
         long now = System.currentTimeMillis();
         if (source == historySizeOwner && now < historySizeAt) return;
         historySizeOwner = source;
         historySizeAt = now + 30000;
-        if (source == null) { historySize.setMessage("History · Unavailable"); return; }
-        source.storage().whenComplete((storage, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (disposed || source != controller.getHistoryProvider() || historySizeOwner != source) return;
+        if (source == null) { title.setHint("History Unavailable"); return; }
+        AsyncTools.withTimeout(AsyncTools.supply(TaskSchedulers.current(), source::storage).thenCompose(value -> value), TaskSchedulers.current(), Duration.ofSeconds(3))
+                .whenComplete((storage, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (disposed || !uiActive || source != controller.getHistoryProvider() || historySizeOwner != source) return;
             if (failure != null || storage == null || storage.bytes() < 0) {
-                historySize.setMessage("History · Unavailable");
-                historySize.setHint("History File Size Is Unavailable");
+                title.setHint("History File Size Is Unavailable");
                 return;
             }
-            historySize.setMessage("History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
-            historySize.setHint("Remotely/player-history And history-meta.json\nLegacy History And ReSync Archive Files"
-                    + (storage.complete() ? "" : "\nSome File Sizes Or Subfolders Are Unavailable"));
+            title.setHint("History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
         }));
     }
 
@@ -656,6 +690,51 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (window != null) window.addOnMinimizedChanged(windowVisibility);
     }
 
+    private void syncPresentation() {
+        boolean interested = !disposed && !suspended && (window == null || !window.isMinimized());
+        if (interested != presentationListening) {
+            presentationListening = interested;
+            if (interested) ScreenManager.getInstance().addPresentationListener(presentationListener);
+            else ScreenManager.getInstance().removePresentationListener(presentationListener);
+        }
+        boolean active = interested && ScreenManager.getInstance().presentationActive();
+        if (active == uiActive) return;
+        uiActive = active;
+        if (active) {
+            controller.addPlayerListener(rosterListener);
+            bind();
+            if (profile != null) profile.active(overviewActive());
+            if (dashboard != null) dashboard.active(analyticsTab());
+            rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
+        } else {
+            generation++;
+            controller.removePlayerListener(rosterListener);
+            if (subscription != null) subscription.close();
+            subscription = null;
+            closeWatch();
+            synchronized (rosterDeliveryLock) {
+                pendingRoster = null;
+                pendingRosterOwner = null;
+            }
+            if (profile != null) profile.active(false);
+            if (dashboard != null) dashboard.active(false);
+            rosterPreviews.values().forEach(preview -> preview.setVisualsActive(false));
+        }
+    }
+
+    @Override public void onSuspended() {
+        suspended = true;
+        syncPresentation();
+        super.onSuspended();
+    }
+
+    @Override public void onResumed() {
+        super.onResumed();
+        suspended = false;
+        bindWindow();
+        syncPresentation();
+    }
+
     private void updateConnectionStatus() {
         if (connectionStatus == null) return;
         PlayerStreamStatus stream = controller.playerStreamStatus();
@@ -664,6 +743,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         boolean running = controller.isServerRunning();
         String reason = inventory && !editable ? controller.inventoryEditReason(player) : "";
         String label = connected ? stream.receivedAt() > 0 ? "Connected" : "Connecting" : "Disconnected";
+        if (!connected && snapshot != null) {
+            PlayerSectionState<?> state = snapshot.section(PlayerSection.OVERVIEW);
+            label = state.status() == PlayerSectionState.Status.LOADING ? "Loading Player Data" : snapshot.playerData() == null ? "Live Data Unavailable"
+                    : state.source() != null && state.source().startsWith("rcon") ? "Live Player Data" : "Saved Player Data";
+        }
         if (!label.equals(connectionStatus.getMessage())) connectionStatus.setMessage(label);
         long now = System.nanoTime();
         PlayerStreamStatus.Freshness freshness = stream.freshness();
@@ -699,6 +783,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             hint.append("\nQueued Frames: ").append(freshness.queuedFrames()).append(" · Queued Callbacks: ").append(freshness.queuedCallbacks());
             hint.append("\nRejected Batches: ").append(freshness.rejectedBatches()).append(" · Waiting For Baseline: ").append(freshness.pendingResync());
         }
+        if (snapshot != null) {
+            String message = snapshot.section(PlayerSection.OVERVIEW).message();
+            if (message != null && !message.isBlank()) hint.append('\n').append(message);
+        }
+        if (!connected) hint.append("\nLive Data Needs RCON Or ReSync");
         if (inventory) hint.append('\n').append(editable ? "Live Inventory Editing" : "Read Only" + (reason == null || reason.isBlank() ? "" : " · " + reason));
         hint.append("\nLive Preview: ").append(stream.visuals() ? "Available" : "Unavailable");
         hint.append("\nContainer Preview: ").append(stream.containers() ? "Available" : "Unavailable");
@@ -853,6 +942,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private void disposePlayer() {
         if (disposed) return;
         disposed = true;
+        syncPresentation();
         setMinecraftRenderScope(null);
         if (renderScopeLease != null) renderScopeLease.close();
         renderScopeLease = null;

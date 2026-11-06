@@ -1078,7 +1078,7 @@ final class PlayerDashboard {
 
     private Row row(String key, String name, boolean withValue, int height) {
         Row row = rows.computeIfAbsent(key, ignored -> {
-            MountableButtonWidget widget = new MountableButtonWidget.Builder(name).iconPadding(6).iconInset(0).headerPadding(6).build();
+            MountableButtonWidget widget = new MountableButtonWidget.Builder(name).iconPadding(6).headerPadding(6).build();
             widget.setHeight(height);
             IconButton value = null;
             if (withValue) {

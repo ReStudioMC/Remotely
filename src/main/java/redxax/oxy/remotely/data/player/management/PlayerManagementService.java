@@ -5,12 +5,16 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskSchedulers;
 
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
+import redxax.oxy.remotely.data.flow.player.PlayerEventRecord;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.player.PlayerFacetMetadata;
+import redxax.oxy.remotely.data.flow.player.PlayerSessionRecord;
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.IPlayerHistoryProvider;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
+import redxax.oxy.remotely.data.playerdata.sources.PlayerDataFailure;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.logging.LogSource;
@@ -23,6 +27,7 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
 
@@ -43,6 +48,7 @@ public final class PlayerManagementService {
     private final TaskScheduler scheduler;
     private TaskScheduler.ScheduledTask pollingTask;
     private final BrowserSafeState.LongValue dataEpoch = new BrowserSafeState.LongValue();
+    private volatile boolean closed;
 
     public PlayerManagementService(PlayerDataManager dataManager, IPlayerHistoryProvider historyProvider, Function<UUID, PlayerDossier> dossierGetter,
                                    Consumer<UUID> dossierRequester, Supplier<Boolean> reSyncReady) {
@@ -61,17 +67,26 @@ public final class PlayerManagementService {
     }
 
     public Subscription subscribe(UnifiedPlayer player, Consumer<PlayerManagementSnapshot> listener) {
+        if (closed) throw new IllegalStateException("Player Management Is Closed");
         Entry entry = entries.computeIfAbsent(player.getUuid(), ignored -> entry(player));
         entry.player = player;
         entry.listeners.add(listener);
         ensurePolling();
         if (entry.snapshot != null) dispatch(entry, listener, entry.snapshot);
-        refresh(player, true);
+        refresh(entry, player, false, true);
         return () -> {
             synchronized (entry) {
                 entry.listeners.remove(listener);
                 entry.pending.remove(listener);
-                if (entry.listeners.isEmpty()) entries.remove(player.getUuid(), entry);
+                if (entry.listeners.isEmpty()) {
+                    entry.generation.incrementAndGet();
+                    entry.refreshing.set(false);
+                    entry.forceAfterRefresh.set(false);
+                    entry.dataPending = false;
+                    entry.dataLoading = false;
+                    entry.pending.clear();
+                    entries.remove(player.getUuid(), entry);
+                }
             }
             stopPollingIfIdle();
         };
@@ -82,82 +97,106 @@ public final class PlayerManagementService {
         if (entry == null) return initial(player);
         synchronized (entry) {
             admitData(entry);
+            if (syncLocal(entry)) rebuild(entry, entry.generation.get());
             syncDossier(entry, entry.generation.get());
             return entry.dataEpoch == dataEpoch.get() && entry.snapshot != null ? entry.snapshot : initial(player);
         }
     }
 
     public Async<PlayerDataContribution> statistics(UUID player, String name, boolean online, boolean force) {
+        if (closed) return Async.failed(new IllegalStateException("Player Management Is Closed"));
         return localProvider.refresh(player, name, online, force ? 0L : 60000L);
     }
 
     public void refresh(UnifiedPlayer player, boolean force) {
+        if (closed) return;
         Entry entry = entries.computeIfAbsent(player.getUuid(), ignored -> entry(player));
+        refresh(entry, player, force, false);
+    }
+
+    private boolean current(Entry entry) { return !closed && entries.get(entry.player.getUuid()) == entry; }
+
+    private void refresh(Entry entry, UnifiedPlayer player, boolean force, boolean subscribed) {
         long generation;
-        PlayerManagementSnapshot beforeRefresh;
         synchronized (entry) {
+            if (!current(entry) || subscribed && entry.listeners.isEmpty()) return;
             admitData(entry);
             entry.player = player;
             if (!entry.refreshing.compareAndSet(false, true)) {
-                if (force) {
-                    entry.forceAfterRefresh.set(true);
-                    if (!entry.refreshing.get() && entry.forceAfterRefresh.getAndSet(false)) refresh(entry.player, true);
-                }
+                if (force) entry.forceAfterRefresh.set(true);
                 return;
             }
             generation = entry.generation.incrementAndGet();
             entry.lastDataRefreshAt = System.currentTimeMillis();
-            beforeRefresh = entry.snapshot;
+            entry.dataPending = true;
+            entry.dataLoading = false;
         }
-        scheduler.schedule(() -> {
-            synchronized (entry) {
-                admitData(entry);
-                if (!entry.refreshing.get() || generation != entry.generation.get() || entry.snapshot != beforeRefresh) return;
-                entry.snapshot = loadingSnapshot(entry, generation);
-                notifyListeners(entry);
-            }
-        }, Duration.ofMillis(300));
-        dossierRequester.accept(player.getUuid());
+        try {
+            scheduler.schedule(() -> {
+                synchronized (entry) {
+                    if (!current(entry)) return;
+                    admitData(entry);
+                    if (!entry.refreshing.get() || generation != entry.generation.get()) return;
+                    entry.dataLoading = entry.dataPending && entry.localData == null;
+                    rebuild(entry, generation);
+                }
+            }, Duration.ofMillis(300));
+        } catch (RuntimeException error) {
+            entry.dataLoading = false;
+        }
+        try { dossierRequester.accept(player.getUuid()); }
+        catch (RuntimeException error) { entry.dataFailure = "Live Data Needs RCON Or ReSync"; }
 
         long minInterval = force ? 0L : 2000L;
-        Async<PlayerDataContribution> dataFuture = AsyncTools.withTimeout(localProvider.refresh(player.getUuid(), player.getName(), player.isOnline(), minInterval), scheduler, Duration.ofSeconds(5));
+        Async<PlayerDataContribution> request;
+        try { request = localProvider.refresh(player.getUuid(), player.getName(), player.isOnline(), minInterval); }
+        catch (RuntimeException error) { request = Async.failed(PlayerDataFailure.from(error)); }
+        Async<PlayerDataContribution> dataFuture = AsyncTools.withTimeout(request, scheduler, Duration.ofSeconds(4));
         dataFuture.whenComplete((contribution, error) -> {
             synchronized (entry) {
+                if (!current(entry)) return;
                 admitData(entry);
                 if (generation != entry.generation.get()) return;
+                entry.dataPending = false;
+                entry.dataLoading = false;
                 if (error == null && contribution != null && contribution.data() != null) {
                     entry.localData = contribution.data();
                     entry.localSource = contribution.source();
                     entry.localUpdatedAt = contribution.updatedAt();
                     entry.localSections = contribution.sections();
-                    entry.dataFailure = null;
-                } else {
-                    entry.dataFailure = error != null ? error.getMessage() : "Player Data Unavailable";
-                }
+                    entry.dataFailure = dataManager.getFailure(player.getUuid());
+                } else entry.dataFailure = dataManager.getFailure(player.getUuid()) != null ? dataManager.getFailure(player.getUuid())
+                        : PlayerDataFailure.from(error).getMessage();
                 rebuild(entry, generation);
             }
         });
 
-        Async<List<PlayerSession>> historyFuture = historyProvider != null
-                ? AsyncTools.withTimeout(historyProvider.getSessions(player.getUuid()), scheduler, Duration.ofSeconds(5))
-                : Async.completed(List.of());
-        if (historyProvider != null) {
-            historyFuture.whenComplete((sessions, error) -> {
-                if (generation != entry.generation.get()) return;
+        Async<List<PlayerSession>> historyRequest;
+        try { historyRequest = historyProvider == null ? Async.completed(List.of()) : historyProvider.getSessions(player.getUuid()); }
+        catch (RuntimeException error) { historyRequest = Async.failed(error); }
+        if (historyRequest == null) historyRequest = Async.failed(new IllegalStateException("History Unavailable"));
+        Async<List<PlayerSession>> boundedHistory = AsyncTools.withTimeout(historyRequest, scheduler, Duration.ofSeconds(5));
+        Async<List<PlayerSession>> historyFuture = AsyncTools.withTimeout(boundedHistory, scheduler, Duration.ofSeconds(2));
+        Consumer<Async<List<PlayerSession>>> receiveHistory = future -> future.whenComplete((sessions, error) -> {
+            synchronized (entry) {
+                if (!current(entry) || generation != entry.generation.get()) return;
                 if (error == null && sessions != null) {
                     entry.sessions = List.copyOf(sessions);
                     entry.historyFailure = null;
-                }
-                else entry.historyFailure = error != null ? error.getMessage() : "History Unavailable";
+                } else entry.historyFailure = "History Is Unavailable";
                 rebuild(entry, generation);
-            });
-        }
+            }
+        });
+        receiveHistory.accept(historyFuture);
+        receiveHistory.accept(boundedHistory);
+
         Async.allOf(dataFuture.handle((value, error) -> null), historyFuture.handle((value, error) -> null)).whenComplete((ignored, error) -> {
             synchronized (entry) {
+                if (!current(entry)) return;
                 admitData(entry);
                 if (generation != entry.generation.get()) return;
                 entry.refreshing.set(false);
-                if (entry.forceAfterRefresh.getAndSet(false)) refresh(entry.player, true);
+                if (entry.forceAfterRefresh.getAndSet(false)) refresh(entry, entry.player, true, true);
             }
         });
         syncDossier(entry, generation);
@@ -180,13 +219,17 @@ public final class PlayerManagementService {
         entry.generation.incrementAndGet();
         entry.refreshing.set(false);
         entry.forceAfterRefresh.set(false);
+        entry.dataPending = false;
+        entry.dataLoading = false;
         entry.localData = null;
         entry.localSource = null;
         entry.localUpdatedAt = 0L;
         entry.localSections = Set.of();
         entry.dataFailure = null;
+        entry.localFailure = null;
         entry.lastDataRefreshAt = 0L;
         entry.snapshot = null;
+        entry.merged = null;
         blockReSync(entry);
     }
 
@@ -207,6 +250,7 @@ public final class PlayerManagementService {
     }
 
     public boolean currentReSync(UnifiedPlayer player) {
+        if (closed) return false;
         Entry entry = entries.computeIfAbsent(player.getUuid(), ignored -> entry(player));
         synchronized (entry) {
             admitData(entry);
@@ -218,6 +262,7 @@ public final class PlayerManagementService {
     }
 
     public void shutdown() {
+        closed = true;
         if (pollingTask != null) pollingTask.cancel();
         for (Entry entry : entries.values()) {
             synchronized (entry) {
@@ -231,12 +276,14 @@ public final class PlayerManagementService {
     }
 
     private synchronized void ensurePolling() {
+        if (closed) return;
         if (pollingTask != null && !pollingTask.isCancelled()) return;
-        pollingTask = scheduler.scheduleAtFixedRate(this::poll, Duration.ofMillis(250), Duration.ofMillis(250));
+        try { pollingTask = scheduler.scheduleAtFixedRate(this::poll, Duration.ofMillis(250), Duration.ofMillis(250)); }
+        catch (RuntimeException error) { pollingTask = null; }
     }
 
     private synchronized void stopPollingIfIdle() {
-        if (!entries.isEmpty() || pollingTask == null) return;
+        if (entries.values().stream().anyMatch(entry -> !entry.listeners.isEmpty()) || pollingTask == null) return;
         pollingTask.cancel();
         pollingTask = null;
     }
@@ -244,11 +291,16 @@ public final class PlayerManagementService {
     private void poll() {
         long now = System.currentTimeMillis();
         for (Entry entry : entries.values()) {
+            if (!current(entry) || entry.listeners.isEmpty()) continue;
+            synchronized (entry) {
+                admitData(entry);
+                if (syncLocal(entry)) rebuild(entry, entry.generation.get());
+            }
             boolean online = entry.player.isOnline();
             if (entry.lastOnline && !online) {
                 entry.lastOnline = false;
                 if (entry.refreshing.get()) entry.forceAfterRefresh.set(true);
-                else refresh(entry.player, true);
+                else refresh(entry, entry.player, true, true);
                 continue;
             }
             entry.lastOnline = online;
@@ -258,18 +310,95 @@ public final class PlayerManagementService {
             PlayerDataContribution reSync = reSyncData(entry, entry.generation.get());
             boolean needsFallback = !reSyncReady.get() || reSync == null || !reSync.sections().containsAll(EnumSet.of(PlayerSection.OVERVIEW, PlayerSection.INVENTORY, PlayerSection.ENDER_CHEST, PlayerSection.EFFECTS));
             boolean retrySaved = !online && (entry.localData == null || entry.dataFailure != null);
-            if (!entry.refreshing.get() && (online && needsFallback || retrySaved) && now - entry.lastDataRefreshAt >= (online ? 2000L : 5000L)) {
+            if (!entry.refreshing.get() && (online && needsFallback || retrySaved) && now - entry.lastDataRefreshAt >= (online && entry.dataFailure == null ? 2000L : 5000L)) {
                 entry.lastDataRefreshAt = now;
-                refresh(entry.player, false);
+                refresh(entry, entry.player, false, true);
             }
         }
     }
 
+    private boolean syncLocal(Entry entry) {
+        UUID uuid = entry.player.getUuid();
+        PlayerData data = dataManager.getCached(uuid);
+        String reason = dataManager.getFailure(uuid);
+        String source = dataManager.getSource(uuid);
+        if (data == entry.localData && Objects.equals(reason, entry.localFailure) && Objects.equals(source, entry.localSource)) return false;
+        entry.localFailure = reason;
+        if (data != null) {
+            entry.localData = data;
+            entry.localSource = source;
+            entry.localUpdatedAt = dataManager.getLastRefreshAt(uuid);
+            entry.localSections = localProvider.sections(source, data);
+            entry.dataLoading = false;
+        }
+        entry.dataFailure = reason;
+        if (data == null && !entry.dataPending && reason == null) entry.dataFailure = "Player Data Is Unavailable";
+        return true;
+    }
+
     private void syncDossier(Entry entry, long generation) {
-        PlayerDossier next = dossierGetter.apply(entry.player.getUuid());
-        if (next == entry.dossier) return;
-        entry.dossier = next;
-        rebuild(entry, generation);
+        synchronized (entry) {
+            if (!current(entry) || generation != entry.generation.get()) return;
+            PlayerDossier next = dossierGetter.apply(entry.player.getUuid());
+            if (next == entry.observedDossier) return;
+            entry.observedDossier = next;
+            if (entry.dossierAtDisconnect == null && sameDossier(entry.dossier, next)) return;
+            entry.dossier = next;
+            rebuild(entry, generation);
+        }
+    }
+
+    private static boolean sameDossier(PlayerDossier previous, PlayerDossier next) {
+        if (previous == next) return true;
+        if (previous == null || next == null || !Objects.equals(previous.getPlayerId(), next.getPlayerId())
+                || !Objects.equals(previous.getPlayerName(), next.getPlayerName()) || previous.isOnline() != next.isOnline()
+                || previous.getFirstSeenAt() != next.getFirstSeenAt() || previous.getLastSeenAt() != next.getLastSeenAt()
+                || previous.getTotalPlayTimeMs() != next.getTotalPlayTimeMs() || !sameSession(previous.getActiveSession(), next.getActiveSession())
+                || !sameSessions(previous.getSessions(), next.getSessions()) || !sameEvents(previous.getRecentEvents(), next.getRecentEvents())
+                || !previous.getFacets().keySet().equals(next.getFacets().keySet())) return false;
+        for (Map.Entry<String, PlayerFacetState> facet : previous.getFacets().entrySet()) {
+            if (!sameFacet(facet.getValue(), next.getFacets().get(facet.getKey()))) return false;
+        }
+        return true;
+    }
+
+    private static boolean sameSession(PlayerSessionRecord previous, PlayerSessionRecord next) {
+        return previous == next || previous != null && next != null && Objects.equals(previous.getSessionId(), next.getSessionId())
+                && Objects.equals(previous.getSource(), next.getSource()) && previous.getStartedAt() == next.getStartedAt()
+                && previous.getEndedAt() == next.getEndedAt() && previous.getDurationMs() == next.getDurationMs();
+    }
+
+    private static boolean sameSessions(List<PlayerSessionRecord> previous, List<PlayerSessionRecord> next) {
+        if (previous == next) return true;
+        if (previous.size() != next.size()) return false;
+        for (int index = 0; index < previous.size(); index++) if (!sameSession(previous.get(index), next.get(index))) return false;
+        return true;
+    }
+
+    private static boolean sameEvents(List<PlayerEventRecord> previous, List<PlayerEventRecord> next) {
+        if (previous == next) return true;
+        if (previous.size() != next.size()) return false;
+        for (int index = 0; index < previous.size(); index++) {
+            PlayerEventRecord before = previous.get(index);
+            PlayerEventRecord after = next.get(index);
+            if (before == after) continue;
+            if (before == null || after == null || !Objects.equals(before.getEventId(), after.getEventId()) || before.getTimestamp() != after.getTimestamp()
+                    || !Objects.equals(before.getModuleId(), after.getModuleId()) || !Objects.equals(before.getCategory(), after.getCategory())
+                    || !Objects.equals(before.getType(), after.getType()) || !before.getData().equals(after.getData())) return false;
+        }
+        return true;
+    }
+
+    private static boolean sameFacet(PlayerFacetState previous, PlayerFacetState next) {
+        if (previous == next) return true;
+        if (previous == null || next == null || previous.getUpdatedAt() != next.getUpdatedAt()
+                || !Objects.equals(previous.getFacetId(), next.getFacetId()) || !Objects.equals(previous.getModuleId(), next.getModuleId())
+                || !Objects.equals(previous.getInventoryStreamId(), next.getInventoryStreamId()) || !previous.getData().equals(next.getData())) return false;
+        PlayerFacetMetadata oldMetadata = previous.getMetadata();
+        PlayerFacetMetadata metadata = next.getMetadata();
+        return oldMetadata == metadata || oldMetadata != null && metadata != null && oldMetadata.getPriority() == metadata.getPriority()
+                && oldMetadata.isTab() == metadata.isTab() && Objects.equals(oldMetadata.getTitle(), metadata.getTitle())
+                && Objects.equals(oldMetadata.getTabName(), metadata.getTabName());
     }
 
     private PlayerDataContribution reSyncData(Entry entry, long generation) {
@@ -294,7 +423,9 @@ public final class PlayerManagementService {
             PlayerFacetState location = dossier == null ? null : dossier.getFacets().get("worldLocation");
             Projection projection = entry.projection;
             if (projection.facet() != facet || projection.location() != location) {
-                projection = new Projection(facet, location, ReSyncPlayerDataAdapter.adapt(dossier, generation, projection.contribution()));
+                PlayerDataContribution contribution = sameFacet(projection.facet(), facet) && sameFacet(projection.location(), location)
+                        ? projection.contribution() : ReSyncPlayerDataAdapter.adapt(dossier, generation, projection.contribution());
+                projection = new Projection(facet, location, contribution);
             }
             PlayerDataContribution contribution = projection.contribution();
             if (contribution != null && contribution.connectionGeneration() != generation) {
@@ -308,6 +439,7 @@ public final class PlayerManagementService {
 
     private void rebuild(Entry entry, long generation) {
         synchronized (entry) {
+            if (!current(entry)) return;
             admitData(entry);
             if (generation == entry.generation.get()) rebuildData(entry, generation);
         }
@@ -324,15 +456,19 @@ public final class PlayerManagementService {
                 && (entry.dossierAtDisconnect == null || entry.dossier != entry.dossierAtDisconnect);
         String reSyncFailure = entry.reSyncBlocked ? "Waiting For Fresh Player Data" : "ReSync Disconnected";
         PlayerData live = reSync != null && reSyncConnected && entry.player.isOnline() ? reSync.data() : null;
-        PlayerData merged = merge(live, entry.localData);
+        PlayerData merged = merge(entry, live, entry.localData);
         if (merged == null && reSync != null) merged = reSync.data();
         String source = live != null ? "resync" : entry.localSource != null ? entry.localSource : reSync != null ? "resync" : null;
         long updatedAt = live != null ? reSync.updatedAt() : entry.localUpdatedAt > 0L ? entry.localUpdatedAt : reSync != null ? reSync.updatedAt() : 0L;
         long revision = live != null ? reSync.revision() : 0L;
 
         EnumMap<PlayerSection, PlayerSectionState<?>> states = new EnumMap<>(PlayerSection.class);
-        states.put(PlayerSection.OVERVIEW, PlayerSectionState.ready(merged, source, updatedAt, revision, false, merged == null));
-        boolean hasPlayerDataSource = source != null && merged != null;
+        String detailFailure = live == null ? entry.dataFailure : null;
+        if (live == null && entry.player.isOnline() && (source == null || !source.startsWith("rcon")))
+            detailFailure = (detailFailure == null ? "" : detailFailure + "\n") + "Live Data Needs RCON Or ReSync";
+        states.put(PlayerSection.OVERVIEW, merged == null && entry.dataPending && entry.dataLoading
+                ? PlayerSectionState.loading(merged, source)
+                : dataState(merged, source, updatedAt, revision, true, false, false, detailFailure == null && merged == null ? "Player Data Is Unavailable" : detailFailure));
         boolean liveInventory = live != null && reSync.sections().contains(PlayerSection.INVENTORY);
         boolean liveEnderChest = live != null && reSync.sections().contains(PlayerSection.ENDER_CHEST);
         boolean liveEffects = live != null && reSync.sections().contains(PlayerSection.EFFECTS);
@@ -340,13 +476,13 @@ public final class PlayerManagementService {
         boolean enderSupported = liveEnderChest || entry.localSections.contains(PlayerSection.ENDER_CHEST);
         boolean effectsSupported = liveEffects || entry.localSections.contains(PlayerSection.EFFECTS);
         states.put(PlayerSection.INVENTORY, dataState(merged, liveInventory ? "resync" : entry.localSource, liveInventory ? reSync.updatedAt() : entry.localUpdatedAt,
-                liveInventory ? reSync.inventoryRevision() : -1L, inventorySupported, merged == null || merged.inventory().isEmpty(), liveInventory && reSync.inventoryRevision() >= 0L, liveInventory ? null : entry.dataFailure));
+                liveInventory ? reSync.inventoryRevision() : -1L, inventorySupported, merged == null || merged.inventory().isEmpty(), liveInventory && reSync.inventoryRevision() >= 0L, liveInventory ? null : sectionFailure(inventorySupported, entry.dataFailure)));
         states.put(PlayerSection.ENDER_CHEST, dataState(merged, liveEnderChest ? "resync" : entry.localSource, liveEnderChest ? reSync.updatedAt() : entry.localUpdatedAt,
-                liveEnderChest ? reSync.inventoryRevision() : -1L, enderSupported, merged == null || merged.enderChest() == null || merged.enderChest().items().isEmpty(), liveEnderChest && reSync.inventoryRevision() >= 0L, liveEnderChest ? null : entry.dataFailure));
+                liveEnderChest ? reSync.inventoryRevision() : -1L, enderSupported, merged == null || merged.enderChest() == null || merged.enderChest().items().isEmpty(), liveEnderChest && reSync.inventoryRevision() >= 0L, liveEnderChest ? null : sectionFailure(enderSupported, entry.dataFailure)));
         states.put(PlayerSection.EFFECTS, dataState(merged, liveEffects ? "resync" : entry.localSource, liveEffects ? reSync.updatedAt() : entry.localUpdatedAt,
-                liveEffects ? reSync.revision() : 0L, effectsSupported, merged == null || merged.effects().isEmpty(), false, liveEffects ? null : entry.dataFailure));
+                liveEffects ? reSync.revision() : 0L, effectsSupported, merged == null || merged.effects().isEmpty(), false, liveEffects ? null : sectionFailure(effectsSupported, entry.dataFailure)));
         boolean statsSupported = entry.localSections.contains(PlayerSection.STATS);
-        states.put(PlayerSection.STATS, dataState(merged, entry.localSource, entry.localUpdatedAt, 0L, statsSupported, merged == null || merged.flattenedStatistics().isEmpty(), false, entry.dataFailure));
+        states.put(PlayerSection.STATS, dataState(merged, entry.localSource, entry.localUpdatedAt, 0L, statsSupported, merged == null || merged.flattenedStatistics().isEmpty(), false, statsSupported ? entry.dataFailure : "Saved Statistics Are Unavailable"));
         boolean historySupported = historyProvider != null || entry.dossier != null;
         states.put(PlayerSection.HISTORY, historySupported ? historyState(entry, updatedAt) : PlayerSectionState.unsupported());
         boolean activitySupported = historyProvider != null || entry.dossier != null;
@@ -372,7 +508,13 @@ public final class PlayerManagementService {
     private PlayerSectionState<PlayerData> dataState(PlayerData data, String source, long updatedAt, long revision, boolean supported, boolean empty, boolean writable, String failure) {
         if (!supported) return failure == null ? PlayerSectionState.unsupported() : PlayerSectionState.failed(null, source, failure);
         if (failure != null) return PlayerSectionState.stale(data, source, updatedAt, revision, failure);
+        if (data == null) return PlayerSectionState.failed(null, source, "Player Data Is Unavailable");
         return PlayerSectionState.ready(data, source, updatedAt, revision, writable, empty);
+    }
+
+    private String sectionFailure(boolean supported, String failure) {
+        if (supported) return failure;
+        return (failure == null ? "" : failure + "\n") + "Saved Data Or ReSync Is Needed";
     }
 
     private PlayerSectionState<List<PlayerSession>> historyState(Entry entry, long updatedAt) {
@@ -386,12 +528,15 @@ public final class PlayerManagementService {
         return PlayerSectionState.ready(entry.dossier, entry.dossier != null ? "resync+local" : "local", updatedAt, 0L, false, empty && entry.sessions.isEmpty());
     }
 
-    private PlayerData merge(PlayerData live, PlayerData saved) {
-        if (live == null) return saved;
-        if (saved == null || saved.statistics().isEmpty()) return live;
-        return new PlayerData(live.health(), live.food(), live.saturation(), live.experienceLevel(), live.experienceProgress(), live.totalExperience(), live.location(), live.gameMode(),
-            live.flying(), live.fallFlying(), live.inventory(), live.armor(), live.offhand(), live.enderChest(), live.effects(), live.attributes(), saved.statistics(), saved.flattenedStatistics(),
-            Math.max(live.lastModified(), saved.lastModified()), true, live.selectedSlot(), live.absorption());
+    private PlayerData merge(Entry entry, PlayerData live, PlayerData saved) {
+        MergedData resident = entry.merged;
+        if (resident != null && resident.live() == live && resident.saved() == saved) return resident.value();
+        PlayerData value = live == null ? saved : saved == null || saved.statistics().isEmpty() ? live
+                : new PlayerData(live.health(), live.food(), live.saturation(), live.experienceLevel(), live.experienceProgress(), live.totalExperience(), live.location(), live.gameMode(),
+                    live.flying(), live.fallFlying(), live.inventory(), live.armor(), live.offhand(), live.enderChest(), live.effects(), live.attributes(), saved.statistics(), saved.flattenedStatistics(),
+                    Math.max(live.lastModified(), saved.lastModified()), true, live.selectedSlot(), live.absorption());
+        entry.merged = new MergedData(live, saved, value);
+        return value;
     }
 
     private Map<String, PlayerFacetState> extensions(PlayerDossier dossier) {
@@ -403,23 +548,9 @@ public final class PlayerManagementService {
         return result;
     }
 
-    private PlayerManagementSnapshot loadingSnapshot(Entry entry, long generation) {
-        PlayerManagementSnapshot previous = entry.snapshot;
-        EnumMap<PlayerSection, PlayerSectionState<?>> states = new EnumMap<>(PlayerSection.class);
-        states.put(PlayerSection.OVERVIEW, PlayerSectionState.loading(previous != null ? previous.playerData() : null, previous != null ? previous.<PlayerData>section(PlayerSection.OVERVIEW).source() : null));
-        for (PlayerSection section : PlayerSection.values()) {
-            if (section == PlayerSection.OVERVIEW) continue;
-            PlayerSectionState<?> old = previous != null ? previous.section(section) : PlayerSectionState.unsupported();
-            if (old.supported() && (section == PlayerSection.INVENTORY || section == PlayerSection.ENDER_CHEST)) {
-                states.put(section, new PlayerSectionState<>(PlayerSectionState.Status.LOADING, old.value(), old.source(), old.updatedAt(), old.revision(), false, "Loading"));
-            } else states.put(section, old.supported() ? PlayerSectionState.loading(old.value(), old.source()) : old);
-        }
-        return new PlayerManagementSnapshot(entry.player, previous != null ? previous.playerData() : null, entry.dossier, entry.sessions, previous != null ? previous.extensionFacets() : Map.of(), states, generation);
-    }
-
     private PlayerManagementSnapshot initial(UnifiedPlayer player) {
         EnumMap<PlayerSection, PlayerSectionState<?>> states = new EnumMap<>(PlayerSection.class);
-        states.put(PlayerSection.OVERVIEW, PlayerSectionState.loading(null, null));
+        states.put(PlayerSection.OVERVIEW, PlayerSectionState.failed(null, null, "Player Data Is Unavailable"));
         return new PlayerManagementSnapshot(player, null, null, List.of(), Map.of(), states, 0L);
     }
 
@@ -470,6 +601,7 @@ public final class PlayerManagementService {
     }
 
     private record Projection(PlayerFacetState facet, PlayerFacetState location, PlayerDataContribution contribution) {}
+    private record MergedData(PlayerData live, PlayerData saved, PlayerData value) {}
 
     private static final class Entry {
         private volatile UnifiedPlayer player;
@@ -484,7 +616,9 @@ public final class PlayerManagementService {
         private volatile String localSource;
         private volatile long localUpdatedAt;
         private volatile PlayerDossier dossier;
+        private PlayerDossier observedDossier;
         private Projection projection = new Projection(null, null, null);
+        private MergedData merged;
         private PlayerFacetState blockedFacet;
         private boolean reSyncBlocked;
         private long dataEpoch;
@@ -492,6 +626,9 @@ public final class PlayerManagementService {
         private String facetOwner;
         private volatile List<PlayerSession> sessions = new ArrayList<>();
         private volatile String dataFailure;
+        private String localFailure;
+        private boolean dataPending;
+        private boolean dataLoading;
         private volatile String historyFailure;
         private volatile long lastDataRefreshAt;
         private volatile Set<PlayerSection> localSections = Set.of();
@@ -523,16 +660,23 @@ public final class PlayerManagementService {
 
         private Async<PlayerDataContribution> refresh(UUID playerId, String playerName, boolean online, long minInterval) {
             return dataManager.refreshIfDue(playerId, playerName, online, minInterval).thenApply(data -> {
+                PlayerData cached = dataManager.getCached(playerId);
+                PlayerData value = cached == null ? data : cached;
                 String source = dataManager.getSource(playerId);
-                EnumSet<PlayerSection> sections = EnumSet.of(PlayerSection.OVERVIEW);
-                if ("world".equalsIgnoreCase(source) || "rcon".equalsIgnoreCase(source) || "rcon+world".equalsIgnoreCase(source) || "rcon-core+world".equalsIgnoreCase(source)) {
-                    sections.add(PlayerSection.INVENTORY);
-                    sections.add(PlayerSection.ENDER_CHEST);
-                    sections.add(PlayerSection.EFFECTS);
-                }
-                if (source != null && source.toLowerCase().contains("world") || data != null && !data.statistics().isEmpty()) sections.add(PlayerSection.STATS);
-                return new PlayerDataContribution(data, sections, source, dataManager.getLastRefreshAt(playerId), 0L, 0L);
+                return new PlayerDataContribution(value, sections(source, value), source, dataManager.getLastRefreshAt(playerId), 0L, 0L);
             });
         }
+
+        private Set<PlayerSection> sections(String source, PlayerData data) {
+            EnumSet<PlayerSection> sections = EnumSet.of(PlayerSection.OVERVIEW);
+            if (source != null && (source.contains("world") || source.equals("rcon") || source.startsWith("rcon+"))) {
+                sections.add(PlayerSection.INVENTORY);
+                sections.add(PlayerSection.ENDER_CHEST);
+                sections.add(PlayerSection.EFFECTS);
+            }
+            if (source != null && source.contains("world") || data != null && !data.statistics().isEmpty()) sections.add(PlayerSection.STATS);
+            return sections;
+        }
+
     }
 }

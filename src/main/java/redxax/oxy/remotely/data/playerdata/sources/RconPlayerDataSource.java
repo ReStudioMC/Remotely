@@ -39,26 +39,30 @@ public final class RconPlayerDataSource implements PlayerDataSource {
     }
 
     public Async<PlayerDataSnapshot> fetch(UUID uuid, String name, PlayerSnapshot.Stamp expected, BooleanSupplier valid) {
-        if (uuid == null || name == null || !name.matches("[A-Za-z0-9_]{1,16}") || valid == null || !valid.getAsBoolean()) return Async.completed(null);
+        if (uuid == null || name == null || !name.matches("[A-Za-z0-9_]{1,16}")) return Async.failed(PlayerDataFailure.from("Invalid Player Identity"));
+        if (valid == null || !valid.getAsBoolean()) return Async.failed(PlayerDataFailure.from("Player Data Identity Changed"));
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         PlayerRead.Request request = new PlayerRead.Request(uuid, name, PlayerRead.Kind.FULL, expected);
-        Async<PlayerDataSnapshot> fetch = reader.apply(request).thenCompose(result -> {
-            if (!valid.getAsBoolean() || result != null && (!uuid.equals(result.playerId()) || !name.equals(result.name())
-                    || expected != null && (!expected.epoch().equals(result.epoch()) || !expected.generation().equals(result.generation())))) return Async.completed(null);
-            return parse(uuid, name, result, expected, valid).thenCompose(snapshot -> {
-                if (!valid.getAsBoolean()) return Async.completed(null);
-                if (snapshot != null || result == null || !result.available() || result.aggregate().isEmpty()) return Async.completed(snapshot);
+        Async<PlayerDataSnapshot> fetch;
+        try {
+            fetch = reader.apply(request).thenCompose(result -> parse(uuid, name, result, expected, valid).handle((snapshot, error) -> {
+                if (error == null) return Async.completed(snapshot);
+                if (result == null || !result.available() || result.aggregate().isEmpty() || !valid.getAsBoolean()) return Async.<PlayerDataSnapshot>failed(PlayerDataFailure.from(error));
                 long remaining = deadline - System.nanoTime();
-                if (remaining <= 0 || !valid.getAsBoolean()) return Async.completed(null);
+                if (remaining <= 0) return Async.<PlayerDataSnapshot>failed(PlayerDataFailure.from("Request Timed Out"));
                 PlayerRead.Request core = new PlayerRead.Request(uuid, name, PlayerRead.Kind.CORE, expected);
-                return AsyncTools.withTimeout(reader.apply(core), TaskSchedulers.current(), Duration.ofNanos(remaining)).thenCompose(next -> {
-                    if (!valid.getAsBoolean() || next == null || !result.epoch().equals(next.epoch()) || !result.generation().equals(next.generation())) return Async.completed(null);
-                    return parse(uuid, name, next, expected, valid);
-                });
-            });
-        });
+                return AsyncTools.withTimeout(reader.apply(core), TaskSchedulers.current(), Duration.ofNanos(remaining))
+                        .thenCompose(next -> parse(uuid, name, next, expected, valid));
+            }).thenCompose(value -> value));
+        } catch (RuntimeException error) {
+            fetch = Async.failed(PlayerDataFailure.from(error));
+        }
         return AsyncTools.withTimeout(fetch, TaskSchedulers.current(), Duration.ofNanos(Math.max(1L, deadline - System.nanoTime())))
-                .thenApply(snapshot -> valid.getAsBoolean() ? snapshot : null).exceptionally(error -> null);
+                .handle((snapshot, error) -> {
+                    if (error != null) throw PlayerDataFailure.from(error);
+                    if (!valid.getAsBoolean()) throw PlayerDataFailure.from("Player Data Identity Changed");
+                    return snapshot;
+                });
     }
 
     private boolean recognized(PlayerData data) {
@@ -69,17 +73,22 @@ public final class RconPlayerDataSource implements PlayerDataSource {
     }
 
     private Async<PlayerDataSnapshot> parse(UUID uuid, String name, PlayerRead.Result result, PlayerSnapshot.Stamp expected, BooleanSupplier valid) {
-        if (!valid.getAsBoolean() || result == null || !result.available() || !uuid.equals(result.playerId()) || !name.equals(result.name())
-                || expected != null && (!expected.epoch().equals(result.epoch()) || !expected.generation().equals(result.generation()))) return Async.completed(null);
+        if (!valid.getAsBoolean()) return Async.failed(PlayerDataFailure.from("Player Data Identity Changed"));
+        if (result == null) return Async.failed(PlayerDataFailure.from("RCON Is Unavailable"));
+        if (!result.available()) return Async.failed(PlayerDataFailure.from(result));
+        if (!uuid.equals(result.playerId()) || !name.equals(result.name())
+                || expected != null && (!expected.epoch().equals(result.epoch()) || !expected.generation().equals(result.generation())))
+            return Async.failed(PlayerDataFailure.from("Player Data Identity Changed"));
         return AsyncTools.supply(TaskSchedulers.current(), () -> {
-            if (!valid.getAsBoolean()) return null;
+            if (!valid.getAsBoolean()) throw PlayerDataFailure.from("Player Data Identity Changed");
             boolean aggregate = !result.aggregate().isEmpty();
             PlayerData data = aggregate ? PlayerDataParser.parsePlayerDataFromSnbt(result.aggregate()) : PlayerDataParser.parsePlayerDataFromFields(result.fields(), true);
-            if (!recognized(data)) return null;
+            if (!recognized(data)) throw PlayerDataFailure.from("Player Data Parse Failed");
             data = new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(), data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
                     data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(), data.enderChest(), data.effects(), data.attributes(), data.statistics(),
                     PlayerDataParser.flattenStats(data.statistics()), result.observedAt(), true, data.selectedSlot(), data.absorption());
-            return valid.getAsBoolean() ? new PlayerDataSnapshot(uuid, data, aggregate ? "rcon" : "rcon-core", getPriority()) : null;
-        }).exceptionally(error -> null);
+            if (!valid.getAsBoolean()) throw PlayerDataFailure.from("Player Data Identity Changed");
+            return new PlayerDataSnapshot(uuid, data, aggregate ? "rcon" : "rcon-core", getPriority());
+        });
     }
 }

@@ -5,9 +5,12 @@ import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.util.BrowserSafeState;
 
 import redxax.oxy.remotely.data.player.model.PlayerAttribute;
-import restudio.rescreen.logging.LogSource;
-import restudio.rescreen.logging.LogTypes;
-import restudio.rescreen.logging.ReLog;
+import redxax.oxy.remotely.data.playerdata.sources.PlayerDataFailure;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rescreen.platform.TaskScheduler;
+
+import java.time.Duration;
+import java.util.LinkedHashMap;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -21,15 +24,21 @@ import restudio.rebase.backend.player.PlayerSnapshot;
 public class PlayerDataManager {
     private final Object lock = new Object();
     private final Map<UUID, Long> playerTokens = BrowserSafeState.map();
+    private final Map<UUID, Query> queries = BrowserSafeState.map();
+    private final Map<UUID, Failed> failures = BrowserSafeState.map();
     private Identity identity;
+    private PlayerSnapshot roster;
     private long identityToken;
     private long nextToken;
     private record Identity(String owner, String epoch, String generation) {}
     private record Token(long identity, long player) {}
+    private record Query(String name, boolean online) {}
+    private record Failed(Async<PlayerData> result, long completedAt) {}
 
     public boolean admit(PlayerSnapshot snapshot) {
         Identity next = new Identity(snapshot.owner(), snapshot.epoch(), snapshot.generation());
         synchronized (lock) {
+            roster = snapshot;
             if (next.equals(identity)) return false;
             identity = next;
             identityToken++;
@@ -37,6 +46,10 @@ public class PlayerDataManager {
             lastRefreshByPlayer.clear();
             inFlight.clear();
             playerTokens.clear();
+            queries.clear();
+            failures.clear();
+            problems.clear();
+            reasons.clear();
             return true;
         }
     }
@@ -45,12 +58,33 @@ public class PlayerDataManager {
     private boolean current(UUID player, Token token) {
         synchronized (lock) { return token.identity() == identityToken && token.player() == playerTokens.getOrDefault(player, 0L); }
     }
-    private Async<PlayerData> invalidated() { return Async.failed(new IllegalStateException("Player Data Identity Changed")); }
 
     private final Map<UUID, PlayerAttribute<PlayerData>> dataByPlayer = BrowserSafeState.map();
     private final List<PlayerDataSource> sources = new ArrayList<>();
     private final Map<UUID, Long> lastRefreshByPlayer = BrowserSafeState.map();
-    private final Map<UUID, Async<PlayerData>> inFlight = BrowserSafeState.map();
+    private final Map<UUID, Load> inFlight = BrowserSafeState.map();
+    private final Map<UUID, Map<String, PlayerDataFailure>> problems = BrowserSafeState.map();
+    private final Map<UUID, String> reasons = BrowserSafeState.map();
+
+    private static final class Load {
+        private final UUID uuid;
+        private final String name;
+        private final boolean online;
+        private final Token token;
+        private final List<PlayerDataSource> chain;
+        private final Async<PlayerData> result = Async.pending();
+        private final Map<Integer, PlayerDataSnapshot> results = new LinkedHashMap<>();
+        private int pending;
+        private boolean finished;
+
+        private Load(UUID uuid, String name, boolean online, Token token, List<PlayerDataSource> chain) {
+            this.uuid = uuid;
+            this.name = name;
+            this.online = online;
+            this.token = token;
+            this.chain = chain;
+        }
+    }
 
     public void registerSource(PlayerDataSource source) {
         if (source == null) return;
@@ -64,39 +98,44 @@ public class PlayerDataManager {
         if (uuid == null) return Async.completed(PlayerData.empty());
         synchronized (lock) {
             PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
-            if (cached != null && cached.getValue() != null) return Async.completed(cached.getValue());
-            return refresh(uuid, name, online);
+            if (new Query(name, online).equals(queries.get(uuid)) && cached != null && cached.getValue() != null) return Async.completed(cached.getValue());
+            return refreshIfDue(uuid, name, online, 2000L);
         }
     }
 
     public Async<PlayerData> refresh(UUID uuid, String name, boolean online) {
-        if (uuid == null) return Async.completed(PlayerData.empty());
-        synchronized (lock) {
-            Comparator<PlayerDataSource> comparator = Comparator.comparingInt(PlayerDataSource::getPriority).reversed();
-            if (online) comparator = Comparator.comparingInt((PlayerDataSource source) -> source.isOnlineOnly() ? 1 : 0).reversed().thenComparing(comparator);
-            List<PlayerDataSource> chain = sources.stream().filter(source -> online || !source.isOnlineOnly()).sorted(comparator).toList();
-            return tryChain(chain, 0, uuid, name, online, token(uuid));
-        }
+        return refreshIfDue(uuid, name, online, 0L);
     }
 
     public Async<PlayerData> refreshIfDue(UUID uuid, String name, boolean online, long minIntervalMs) {
         if (uuid == null) return Async.completed(PlayerData.empty());
         synchronized (lock) {
+            Query query = new Query(name, online);
+            if (!query.equals(queries.get(uuid))) {
+                clear(uuid);
+                queries.put(uuid, query);
+            }
             long now = System.currentTimeMillis();
-            Async<PlayerData> current = inFlight.get(uuid);
-            if (current != null && !current.isDone()) return current;
+            Load current = inFlight.get(uuid);
+            if (current != null) {
+                PlayerData resident = getCached(uuid);
+                return current.result.isDone() && resident != null ? Async.completed(resident) : current.result;
+            }
+            Failed failed = failures.get(uuid);
+            if (failed != null && minIntervalMs > 0 && now - failed.completedAt() < minIntervalMs) return failed.result();
             PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
             Long last = lastRefreshByPlayer.get(uuid);
             if (cached != null && cached.getValue() != null && last != null && minIntervalMs > 0 && now - last < minIntervalMs) return Async.completed(cached.getValue());
-            Async<PlayerData> next = refresh(uuid, name, online).thenApply(data -> {
-                if (data == null || isEffectivelyEmpty(data)) throw new IllegalStateException("Player Data Unavailable");
-                return data;
-            });
-            inFlight.put(uuid, next);
-            next.whenComplete((data, error) -> {
-                synchronized (lock) { inFlight.remove(uuid, next); }
-            });
-            return next;
+            Comparator<PlayerDataSource> comparator = Comparator.comparingInt(PlayerDataSource::getPriority).reversed();
+            if (online) comparator = Comparator.comparingInt((PlayerDataSource source) -> source.isOnlineOnly() ? 1 : 0).reversed().thenComparing(comparator);
+            List<PlayerDataSource> chain = sources.stream().filter(source -> online || !source.isOnlineOnly()).sorted(comparator).toList();
+            playerTokens.put(uuid, ++nextToken);
+            Load load = new Load(uuid, name, online, token(uuid), chain);
+            problems.put(uuid, new LinkedHashMap<>());
+            reasons.remove(uuid);
+            inFlight.put(uuid, load);
+            start(load, 0);
+            return load.result;
         }
     }
 
@@ -122,44 +161,150 @@ public class PlayerDataManager {
         return true;
     }
 
-    private Async<PlayerData> tryChain(List<PlayerDataSource> chain, int index, UUID uuid, String name, boolean online, Token token) {
-        synchronized (lock) {
-            if (!current(uuid, token)) return invalidated();
-            if (index >= chain.size()) return Async.completed(PlayerData.empty());
-            PlayerDataSource source = chain.get(index);
-            return source.fetch(uuid, name, () -> current(uuid, token)).thenCompose(snapshot -> {
-                synchronized (lock) {
-                    if (!current(uuid, token)) return invalidated();
-                    if (snapshot == null || snapshot.data() == null) return tryChain(chain, index + 1, uuid, name, online, token);
-                    PlayerData next = snapshot.data();
-                    PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
-                    if ("world".equalsIgnoreCase(snapshot.source()) && online || "rcon".equalsIgnoreCase(snapshot.source())) next = preserveStatsIfMissing(next, cached);
-                    if (("rcon".equalsIgnoreCase(snapshot.source()) || "rcon-core".equalsIgnoreCase(snapshot.source())) && index + 1 < chain.size()) {
-                        PlayerData live = next;
-                        return tryChain(chain, index + 1, uuid, name, online, token).thenApply(saved -> {
-                            synchronized (lock) {
-                                if (!current(uuid, token)) throw new IllegalStateException("Player Data Identity Changed");
-                                PlayerData merged = mergeRcon(live, saved, "rcon-core".equalsIgnoreCase(snapshot.source()));
-                                String savedSource = getSource(uuid);
-                                String mergedSource = !isEffectivelyEmpty(saved) && "world".equalsIgnoreCase(savedSource) ? snapshot.source() + "+world" : snapshot.source();
-                                dataByPlayer.put(uuid, new PlayerAttribute<>(merged, mergedSource, snapshot.priority()));
-                                lastRefreshByPlayer.put(uuid, System.currentTimeMillis());
-                                return merged;
-                            }
-                        });
-                    }
-                    dataByPlayer.put(uuid, new PlayerAttribute<>(next, snapshot.source(), snapshot.priority()));
-                    lastRefreshByPlayer.put(uuid, System.currentTimeMillis());
-                    return Async.completed(next);
-                }
-            }).exceptionallyCompose(error -> {
-                synchronized (lock) {
-                    if (!current(uuid, token)) return invalidated();
-                    ReLog.logger(LogTypes.MINECRAFT).source(LogSource.resource(source.getId(), source.getId())).component(PlayerDataManager.class).operation("Load Player Data").error("Player data source failed", error);
-                    return tryChain(chain, index + 1, uuid, name, online, token);
-                }
-            });
+    private void start(Load load, int index) {
+        if (!current(load.uuid, load.token)) {
+            load.result.fail(PlayerDataFailure.from("Player Data Identity Changed"));
+            return;
         }
+        if (index >= load.chain.size()) {
+            finish(load);
+            return;
+        }
+        PlayerDataSource source = load.chain.get(index);
+        Async<PlayerDataSnapshot> fetched;
+        try { fetched = source.fetch(load.uuid, load.name, () -> current(load.uuid, load.token)); }
+        catch (RuntimeException error) { fetched = Async.failed(error); }
+        if (fetched == null) fetched = Async.failed(PlayerDataFailure.from("Source Unavailable"));
+        load.pending++;
+        boolean[] advanced = {false};
+        TaskScheduler.ScheduledTask[] timer = {null};
+        Async.withTimeout(fetched, TaskSchedulers.current(), Duration.ofSeconds(5)).whenComplete((snapshot, error) -> {
+            synchronized (lock) {
+                load.pending--;
+                if (!current(load.uuid, load.token)) {
+                    load.result.fail(PlayerDataFailure.from("Player Data Identity Changed"));
+                    return;
+                }
+                boolean success = error == null && snapshot != null && snapshot.data() != null && !isEffectivelyEmpty(snapshot.data());
+                if (success && !load.uuid.equals(snapshot.uuid())) {
+                    success = false;
+                    error = PlayerDataFailure.from("Player Data Identity Changed");
+                }
+                if (success) {
+                    if (snapshot.source() == null) snapshot = new PlayerDataSnapshot(snapshot.uuid(), snapshot.data(), source.getId(), snapshot.priority());
+                    load.results.put(index, snapshot);
+                    problems.get(load.uuid).remove(source.getId());
+                    publish(load);
+                } else problem(load, source, error == null ? unavailable(source) : PlayerDataFailure.from(error));
+                if (!advanced[0]) {
+                    advanced[0] = true;
+                    if (timer[0] != null) timer[0].cancel();
+                    if (success && !snapshot.source().startsWith("rcon")) finish(load);
+                    else start(load, index + 1);
+                }
+                retire(load);
+            }
+        });
+        if (!advanced[0]) {
+            try {
+                timer[0] = TaskSchedulers.current().schedule(() -> {
+                    synchronized (lock) {
+                        if (!current(load.uuid, load.token) || advanced[0]) return;
+                        advanced[0] = true;
+                        problem(load, source, PlayerDataFailure.from("Request Timed Out"));
+                        start(load, index + 1);
+                    }
+                }, Duration.ofSeconds(1));
+            } catch (UnsupportedOperationException ignored) {
+            } catch (RuntimeException error) {
+                advanced[0] = true;
+                problem(load, source, PlayerDataFailure.from(error));
+                start(load, index + 1);
+            }
+        }
+    }
+
+    private void publish(Load load) {
+        PlayerDataSnapshot live = null;
+        PlayerDataSnapshot saved = null;
+        for (int index = 0; index < load.chain.size(); index++) {
+            PlayerDataSnapshot snapshot = load.results.get(index);
+            if (snapshot == null) continue;
+            if (snapshot.source().startsWith("rcon")) {
+                if (live == null) live = snapshot;
+            } else if (saved == null) saved = snapshot;
+        }
+        PlayerDataSnapshot primary = live == null ? saved : live;
+        if (primary == null) return;
+        PlayerData data = primary.data();
+        boolean merged = false;
+        if (live != null && saved != null) {
+            try {
+                data = mergeRcon(data, saved.data(), "rcon-core".equals(live.source()));
+                merged = true;
+            } catch (RuntimeException error) {
+                problems.get(load.uuid).put("saved", PlayerDataFailure.from("Saved Data Is Unavailable"));
+            }
+        } else if (load.online) data = preserveStatsIfMissing(data, dataByPlayer.get(load.uuid));
+        String source = primary.source() + (merged ? "+" + saved.source() : "");
+        dataByPlayer.put(load.uuid, new PlayerAttribute<>(data, source, primary.priority()));
+        lastRefreshByPlayer.put(load.uuid, System.currentTimeMillis());
+        failures.remove(load.uuid);
+        updateReason(load.uuid);
+    }
+
+    private PlayerDataFailure unavailable(PlayerDataSource source) {
+        if (source.isOnlineOnly() && roster != null) {
+            if (!roster.availability().available()) return PlayerDataFailure.from(roster.availability().reason());
+            if (!roster.fresh(System.currentTimeMillis())) return PlayerDataFailure.from("Player List Stamp Is Out Of Date");
+        }
+        return PlayerDataFailure.from("Source Unavailable");
+    }
+
+    private void problem(Load load, PlayerDataSource source, PlayerDataFailure failure) {
+        problems.get(load.uuid).put(source.getId(), failure);
+        updateReason(load.uuid);
+    }
+
+    private void updateReason(UUID uuid) {
+        Map<String, PlayerDataFailure> values = problems.get(uuid);
+        if (values == null || values.isEmpty()) { reasons.remove(uuid); return; }
+        reasons.put(uuid, values.entrySet().stream().map(entry -> (entry.getKey().equals("rcon") ? "Live Data: " : "Saved Data: ")
+                + entry.getValue().getMessage()).distinct().reduce((first, next) -> first + "\n" + next).orElse(null));
+    }
+
+    private void finish(Load load) {
+        load.finished = true;
+        PlayerData data = getCached(load.uuid);
+        Async.Delivery delivery;
+        if (data != null) delivery = load.result.completeLater(data);
+        else {
+            String reason = reasons.getOrDefault(load.uuid, "Player Data Is Unavailable");
+            delivery = load.result.failLater(new IllegalStateException(reason));
+            failures.put(load.uuid, new Failed(load.result, System.currentTimeMillis()));
+        }
+        retire(load);
+        try { TaskSchedulers.current().execute(delivery); }
+        catch (RuntimeException error) { delivery.run(); }
+    }
+
+    private void retire(Load load) {
+        if (load.finished && load.pending == 0) inFlight.remove(load.uuid, load);
+    }
+
+    public PlayerData getCached(UUID uuid) {
+        synchronized (lock) {
+            PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
+            return cached == null ? null : cached.getValue();
+        }
+    }
+
+    public String getFailure(UUID uuid) {
+        synchronized (lock) { return reasons.get(uuid); }
+    }
+
+    public Map<String, PlayerDataFailure> getFailures(UUID uuid) {
+        synchronized (lock) { return Map.copyOf(problems.getOrDefault(uuid, Map.of())); }
     }
 
     private PlayerData preserveStatsIfMissing(PlayerData next, PlayerAttribute<PlayerData> cached) {
@@ -189,6 +334,10 @@ public class PlayerDataManager {
                 dataByPlayer.remove(uuid);
                 lastRefreshByPlayer.remove(uuid);
                 inFlight.remove(uuid);
+                queries.remove(uuid);
+                failures.remove(uuid);
+                problems.remove(uuid);
+                reasons.remove(uuid);
             }
         }
     }

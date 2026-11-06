@@ -47,7 +47,6 @@ public class PlayerEntryWidget extends MountableButtonWidget {
         super(player.getName(), "", "", BrowserSafeState.list(), null);
         setRichText(true);
         setCursorHoverReactive(true);
-        setIconInset(0);
         this.player = player;
         this.controller = controller;
         this.head = new PlayerHead(ScreenManager.getInstance().imageAssets(), 64);

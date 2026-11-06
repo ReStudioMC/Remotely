@@ -134,7 +134,14 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         if (bindingTask != null) bindingTask.cancel();
         bindingTask = null;
         binding = false;
-        if (controller != null) controller.releaseUiBinding(this);
+        PlayerManagerController owner = controller;
+        controller = null;
+        if (owner != null) owner.releaseUiBinding(this);
+    }
+
+    public void presentationChanged() {
+        viewToken++;
+        requestedSnapshot = null;
     }
 
     public void setTerminalWidget(TerminalWidget terminalWidget) {
@@ -161,6 +168,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     public void syncUi(List<UnifiedPlayer> snapshot) {
         if (snapshot == null || controller == null) return;
         lastSnapshot = snapshot;
+        if (!ScreenManager.getInstance().presentationActive()) return;
         if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
         requestedSnapshot = snapshot;
         requestedQuery = searchQuery;
@@ -203,7 +211,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     private boolean current(long ticket, int binding, PlayerManagerController owner, View base) {
-        return ticket == viewToken && binding == bindingToken && controller == owner && view == base;
+        return ScreenManager.getInstance().presentationActive() && ticket == viewToken && binding == bindingToken && controller == owner && view == base;
     }
 
     private void apply(Plan plan, int index, long ticket, int binding, PlayerManagerController owner, View base) {
@@ -269,7 +277,8 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     @Override
-    protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
+    protected void prepareChildren(IDrawContext ctx, int mouseX, int mouseY, float delta) {
+        super.prepareChildren(ctx, mouseX, mouseY, delta);
         if (emptyMessage != null && empty()) {
             ServerUiCapabilityProvider.Availability availability = controller == null
                     ? binding ? ServerUiCapabilityProvider.Availability.loading("Loading Players") : ServerUiCapabilityProvider.Availability.missing(bindingFailure)
@@ -285,8 +294,13 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
             if (!Objects.equals(emptyMessage.iconPath, icon)) emptyMessage.setIcon(icon);
             emptyMessage.setPosition(getX() + (getWidth() - emptyMessage.getWidth()) / 2,
                     getY() + Math.max(0, (getHeight() - emptyMessage.getContentHeight()) / 2));
-            emptyMessage.render(ctx, mouseX, mouseY, 0f);
+            emptyMessage.advanceOwner(paintOwner(), this, ctx, mouseX, mouseY, delta);
         }
+    }
+
+    @Override
+    protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
+        if (emptyMessage != null && empty()) emptyMessage.submitPrepared(ctx, mouseX, mouseY, 0f);
         super.drawContent(ctx, mouseX, mouseY);
     }
 

@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -34,6 +35,9 @@ public class PlayerService {
     private volatile PresenceObservation presenceObservation;
     private volatile Map<UUID, Boolean> reSyncPresence = Map.of();
     private volatile long reSyncUntil;
+    private ReSyncFallback reSyncFallback;
+
+    private record ReSyncFallback(Map<UUID, Boolean> players, long revision, PlayerSnapshot.Stamp stamp, boolean fresh) {}
 
     private record PresenceObservation(PlayerSnapshot snapshot, Map<UUID, PlayerSnapshot.Presence> players) {
     }
@@ -188,6 +192,13 @@ public class PlayerService {
 
     private void applyReSyncFallback() {
         if (System.currentTimeMillis() >= reSyncUntil) return;
+        long observedRevision = revision();
+        PresenceObservation observation = presenceObservation;
+        PlayerSnapshot.Stamp stamp = observation == null ? null : observation.snapshot().stamp();
+        boolean fresh = observation != null && observation.snapshot().presenceCurrent(System.currentTimeMillis());
+        ReSyncFallback resident = reSyncFallback;
+        if (observedRevision >= 0 && resident != null && resident.players() == reSyncPresence && resident.revision() == observedRevision
+                && Objects.equals(resident.stamp(), stamp) && resident.fresh() == fresh) return;
         PlayerUpdateBatch batch = new PlayerUpdateBatch("resync", 40);
         for (UnifiedPlayer player : registry.getAll()) {
             if (hasCurrentPresence(player.getUuid())) continue;
@@ -198,11 +209,13 @@ public class PlayerService {
             batch.add(update);
         }
         if (!batch.getUpdates().isEmpty()) submitUpdate(batch);
+        reSyncFallback = observedRevision < 0 ? null : new ReSyncFallback(reSyncPresence, observedRevision, stamp, fresh);
     }
 
     public synchronized void clearReSyncPresence() {
         reSyncPresence = Map.of();
         reSyncUntil = 0;
+        reSyncFallback = null;
         releaseOnlineSource("resync", Set.of());
     }
 
