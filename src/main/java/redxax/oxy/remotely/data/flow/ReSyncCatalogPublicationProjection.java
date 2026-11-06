@@ -113,7 +113,13 @@ public final class ReSyncCatalogPublicationProjection {
 
     synchronized Optional<Prepared> prepare(CatalogCachePublicationCodec.ValidatedPublication validated) {
         Objects.requireNonNull(validated, "Validated catalog publication is required");
-        return prepare(validated.publication(), validated.canonicalBytes(), true);
+        return prepare(validated, validated.canonicalBytes());
+    }
+
+    synchronized Optional<Prepared> prepare(CatalogCachePublicationCodec.ValidatedPublication validated,
+                                              byte[] canonicalBytes) {
+        Objects.requireNonNull(validated, "Validated catalog publication is required");
+        return prepare(validated.publication(), canonicalBytes, true);
     }
 
     synchronized Optional<Prepared> prepareWorkerValidated(CatalogCachePublication publication,
@@ -136,8 +142,6 @@ public final class ReSyncCatalogPublicationProjection {
             return Optional.empty();
         }
         CatalogCachePublication nodePublication = nodePublication(publication);
-        byte[] nodeCanonicalBytes = trustedNodeBytes != null ? trustedNodeBytes
-            : nodePublication == publication ? canonicalBytes : PUBLICATION_CODEC.encodeBytes(nodePublication);
         CatalogCacheKey expected = acknowledgedKey.get();
         if (expected != null && !expected.equals(nodePublication.key())) {
             if (nodePublication.kind() != CatalogCachePublication.Kind.FULL
@@ -147,20 +151,22 @@ public final class ReSyncCatalogPublicationProjection {
             }
         }
         Snapshot previous = active.get();
-        if (previous != null && nodePublication.key().equals(previous.publication().key())) {
-            if (nodePublication.revision() < previous.publication().revision()) {
-                return Optional.empty();
-            }
-            if (nodePublication.revision() == previous.publication().revision()) {
-                return nodePublication.equals(previous.publication())
-                    && previous.canonicalBytesEqual(nodeCanonicalBytes)
-                    ? Optional.of(new Prepared(previous, previous)) : Optional.empty();
-            }
+        if (previous != null && nodePublication.key().equals(previous.publication().key())
+            && nodePublication.revision() < previous.publication().revision()) {
+            return Optional.empty();
         }
         if (previous != null && !nodePublication.key().equals(previous.publication().key())
             && (!sameAuthority(previous.publication().key(), nodePublication.key())
                 || nodePublication.catalogGeneration() <= previous.publication().catalogGeneration())) {
             return Optional.empty();
+        }
+        byte[] nodeCanonicalBytes = trustedNodeBytes != null ? trustedNodeBytes
+            : nodePublication == publication ? canonicalBytes : PUBLICATION_CODEC.encodeBytes(nodePublication);
+        if (previous != null && nodePublication.key().equals(previous.publication().key())
+            && nodePublication.revision() == previous.publication().revision()) {
+            return nodePublication.equals(previous.publication())
+                && previous.canonicalBytesEqual(nodeCanonicalBytes)
+                ? Optional.of(new Prepared(previous, previous)) : Optional.empty();
         }
         Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries = stageEntries(nodePublication, previous);
         if (entries == null) {
@@ -543,6 +549,7 @@ public final class ReSyncCatalogPublicationProjection {
         private final Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries;
         private final CatalogPublicationBytes canonicalBytes;
         private CatalogCachePublication hydrationPublication;
+        private List<CatalogCachePublication.Entry> entryList;
 
         public Snapshot(CatalogCachePublication publication,
                         Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries,
@@ -572,6 +579,13 @@ public final class ReSyncCatalogPublicationProjection {
 
         public Map<ContractRef<NodeId>, CatalogCachePublication.Entry> entries() {
             return entries;
+        }
+
+        public synchronized List<CatalogCachePublication.Entry> entryList() {
+            if (entryList == null) {
+                entryList = List.copyOf(entries.values());
+            }
+            return entryList;
         }
 
         public byte[] canonicalBytes() {
@@ -612,7 +626,7 @@ public final class ReSyncCatalogPublicationProjection {
         public synchronized CatalogCachePublication hydrationPublication() {
             if (hydrationPublication == null) {
                 hydrationPublication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL, publication.key(),
-                    publication.catalogBinding(), publication.revision(), List.copyOf(entries.values()),
+                    publication.catalogBinding(), publication.revision(), entryList(),
                     publication.authoringPublication(), publication.unknown());
             }
             return hydrationPublication;

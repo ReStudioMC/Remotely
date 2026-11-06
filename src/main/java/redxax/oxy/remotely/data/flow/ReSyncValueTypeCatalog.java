@@ -27,25 +27,29 @@ public final class ReSyncValueTypeCatalog {
         if (!aligned(client, nodes, authoring)) {
             return null;
         }
-        CatalogAuthoringPublication publication = authoring.publication();
-        CatalogAuthoringPublication.SectionProjection section = publication.section(
-            CatalogAuthoringPublication.Section.TYPES);
-        if (!publication.compatible() || section == null || !section.present() || !section.acknowledged()
-            || !section.selectable() || section.entries().isEmpty()) {
-            return null;
-        }
-        List<FlowDataType> dataTypes;
-        try {
-            dataTypes = project(section.entries());
-        } catch (RuntimeException exception) {
-            return null;
-        }
+        List<FlowDataType> dataTypes = authoring.valueTypes();
         if (dataTypes.isEmpty()) {
             return null;
         }
         Snapshot snapshot = new Snapshot(client, client.activeTransportGeneration(), authoring.key(),
             authoring.revision(), authoring.checksum(), dataTypes);
         return current(client, snapshot) ? snapshot : null;
+    }
+
+    static List<FlowDataType> project(CatalogAuthoringPublication publication) {
+        CatalogAuthoringPublication.SectionProjection section = publication.section(
+            CatalogAuthoringPublication.Section.TYPES);
+        if (!publication.compatible() || section == null || !section.present() || !section.acknowledged()
+            || !section.selectable() || section.entries().isEmpty()) {
+            return List.of();
+        }
+        List<FlowDataType> dataTypes;
+        try {
+            dataTypes = project(section.entries());
+        } catch (RuntimeException exception) {
+            return List.of();
+        }
+        return dataTypes;
     }
 
     public static boolean current(ReSyncFlowClient client, Snapshot snapshot) {

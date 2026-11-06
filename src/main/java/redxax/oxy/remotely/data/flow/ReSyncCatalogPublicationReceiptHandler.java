@@ -121,7 +121,7 @@ public final class ReSyncCatalogPublicationReceiptHandler {
                                                 boolean workerValidated, byte[] nodeCanonicalBytes) {
         Optional<ReSyncCatalogPublicationProjection.Prepared> prepared = workerValidated
             ? projection.prepareWorkerValidated(publication, canonicalBytes, nodeCanonicalBytes)
-            : validated == null ? projection.prepare(publication, canonicalBytes) : projection.prepare(validated);
+            : validated == null ? projection.prepare(publication, canonicalBytes) : projection.prepare(validated, canonicalBytes);
         if (prepared.isEmpty()) {
             return PreparedApplication.rejected(publication.key(), publication.revision(), READ_ONLY_STALE);
         }
@@ -144,15 +144,15 @@ public final class ReSyncCatalogPublicationReceiptHandler {
         }
         Optional<ReSyncCatalogPublicationProjection.Prepared> nodePrepared = workerValidated
             ? projection.prepareWorkerValidated(publication, canonicalBytes, nodeCanonicalBytes)
-            : validated == null ? projection.prepare(publication, canonicalBytes) : projection.prepare(validated);
+            : validated == null ? projection.prepare(publication, canonicalBytes) : projection.prepare(validated, canonicalBytes);
+        if (nodePrepared.isEmpty()) {
+            return PreparedApplication.rejected(publication.key(), publication.revision(), READ_ONLY_STALE);
+        }
         Optional<ReSyncCatalogAuthoringProjection.Prepared> authoringPrepared = workerValidated
             ? authoringProjection.prepareWorkerValidated(publication.key(), publication.revision(), authoring,
                 authoringCanonicalBytes)
             : validated == null ? authoringProjection.prepare(publication.key(), publication.revision(), authoring,
                 authoringCodec.encodeBytes(authoring)) : authoringProjection.prepareValidated(validated);
-        if (nodePrepared.isEmpty()) {
-            return PreparedApplication.rejected(publication.key(), publication.revision(), READ_ONLY_STALE);
-        }
         if (authoringPrepared.isEmpty()) {
             Optional<ReSyncCatalogAuthoringProjection.Snapshot> activeAuthoring = authoringProjection.active();
             if (activeAuthoring.isPresent() && activeAuthoring.orElseThrow().key().equals(publication.key())

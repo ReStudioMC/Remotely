@@ -41,12 +41,12 @@ public final class ReSyncTypedCatalogConsumer {
 
     public static List<CatalogCachePublication.Entry> entries(ReSyncFlowClient client) {
         return authoritative(client)
-            ? active(client).map(snapshot -> List.copyOf(snapshot.entries().values())).orElse(List.of())
+            ? active(client).map(ReSyncCatalogPublicationProjection.Snapshot::entryList).orElse(List.of())
             : List.of();
     }
 
     public static List<CatalogCachePublication.Entry> entries(ReSyncCatalogPublicationProjection projection) {
-        return active(projection).map(snapshot -> List.copyOf(snapshot.entries().values())).orElse(List.of());
+        return active(projection).map(ReSyncCatalogPublicationProjection.Snapshot::entryList).orElse(List.of());
     }
 
     public static Optional<CatalogCachePublication.Entry> find(ReSyncFlowClient client, String owner, String nodeId) {

@@ -2,10 +2,12 @@ package redxax.oxy.remotely.data.flow;
 
 import restudio.rescreen.platform.Async;
 import redxax.oxy.remotely.util.BrowserWork;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.sync.OptionCatalogSnapshot;
 import restudio.rescreen.util.JsonTreeParser;
@@ -27,6 +29,7 @@ import restudio.resync.flow.protocol.OptionItem;
 import restudio.resync.flow.protocol.OptionInvalidation;
 import restudio.resync.flow.type.TypedValue;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -47,6 +50,7 @@ import restudio.rescreen.platform.Clock;
 
 public class OptionCatalogCache {
     private static final int CACHE_SCHEMA_VERSION = 2;
+    private static final long SAVE_DELAY_MILLIS = 5_000L;
     private static final long REQUEST_TIMEOUT_MILLIS = 10_000L;
     private static final long CORE_REQUEST_TIMEOUT_MILLIS = 20_000L;
     static final int MAX_CORE_KEYS = 256;
@@ -69,22 +73,32 @@ public class OptionCatalogCache {
     private final BrowserSafeState.LongValue catalogLookupRevision = new BrowserSafeState.LongValue(1L);
     private final Object catalogLookupLock = new Object();
     private final Object persistenceLock = new Object();
+    private final Object loadLock = new Object();
+    private final Map<String, EncodedCatalog> encoded = new HashMap<>();
+    private boolean loaded;
     private final BrowserSafeState.BooleanValue persistenceScheduled = new BrowserSafeState.BooleanValue();
     private final BrowserSafeState.LongValue persistenceRevision = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue persistedRevision = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue persistenceWrites = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue unchangedRefreshes = new BrowserSafeState.LongValue();
     private volatile Async<Void> persistenceCompletion = Async.completed(null);
+    private volatile long saveDelayMillis;
 
     private OptionCatalogCache() {
         this(new ReSyncBackedStorage(ReSyncStorage.legacy("remotely.option-catalogs")),
             DesktopWork.INSTANCE, true, Clock.system());
+        saveDelayMillis = SAVE_DELAY_MILLIS;
     }
 
     public static synchronized OptionCatalogCache install(ReSyncStorage storage, Clock clock) {
+        return install(storage, clock, false);
+    }
+
+    public static synchronized OptionCatalogCache install(ReSyncStorage storage, Clock clock, boolean deferLoad) {
         OptionCatalogCache previous = INSTANCE;
         INSTANCE = new OptionCatalogCache(new ReSyncBackedStorage(storage != null ? storage : ReSyncStorage.memory()),
-            DesktopWork.INSTANCE, true, clock);
+            DesktopWork.INSTANCE, true, clock, MAX_CORE_KEYS, MAX_CORE_ITEMS, deferLoad);
+        INSTANCE.saveDelayMillis = SAVE_DELAY_MILLIS;
         return previous;
     }
 
@@ -124,6 +138,11 @@ public class OptionCatalogCache {
 
     private OptionCatalogCache(Storage storage, Work work, boolean asyncPersistence, Clock clock,
                                int maxCoreKeys, int maxCoreItems) {
+        this(storage, work, asyncPersistence, clock, maxCoreKeys, maxCoreItems, false);
+    }
+
+    private OptionCatalogCache(Storage storage, Work work, boolean asyncPersistence, Clock clock,
+                               int maxCoreKeys, int maxCoreItems, boolean deferLoad) {
         this.storage = storage != null ? storage : Storage.none();
         this.work = work != null ? work : Work.direct();
         this.asyncPersistence = asyncPersistence;
@@ -133,14 +152,25 @@ public class OptionCatalogCache {
         }
         this.maxCoreKeys = maxCoreKeys;
         this.maxCoreItems = maxCoreItems;
+        if (deferLoad) {
+            return;
+        }
         if (asyncPersistence) {
             try {
-                this.work.execute(this::load);
+                this.work.execute(this::prepare);
             } catch (RuntimeException exception) {
                 ReLog.logger(LogTypes.FLOW).source(LogSource.application("Remotely")).component(OptionCatalogCache.class)
                     .operation("Load Option Catalog").error("Could not schedule option catalog cache load", exception);
             }
         } else {
+            prepare();
+        }
+    }
+
+    public void prepare() {
+        synchronized (loadLock) {
+            if (loaded) return;
+            loaded = true;
             load();
         }
     }
@@ -981,6 +1011,7 @@ public class OptionCatalogCache {
         if (!asyncPersistence) {
             long targetRevision = persistenceRevision.incrementAndGet();
             Map<String, Catalog> snapshot;
+            prepare();
             synchronized (catalogLookupLock) {
                 snapshot = new HashMap<>(catalogs);
             }
@@ -1009,7 +1040,9 @@ public class OptionCatalogCache {
             return;
         }
         try {
-            work.execute(this::drainPersistence);
+            long delay = saveDelayMillis;
+            if (delay > 0) TaskSchedulers.current().schedule(() -> work.execute(this::drainPersistence), Duration.ofMillis(delay));
+            else work.execute(this::drainPersistence);
         } catch (RuntimeException exception) {
             persistenceScheduled.set(false);
             completePersistenceFailure(exception);
@@ -1022,6 +1055,7 @@ public class OptionCatalogCache {
             while (stored) {
                 long targetRevision = persistenceRevision.get();
                 Map<String, Catalog> snapshot;
+                prepare();
                 synchronized (catalogLookupLock) {
                     snapshot = new HashMap<>(catalogs);
                 }
@@ -1042,6 +1076,7 @@ public class OptionCatalogCache {
                         }
                     }
                 }
+                if (saveDelayMillis > 0) return;
             }
         } finally {
             persistenceScheduled.set(false);
@@ -1059,7 +1094,7 @@ public class OptionCatalogCache {
 
     private boolean save(Map<String, Catalog> snapshot) {
         try {
-            storage.write(JsonTreeParser.write(writeState(snapshot)));
+            storage.write(writeState(snapshot, encoded));
             return true;
         } catch (Exception exception) {
             ReLog.logger(LogTypes.FLOW).source(LogSource.application("Remotely")).component(OptionCatalogCache.class).operation("Save Option Catalog").error("Could not save option catalog cache", exception);
@@ -1091,14 +1126,32 @@ public class OptionCatalogCache {
         return state;
     }
 
-    private static JsonObject writeState(Map<String, Catalog> catalogs) {
-        JsonObject root = new JsonObject();
-        root.addProperty("schemaVersion", CACHE_SCHEMA_VERSION);
-        JsonObject entries = new JsonObject();
-        catalogs.forEach((key, catalog) -> {
+    private static String writeState(Map<String, Catalog> catalogs, Map<String, EncodedCatalog> encoded) {
+        synchronized (encoded) {
+            encoded.keySet().retainAll(catalogs.keySet());
+            StringBuilder json = new StringBuilder(64 * 1024).append("{\"schemaVersion\":").append(CACHE_SCHEMA_VERSION).append(",\"catalogs\":{");
+            boolean first = true;
+            for (Map.Entry<String, Catalog> entry : catalogs.entrySet()) {
+                Catalog catalog = entry.getValue();
+                EncodedCatalog current = encoded.get(entry.getKey());
+                if (current == null || !current.matches(catalog)) {
+                    current = new EncodedCatalog(catalog, JsonTreeParser.write(encodeBody(catalog)));
+                    encoded.put(entry.getKey(), current);
+                } else if (current.catalog() != catalog) {
+                    current = new EncodedCatalog(catalog, current.body());
+                    encoded.put(entry.getKey(), current);
+                }
+                if (!first) json.append(',');
+                first = false;
+                json.append(new JsonPrimitive(entry.getKey())).append(":{\"revision\":").append(new JsonPrimitive(catalog.revision()))
+                    .append(",\"sequence\":").append(catalog.sequence()).append(',').append(current.body(), 1, current.body().length());
+            }
+            return json.append("}}").toString();
+        }
+    }
+
+    private static JsonObject encodeBody(Catalog catalog) {
             JsonObject encoded = new JsonObject();
-            encoded.addProperty("revision", catalog.revision());
-            encoded.addProperty("sequence", catalog.sequence());
             encoded.add("values", FlowJson.value(catalog.values()));
             encoded.addProperty("status", catalog.status());
             encoded.addProperty("diagnostic", catalog.diagnostic());
@@ -1123,10 +1176,7 @@ public class OptionCatalogCache {
                 items.add(value);
             }
             encoded.add("items", items);
-            entries.add(key, encoded);
-        });
-        root.add("catalogs", entries);
-        return root;
+            return encoded;
     }
 
     private void publishLookup(String key, Catalog catalog) {
@@ -1449,6 +1499,12 @@ public class OptionCatalogCache {
             return copy;
         }
         return value;
+    }
+
+    private record EncodedCatalog(Catalog catalog, String body) {
+        private boolean matches(Catalog other) {
+            return catalog == other || catalog.sameContent(other) && catalog.sameMetadata(other);
+        }
     }
 
     private record Catalog(String revision, long sequence, List<String> values, List<OptionCatalogItem> items,

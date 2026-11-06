@@ -1,6 +1,5 @@
 package redxax.oxy.remotely.data.flow;
 
-import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.contract.identity.IdentityCodec;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
@@ -58,7 +57,7 @@ final class AdvertisedOptionSourceResolver {
     }
 
     private static InspectorOptionSource decode(CatalogAuthoringPublication.Entry entry) {
-        JsonValue decoded = CanonicalCodec.decode(entry.data().canonicalBytes());
+        JsonValue decoded = entry.data().canonicalValue();
         JsonValue.JsonObject object = object(decoded, "Option source");
         InspectorFieldId id = InspectorFieldId.of(text(object, "id"));
         if (!entry.reference().id().canonicalText().equals(id.canonicalText())) {

@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.data.flow;
 
+import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.resync.contract.canonical.CanonicalHash;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -9,6 +10,7 @@ import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
 import restudio.resync.flow.identity.CatalogBinding;
+import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.InspectorFieldId;
@@ -16,9 +18,12 @@ import restudio.resync.flow.identity.ServerId;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 public final class ReSyncCatalogAuthoringProjection {
     public static final String NON_CANONICAL_SERVER_ID = "CATALOG_AUTHORING_SERVER_ID_NON_CANONICAL";
@@ -32,7 +37,7 @@ public final class ReSyncCatalogAuthoringProjection {
     private final ServerId expectedServerId;
     private final String identityDiagnostic;
     private final BrowserSafeState.ReferenceValue<Snapshot> active = new BrowserSafeState.ReferenceValue<>();
-    private final Map<ContractRef<InspectorFieldId>, AdvertisedOptionSourceResolver.Resolved> optionSources = new HashMap<>();
+    private final Map<ContractRef<InspectorFieldId>, Optional<AdvertisedOptionSourceResolver.Resolved>> optionSources = new HashMap<>();
     private CatalogCacheKey optionKey;
     private long optionRevision;
     private ContentHash optionChecksum;
@@ -87,8 +92,8 @@ public final class ReSyncCatalogAuthoringProjection {
             optionRevision = current.revision();
             optionChecksum = current.checksum();
         }
-        return Optional.ofNullable(optionSources.computeIfAbsent(reference,
-            source -> AdvertisedOptionSourceResolver.resolve(current.publication(), source).orElse(null)));
+        return optionSources.computeIfAbsent(reference,
+            source -> AdvertisedOptionSourceResolver.resolve(current.publication(), source));
     }
 
     public synchronized Optional<CatalogAuthoringPublication> activePublication() {
@@ -299,6 +304,9 @@ public final class ReSyncCatalogAuthoringProjection {
         private final byte[] canonicalBytes;
         private final ContentHash checksum;
         private final boolean validatedWitness;
+        private List<FlowDataType> valueTypes;
+        private Set<ContractRef<CapabilityId>> editableCapabilities;
+        private Set<String> resourceCapabilities;
 
         public Snapshot(CatalogCacheKey key, long revision, CatalogAuthoringPublication publication,
                         byte[] canonicalBytes, ContentHash checksum) {
@@ -343,6 +351,39 @@ public final class ReSyncCatalogAuthoringProjection {
 
         public ContentHash checksum() {
             return checksum;
+        }
+
+        synchronized List<FlowDataType> valueTypes() {
+            if (valueTypes == null) {
+                valueTypes = ReSyncValueTypeCatalog.project(publication);
+            }
+            return valueTypes;
+        }
+
+        synchronized Set<ContractRef<CapabilityId>> editableCapabilities() {
+            if (editableCapabilities == null) {
+                Set<ContractRef<CapabilityId>> supported = new LinkedHashSet<>();
+                for (CatalogAuthoringPublication.Entry entry : publication.capabilities()) {
+                    if (entry != null && entry.editable()) supported.add(entry.reference());
+                }
+                editableCapabilities = Set.copyOf(supported);
+            }
+            return editableCapabilities;
+        }
+
+        synchronized Set<String> resourceCapabilities() {
+            if (resourceCapabilities == null) {
+                Set<String> supported = new LinkedHashSet<>(ReSyncProtocolEnvelopeProjection.genericResourceCapabilities(
+                    ReSyncProtocolContract.FLOW_CONTRACT.clientCapabilities()));
+                Set<ContractRef<CapabilityId>> advertised = new LinkedHashSet<>(editableCapabilities());
+                advertised.addAll(publication.advertisedEditCapabilities());
+                for (ContractRef<CapabilityId> capability : advertised) {
+                    supported.add(capability.canonicalText());
+                    if ("restudio.resync".equals(capability.owner().canonicalText())) supported.add(capability.id().value());
+                }
+                resourceCapabilities = Set.copyOf(supported);
+            }
+            return resourceCapabilities;
         }
 
         public boolean canonicalBytesEqual(byte[] bytes) {

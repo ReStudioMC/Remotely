@@ -161,7 +161,7 @@ public interface ReSyncStorage extends KeyValueStore {
     }
 
     static ReSyncStorage memory(String namespace) {
-        return new Memory(namespace == null ? "" : namespace);
+        return Memory.open(namespace == null ? "" : namespace);
     }
 
     static void installDesktop(Provider provider) {
@@ -188,8 +188,12 @@ public interface ReSyncStorage extends KeyValueStore {
         private static final Map<String, Namespace> VALUES = BrowserSafeState.map();
         private final Namespace namespace;
 
-        private Memory(String name) {
-            namespace = VALUES.computeIfAbsent(name, Namespace::new);
+        private Memory(Namespace namespace) {
+            this.namespace = namespace;
+        }
+
+        private static Memory open(String name) {
+            return VALUES.computeIfAbsent(name, Namespace::new).storage;
         }
 
         @Override
@@ -279,6 +283,7 @@ public interface ReSyncStorage extends KeyValueStore {
 
         private static final class Namespace {
             private final String name;
+            private final Memory storage;
             private final Map<String, Object> values = new HashMap<>();
             private final Map<String, Long> bodies = new LinkedHashMap<>();
             private long revision;
@@ -289,6 +294,7 @@ public interface ReSyncStorage extends KeyValueStore {
 
             private Namespace(String name) {
                 this.name = name;
+                storage = new Memory(this);
             }
         }
     }

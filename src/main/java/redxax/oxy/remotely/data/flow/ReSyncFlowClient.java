@@ -5509,18 +5509,8 @@ public class ReSyncFlowClient {
                 && snapshot.checksum().equals(response.authoringPublicationChecksum())
                 && publication.compatible()
                 && publication.advertisedEditCapabilities().containsAll(response.editCapabilities())
-                && authoringCapabilities(publication).containsAll(response.requiredCapabilities());
+                && snapshot.editableCapabilities().containsAll(response.requiredCapabilities());
         }
-    }
-
-    private static Set<ContractRef<CapabilityId>> authoringCapabilities(CatalogAuthoringPublication publication) {
-        if (publication == null || publication.capabilities() == null) {
-            return Set.of();
-        }
-        return publication.capabilities().stream()
-            .filter(entry -> entry != null && entry.editable())
-            .map(CatalogAuthoringPublication.Entry::reference)
-            .collect(Collectors.toUnmodifiableSet());
     }
 
     private boolean completeAuthoringTemplateRequest(PendingAuthoringTemplateRequest pending,
@@ -6811,7 +6801,7 @@ public class ReSyncFlowClient {
             .filter(ignored -> catalogAuthority == CatalogAuthority.TYPED_PUBLICATION).orElse(null);
         CatalogAuthoringPublication authoringPublication = authoringSnapshot != null
             ? authoringSnapshot.publication() : null;
-        Collection<String> supportedCapabilities = coreResourceCapabilities(authoringPublication);
+        Collection<String> supportedCapabilities = coreResourceCapabilities(authoringSnapshot);
         if (envelope.body() instanceof ProtocolBody.ResourcePageResponse) {
             synchronized (coreListGenerationLock) {
                 try {
@@ -7176,27 +7166,12 @@ public class ReSyncFlowClient {
     }
 
     private Set<String> coreResourceCapabilities() {
-        return coreResourceCapabilities(activeCatalogAuthoringPublication().orElse(null));
+        return coreResourceCapabilities(activeAuthoringSnapshot().orElse(null));
     }
 
-    private Set<String> coreResourceCapabilities(CatalogAuthoringPublication publication) {
-        LinkedHashSet<String> supported = new LinkedHashSet<>(ReSyncProtocolEnvelopeProjection
-            .genericResourceCapabilities(FLOW_CONTRACT.clientCapabilities()));
-        if (publication != null) {
-            authoringCapabilities(publication).forEach(capability -> {
-                supported.add(capability.canonicalText());
-                if ("restudio.resync".equals(capability.owner().canonicalText())) {
-                    supported.add(capability.id().value());
-                }
-            });
-            publication.advertisedEditCapabilities().forEach(capability -> {
-                supported.add(capability.canonicalText());
-                if ("restudio.resync".equals(capability.owner().canonicalText())) {
-                    supported.add(capability.id().value());
-                }
-            });
-        }
-        return Set.copyOf(supported);
+    private Set<String> coreResourceCapabilities(ReSyncCatalogAuthoringProjection.Snapshot snapshot) {
+        return snapshot != null ? snapshot.resourceCapabilities()
+            : ReSyncProtocolEnvelopeProjection.genericResourceCapabilities(FLOW_CONTRACT.clientCapabilities());
     }
 
     private boolean currentCoreAuthoringSnapshot(ReSyncCatalogAuthoringProjection.Snapshot expected) {
@@ -10000,9 +9975,9 @@ public class ReSyncFlowClient {
                         ReSyncCatalogPublicationReceiptOutbox.PublicationIdentity identity =
                             new ReSyncCatalogPublicationReceiptOutbox.PublicationIdentity(
                                 assembled.orElseThrow().length, chunk.digest());
-                        clearCatalogChunkTracking();
                         completed = new CompletedCatalogPublication(assembled.orElseThrow(), work.admission(),
                             identity, reservedBytes);
+                        clearCatalogChunkTracking();
                     } else if (shutdownRequested) {
                         discardedBytes += discardCatalogChunkAssemblyLocked();
                     } else if (!scheduleCatalogChunkExpiry()) {
@@ -10454,7 +10429,33 @@ public class ReSyncFlowClient {
 
         @Override
         public void run() {
-            processCatalogPublicationWork(work);
+            try {
+                processCatalogPublicationWork(work);
+            } catch (RuntimeException | Error failure) {
+                String phase = "retired";
+                boolean failed = false;
+                synchronized (catalogLifecycleLock) {
+                    CatalogAcquisition acquisition = catalogAcquisition;
+                    if (work.epoch() == catalogPublicationWorkEpoch.get()
+                        && currentCatalogTransport(work.admission()) && currentCatalogAcquisitionLocked(acquisition)
+                        && acquisition.token == work.admission().acquisitionToken() && !acquisition.settled) {
+                        phase = acquisition.phase;
+                        catalogPublicationWorkEpoch.incrementAndGet();
+                        catalogPublicationActivity.incrementAndGet();
+                        failCatalogAcquisitionLocked(acquisition, "CATALOG_PUBLICATION.WORKER_FAILED");
+                        failed = true;
+                    }
+                }
+                if (failed) {
+                    resetCatalogChunkAssembly();
+                    notifyCatalogAuthorityUpdated();
+                }
+                logger().operation("Catalog Publication").with("phase", phase)
+                    .with("generation", work.admission().generation()).with("workEpoch", work.epoch())
+                    .with("reservedBytes", catalogPublicationWorkBytes.get())
+                    .error("Node Catalog Processing Failed", failure);
+                throw failure;
+            }
         }
 
         private int reservedBytes() {
@@ -20449,7 +20450,7 @@ public class ReSyncFlowClient {
             ProtocolEnvelope<Map<String, Object>> primary = envelope.body() instanceof ProtocolBody.ResourceCreateResponse
                 ? aggregatePrimaryEnvelope(envelope, document) : envelope;
             CoreGraphResourceProjection.Projection projection = CoreGraphResourceProjection.project(primary,
-                coreResourceCapabilities(snapshot.publication()), snapshot.publication().binding());
+                coreResourceCapabilities(snapshot), snapshot.publication().binding());
             if (!projection.accepted() || !projection.live() || !currentCoreAuthoringSnapshot(snapshot)) return;
             CoreGraphMutationResult result = new CoreGraphMutationResult(core.requestId(), core.correlationId(),
                 core.traceId(), core.mutationId(), core.operation(), core.resource(), core.expectedRevision(),
@@ -20595,7 +20596,7 @@ public class ReSyncFlowClient {
                 .filter(ignored -> catalogAuthority == CatalogAuthority.TYPED_PUBLICATION).orElse(null);
             if (snapshot == null) return false;
             CoreGraphResourceProjection.Projection projection = CoreGraphResourceProjection.project(envelope,
-                coreResourceCapabilities(snapshot.publication()), snapshot.publication().binding());
+                coreResourceCapabilities(snapshot), snapshot.publication().binding());
             if (!projection.accepted() || !projection.live() && !projection.tombstoned()
                 && !(allowReadOnly && projection.readOnly())) return false;
             synchronized (catalogLifecycleLock) {
