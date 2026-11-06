@@ -21828,6 +21828,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return true;
         }
         cancelInitialViewportFit();
+        if (event.isPinch()) return super.mouseScrolled(event);
         double[] undistortedCoords = unDistortMouse(mouseX, mouseY);
         double[] worldMouse = screenToWorld(undistortedCoords[0], undistortedCoords[1]);
         int wx = (int) worldMouse[0];
