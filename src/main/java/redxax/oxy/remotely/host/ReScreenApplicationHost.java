@@ -68,7 +68,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
         MinecraftGameAssets current = gameAssets;
         if (Config.configManager instanceof RemotelyConfigManager remotelyConfigManager) {
             if (!(current instanceof SourceMinecraftGameAssets)) {
-                current = new SourceMinecraftGameAssets(MinecraftAssetsManager.get(remotelyConfigManager).getAssetSource());
+                current = new SourceMinecraftGameAssets(MinecraftAssetsManager.get(remotelyConfigManager, remotelyConfigManager.getApplicationDir()).getAssetSource());
                 gameAssets = current;
             }
             return current;

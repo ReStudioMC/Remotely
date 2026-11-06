@@ -190,7 +190,7 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     private void prepareAssets(RemotelyConfigManager config) {
-        assets = MinecraftAssetsManager.prepare(config).getAssetSource();
+        assets = MinecraftAssetsManager.prepare(config, config.getApplicationDir()).getAssetSource();
     }
 
     private void finishStartup() {
@@ -349,7 +349,7 @@ public class RemotelyEntry extends ReStudioEntry {
     private void requestMinecraftAssetsStartupProvision() {
         Screen current = ScreenManager.getInstance().getCurrentScreen();
         ReScreen screen = current instanceof ReScreen reScreen ? reScreen : null;
-        MinecraftAssetsManager.get(getRemotelyConfigManager()).requestStartupProvision(screen);
+        MinecraftAssetsManager.get(getRemotelyConfigManager(), getRemotelyConfigManager().getApplicationDir()).requestStartupProvision(screen);
     }
 
     private RemotelyConfigManager getRemotelyConfigManager() {
