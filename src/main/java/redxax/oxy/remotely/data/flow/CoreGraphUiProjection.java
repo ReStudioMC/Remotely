@@ -984,6 +984,7 @@ public final class CoreGraphUiProjection {
 
     private static JsonElement projectionJson(Object value) {
         if (value == null) return JsonNull.INSTANCE;
+        if (value instanceof ServerResourceLocator locator) return projectionJson(locator.canonicalValue());
         if (value instanceof String text) return new JsonPrimitive(text);
         if (value instanceof Number number) return new JsonPrimitive(number);
         if (value instanceof Boolean flag) return new JsonPrimitive(flag);

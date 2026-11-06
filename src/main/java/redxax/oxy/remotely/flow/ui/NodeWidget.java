@@ -4,6 +4,7 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
+import redxax.oxy.remotely.data.flow.PropertyFamilyPinModel;
 import redxax.oxy.remotely.data.flow.CoreRepeatableUiProjection;
 import redxax.oxy.remotely.data.flow.ReSyncGenericDescriptorProjection;
 import redxax.oxy.remotely.flow.data.FlowConnection;
@@ -257,6 +258,9 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private final String serverId;
     private final List<NodeDefinition.PinDefinition> inputs = new ArrayList<>();
     private final List<NodeDefinition.PinDefinition> outputs = new ArrayList<>();
+    private final Map<String, NodeDefinition.PinDefinition> propertyPins = new LinkedHashMap<>();
+    private Object propertyLiteralValue;
+    private String propertyLiteralText = "";
     private final NodeDefinition definition;
     private final Map<String, Widget> inputWidgets = new HashMap<>();
     private final Map<String, String> searchableSelectorValues = new HashMap<>();
@@ -1075,6 +1079,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
     private void createInputWidgets() {
         if (graph == null || nodeId == null) return;
+        updatePropertyPins();
 
         for (NodeDefinition.PinDefinition input : inputs) {
             if (!isInputWidgetEligible(input) || inputWidgets.containsKey(pinId(input))) {
@@ -1086,6 +1091,27 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             }
         }
         updatePinVisibility();
+    }
+
+    private void updatePropertyPins() {
+        if (!PropertyFamilyPinModel.enabled(definition)) return;
+        Object selected = presentationInputValue("property");
+        String property = selected instanceof String value ? value : PropertyFamilyPinModel.property(definition, Map.of());
+        boolean linked = isInputWired("property");
+        for (int index = 0; index < inputs.size(); index++) {
+            NodeDefinition.PinDefinition current = inputs.get(index);
+            String id = pinId(current);
+            if (!id.equals("value") && !id.equals("action")) continue;
+            NodeDefinition.PinDefinition declared = definition.getInputs().stream().filter(pin -> pinId(pin).equals(id)).findFirst().orElse(current);
+            NodeDefinition.PinDefinition effective = PropertyFamilyPinModel.effective(definition, declared, property, linked);
+            NodeDefinition.PinDefinition previous = propertyPins.put(id, effective);
+            if (previous != null && (!previous.getTypeRef().equals(effective.getTypeRef()) || !previous.getOptions().equals(effective.getOptions()))) {
+                WidgetCleanup.cleanup(inputWidgets.remove(id));
+                searchableSelectorValues.remove(id);
+                deferredInputValues.remove(id);
+            }
+            inputs.set(index, effective);
+        }
     }
 
     private void preflightOptionCatalogs() {
@@ -1201,7 +1227,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 return widget;
             }
             case MULTILINE -> {
-                String textValue = currentValue != null ? currentValue.toString() : "";
+                String textValue = literalInputText(input, currentValue);
                 return new TextAreaWidget.Builder()
                     .text(textValue)
                     .placeholder("")
@@ -1228,7 +1254,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private Widget buildTextInput(NodeDefinition.PinDefinition input, Object currentValue, String placeholder) {
-        String textValue = currentValue != null ? currentValue.toString() : "";
+        String textValue = literalInputText(input, currentValue);
         return new TextInputWidget.Builder()
             .text(textValue)
             .placeholder(placeholder != null ? placeholder : "")
@@ -1625,6 +1651,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             rejectInputValuePreview(mutation);
             return false;
         }
+        if (PropertyFamilyPinModel.enabled(definition) && input.getId().canonicalText().equals("property")) createInputWidgets();
         if (updateStringTemplatePins()) {
             createInputWidgets();
         }
@@ -2038,6 +2065,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         }
         if (widget instanceof TextAreaWidget textArea) {
             String value = textArea.getText();
+            if (PropertyFamilyPinModel.enabled(definition) && pinId(input).equals("value")) {
+                Object converted = value.isEmpty() ? null : convertLiteralValue(value, input);
+                return value.isEmpty() ? InputValueProposal.removal() : converted == null ? null : InputValueProposal.value(converted);
+            }
             return value.isEmpty() ? InputValueProposal.removal() : InputValueProposal.value(value);
         }
         if (widget instanceof ColorFieldWidget colorField) {
@@ -2440,7 +2471,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             return false;
         }
         Object value = presentationInputValue(pin);
-        String text = value != null ? value.toString() : "";
+        String text = literalInputText(input, value);
         reconcilingInputValues = true;
         try {
             if (widget instanceof TextInputWidget field) {
@@ -5080,10 +5111,30 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
     private Object convertLiteralValue(String value, NodeDefinition.PinDefinition definition) {
         FlowTypeRef typeRef = definition != null ? definition.getTypeRef() : null;
+        if (PropertyFamilyPinModel.enabled(this.definition) && pinId(definition).equals("value") && typeRef != null
+            && Set.of("map", "vector", "vector3").contains(typeRef.getTypeId())) {
+            try {
+                Object parsed = CanonicalJson.parse(value);
+                return parsed instanceof Map<?, ?> ? parsed : null;
+            } catch (RuntimeException invalid) {
+                return null;
+            }
+        }
         if (typeRef != null && "resource_reference".equals(typeRef.getTypeId())) {
             return canonicalResourceLocator(definition, value);
         }
         return convertValue(value, definition != null ? definition.getDataType() : FlowDataType.ANY);
+    }
+
+    private String literalInputText(NodeDefinition.PinDefinition input, Object value) {
+        if (!PropertyFamilyPinModel.enabled(definition) || !pinId(input).equals("value") || !(value instanceof Map<?, ?>)) {
+            return value == null ? "" : value.toString();
+        }
+        if (propertyLiteralValue != value) {
+            propertyLiteralText = CanonicalJson.canonicalize(value);
+            propertyLiteralValue = value;
+        }
+        return propertyLiteralText;
     }
 
     private boolean resourceReferenceInput(NodeDefinition.PinDefinition input) {

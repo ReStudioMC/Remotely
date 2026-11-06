@@ -22,6 +22,7 @@ import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.GraphNode;
+import restudio.resync.flow.graph.PropertyFamilyPins;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.ConnectionId;
 import restudio.resync.flow.identity.ContractRef;
@@ -38,6 +39,7 @@ import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.identity.UuidIdentity;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 import redxax.oxy.remotely.flow.data.FlowConnection;
 import redxax.oxy.remotely.flow.data.CustomContentGraphAdapter;
 import redxax.oxy.remotely.flow.data.FlowGraph;
@@ -161,12 +163,30 @@ public final class CoreGraphAuthoringAdapter {
         ContractRef<NodeId> definition = nodeReference(node.getType());
         CatalogCachePublication.Entry catalogEntry = requireCatalog(definition, context);
         JsonObject graph = newGraph(context);
-        graph.getAsJsonArray("nodes").add(newNode(identity.canonicalText(), node, definition, catalogEntry, context));
+        graph.getAsJsonArray("nodes").add(newNode(identity.canonicalText(), node, definition, catalogEntry, context, false));
         GraphDocument decoded = GraphDocumentCodec.INSTANCE.decode(CanonicalCodec.decodePermissive(graph.toString()));
         if (decoded.nodes().size() != 1 || !decoded.nodes().getFirst().instanceId().equals(identity)) {
             throw new IllegalArgumentException("The Core node could not be created with its exact identity.");
         }
         return decoded.nodes().getFirst();
+    }
+
+    public GraphNode updateNodeValue(GraphNode node, String pin, Object value, Context context, boolean linkedProperty) {
+        CatalogCachePublication.Entry entry = requireCatalog(node.definition(), context);
+        GraphDocument baseline = new GraphDocument(context.resource(), context.revision(), context.binding(), List.of(node), List.of());
+        JsonObject graph = JsonParser.parseString(GraphDocumentCodec.INSTANCE.encode(baseline).canonicalText()).getAsJsonObject();
+        JsonObject target = graph.getAsJsonArray("nodes").get(0).getAsJsonObject();
+        Map<String, Object> values = new LinkedHashMap<>();
+        node.values().forEach((id, configured) -> {
+            TypedValue typed = configured.value();
+            Object raw = typed.state() == TypedValue.State.LOCATOR ? typed.locator().canonicalValue()
+                : typed.value() instanceof ServerResourceLocator locator ? locator.canonicalValue()
+                : typed.hasValue() ? typed.value() : null;
+            values.put(id.canonicalText(), raw);
+        });
+        values.put(pin, value);
+        target.add("values", encodeValues(values, object(target, "values"), entry, context.resource().serverId(), linkedProperty, pin));
+        return GraphDocumentCodec.INSTANCE.decode(CanonicalCodec.decodePermissive(graph.toString())).nodes().getFirst();
     }
 
     public Result convert(FlowGraph graph, JsonObject authoritativePayload, Context context) {
@@ -288,6 +308,9 @@ public final class CoreGraphAuthoringAdapter {
             }
         }
         Map<String, FlowNode> currentNodes = current.getNodes() == null ? Map.of() : current.getNodes();
+        Set<String> linkedProperties = new LinkedHashSet<>();
+        if (current.getConnections() != null) current.getConnections().stream().filter(connection -> "property".equals(connection.getTargetPin()))
+            .forEach(connection -> linkedProperties.add(connection.getTargetNodeId()));
         Set<String> seen = new LinkedHashSet<>();
         for (Map.Entry<String, FlowNode> entry : currentNodes.entrySet()) {
             String id = requireCanonicalUuid(entry.getKey(), "node instance ID");
@@ -299,9 +322,9 @@ public final class CoreGraphAuthoringAdapter {
             CatalogCachePublication.Entry catalogEntry = requireCatalog(definition, context);
             JsonObject target = byId.get(id);
             if (target == null) {
-                target = newNode(id, node, definition, catalogEntry, context);
+                target = newNode(id, node, definition, catalogEntry, context, linkedProperties.contains(id));
             } else {
-                patchExistingNode(target, node, definition, catalogEntry, context);
+                patchExistingNode(target, node, definition, catalogEntry, context, linkedProperties.contains(id));
             }
             byId.put(id, target);
         }
@@ -313,14 +336,14 @@ public final class CoreGraphAuthoringAdapter {
     }
 
     private JsonObject newNode(String id, FlowNode node, ContractRef<NodeId> definition,
-                               CatalogCachePublication.Entry catalogEntry, Context context) {
+                               CatalogCachePublication.Entry catalogEntry, Context context, boolean linkedProperty) {
         JsonObject output = new JsonObject();
         output.addProperty("instanceId", id);
         output.add("definition", GSON.toJsonTree(definition.canonicalValue()));
         int version = catalogEntry != null ? descriptorSchemaVersion(catalogEntry)
             : node.getVersion() > 0 ? node.getVersion() : 1;
         output.addProperty("definitionVersion", version);
-        output.add("values", encodeNewValues(contentPinValues(node, context), catalogEntry, context.resource().serverId()));
+        output.add("values", encodeNewValues(contentPinValues(node, context), catalogEntry, context.resource().serverId(), linkedProperty));
         output.add("inspector", descriptorInspectorDefaults(catalogEntry));
         output.add("branches", new JsonArray());
         output.add("repeatables", descriptorRepeatableDefaults(catalogEntry));
@@ -344,7 +367,7 @@ public final class CoreGraphAuthoringAdapter {
     }
 
     private void patchExistingNode(JsonObject target, FlowNode node, ContractRef<NodeId> definition,
-                                   CatalogCachePublication.Entry catalogEntry, Context context) {
+                                   CatalogCachePublication.Entry catalogEntry, Context context, boolean linkedProperty) {
         String expectedType = definitionText(object(target, "definition"));
         if (!definition.canonicalText().equals(expectedType)) {
             throw new IllegalArgumentException("Replacing a Core node definition would discard typed node state.");
@@ -352,7 +375,7 @@ public final class CoreGraphAuthoringAdapter {
         target.addProperty("definitionVersion", node.getVersion() > 0 ? node.getVersion() : 1);
         target.add("position", position(node));
         target.add("values", encodeValues(contentPinValues(node, context), object(target, "values"), catalogEntry,
-            context.resource().serverId()));
+            context.resource().serverId(), linkedProperty));
         mergeUnknown(target, node.getOpaqueProperties(), NODE_FIELDS);
         patchContentInputs(target, node, context);
     }
@@ -381,9 +404,18 @@ public final class CoreGraphAuthoringAdapter {
     }
 
     private JsonObject encodeValues(Map<String, Object> values, JsonObject baselineValues,
-                                     CatalogCachePublication.Entry catalogEntry, ServerId serverId) {
+                                     CatalogCachePublication.Entry catalogEntry, ServerId serverId, boolean linkedProperty) {
+        return encodeValues(values, baselineValues, catalogEntry, serverId, linkedProperty, null);
+    }
+
+    private JsonObject encodeValues(Map<String, Object> values, JsonObject baselineValues,
+                                     CatalogCachePublication.Entry catalogEntry, ServerId serverId, boolean linkedProperty, String editedPin) {
         Map<String, JsonObject> descriptorTypes = descriptorPinTypes(catalogEntry);
         Map<String, Object> current = values == null ? Map.of() : values;
+        JsonObject selectedType = linkedProperty ? null : propertyType(catalogEntry, current, baselineValues);
+        if (selectedType != null) descriptorTypes.put("value", selectedType);
+        boolean family = propertyFamily(catalogEntry);
+        if (family && !linkedProperty) current = propertyValues(catalogEntry, current, baselineValues, selectedType);
         JsonObject output = new JsonObject();
         for (Map.Entry<String, Object> entry : current.entrySet()) {
             if (entry.getKey() == null || entry.getKey().isBlank()) {
@@ -391,6 +423,12 @@ public final class CoreGraphAuthoringAdapter {
             }
             JsonObject baselinePin = baselineValues == null ? null : object(baselineValues, entry.getKey());
             JsonObject typedBaseline = baselinePin == null ? null : object(baselinePin, "value");
+            if (family && entry.getKey().equals("value") && typedBaseline != null
+                && !sameJson(object(typedBaseline, "type"), descriptorTypes.get("value"))) {
+                if (!linkedProperty && !entry.getKey().equals(editedPin)
+                    && sameJson(projectedValue(typedBaseline), GSON.toJsonTree(entry.getValue()))) continue;
+                typedBaseline = null;
+            }
             JsonObject type = typedBaseline == null ? descriptorTypes.get(entry.getKey()) : object(typedBaseline, "type");
             if (type == null) {
                 throw new IllegalArgumentException("The active catalog has no typed definition for pin " + entry.getKey());
@@ -409,11 +447,56 @@ public final class CoreGraphAuthoringAdapter {
     }
 
     private JsonObject encodeNewValues(Map<String, Object> values, CatalogCachePublication.Entry catalogEntry,
-                                       ServerId serverId) {
+                                       ServerId serverId, boolean linkedProperty) {
         JsonObject output = descriptorPinDefaults(catalogEntry);
-        JsonObject explicit = encodeValues(values, output, catalogEntry, serverId);
+        JsonObject explicit = encodeValues(values, output, catalogEntry, serverId, linkedProperty);
         explicit.entrySet().forEach(entry -> output.add(entry.getKey(), entry.getValue()));
         return output;
+    }
+
+    private JsonObject propertyType(CatalogCachePublication.Entry entry, Map<String, Object> values, JsonObject baseline) {
+        if (entry == null) return null;
+        JsonObject descriptor = parseDescriptor(entry);
+        JsonObject metadata = object(descriptor, "metadata");
+        if (metadata == null || !PropertyFamilyPins.enabled(GSON.fromJson(metadata, Map.class))) return null;
+        Object selected = values.get("property");
+        if (!(selected instanceof String)) {
+            JsonObject pin = baseline == null ? null : object(baseline, "property");
+            JsonObject typed = pin == null ? null : object(pin, "value");
+            selected = typed == null ? null : text(typed, "value");
+        }
+        if (!(selected instanceof String property)) return null;
+        for (JsonElement element : descriptor.getAsJsonArray("pins")) {
+            JsonObject pin = element.getAsJsonObject();
+            JsonObject presentation = object(pin, "presentation");
+            JsonObject visible = presentation == null ? null : object(presentation, "visibleWhen");
+            if ("output".equals(text(pin, "direction")) && visible != null && property.equals(text(visible, "property"))) return coreType(pin.get("type"));
+        }
+        return null;
+    }
+
+    private boolean propertyFamily(CatalogCachePublication.Entry entry) {
+        if (entry == null) return false;
+        JsonObject metadata = object(parseDescriptor(entry), "metadata");
+        return metadata != null && PropertyFamilyPins.enabled(GSON.fromJson(metadata, Map.class));
+    }
+
+    private Map<String, Object> propertyValues(CatalogCachePublication.Entry entry, Map<String, Object> values,
+                                                JsonObject baseline, JsonObject selectedType) {
+        JsonObject metadata = object(parseDescriptor(entry), "metadata");
+        JsonObject config = metadata == null ? null : object(metadata, "handlerConfig");
+        if (config == null || !"set".equals(text(config, "action"))) return values;
+        Object property = values.get("property");
+        if (!(property instanceof String)) {
+            JsonObject pin = baseline == null ? null : object(baseline, "property");
+            JsonObject typed = pin == null ? null : object(pin, "value");
+            property = typed == null ? null : text(typed, "value");
+        }
+        if (!(property instanceof String selected) || selected.isBlank()) return values;
+        Map<String, Object> result = new LinkedHashMap<>(values);
+        result.put("action", selectedType == null ? "do" : "set");
+        if (selectedType == null) result.remove("value");
+        return result;
     }
 
     private JsonObject descriptorPinDefaults(CatalogCachePublication.Entry entry) {
@@ -637,6 +720,16 @@ public final class CoreGraphAuthoringAdapter {
         JsonObject output = baseline.deepCopy();
         JsonElement projected = projectedValue(baseline);
         JsonElement current = GSON.toJsonTree(value);
+        JsonObject type = object(baseline, "type");
+        if (value != null && resourceLikeType(type)) {
+            JsonObject locator = canonicalLocator(type, current, serverId);
+            output.remove("value");
+            output.remove("locator");
+            output.remove("variantId");
+            output.addProperty("state", "locator");
+            output.add("locator", locator);
+            return output;
+        }
         if (sameJson(projected, current)) {
             return output;
         }
@@ -645,16 +738,6 @@ public final class CoreGraphAuthoringAdapter {
             output.remove("locator");
             output.remove("variantId");
             output.addProperty("state", "null");
-            return output;
-        }
-        JsonObject type = object(baseline, "type");
-        if (isResourceType(type)) {
-            JsonObject locator = canonicalLocator(type, current, serverId);
-            output.remove("value");
-            output.remove("locator");
-            output.remove("variantId");
-            output.addProperty("state", "locator");
-            output.add("locator", locator);
             return output;
         }
         output.remove("value");
@@ -695,7 +778,7 @@ public final class CoreGraphAuthoringAdapter {
             output.addProperty("state", "null");
             return output;
         }
-        if (isResourceType(type)) {
+        if (resourceLikeType(type)) {
             output.addProperty("state", "locator");
             output.add("locator", canonicalLocator(type, material, serverId));
         } else {
@@ -1463,8 +1546,10 @@ public final class CoreGraphAuthoringAdapter {
     }
 
     private static JsonObject canonicalLocator(JsonObject type, JsonElement value, ServerId serverId) {
-        JsonObject resourceType = object(type, "resourceType");
-        if (!isResourceType(type) || resourceType == null || value == null || !value.isJsonObject()) {
+        JsonObject selected = type;
+        while (selected != null && "optional".equalsIgnoreCase(text(selected, "kind"))) selected = object(selected, "element");
+        JsonObject resourceType = selected == null ? null : object(selected, "resourceType");
+        if (!isResourceType(selected) || resourceType == null || value == null || !value.isJsonObject()) {
             throw new IllegalArgumentException("A resource pin requires a complete canonical locator.");
         }
         try {

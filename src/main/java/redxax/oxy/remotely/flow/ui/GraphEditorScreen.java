@@ -25,6 +25,7 @@ import redxax.oxy.remotely.data.flow.CoreGraphAuthoringAdapter;
 import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
 import redxax.oxy.remotely.data.flow.CoreGraphLiveWorkspace;
 import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
+import redxax.oxy.remotely.data.flow.PropertyFamilyPinModel;
 import restudio.resync.flow.workspace.CoreGraphWorkspacePatch;
 import restudio.resync.flow.workspace.CoreFunctionSourcePatch;
 import redxax.oxy.remotely.data.flow.CoreRepeatableUiProjection;
@@ -6882,6 +6883,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     return false;
                 }
                 current.removeNodeValue(identity, pinId);
+                if (pinId.canonicalText().equals("property")) adaptCorePropertyValues(current, identity);
                 pruneCoreStringTemplateConnections(current, identity, previous.value(), null);
                 return true;
             }, identity.canonicalText());
@@ -6902,6 +6904,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 }
                 current.setNodeValue(identity, new PinValue(pinId, exact,
                     currentValue != null ? currentValue.unknown() : OpaqueData.empty()));
+                if (pinId.canonicalText().equals("property")) adaptCorePropertyValues(current, identity);
                 pruneCoreStringTemplateConnections(current, identity,
                     currentValue != null ? currentValue.value() : null, exact);
                 return true;
@@ -6939,7 +6942,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return commitPreparedCoreWidgetMutation(prepared, identity.canonicalText(), mutation);
         }
         ServerId resourceServer = session.resource() != null ? session.resource().serverId() : null;
-        TypedValue replacement = coreTypedValue(previous.value(), mutation.value(), resourceServer);
+        FlowNode projectedNode = graph == null ? null : graph.getNodes().get(nodeId);
+        NodeDefinition propertyDefinition = projectedNode == null ? null : resolveAuthoritativeNodeDefinition(projectedNode.getType());
+        TypeExpr selectedType = pinId.canonicalText().equals("value") && PropertyFamilyPinModel.enabled(propertyDefinition) ? corePinType(nodeId, pinId) : null;
+        TypedValue previousValue = selectedType != null && !selectedType.equals(previous.value().type())
+            ? TypedValue.absent(selectedType) : previous.value();
+        TypedValue replacement = coreTypedValue(previousValue, mutation.value(), resourceServer);
         if (replacement == null) {
             coreOperationUnavailable("Node Values");
             refreshCoreProjection();
@@ -6953,16 +6961,44 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return false;
             }
             TypedValue currentReplacement = currentValue != null
-                ? coreTypedValue(currentValue.value(), mutation.value(), resourceServer) : replacement;
+                ? coreTypedValue(selectedType != null && !selectedType.equals(currentValue.value().type())
+                    ? TypedValue.absent(selectedType) : currentValue.value(), mutation.value(), resourceServer) : replacement;
             if (currentReplacement == null) {
                 return false;
             }
             current.setNodeValue(identity, new PinValue(pinId, currentReplacement,
                 currentValue != null ? currentValue.unknown() : previous.unknown()));
+            if (pinId.canonicalText().equals("property")) adaptCorePropertyValues(current, identity);
             pruneCoreStringTemplateConnections(current, identity,
                 currentValue != null ? currentValue.value() : null, currentReplacement);
             return true;
         }, identity.canonicalText());
+    }
+
+    private void adaptCorePropertyValues(CoreGraphEditorSession session, NodeInstanceId identity) {
+        GraphNode node = coreNode(session, identity.canonicalText());
+        FlowNode projected = graph == null ? null : graph.getNodes().get(identity.canonicalText());
+        NodeDefinition definition = projected == null ? null : resolveAuthoritativeNodeDefinition(projected.getType());
+        if (node == null || !PropertyFamilyPinModel.enabled(definition)
+            || session.graphDocument().connections().stream().anyMatch(connection -> connection.target().nodeId().equals(identity)
+                && connection.target().pinId().canonicalText().equals("property"))) return;
+        Map<String, Object> values = new LinkedHashMap<>();
+        node.values().forEach((id, value) -> values.put(id.canonicalText(), coreTypedValueObject(value.value())));
+        String property = PropertyFamilyPinModel.property(definition, values);
+        NodeDefinition.PinDefinition action = definition.getInputs().stream().filter(pin -> pin.getId().canonicalText().equals("action")).findFirst().orElse(null);
+        if (action == null) return;
+        List<String> allowed = PropertyFamilyPinModel.actions(definition, property, action.getOptions());
+        Object current = values.getOrDefault("action", action.getDefaultValue());
+        if (!allowed.isEmpty() && !allowed.contains(current)
+            && session.graphDocument().connections().stream().noneMatch(connection -> connection.target().nodeId().equals(identity)
+                && connection.target().pinId().canonicalText().equals("action"))) {
+            session.setNodeValue(identity, PinId.of("action"), TypedValue.value(StringTemplatePins.STRING, allowed.getFirst()));
+        }
+        NodeDefinition.PinDefinition selected = PropertyFamilyPinModel.output(definition, property);
+        PinValue value = node.values().get(PinId.of("value"));
+        if (value != null && (allowed.equals(List.of("do")) || selected != null && !selected.getTypedType().equals(value.value().type()))) {
+            session.removeNodeValue(identity, PinId.of("value"));
+        }
     }
 
     private static void pruneCoreStringTemplateConnections(CoreGraphEditorSession session, NodeInstanceId nodeId,
@@ -7044,7 +7080,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return null;
         }
         return Stream.concat(definition.getInputs().stream(), definition.getOutputs().stream())
-            .filter(pin -> pinId.equals(pin.getId())).map(NodeDefinition.PinDefinition::getTypedType)
+            .filter(pin -> pinId.equals(pin.getId()))
+            .map(pin -> PropertyFamilyPinModel.effective(definition, pin,
+                PropertyFamilyPinModel.property(definition, flowNode.getInputValues()), graph.getConnections().stream()
+                    .anyMatch(connection -> connection.getTargetNodeId().equals(nodeId) && connection.getTargetPin().equals("property"))))
+            .map(NodeDefinition.PinDefinition::getTypedType)
             .filter(Objects::nonNull).findFirst().orElse(null);
     }
 

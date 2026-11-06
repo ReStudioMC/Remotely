@@ -7,6 +7,7 @@ import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.data.FlowTypeRef;
 import redxax.oxy.remotely.flow.registry.NodeDefinition;
 import restudio.resync.flow.identity.PinId;
+import restudio.resync.flow.graph.PropertyFamilyPins;
 import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
@@ -54,6 +55,9 @@ public final class ReSyncGenericWidgetCapabilities {
             NodeDefinition.Builder builder = new NodeDefinition.Builder(id, displayName, category)
                 .owner(owner)
                 .description(firstText(projection.descriptor(), "description"));
+            if (projection.descriptor().get("metadata") instanceof Map<?, ?> metadata && PropertyFamilyPins.enabled(metadata)) {
+                builder.handlerConfig(Map.of("propertyFamily", true));
+            }
             Object priority = nodeProperty(projection.descriptor(), "priority");
             if (priority instanceof Number number) {
                 builder.priority(number.intValue());
