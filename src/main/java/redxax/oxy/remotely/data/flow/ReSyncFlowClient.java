@@ -5,6 +5,7 @@ import restudio.rebase.resync.ReSyncFrameCodec;
 
 import java.time.Duration;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskIdentities;
@@ -11171,6 +11172,7 @@ public class ReSyncFlowClient {
     }
 
     private void probePlayerClock(ConnectionSource source, long ticket) {
+        if (!Presentation.active()) return;
         PlayerClockProbe probe;
         synchronized (this) {
             if (ticket != playerClockEpoch || playerClockSource != source) return;

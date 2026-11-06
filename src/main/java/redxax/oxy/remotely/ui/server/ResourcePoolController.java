@@ -9,6 +9,7 @@ import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.restudio.live.LiveSession;
 import restudio.rebase.restudio.live.ReactorSessions;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.ScreenManager;
 
@@ -30,6 +31,7 @@ public final class ResourcePoolController {
     private static final int MAX_POLLS = 120;
     private static final Duration AVAILABILITY_REFRESH = Duration.ofSeconds(7);
     private static final Duration LIVE_RECONCILE = Duration.ofSeconds(30);
+    private static final Duration HIDDEN_REFRESH = Duration.ofSeconds(60);
 
     public record PageState(int nextPage, boolean hasMore, boolean loading, String message) {
         public PageState {
@@ -802,7 +804,7 @@ public final class ResourcePoolController {
                 pollTask = null;
                 if (pending) polls++;
                 refresh(false);
-            }, liveReady ? LIVE_RECONCILE : pending ? Duration.ofSeconds(3) : AVAILABILITY_REFRESH);
+            }, !Presentation.active() ? HIDDEN_REFRESH : liveReady ? LIVE_RECONCILE : pending ? Duration.ofSeconds(3) : AVAILABILITY_REFRESH);
             scheduling[0] = false;
             pollTask = scheduled;
         } catch (RuntimeException failure) {
