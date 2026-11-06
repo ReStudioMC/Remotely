@@ -4,21 +4,27 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
+import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
-import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
+import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.platform.input.ReTextInputEvent;
+import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.TitledRowWidget;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScreen {
-    private final CodeEditorWidget contentEditor;
+    private final TextAreaWidget contentEditor;
+    private TextAreaWidget colorsEditor;
     private boolean syncingEditor;
+    private boolean syncingColors;
     private int workspaceWidth;
     private int workspaceHeight;
 
@@ -27,8 +33,9 @@ public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScree
         if (jsonText("kind").isBlank()) {
             this.resource.addProperty("kind", "animation");
         }
-        contentEditor = new CodeEditorWidget(0, 0, 320, 180);
-        contentEditor.setShowLineNumbers(true);
+        contentEditor = new TextAreaWidget(0, 0, 320, 180);
+        contentEditor.setShowLineNumbers(false);
+        contentEditor.setLanguage("plain");
         contentEditor.onChange = value -> writeCentralContent(contentEditor.getText());
         syncCentralEditor();
     }
@@ -77,13 +84,27 @@ public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScree
     }
 
     @Override
-    protected boolean customCodeField(String field) {
-        return "colorsText".equals(field);
+    protected AnimatedWidget customFieldRow(String field, String label, int rowWidth) {
+        if (!"colorsText".equals(field)) return null;
+        int height = dynamicCodeFieldHeight(field);
+        colorsEditor = new TextAreaWidget.Builder().text(jsonPathText(field)).placeholder("One Color Per Line")
+            .size(rowWidth, height).onChange(value -> { if (!syncingColors) putJsonText(field, value); }).build();
+        colorsEditor.setShowLineNumbers(false);
+        colorsEditor.setLanguage("plain");
+        ReSyncStudioPanelState.disableEntrance(colorsEditor);
+        return new TitledRowWidget.Builder().title(label).description(jsonResourceDescription(field, label))
+            .size(rowWidth, height + 18).gap(4).addWidget(colorsEditor).build();
     }
 
     @Override
-    protected int customCodeFieldHeight(String field) {
-        return customCodeField(field) ? dynamicCodeFieldHeight(field) : -1;
+    protected void refreshResourcePanelFields() {
+        super.refreshResourcePanelFields();
+        if (colorsEditor == null || colorsEditor.isFocused()) return;
+        String value = jsonPathText("colorsText");
+        if (Objects.equals(colorsEditor.getText(), value)) return;
+        syncingColors = true;
+        try { colorsEditor.setText(value); }
+        finally { syncingColors = false; }
     }
 
     @Override

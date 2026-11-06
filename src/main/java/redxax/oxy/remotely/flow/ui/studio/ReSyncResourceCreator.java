@@ -460,8 +460,22 @@ public final class ReSyncResourceCreator {
             }
             return;
         }
+        String resourceTemplate = ReSyncResourceDragPayload.FLOW.equals(type) ? template : null;
+        if (ReSyncResourceDragPayload.TEXT_TEMPLATE.equals(type) && template != null && !template.isBlank()) {
+            try {
+                JsonObject document = JsonParser.parseString(template).getAsJsonObject();
+                document.addProperty("id", id);
+                document.addProperty("displayName", name);
+                document.addProperty("folder", intent.path());
+                resourceTemplate = document.toString();
+            } catch (RuntimeException exception) {
+                traceUiCreation(serverId, type, id, "create_rejected", "text_template_invalid", startedAt);
+                Notification.error("Resource Creation Failed", "Text Animation Is Invalid", exception);
+                return;
+            }
+        }
         FlowManager.CreationAdmission admission = manager.beginResourceCreation(serverId, resourceType, id,
-            ReSyncResourceDragPayload.FLOW.equals(type) ? template : null, intent,
+            resourceTemplate, intent,
             ReSyncResourceDragPayload.COMMAND.equals(type) ? name : null,
             result -> {
                 traceCreationProjection(manager, serverId, resourceType, id, result,
