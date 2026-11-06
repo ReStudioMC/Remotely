@@ -16506,29 +16506,7 @@ public class FlowManager {
     private void hydrateProjectMetadata(String serverId, ReSyncProjectMetadata metadata) {
         metadata.setServerId(serverId);
         metadata.ensureDefaultFolders();
-        boolean deduplicatedResources = metadata.deduplicateResources();
-        boolean removedMissingGraphs = metadata.getResources().removeIf(resource -> {
-            ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.getType()) : null;
-            return type != null && type.isGraph() && resource.getId() != null
-                && missingFromAuthoritativeGraphList(serverId, type, resource.getId());
-        });
-        boolean removedCorruptCommands = metadata.getResources().removeIf(resource -> resource != null
-            && ReSyncResourceDragPayload.COMMAND.equals(resource.getType())
-            && isCommandFlowIdentityBlocked(serverId, resource.getId()));
-        if (removedCorruptCommands) {
-            synchronized (triggerBindingsLock) {
-                List<TriggerBinding> bindings = triggerBindings.computeIfAbsent(serverId, id -> new ArrayList<>());
-                bindings.removeIf(binding -> binding != null
-                    && binding.getType() == TriggerType.COMMAND
-                    && isCommandFlowIdentityBlocked(serverId, binding.getFlowId()));
-            }
-        }
-        if ((removedCorruptCommands || deduplicatedResources || removedMissingGraphs) && canPersistProjectMetadata(serverId)) {
-            persistProjectMetadata(serverId, metadata);
-            if (removedCorruptCommands) {
-                sendTriggerUpdate(serverId);
-            }
-        }
+        metadata.deduplicateResources();
     }
 
     public boolean isPlayerTrackingConnected(String serverId) {
