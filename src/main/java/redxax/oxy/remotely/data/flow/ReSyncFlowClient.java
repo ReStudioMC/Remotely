@@ -483,7 +483,8 @@ public class ReSyncFlowClient {
         HANDSHAKE_REJECTED,
         PROTOCOL_MISMATCH,
         RUNTIME_VERSION_MISMATCH,
-        ACCESS_DENIED
+        ACCESS_DENIED,
+        DISPLACED
     }
     private final BrowserSafeState.ReferenceValue<Object> wsClient = new BrowserSafeState.ReferenceValue<>();
     private final BrowserSafeState.BooleanValue authenticated = new BrowserSafeState.BooleanValue(false);
@@ -3210,6 +3211,7 @@ public class ReSyncFlowClient {
             case PROTOCOL_MISMATCH -> "ReSync Protocol Mismatch. Update ReSync And Remotely";
             case RUNTIME_VERSION_MISMATCH -> "ReSync Runtime Version Mismatch. Update ReSync And Remotely";
             case HANDSHAKE_REJECTED -> "ReSync Connection Rejected";
+            case DISPLACED -> "This Server Is Connected In Another Remotely Window";
             default -> "ReSync Endpoint Unreachable";
         };
     }
@@ -3230,7 +3232,9 @@ public class ReSyncFlowClient {
         if (!text.isBlank() && frameTransport != null && frameTransport.state() == ReSyncFrameTransport.State.FAILED) {
             logger().operation("Connect").with("reason", boundedCoreDiagnostic(text)).warn("ReSync Relay Failed");
         }
-        if (text.contains("Ticket Expired") || text.contains("Access Denied") || text.contains("Unauthorized")
+        if (text.contains("Duplicate client replaced")) {
+            connectionFailure.set(ConnectionFailure.DISPLACED);
+        } else if (text.contains("Ticket Expired") || text.contains("Access Denied") || text.contains("Unauthorized")
             || text.contains("Invalid API key") || text.contains("Invalid client id") || text.contains("No Permission")) {
             connectionFailure.set(ConnectionFailure.ACCESS_DENIED);
         } else if (text.contains("Protocol") || text.contains("Invalid ReSync Frame")

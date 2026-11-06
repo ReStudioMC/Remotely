@@ -1948,6 +1948,7 @@ public class FlowManager {
                     case ACCESS_DENIED -> "ReSync Access Denied. Check This Server's API Key";
                     case PROTOCOL_MISMATCH, RUNTIME_VERSION_MISMATCH -> "Update ReSync And Remotely To Use This Server";
                     case HANDSHAKE_REJECTED -> "This Server Rejected The Resource Connection";
+                    case DISPLACED -> "This Server Is Connected In Another Remotely Window";
                     default -> "Resource Connection Is Unavailable";
                 });
             }
@@ -2485,6 +2486,7 @@ public class FlowManager {
             case PROTOCOL_MISMATCH, RUNTIME_VERSION_MISMATCH -> "The ReSync protocol is incompatible. Update ReSync and Remotely.";
             case HANDSHAKE_REJECTED -> "The server rejected the ReSync handshake. Check the server ReSync configuration.";
             case ENDPOINT_UNREACHABLE -> "The ReSync endpoint is unreachable. Check that the server and ReSync are running.";
+            case DISPLACED -> "Another Remotely window connected to this server with the same identity. Close the other window or reopen this server here.";
             case NONE -> client.handshakeObservation().authenticated()
                 ? "ReSync authenticated but did not acknowledge a current typed catalog before the connection deadline. Check the server ReSync version and catalog status."
                 : "The ReSync connection did not authenticate before the connection deadline. Check that the server and ReSync are running.";
