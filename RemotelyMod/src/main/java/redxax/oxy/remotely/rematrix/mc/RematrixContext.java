@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.rematrix.mc;
 
+import redxax.restudio.Remodel.minecraft.MinecraftScene;
+
 import com.mojang.authlib.GameProfile;
 import com.mojang.blaze3d.platform.NativeImage;
 //#if MC >= 1.21.4
@@ -366,6 +368,10 @@ public final class RematrixContext implements ReContext {
 
     @Override public void drawItem(Object item, int x, int y, int z) {
         drawItemModel(item, x, y, z, 1, 0, 0, false);
+    }
+
+    @Override public void drawMinecraftScene(MinecraftScene scene, int x, int y, int width, int height) {
+        modelStatus = MinecraftModels.scene(this, scene, x, y, width, height).status();
     }
 
     @Override public void drawItemPreview(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean paused) {

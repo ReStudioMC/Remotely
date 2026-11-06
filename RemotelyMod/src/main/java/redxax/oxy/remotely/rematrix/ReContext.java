@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.rematrix;
 
+import redxax.restudio.Remodel.minecraft.MinecraftScene;
+
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
 import redxax.restudio.Remodel.api.ModelDraw;
 import redxax.restudio.Remodel.graphics.ModelViewport;
@@ -28,6 +30,10 @@ public interface ReContext {
     default void drawMinecraftItemTooltip(Object item, MinecraftTooltip fallback, int mouseX, int mouseY, int screenWidth, int screenHeight) {
         drawMinecraftTooltip(fallback, mouseX, mouseY, screenWidth, screenHeight);
     }
+    default void drawMinecraftScene(MinecraftScene scene, int x, int y, int width, int height) {
+        throw new UnsupportedOperationException("Minecraft Scenes Are Unavailable");
+    }
+
     default void drawItemPreview(Object item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean paused) {
         drawItem(item, x, y, z);
     }

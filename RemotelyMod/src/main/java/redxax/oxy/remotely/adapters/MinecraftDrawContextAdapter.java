@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.adapters;
 
+import redxax.restudio.Remodel.minecraft.MinecraftScene;
+
 import org.jetbrains.annotations.NotNull;
 import net.minecraft.util.FormattedCharSequence;
 import org.joml.Matrix4f;
@@ -358,6 +360,12 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     public void drawMinecraftItemTooltip(Object item, MinecraftTooltip fallback, int mouseX, int mouseY, int screenWidth, int screenHeight) {
         flushText();
         ctx.drawMinecraftItemTooltip(item, fallback, mouseX, mouseY, screenWidth, screenHeight);
+    }
+
+    @Override
+    public void drawMinecraftScene(MinecraftScene scene, int x, int y, int width, int height) {
+        flushText();
+        if (ctx instanceof RematrixContext mc) mc.drawMinecraftScene(scene, x, y, width, height);
     }
 
     @Override

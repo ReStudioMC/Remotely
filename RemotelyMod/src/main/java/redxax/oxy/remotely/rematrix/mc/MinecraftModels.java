@@ -18,6 +18,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftItemRenderer;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderAccess;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftScene;
 import redxax.restudio.Remodel.minecraft.RenderAvailability;
 import restudio.rescreen.game.MinecraftRenderScope;
 import restudio.rescreen.platform.ClipRect;
@@ -131,6 +132,16 @@ public final class MinecraftModels {
             else owner.items.drawItem(item, padding, padding, 0);
             return RenderAvailability.READY;
         });
+    }
+
+    static Result scene(RematrixContext context, MinecraftScene scene, int x, int y, int width, int height) {
+        Owner owner = owner();
+        if (owner == null) return new Result(ModelStatus.UNAVAILABLE, null, OWNER_CAPACITY);
+        Admission admission = owner.admission(new ObjectIdentity(scene), 5);
+        return capture(context, admission, x, y, 0, width, height, context.modelScale(), () -> {
+            owner.entities.drawScene(scene, 0, 0, width, height);
+            return RenderAvailability.READY;
+        }, context.modelClip());
     }
 
     static Result entity(RematrixContext context, MinecraftRenderEntity entity, int x, int y, int z, int size, float yaw, float pitch,
