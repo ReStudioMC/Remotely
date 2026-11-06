@@ -14,6 +14,7 @@ import restudio.rebase.Rebase;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.platform.jvm.JvmRebasePlatform;
+import restudio.rebase.platform.jvm.DesktopReStudioHost;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rebase.restudio.ReStudio;
@@ -125,6 +126,7 @@ public class RemotelyInit {
     }
 
     private static Common prepareWindow(RemotelyApplication application, LogConsole console) {
+        DesktopReStudioHost.install();
         Common current = common;
         if (current != null) return current;
 

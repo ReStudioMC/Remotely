@@ -40,6 +40,7 @@ import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.platform.jvm.DesktopControllerUpdates;
 import restudio.rebase.platform.jvm.JvmClock;
+import restudio.rebase.platform.jvm.DesktopReStudioHost;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rebase.platform.jvm.JvmWebSocketTransport;
 import restudio.rebase.restudio.AuthStateListener;

@@ -65,7 +65,7 @@ class NetworkRepairTest {
         Instance lobby = instance("lobby", ModLoader.PAPER, 40001);
         Files.writeString(Path.of(proxy.getPath()).resolve("velocity.toml"), "config-version = \"2.9\"\nforced-hosts = {}\n[servers]\ntry = []\n[forced-hosts]\n");
         DesktopNetworkManager manager = new DesktopNetworkManager(directory.resolve("app"));
-        try (AutoCloseable credentials = CredentialsManager.useStoresForTests(null, new FallbackCredentialStore(directory.resolve("credentials.store"), directory.resolve("credential.key")), false)) {
+        try (AutoCloseable credentials = HostCredentialStore.useStoresForTests(null, new FallbackCredentialStore(directory.resolve("credentials.store"), directory.resolve("credential.key")), false)) {
             NetworkDefinition base = definition(proxy, lobby);
             manager.save(base);
             if (mode == ForwardingMode.MODERN) {
@@ -90,7 +90,7 @@ class NetworkRepairTest {
             assertEquals(NetworkJobStatus.SUCCEEDED, second.status(), second.message());
             assertEquals(repaired, manager.getNetwork(base.networkId()).orElseThrow());
             assertEquals(key, Files.readString(Path.of(proxy.getPath()).resolve("forwarding.secret")).trim());
-            try (AutoCloseable restartedCredentials = CredentialsManager.useStoresForTests(null, new FallbackCredentialStore(directory.resolve("credentials.store"), directory.resolve("credential.key")), false)) {
+            try (AutoCloseable restartedCredentials = HostCredentialStore.useStoresForTests(null, new FallbackCredentialStore(directory.resolve("credentials.store"), directory.resolve("credential.key")), false)) {
                 manager.reload();
                 assertEquals(repaired, manager.getNetwork(base.networkId()).orElseThrow());
                 assertEquals(key, manager.getSecretStore().resolveForwardingSecret(repaired.forwarding().secretReference()));
