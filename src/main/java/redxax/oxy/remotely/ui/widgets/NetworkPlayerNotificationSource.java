@@ -15,6 +15,10 @@ final class NetworkPlayerNotificationSource {
     private static final long MAXIMUM_CLOCK_SKEW_MS = 5_000L;
     private final Map<String, Long> handledEvents = new HashMap<>();
 
+    public synchronized void clear() {
+        handledEvents.clear();
+    }
+
     public synchronized Optional<NetworkPlayerLifecycle> accept(NetworkEvent event, long now) {
         handledEvents.entrySet().removeIf(entry -> entry.getValue() <= now);
         if (event == null || !NetworkEventTopics.PLAYER_LIFECYCLE.equals(event.channel()) || handledEvents.containsKey(event.eventId())) return Optional.empty();
