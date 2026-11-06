@@ -16,6 +16,7 @@ import restudio.resync.flow.workspace.LiveDocumentChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Listener {
@@ -34,6 +35,7 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     private long retryAt;
     private final Consumer<ReSyncWorkspaceClient.Awareness> awareness;
     private final Consumer<List<ReSyncWorkspaceClient.Awareness>> awarenessReplacement;
+    private final Runnable changed;
     private final Object awarenessGate = new Object();
     private volatile long inputGeneration;
     private CoreWorkspaceDocument confirmed;
@@ -51,9 +53,16 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     public CoreGraphLiveWorkspace(ReSyncFlowClient client, CoreGraphEditorSession session,
                                   Consumer<ReSyncWorkspaceClient.Awareness> awareness,
                                   Consumer<List<ReSyncWorkspaceClient.Awareness>> awarenessReplacement) {
+        this(client, session, awareness, awarenessReplacement, () -> { });
+    }
+
+    public CoreGraphLiveWorkspace(ReSyncFlowClient client, CoreGraphEditorSession session,
+                                  Consumer<ReSyncWorkspaceClient.Awareness> awareness,
+                                  Consumer<List<ReSyncWorkspaceClient.Awareness>> awarenessReplacement, Runnable changed) {
         this.client = client;
         this.awareness = awareness;
         this.awarenessReplacement = awarenessReplacement;
+        this.changed = Objects.requireNonNull(changed);
         this.session = session;
         this.type = session.resource().resourceType().value();
         this.resourceId = session.resource().id();
@@ -91,7 +100,13 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         }
         if (retire) {
             client.leaveWorkspace(type, resourceId, this);
+        } else {
+            changed.run();
         }
+    }
+
+    public synchronized long retryAt() {
+        return closed || !conflict.isEmpty() ? 0L : retryAt;
     }
 
     public void close() {
@@ -153,27 +168,29 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         }
     }
 
-    private synchronized void offer(Input input, boolean reset) {
-        if (closed) {
-            return;
-        }
-        if (reset || inputs.size() >= 128) {
-            inputs.clear();
-            inputGeneration++;
-            if (!reset) {
-                inputs.add(new Input(null, null, "Workspace Queue Full"));
+    private void offer(Input input, boolean reset) {
+        synchronized (this) {
+            if (closed) {
                 return;
             }
-        }
-        inputs.add(input);
-        if (input.snapshot() != null) {
-            awaitingSnapshot = false;
-            retryAt = 0L;
-            if (snapshotTimedOut) {
-                snapshotTimedOut = false;
-                conflict = "";
+            if (reset || inputs.size() >= 128) {
+                inputs.clear();
+                inputGeneration++;
+                if (!reset) {
+                    input = new Input(null, null, "Workspace Queue Full");
+                }
+            }
+            inputs.add(input);
+            if (input.snapshot() != null) {
+                awaitingSnapshot = false;
+                retryAt = 0L;
+                if (snapshotTimedOut) {
+                    snapshotTimedOut = false;
+                    conflict = "";
+                }
             }
         }
+        changed.run();
     }
 
     public synchronized Request capture(CoreGraphUiProjection.EditorSnapshot snapshot) {
@@ -218,6 +235,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         }
         if (retire) {
             discard(result);
+        } else {
+            changed.run();
         }
     }
 

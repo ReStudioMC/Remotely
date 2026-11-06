@@ -6,6 +6,9 @@ import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.collaboration.CollaborationService.Identity;
 import restudio.rebase.collaboration.CollaborationService.Snapshot;
 import restudio.rebase.collaboration.CollaborationService.Target;
+import restudio.rescreen.logging.LogSource;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
@@ -18,6 +21,7 @@ import restudio.resync.flow.workspace.WorkspaceTarget;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,6 +142,17 @@ final class ReSyncCollaborationSnapshots {
                 reference == null ? "workspace" : reference.viewId(), reference == null ? "" : reference.id(), index,
                 reference == null ? 0 : reference.total(), reference == null ? 0 : reference.bytes(), data);
             Async<Response> result = Async.pending();
+            long epoch = room.epoch;
+            result.whenComplete((ignored, failure) -> {
+                if (failure == null || failure instanceof Async.Cancellation) return;
+                synchronized (ReSyncCollaborationSnapshots.this) {
+                    if (room.epoch != epoch || rooms.get(room.target) != room || !room.failures.add(op)) return;
+                    ReLog.logger(LogTypes.FLOW).source(LogSource.server(client.getServerId(), client.getServerId()))
+                        .component(ReSyncCollaborationSnapshots.class).operation("Workspace Snapshot")
+                        .error("Snapshot operation failed: operation=" + op + ",type=" + room.target.resourceType()
+                            + ",resource=" + room.target.resourceId(), failure);
+                }
+            });
             TaskScheduler.ScheduledTask timeout = client.scheduler().schedule(() -> {
                 synchronized (ReSyncCollaborationSnapshots.this) {
                     Pending removed = pending.remove(id);
@@ -163,6 +178,7 @@ final class ReSyncCollaborationSnapshots {
         private Async<Response> hello;
         private final Map<String, Reference> loading = new LinkedHashMap<>();
         private final Map<String, Reference> retiring = new LinkedHashMap<>();
+        private final Set<String> failures = new HashSet<>();
         private int queued;
         private volatile long epoch;
         private JsonObject frame;
@@ -341,6 +357,7 @@ final class ReSyncCollaborationSnapshots {
             owner = "";
             loading.clear();
             retiring.clear();
+            failures.clear();
             frame = null;
             framing = false;
             List<Pending> retired = pending.values().stream().filter(value -> value.room == this).toList();

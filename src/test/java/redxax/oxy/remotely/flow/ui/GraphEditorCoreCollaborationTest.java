@@ -61,8 +61,13 @@ class GraphEditorCoreCollaborationTest {
         Editor editor = new Editor(session);
         try {
             editor.awaitWidget();
+            assertFalse(editor.workspaceCursors());
+            ReSyncWorkspaceClient.Awareness awareness = drag(200, 140, 1);
+            awareness.state().addProperty("graphPointer", true);
+            awareness.state().addProperty("x", 200);
+            awareness.state().addProperty("y", 140);
+            editor.awareness(awareness);
             assertTrue(editor.workspaceCursors());
-            editor.awareness(drag(200, 140, 1));
             editor.animate();
             assertEquals(200, editor.widget().getX());
             assertEquals(140, editor.widget().getY());
@@ -71,6 +76,7 @@ class GraphEditorCoreCollaborationTest {
             assertFalse(session.isDirty());
 
             editor.awareness(new ReSyncWorkspaceClient.Awareness("flow", RESOURCE.id(), "peer", null, new JsonObject(), 2));
+            assertFalse(editor.workspaceCursors());
             editor.animate();
             assertEquals(25, editor.widget().getX());
             assertEquals(40, editor.widget().getY());
@@ -293,7 +299,7 @@ class GraphEditorCoreCollaborationTest {
         }
 
         private boolean workspaceCursors() {
-            return rendersWorkspaceCursors();
+            return rendersWorkspaceCursor("peer");
         }
 
         @SuppressWarnings("unchecked")
