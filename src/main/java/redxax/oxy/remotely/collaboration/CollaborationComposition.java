@@ -65,6 +65,9 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 public final class CollaborationComposition implements AutoCloseable {
+    private static final long REJOIN_DELAY_MS = 3_000;
+    private static final long REJOIN_MAX_DELAY_MS = 60_000;
+    private static final int REJOIN_ATTEMPTS = 8;
     private static final ServerTerminalPlatform.Access SIGN_IN = new ServerTerminalPlatform.Access("Sign In To Connect", Identifier.icon("ReCollab.png"), "", null);
     private static final ServerTerminalPlatform.Access UNAVAILABLE = new ServerTerminalPlatform.Access("Server Access Is Unavailable", Identifier.icon("ReCollab.png"), "", null);
     private volatile ServerCollaborationRuntime runtime;
@@ -109,6 +112,7 @@ public final class CollaborationComposition implements AutoCloseable {
     private Async<List<Server>> directoryLoading;
     private final Map<String, Async<Participant>> joining = new LinkedHashMap<>();
     private final Map<String, String> joinFailures = new LinkedHashMap<>();
+    private final Map<String, Rejoin> rejoins = new LinkedHashMap<>();
     private Map<String, Server> directory = Map.of();
     private Map<String, String> ownedResources = Map.of();
     private Map<String, ServerTerminalPlatform.Access> connections = Map.of();
@@ -328,6 +332,7 @@ public final class CollaborationComposition implements AutoCloseable {
         joining.values().forEach(Async::cancel);
         joining.clear();
         joinFailures.clear();
+        rejoins.clear();
         directory = Map.of();
         ownedResources = Map.of();
         connections = Map.of();
@@ -557,7 +562,7 @@ public final class CollaborationComposition implements AutoCloseable {
                 participant.permissions(), participant.scopes(), review));
         result.whenComplete((accepted, failure) -> client.getHost().execute(() -> {
             if (closed || !prompt.account().equals(currentAuthority())) return;
-            if (failure != null) Notification.error("Join Request Failed", "The Request Changed. Open Collaboration And Try Again", failure);
+            if (failure != null) Notification.error("Join Request Failed", failure);
             else new Notification(review == null ? "Join Denied" : "Join Accepted",
                     participant.displayName().isBlank() ? participant.username() : participant.displayName(), Notification.Type.INFO);
         }));
@@ -636,6 +641,15 @@ public final class CollaborationComposition implements AutoCloseable {
         return target != null && target.id().equals(server.identifier) ? target : null;
     }
 
+    public synchronized Async<Void> disconnectTerminal(ClientServerView server) {
+        if (closed || !ready || !authority.equals(currentAuthority()) || server == null || !isGuest(server) || server.environment == null) return Async.completed(null);
+        rejoins.remove(server.identifier);
+        String session = server.environment.get("collaboration.session");
+        CollaborationGuestTarget target = session == null ? null : guests.retained(session);
+        if (target == null || !target.id().equals(server.identifier)) return Async.completed(null);
+        return runtime.disconnect(session, target.authorization().participantId());
+    }
+
     public synchronized List<ClientServerView> views() {
         if (closed || !ready || !authority.equals(currentAuthority())) return List.of();
         return guests.views().stream().filter(view -> {
@@ -659,6 +673,7 @@ public final class CollaborationComposition implements AutoCloseable {
         Map<String, ServerTerminalPlatform.Access> values = new LinkedHashMap<>();
         Map<String, CollaborationService> services = new LinkedHashMap<>();
         CollaborationService.Identity identity = ownerIdentity();
+        List<String> due = new ArrayList<>();
         for (Server server : directory.values()) {
             if (reactor(server)) continue;
             CollaborationGuestAccess guest = runtime.guest(server.id());
@@ -669,7 +684,10 @@ public final class CollaborationComposition implements AutoCloseable {
                 if (identity != null && server.ownerId().equals(identity.subjectId()) && !identity.equals(service.localIdentity())) service.identify(identity);
                 services.put(server.id(), service);
             }
-            if (guest != null) continue;
+            if (guest != null) {
+                rejoins.computeIfAbsent(server.id(), ignored -> new Rejoin()).attempts = 0;
+                continue;
+            }
             Session session = server.session();
             for (Session candidate : snapshot.sessions()) {
                 if (!candidate.serverId().equals(server.id())) continue;
@@ -684,6 +702,9 @@ public final class CollaborationComposition implements AutoCloseable {
             boolean accepted = active && participant != null && participant.state().equals("ACCEPTED");
             boolean sending = joining.containsKey(server.id());
             boolean owner = server.ownerId().equals(accountSubject.get());
+            if (active && participant != null && "REVOKED".equals(participant.state())) rejoins.remove(server.id());
+            Rejoin rejoin = rejoins.get(server.id());
+            if (rejoin != null && active && !pending && !accepted && !sending && clock.millis() >= rejoin.next) due.add(server.id());
             String failure = joinFailures.getOrDefault(server.id(), "");
             boolean refreshing = !active && directoryLoading != null;
             String message = refreshing ? "Refreshing Servers" : sending || accepted ? "Connecting" : pending ? "Waiting For The Owner To Accept"
@@ -697,11 +718,34 @@ public final class CollaborationComposition implements AutoCloseable {
         }
         connections = Map.copyOf(values);
         if (!cursorServices.equals(services)) cursorServices = Map.copyOf(services);
+        due.forEach(this::rejoin);
+    }
+
+    private void rejoin(String id) {
+        Rejoin rejoin = rejoins.get(id);
+        if (rejoin.attempts >= REJOIN_ATTEMPTS) { rejoins.remove(id); return; }
+        rejoin.next = clock.millis() + Math.min(REJOIN_MAX_DELAY_MS, REJOIN_DELAY_MS << rejoin.attempts);
+        rejoin.attempts++;
+        ReLog.logger(LogTypes.NETWORK).component(CollaborationComposition.class).operation("Rejoin").with("server", id)
+                .with("attempt", rejoin.attempts).info("Rejoining Shared Server");
+        scheduler.execute(() -> connect(id));
+    }
+
+    private static boolean refused(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SecurityException || cause instanceof ServerCollaborationRuntime.Failure rejected && !rejected.retryable()) return true;
+        }
+        return false;
+    }
+
+    private static final class Rejoin {
+        private long next;
+        private int attempts;
     }
 
     private CollaborationService.Identity ownerIdentity() {
         AccountSnapshot profile = ReStudioCommunityProviders.current().accountSnapshot();
-        if (!profile.authenticated() || !profile.userId().equals(accountSubject.get())) return null;
+        if (currentAuthority().isBlank() || !profile.authenticated() || profile.userId().isBlank() || !profile.userId().equals(accountSubject.get())) return null;
         if (!profile.equals(identityProfile)) {
             String name = profile.displayName().isBlank() ? profile.username() : profile.displayName();
             ownerIdentity = CollaborationService.Identity.owner(profile.userId(), name.trim(), profile.avatarUrl().trim());
@@ -723,6 +767,7 @@ public final class CollaborationComposition implements AutoCloseable {
             synchronized (CollaborationComposition.this) {
                 if (closed || !expected.equals(currentAuthority()) || !joining.remove(id, work)) return;
                 if (failure != null) joinFailures.put(id, Objects.requireNonNullElse(failure.getMessage(), "Connection Failed"));
+                if (failure != null ? refused(failure) : !"ACCEPTED".equals(participant.state())) rejoins.remove(id);
                 refreshConnections(runtime.snapshot());
             }
         }));
@@ -880,8 +925,7 @@ public final class CollaborationComposition implements AutoCloseable {
         synchronized (this) { owner = reactor(server) ? reactorTarget(server) : ownedTarget(server); }
         if (owner != null) {
             if (!reactor(server)) client.getHost().serverScreenHost(client).prepareCollaboration(owner);
-            if (parent instanceof ServerDetailsScreen details) details.addInstanceTab(owner);
-            else client.getHost().setScreen(new ServerDetailsScreen(parent, client, owner));
+            if (!ServerDetailsScreen.reuse(parent, client, owner, false)) client.getHost().setScreen(new ServerDetailsScreen(parent, client, owner));
             return;
         }
         if (reactor(server)) { unavailable(); return; }
@@ -901,8 +945,7 @@ public final class CollaborationComposition implements AutoCloseable {
             return;
         }
         if (target != null) receiptNotice(target);
-        if (parent instanceof ServerDetailsScreen details) details.addInstanceTab(view);
-        else client.getHost().setScreen(new ServerDetailsScreen(parent, client, view));
+        if (!ServerDetailsScreen.reuse(parent, client, view, false)) client.getHost().setScreen(new ServerDetailsScreen(parent, client, view));
     }
 
     private void receiptNotice(CollaborationGuestTarget target) {

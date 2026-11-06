@@ -163,7 +163,8 @@ public interface ServerScreenHost {
     }
 
     default Async<String> connectionInfo(Object target) {
-        return Async.completed("");
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        return guest == null ? Async.completed("") : guest.connectionInfo();
     }
 
     default String reProxyAddress(Object target) {
@@ -1520,6 +1521,8 @@ public interface ServerScreenHost {
     }
 
     default Async<ServerHealth> serverHealth(ServerModels.ClientServerView server) {
+        CollaborationGuestTarget guest = collaborationGuest(server);
+        if (guest != null) return guest.health();
         String id = serverId(server);
         if (id.isBlank()) return Async.failed(new UnsupportedOperationException("Server Health Is Unavailable"));
         return Async.completed(new ServerHealth(id, ServerHealth.UNKNOWN_GAME,

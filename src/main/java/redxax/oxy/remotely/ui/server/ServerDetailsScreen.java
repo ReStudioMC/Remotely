@@ -1157,12 +1157,23 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         return info;
     }
 
-    private TerminalSession initializeTabContext(TabContext ctx, Object tabInfo, Object inst, String localId, int statusPad){
+    private TerminalSession initializeTabContext(TabContext ctx, Object tabInfo, Object requested, String localId, int statusPad){
+        Object inst = screenHost().collaborationRouteTarget(requested);
+        ctx.instance = inst;
         ViewId viewId = contextViewIds.computeIfAbsent(ctx, ignored -> ViewId.create());
         long targetGeneration = terminalTargetGenerations.getOrDefault(viewId, 0L);
         Object target = inst == null ? tabInfo : inst;
         Async<TerminalReady> request = terminalAdmissions.get(viewId);
         if (request == null) {
+            if (CollaborationComposition.isGuest(target)) {
+                CollaborationGuestTarget guest = screenHost().collaborationGuest(target);
+                if (guest == null || !guest.active()) {
+                    ctx.retryTerminalAdmission = true;
+                    showTerminalMessage(ctx, viewId, "Connecting...");
+                    return null;
+                }
+            }
+            logTerminal("Terminal Admission Requested", ctx);
             readyAdmissions.remove(viewId);
             long screenGeneration = terminalViewGeneration;
             long stateVersion = ctx.stateVersion;
@@ -1895,6 +1906,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 if (development.localSession != null && development.localSession != info) releaseSession(development.localSession);
             }
         }
+        disconnectClosedTerminal(context.instance);
+        if (development != null) {
+            disconnectClosedTerminal(development.remote);
+            disconnectClosedTerminal(development.local);
+        }
         pruneServerViews();
         statusContexts.remove(tab);
         syncTabStoreFromTabs();
@@ -2438,6 +2454,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         Object canonicalInstance = developmentSource(instanceToAdd);
         if (canonicalInstance == null) return;
         NewTerminalTargetProvider provider = screenHost().newTerminalTargetProvider();
+        if (CollaborationComposition.isGuest(canonicalInstance)) {
+            CollaborationComposition collaboration = screenHost().collaboration();
+            ServerModels.ClientServerView server = screenHost().serverView(canonicalInstance);
+            if (collaboration != null && server != null && collaboration.views().stream().anyMatch(view -> view == server)) {
+                addResolvedInstanceTab(provider, server);
+            }
+            return;
+        }
         Async<Object> request = provider.resolve(canonicalInstance);
         if (request == null) return;
         if (request.isDone()) {
@@ -3746,18 +3770,30 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             TabContext context = entry.getValue();
             TerminalSession previous = contextInfos.get(context);
             CollaborationGuestTarget guest = screenHost().collaborationGuest(context.instance);
+            boolean guestReady = guest != null && guest.active();
+            boolean guestChanged = guestReady && (context.guestTarget != guest || !context.guestReady);
+            context.guestTarget = guest;
+            context.guestReady = guestReady;
+            if (guestChanged) context.retryTerminalAdmission = true;
+            else if (!guestReady) context.retryTerminalAdmission = false;
             if (guest != null) {
                 context.instance = guest.view();
                 if (previous != null && previous.current()) previous.setInstance(guest.view());
             }
-            if (previous != null && previous.current()) continue;
-            if (previous == null && (!retry || getActiveContext() != context)) continue;
+            if (previous != null && previous.current()) {
+                context.retryTerminalAdmission = false;
+                continue;
+            }
+            boolean refresh = retry || context.retryTerminalAdmission;
+            if (previous == null && (!refresh || getActiveContext() != context)) continue;
+            if (guestChanged) logTerminal("Collaboration Terminal Became Available", context);
             ViewId id = contextViewIds.get(context);
             Async<TerminalReady> pending = terminalAdmissions.get(id);
             if (pending != null) {
-                if (!retry || !pending.isDone()) continue;
+                if (!refresh || !pending.isDone()) continue;
                 terminalAdmissions.remove(id);
             }
+            context.retryTerminalAdmission = false;
             TerminalSession initialized = initializeTabContext(context);
             if (getActiveContext() == context) {
                 if (initialized != null && initialized.current()) onTabSelected(entry.getKey());
@@ -4219,6 +4255,16 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         tab.setContainer(context.mainContainer);
     }
 
+    private void disconnectClosedTerminal(Object target) {
+        if (target == null || remotelyClient == null || remotelyClient.collaboration() == null) return;
+        if (remotelyClient.getSessionManager().sessions().stream().anyMatch(session -> sameInstance(session.getInstance(), target))) return;
+        ServerModels.ClientServerView server = screenHost().serverView(target);
+        remotelyClient.collaboration().disconnectTerminal(server).whenComplete((ignored, failure) -> {
+            if (failure != null) screenHost().application().execute(() ->
+                    screenHost().application().notify("Disconnect Failed", message(failure), ReSyncNotificationLevel.ERROR, failure));
+        });
+    }
+
     private void unregisterTarget(Object target) {
         if (target == null) return;
         screenHost().removeStateListener(target, stateListener);
@@ -4281,6 +4327,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private class TabContext {
         private Object instance;
         private Object id;
+        private CollaborationGuestTarget guestTarget;
+        private boolean guestReady;
+        private boolean retryTerminalAdmission;
         private Container mainContainer;
         private final List<ViewEntry> views = new ArrayList<>();
         private int selectedViewIndex;

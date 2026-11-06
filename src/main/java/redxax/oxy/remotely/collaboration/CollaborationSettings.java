@@ -6,7 +6,7 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.host.ApplicationHost;
-import redxax.oxy.remotely.settings.server.BrowserSafeYaml;
+import redxax.oxy.remotely.settings.server.PortableYaml;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
 import redxax.oxy.remotely.ui.server.ServerConfigurationScreen;
@@ -47,6 +47,8 @@ import restudio.rebase.settings.controllers.VersionSettingsTarget;
 import restudio.rebase.settings.controllers.SettingsActionCapability;
 import restudio.rebase.schedule.ServerScheduleModels;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -93,10 +95,17 @@ public final class CollaborationSettings implements ServerScreenHost {
     }
 
     public static void open(Screen parent, RemotelyClient client, ServerScreenHost host, CollaborationGuestTarget guest, String tab, String setting) {
-        prepare(parent, client, host, guest, tab, setting, () -> true).whenComplete((screen, failure) -> host.application().execute(() -> {
-            if (!guest.active() || host.collaborationGuest(guest.view()) != guest || !guest.capabilities().action("settings.read").available()) return;
-            if (failure != null) {
-                new Notification.Builder().message("Server Configuration Failed").description(failure.getMessage()).type(Notification.Type.ERROR).build();
+        BooleanSupplier current = () -> ScreenManager.getInstance().isScreenActive(parent);
+        prepare(parent, client, host, guest, tab, setting, current).whenComplete((screen, failure) -> host.application().execute(() -> {
+            if (!current.getAsBoolean()) return;
+            Throwable problem = failure;
+            if (problem == null && (!guest.active() || host.collaborationGuest(guest.view()) != guest || !guest.capabilities().action("settings.read").available())) {
+                problem = new IllegalStateException("The Shared Session Changed");
+            }
+            if (problem != null) {
+                ReLog.logger(LogTypes.CONFIGURATION).component(CollaborationSettings.class).operation("Open Shared Configuration")
+                        .with("server", guest.id()).error("Shared Configuration Could Not Open", problem);
+                Notification.error("Server Configuration Failed", "The Shared Session Changed. Reopen Server Settings", problem);
                 return;
             }
             host.application().setScreen(screen);
@@ -191,7 +200,7 @@ public final class CollaborationSettings implements ServerScreenHost {
         String id = token == null ? guest.id() : token.serverId();
         var catalogs = client.getComposition().serverSettingsCatalogService();
         var view = catalogs == null ? null : catalogs.open(id, token == null ? 0 : token.generation(), target.version());
-        return new ServerSettingsDocumentDataController(target, packs, documents(), BrowserSafeYaml::parse,
+        return new ServerSettingsDocumentDataController(target, packs, documents(), PortableYaml::parse,
                 view, ScreenManager.getInstance()::execute);
     }
 

@@ -1741,7 +1741,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         Instance instance = instance(value);
         if (instance == null) {
             ServerModels.ClientServerView server = serverView(value);
-            if (server == null) return ServerScreenHost.super.metrics(api, value);
+            if (server == null || guest(value) != null) return ServerScreenHost.super.metrics(api, value);
             Async<List<RemotelyServerApi.Player>> players = capabilities(server).players(server).exceptionally(ignored -> List.of());
             return ServerScreenHost.super.metrics(api, server).thenCompose(metrics -> players.thenApply(values ->
                     new ServerScreenHost.ServerMetrics(metrics.uptimeMs(), metrics.cpuPercent(), metrics.memoryBytes(),

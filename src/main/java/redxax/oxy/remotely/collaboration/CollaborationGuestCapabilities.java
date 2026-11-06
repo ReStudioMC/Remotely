@@ -32,6 +32,7 @@ import restudio.rebase.backend.player.PlayerSnapshot;
 import restudio.rebase.backend.player.PlayerWire;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -46,7 +47,12 @@ import restudio.rebase.backend.ServerExecutionRequests;
 public final class CollaborationGuestCapabilities implements ServerUiCapabilityProvider {
     private static final Set<String> CONTROLLER_ACTIONS = CollaborationControllerRoutes.all().stream().flatMap(route -> route.actions().stream()).collect(Collectors.toUnmodifiableSet());
     private static final List<String> ACTIONS = Stream.concat(List.of("file.list", "file.read", "file.write", "file.create", "file.delete", "file.move", "terminal.view", "terminal.sendCommand", "server.start", "server.stop", "server.restart", "server.kill", "server.state", "players.list", "settings.read", "settings.save", "backup.list", "backup.create", "backup.delete", "backup.restore", "backup.extend", "backup.download", "resync.open", "resync.send", "resync.poll", "resync.close", "controller.workspace", "controller.receipt", "backup.policy", "backup.cleanup").stream(), CollaborationControllerRoutes.all().stream().flatMap(route -> route.actions().stream())).distinct().toList();
+    private static final long STATUS_RESIDENT_MS = 2_000;
+    private static final long STATUS_HIDDEN_MS = 5_000;
+    private static final long STATUS_STUCK_MS = 15_000;
     private final CollaborationGuestTarget target;
+    private Async<ServerModels.ServerStatus> statusRead;
+    private long statusReadAt;
     private volatile Map<String, CapabilityDescriptor> actions;
     private final DeveloperCapabilityProvider developer;
     private volatile RemotelyServerApi.ServerCapabilities inventory;
@@ -360,13 +366,33 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
 
     @Override public Async<ServerModels.ServerStatus> status(ServerModels.ClientServerView server) {
         if (!owns(server)) return unavailable();
-        return target.request("server.state", "/", new JsonObject()).thenApply(value -> {
+        long now = System.currentTimeMillis();
+        Async<ServerModels.ServerStatus> read;
+        synchronized (this) {
+            long resident = Presentation.active() ? STATUS_RESIDENT_MS : STATUS_HIDDEN_MS;
+            boolean expired = statusRead != null && statusRead.isDone() && (statusRead.failure() != null || now - statusReadAt >= resident);
+            boolean stuck = statusRead != null && !statusRead.isDone() && now - statusReadAt >= STATUS_STUCK_MS;
+            if (statusRead == null || expired || stuck) {
+                statusReadAt = now;
+                statusRead = target.request("server.state", "/", new JsonObject()).thenApply(value -> {
+                    ServerModels.ServerStatus status = new ServerModels.ServerStatus();
+                    status.currentState = value.get("state").getAsString();
+                    status.installing = value.has("installing") && value.get("installing").getAsBoolean();
+                    observeStatus(server, status);
+                    return status;
+                });
+            }
+            read = statusRead;
+        }
+        Async<ServerModels.ServerStatus> result = Async.pending();
+        read.whenComplete((value, failure) -> {
+            if (failure != null) { result.fail(failure); return; }
             ServerModels.ServerStatus status = new ServerModels.ServerStatus();
-            status.currentState = value.get("state").getAsString();
-            status.installing = value.has("installing") && value.get("installing").getAsBoolean();
-            observeStatus(server, status);
-            return status;
+            status.currentState = value.currentState;
+            status.installing = value.installing;
+            result.complete(status);
         });
+        return result;
     }
 
     private boolean owns(Object server) { return server == target || server == target.view(); }

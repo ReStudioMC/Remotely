@@ -255,9 +255,12 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
     }
 
     public CollaborationGuestTarget get(String sessionId) {
-        CollaborationGuestTarget target;
-        synchronized (sessions) { target = sessions.get(sessionId); }
+        CollaborationGuestTarget target = retained(sessionId);
         return target != null && target.active() ? target : null;
+    }
+
+    CollaborationGuestTarget retained(String sessionId) {
+        synchronized (sessions) { return sessions.get(sessionId); }
     }
 
     @Override public boolean needsState(String sessionId) {

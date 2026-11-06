@@ -111,6 +111,12 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     private final Set<Async<JsonObject>> pending = new LinkedHashSet<>();
     private volatile ServerScreenHost.ServerState state = ServerScreenHost.ServerState.UNKNOWN;
     private volatile boolean closed;
+    private volatile AuthorityMatch authorityMatch;
+    private volatile Observation observation;
+
+    private record AuthorityMatch(Authorization authorization, boolean matches) { }
+    private record Observation(CollaborationAccess.Stamp stamp, ServerUiCapabilityProvider.ObservationKey key) { }
+
     private CollaborationReSyncTransport reSync;
     private Async<Void> reSyncOpening;
     private volatile String reSyncServerId = "";
@@ -200,9 +206,14 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
                         .filter(endpoint -> endpoint.enabled() && endpoint.displayAddress() != null && !endpoint.displayAddress().isBlank())
                         .map(endpoint -> endpoint.displayAddress()).findFirst().orElse("")) : Async.completed("");
             return address.exceptionally(failure -> "").thenCompose(value -> value.isBlank()
-                    ? controllerTransport.read("server-execution", "information", new JsonObject(), ServerConnectionInfo.class).thenApply(ServerConnectionInfo::getDisplayString)
+                    ? controllerTransport.read("server-execution", "information", new JsonObject(), ServerConnectionInfo.class).thenApply(CollaborationGuestTarget::guestAddress)
                     : Async.completed(value));
         });
+    }
+
+    private static String guestAddress(ServerConnectionInfo info) {
+        boolean published = info.publicAddress() != null && !info.publicAddress().isBlank();
+        return published || !"localhost".equalsIgnoreCase(info.hostIp()) ? info.getDisplayString() : "";
     }
 
     public void invalidateController() { settings.invalidate(); controller.invalidate(); controllerTransport.invalidateCatalogue(); recovery.invalidate(); }
@@ -235,7 +246,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     private synchronized void refreshAppearance() {
         String stamp = access.metadataStamp();
         long now = Clock.system().millis();
-        if (appearanceLoading != null || Objects.equals(stamp, appearanceMetadata) && now - appearanceReadAt < 10000) return;
+        if (appearanceLoading != null || Objects.equals(stamp, appearanceMetadata) && now - appearanceReadAt < 60000) return;
         appearanceMetadata = stamp;
         appearanceReadAt = now;
         Async<Void> result = Async.pending();
@@ -467,13 +478,25 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     }
     public ServerUiCapabilityProvider.ObservationKey observationKey() {
         CollaborationAccess.Stamp stamp = admittedGrant().stamp();
-        return new ServerUiCapabilityProvider.ObservationKey(List.of("collaboration", accountId, stamp.issuer().kind().name(), stamp.issuer().id(),
+        Observation cached = observation;
+        if (cached != null && cached.stamp().equals(stamp)) return cached.key();
+        ServerUiCapabilityProvider.ObservationKey key = new ServerUiCapabilityProvider.ObservationKey(List.of("collaboration", accountId, stamp.issuer().kind().name(), stamp.issuer().id(),
                 stamp.issuer().epoch(), stamp.principal().id(), stamp.target().generation(), stamp.sessionId(), stamp.revision()), stamp.target().id());
+        observation = new Observation(stamp, key);
+        return key;
     }
     public String accountId() { return accountId; }
     public String sessionId() { return authorization.sessionId(); }
     public int maxMessageBytes() { return maxMessageBytes; }
-    public boolean active() { return !closed && admission.getAsBoolean() && access.active() && sameAuthority(authorization, access.authorization()); }
+    public boolean active() {
+        if (closed || !admission.getAsBoolean() || !access.active()) return false;
+        Authorization current = access.authorization();
+        AuthorityMatch cached = authorityMatch;
+        if (cached != null && cached.authorization() == current) return cached.matches();
+        boolean matches = sameAuthority(authorization, current);
+        authorityMatch = new AuthorityMatch(current, matches);
+        return matches;
+    }
     @Override public Object value() { return view; }
     @Override public String id() { return server.id(); }
     @Override public String name() { return server.name(); }

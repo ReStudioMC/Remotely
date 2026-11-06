@@ -5,10 +5,9 @@ import redxax.oxy.remotely.agent.ui.DesktopAgentEmbeds;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.DesktopCollaborationRecovery;
+import redxax.oxy.remotely.collaboration.NativeCollaborationAccount;
 import restudio.rebase.collaboration.CollaborationRecovery;
 import restudio.rebase.restudio.ReStudioEnvironment;
-import com.google.gson.JsonArray;
-import restudio.rescreen.util.JsonTreeParser;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
@@ -67,7 +66,6 @@ import redxax.oxy.remotely.util.DesktopTaskIdentities;
 
 import java.nio.file.Path;
 import java.util.List;
-import java.util.UUID;
 import java.util.function.Supplier;
 
 public final class DesktopRemotelyComposition {
@@ -134,7 +132,7 @@ public final class DesktopRemotelyComposition {
     }
 
     private static CollaborationComposition collaboration(RemotelyClient client) {
-        NativeAccount account = new NativeAccount();
+        NativeCollaborationAccount account = new NativeCollaborationAccount();
         if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("The Controller Product Owner Is Unavailable");
         Async<Void> attached = Async.pending();
         CollaborationComposition result = new CollaborationComposition(new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
@@ -176,60 +174,6 @@ public final class DesktopRemotelyComposition {
         return result;
     }
 
-    private static final class NativeAccount implements Supplier<String> {
-        private ReStudio studio;
-        private ReStudioCommunityProvider provider;
-        private String instance = "";
-        private String environment = "";
-        private String session = "";
-        private String user = "";
-        private String authority = "";
-
-        public synchronized String subject() {
-            return get().isBlank() ? "" : provider.userId();
-        }
-
-        public String recoveryAccount(String original, String subject) {
-            String[] parts = original.split(":", 4);
-            if (parts.length != 4 || !parts[3].equals(subject)) throw new SecurityException("Original Collaboration Account Is Required");
-            ReStudioEnvironment target = ReStudioEnvironment.valueOf(parts[1]);
-            JsonArray scope = new JsonArray();
-            scope.add("collaboration-account-v1");
-            scope.add(target.middlewareUrl());
-            scope.add(subject);
-            scope.add("native-account");
-            scope.add(target.scope());
-            return JsonTreeParser.write(scope);
-        }
-
-        @Override
-        public synchronized String get() {
-            ReStudio current = ReStudio.getInstance();
-            ReStudioCommunityProvider community = ReStudioCommunityProviders.current();
-            if (studio != current || provider != community) {
-                studio = current;
-                provider = community;
-                instance = UUID.randomUUID().toString();
-                authority = "";
-            }
-            if (current == null || !current.isAuthenticated() || !community.isAuthenticated()
-                    || current.getEnvironment() == null || current.getSessionId() == null || current.getUserId() == null
-                    || community.userId() == null || community.userId().isBlank() || !current.getUserId().equals(community.userId())) {
-                authority = "";
-                return authority;
-            }
-            String nextEnvironment = current.getEnvironment().name();
-            String nextSession = current.getSessionId().toString();
-            String nextUser = current.getUserId();
-            if (authority.isBlank() || !environment.equals(nextEnvironment) || !session.equals(nextSession) || !user.equals(nextUser)) {
-                environment = nextEnvironment;
-                session = nextSession;
-                user = nextUser;
-                authority = instance + ":" + environment + ":" + session + ":" + user;
-            }
-            return authority;
-        }
-    }
 
     private static RemotelyConfigStore configManager() {
         try {
