@@ -9191,6 +9191,7 @@ public class FlowManager {
         private ContentHash initialHash;
         private String commandLabel;
         private CreationMetadataIntent metadata;
+        private Consumer<CoreGraphEditorSession> initializer;
         private Consumer<CoreGraphEditorSession> opened;
         private Consumer<CreationResult> settled;
 
@@ -9335,6 +9336,14 @@ public class FlowManager {
                                                         CreationMetadataIntent metadata,
                                                         Consumer<CoreGraphEditorSession> opened,
                                                         Consumer<CreationResult> settled) {
+        return submitCoreGraphPreparation(preparation, metadata, null, opened, settled);
+    }
+
+    public CreationAdmission submitCoreGraphPreparation(CoreCreationPreparation preparation,
+                                                        CreationMetadataIntent metadata,
+                                                        Consumer<CoreGraphEditorSession> initializer,
+                                                        Consumer<CoreGraphEditorSession> opened,
+                                                        Consumer<CreationResult> settled) {
         if (preparation == null || metadata == null || preparation.resource == null
             || !metadata.type().equals(preparation.resource.resourceType().value())
             || !metadata.id().equals(preparation.resource.id()) || !creationMetadataWithinLimits(metadata)
@@ -9353,6 +9362,7 @@ public class FlowManager {
             preparation.submitted = true;
             preparation.metadata = metadata;
             preparation.commandLabel = commandLabel;
+            preparation.initializer = initializer;
             preparation.opened = opened;
             preparation.settled = result -> {
                 synchronized (preparation) {
@@ -9374,25 +9384,30 @@ public class FlowManager {
                 failCorePreparation(preparation, "Core Creation Changed. Open Create Again");
                 return;
             }
-            if (preparation.commandLabel != null) {
+            if (preparation.commandLabel != null || preparation.initializer != null) {
                 try {
                     synchronized (preparation.session) {
+                        ReSyncResourceType type = ReSyncResourceType.byTypeId(preparation.resource.resourceType().value());
                         if (!preparation.session.isRevisionZeroBaseline() || preparation.session.revision() != 0L
                             || coreGraphEditorSessions.containsKey(new CoreGraphSessionKey(preparation.token.serverId(),
-                                ReSyncResourceType.COMMAND, preparation.resource.id()))) {
-                            failCorePreparation(preparation, "Command Template Is Already In Use");
+                                type, preparation.resource.id()))) {
+                            failCorePreparation(preparation, "Core Template Is Already In Use");
                             return;
                         }
-                        CommandGraphMetadata template = preparation.session.commandMetadata();
-                        preparation.session.setCommandMetadata(new CommandGraphMetadata(preparation.commandLabel,
-                            template.structured(), template.commandPaths()));
+                        if (preparation.commandLabel != null) {
+                            CommandGraphMetadata template = preparation.session.commandMetadata();
+                            preparation.session.setCommandMetadata(new CommandGraphMetadata(preparation.commandLabel,
+                                template.structured(), template.commandPaths()));
+                        }
+                        if (preparation.initializer != null) preparation.initializer.accept(preparation.session);
                         preparation.session.markSaved();
                         preparation.initialPayload = preparation.session.payload();
                         preparation.initialJson = preparation.session.canonicalPayloadJson();
                         preparation.initialHash = preparation.session.checksum();
                     }
                 } catch (RuntimeException exception) {
-                    failCorePreparation(preparation, "Command Template Is Unavailable");
+                    String reason = exception.getMessage();
+                    failCorePreparation(preparation, reason == null || reason.isBlank() ? "Core Template Is Unavailable" : reason);
                     return;
                 }
             }

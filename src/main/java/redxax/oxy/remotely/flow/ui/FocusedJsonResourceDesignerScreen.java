@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
+import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.OptionCatalogLoader;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
@@ -1230,21 +1231,29 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected void createFunctionBindingTarget(String functionBase, CompactBindingSupport.FunctionShape shape) {
-        createBindingResource(ReSyncResourceDragPayload.FUNCTION, id -> {
-            normalizeBindingFunction(id, shape);
+        FlowManager manager = FlowManager.getInstance();
+        Consumer<CoreGraphEditorSession> initializer = manager != null
+            && manager.coreGraphCreationRequired(serverId, ReSyncResourceType.FUNCTION)
+            ? session -> CompactBindingSupport.prepareFunction(serverId, session, shape) : null;
+        createBindingResource(ReSyncResourceDragPayload.FUNCTION, initializer, id -> {
+            if (initializer == null) normalizeBindingFunction(id, shape);
             putJsonText(functionBase + ".functionId", id);
             refreshResourcePanelFields();
         });
     }
 
     protected void createBindingResource(String type, Consumer<String> onCreated) {
-        ReSyncResourceCreator.showCreatePopup(hostScreen(), serverId, type, bindingCreateFolder(), null, result -> {
+        createBindingResource(type, null, onCreated);
+    }
+
+    private void createBindingResource(String type, Consumer<CoreGraphEditorSession> initializer, Consumer<String> onCreated) {
+        ReSyncResourceCreator.showCreatePopup(hostScreen(), serverId, type, bindingCreateFolder(), null, initializer, result -> {
             if (onCreated != null) {
                 onCreated.accept(result.id());
             }
             if (host != null) {
                 host.refreshStudioWorkspace(true);
-                host.openWorkspaceResource(result.type(), result.id());
+                if (!result.editorOpened()) host.openWorkspaceResource(result.type(), result.id());
             }
         });
     }

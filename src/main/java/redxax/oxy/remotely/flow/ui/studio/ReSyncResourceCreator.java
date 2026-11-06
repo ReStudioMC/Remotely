@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import redxax.oxy.remotely.data.flow.AutomationDefinitionDraft;
 import redxax.oxy.remotely.data.flow.CoreGraphDocumentAuthoringAdapter;
+import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
@@ -41,6 +42,11 @@ public final class ReSyncResourceCreator {
 
     public static void showCreatePopup(Screen screen, String serverId, String type, String folder, String template,
                                        Consumer<Result> onCreated) {
+        showCreatePopup(screen, serverId, type, folder, template, null, onCreated);
+    }
+
+    public static void showCreatePopup(Screen screen, String serverId, String type, String folder, String template,
+                                       Consumer<CoreGraphEditorSession> initializer, Consumer<Result> onCreated) {
         if (screen == null) {
             traceUiCreation(serverId, type, null, "create_popup_rejected", "screen_missing", 0L);
             return;
@@ -64,7 +70,11 @@ public final class ReSyncResourceCreator {
         ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
         if (manager != null && resourceType != null && resourceType.isGraph()
             && manager.coreGraphCreationRequired(serverId, resourceType)) {
-            showCoreCreatePopup(screen, manager, serverId, resourceType, folder, onCreated);
+            showCoreCreatePopup(screen, manager, serverId, resourceType, folder, initializer, onCreated);
+            return;
+        }
+        if (initializer != null) {
+            new Notification("Resource Creation Failed", "Core Creation Is Unavailable", Notification.Type.ERROR);
             return;
         }
         long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
@@ -99,7 +109,8 @@ public final class ReSyncResourceCreator {
     }
 
     private static void showCoreCreatePopup(Screen screen, FlowManager manager, String serverId,
-                                            ReSyncResourceType type, String folder, Consumer<Result> completion) {
+                                            ReSyncResourceType type, String folder,
+                                            Consumer<CoreGraphEditorSession> initializer, Consumer<Result> completion) {
         FlowManager.CoreCreationPreparation preparation = manager.prepareCoreGraphCreation(serverId, type);
         boolean[] submitted = {false};
         Runnable[] release = {null};
@@ -134,7 +145,7 @@ public final class ReSyncResourceCreator {
             FlowManager.CreationMetadataIntent metadata = new FlowManager.CreationMetadataIntent(type.typeId(), id,
                 displayName, FlowManager.canonicalResourcePath(type, id, filePath(destination, displayName)), "",
                 manager.editProjectMetadata(serverId).nextResourceSortOrder(), false);
-            FlowManager.CreationAdmission admission = manager.submitCoreGraphPreparation(preparation, metadata, session -> {
+            FlowManager.CreationAdmission admission = manager.submitCoreGraphPreparation(preparation, metadata, initializer, session -> {
                 if (screen instanceof StudioScreen studio) studio.openWorkspaceCoreEditor(session, displayName, null);
                 else manager.openStudioDocument(serverId, type.typeId() + ":" + id,
                     studio -> studio.openWorkspaceCoreEditor(session, displayName, null));

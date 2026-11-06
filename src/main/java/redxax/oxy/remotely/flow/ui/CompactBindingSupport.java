@@ -32,10 +32,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.Map;
 
 final class CompactBindingSupport {
     static final List<String> ACTION_MODES = List.of("None", "Run Flow", "Run Function", "Run Command");
@@ -97,6 +97,21 @@ final class CompactBindingSupport {
 
     static FlowGraph normalizeFunction(String serverId, FlowGraph function, FunctionShape shape) {
         return normalizeFunction(serverId, function, shape, boundaryCatalog(serverId));
+    }
+
+    static void prepareFunction(String serverId, CoreGraphEditorSession session, FunctionShape shape) {
+        if (session == null || !session.isFunction() || shape == null) {
+            throw new IllegalArgumentException("Function Shape Is Unavailable");
+        }
+        FunctionSignature signature = session.functionSourceDocument().signature();
+        String functionId = signature.function().resource().id();
+        session.setFunctionSignature(new FunctionSignature(signature.function(), signature.revision(),
+            coreParameters(functionId, "input", shape.inputs()),
+            coreParameters(functionId, "output", shape.outputs()), signature.unknown()));
+        if (!ensureCoreBoundaryConnection(session, boundaryCatalog(serverId), functionId)) {
+            throw new IllegalArgumentException("Function Boundary Connection Is Unavailable");
+        }
+        SELECTED_FUNCTIONS.remove(new SelectedFunctionKey(serverId, functionId));
     }
 
     static boolean initializeFunction(String serverId, String functionId, FunctionShape shape) {
@@ -213,7 +228,7 @@ final class CompactBindingSupport {
         if (value == null || value.isBlank()) {
             return null;
         }
-        String typeId = typeRef.getTypeId().toLowerCase(java.util.Locale.ROOT);
+        String typeId = typeRef.getTypeId().toLowerCase(Locale.ROOT);
         Object material = switch (typeId) {
             case "string", "text" -> value;
             case "boolean", "bool" -> {
