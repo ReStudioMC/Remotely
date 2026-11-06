@@ -538,15 +538,23 @@ public record AgentUpdate(long sequence, long generation, String type, String te
     static AgentUpdate restore(JsonObject value) {
         if (!fits(value, -4, new int[]{MAX_BYTES * 4, MAX_NODES * 4})) throw new IllegalArgumentException("Saved Agent Update Exceeds Its Limits");
         JsonObject data = value.getAsJsonObject("payload");
-        Payload parsed = payload(data);
         List<Block> blocks = new ArrayList<>();
         for (JsonElement item : data.getAsJsonArray("content")) {
             JsonObject block = item.getAsJsonObject();
             blocks.add(new Block(string(block, "type"), string(block, "text"), string(block, "mimeType"), string(block, "uri"),
                     string(block, "path"), string(block, "oldText"), string(block, "newText"), immutable(block.get("value"))));
         }
-        Payload restored = new Payload(parsed.title(), parsed.kind(), parsed.toolName(), parsed.messageId(), blocks, parsed.locations(),
-                parsed.input(), parsed.output(), immutable(data.get("structured")), data.get("size").getAsInt());
+        List<Location> locations = new ArrayList<>();
+        JsonElement saved = data.get("locations");
+        for (JsonElement item : saved != null && saved.isJsonArray() ? saved.getAsJsonArray() : new JsonArray()) {
+            if (!item.isJsonObject()) continue;
+            JsonObject location = item.getAsJsonObject();
+            JsonElement line = location.get("line");
+            int number = line instanceof JsonPrimitive primitive && primitive.isNumber() ? primitive.getAsInt() : 0;
+            locations.add(new Location(string(location, "path"), Math.max(0, number)));
+        }
+        Payload restored = new Payload(string(data, "title"), string(data, "kind"), string(data, "name"), string(data, "messageId"), blocks, locations,
+                immutable(data.get("rawInput")), immutable(data.get("rawOutput")), immutable(data.get("structured")), data.get("size").getAsInt());
         if (restored.size() < 0 || restored.size() > MAX_BYTES) throw new IllegalArgumentException("Saved Agent Payload Exceeds Its Limits");
         long sequence = Long.parseLong(value.get("sequence").getAsString());
         long generation = Long.parseLong(value.get("generation").getAsString());
@@ -558,7 +566,7 @@ public record AgentUpdate(long sequence, long generation, String type, String te
         String text = string(value, "text");
         if (elapsedMillis < 0 || sequence < 0 || generation < 0 || turnId < 0 || !journalType(type) || type.length() > 64 || text.length() > MAX_TEXT
                 || string(value, "toolCallId").length() > 256 || string(value, "status").length() > 64) throw new IllegalArgumentException("Saved Agent Update Is Invalid");
-        return new AgentUpdate(sequence, generation, type, text, string(value, "toolCallId"), string(value, "status"), value.get("truncated").getAsBoolean(), restored, turnId, elapsedMillis).redacted();
+        return new AgentUpdate(sequence, generation, type, text, string(value, "toolCallId"), string(value, "status"), value.get("truncated").getAsBoolean(), restored, turnId, elapsedMillis);
     }
 
     private static JsonElement json(Value value) {

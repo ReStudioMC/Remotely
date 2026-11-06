@@ -515,11 +515,13 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
 
     private Transcript freezeTranscript() {
         if (!historyDirty && residentTranscript != null) return residentTranscript;
-        List<AgentUpdate> next = new ArrayList<>();
-        if (omittedHistory != null) next.add(omittedHistory);
-        for (Output value : history) next.add(value.freeze());
-        residentHistory = List.copyOf(next);
-        historyDirty = false;
+        if (historyDirty) {
+            List<AgentUpdate> next = new ArrayList<>();
+            if (omittedHistory != null) next.add(omittedHistory);
+            for (Output value : history) next.add(value.freeze());
+            residentHistory = List.copyOf(next);
+            historyDirty = false;
+        }
         residentTranscript = new Transcript(this, historyOwner, historyRevision, true, residentHistory);
         return residentTranscript;
     }

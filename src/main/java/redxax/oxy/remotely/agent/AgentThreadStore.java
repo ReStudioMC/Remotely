@@ -106,23 +106,22 @@ public final class AgentThreadStore {
                 JsonElement started = value.get("started");
                 if (started != null && (!started.isJsonPrimitive() || !started.getAsJsonPrimitive().isBoolean())) throw new IllegalArgumentException("Conversation Start Marker Is Invalid");
                 if (invalidConversation) {
-                    recovery.add(entry.deepCopy());
+                    recovery.add(entry);
                     pruned = true;
                 }
                 if (!invalidConversation && (started == null || !started.getAsBoolean()) && empty(thread)) {
                     pruned = true;
                 } else next.add(thread);
-            } catch (RuntimeException invalid) { recovery.add(entry.deepCopy()); }
+            } catch (RuntimeException invalid) { recovery.add(entry); }
         }
         if (document.has("rejected") && document.get("rejected").isJsonArray()) {
-            for (JsonElement entry : document.getAsJsonArray("rejected")) recovery.add(entry.deepCopy());
+            for (JsonElement entry : document.getAsJsonArray("rejected")) recovery.add(entry);
         }
-        JsonObject extensions = document.deepCopy();
-        extensions.remove("version");
-        extensions.remove("threads");
-        extensions.remove("rejected");
-        String extra = extensions.toString();
-        documentStart = extra.substring(0, extra.length() - 1) + (extensions.size() == 0 ? "" : ",") + "\"version\":2,\"threads\":[";
+        document.remove("version");
+        document.remove("threads");
+        document.remove("rejected");
+        String extra = document.toString();
+        documentStart = extra.substring(0, extra.length() - 1) + (document.size() == 0 ? "" : ",") + "\"version\":2,\"threads\":[";
         if (!recovery.isEmpty()) {
             JsonArray rejected = new JsonArray();
             recovery.forEach(rejected::add);
