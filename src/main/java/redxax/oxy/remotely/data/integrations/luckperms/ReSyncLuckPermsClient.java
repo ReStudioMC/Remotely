@@ -156,8 +156,10 @@ public final class ReSyncLuckPermsClient implements AutoCloseable {
                                               Function<Response, T> result) {
         String requestId = UUID.randomUUID().toString();
         Request request = new Request(LuckPermsManagementContract.VERSION, requestId, action, page, subject, preview, changes);
+        byte[] payload;
+        try { payload = codec.encode(request); }
+        catch (RuntimeException failure) { return Async.failed(failure); }
         Async<Response> responseFuture = Async.pending();
-        byte[] payload = codec.encode(request);
         pending.put(requestId, responseFuture);
         outbound.put(requestId, payload);
         try {
