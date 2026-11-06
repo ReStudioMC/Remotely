@@ -54,6 +54,7 @@ public final class StartSources implements AutoCloseable {
     private ServerScreenHost host;
     private ServerIconManager icons;
     private boolean started;
+    private boolean searched;
     private ServerManagerScreen manager;
     private volatile ReScreen context;
     private Inventory inventory;
@@ -243,7 +244,7 @@ public final class StartSources implements AutoCloseable {
     }
 
     public void refresh() {
-        if (closed || refreshing) return;
+        if (closed || refreshing || !searched) return;
         refreshing = true;
         try {
             refreshState();
@@ -376,6 +377,7 @@ public final class StartSources implements AutoCloseable {
         if (closed) return;
         pendingQuery = Objects.requireNonNull(request);
         startSearch = request;
+        searched |= request.active();
         refresh();
     }
 
@@ -684,6 +686,7 @@ public final class StartSources implements AutoCloseable {
     }
 
     private void bindStartFiles() {
+        if (!currentStartSearch()) return;
         if (startFileIndex != null && startBoundCatalog == startCatalogRevision) return;
         startBoundCatalog = startCatalogRevision;
         List<WorkspaceFileCatalog.Scope> scopes = new ArrayList<>();
@@ -704,6 +707,7 @@ public final class StartSources implements AutoCloseable {
                 FileIndex index = files.provider().fileIndex();
                 LiveFileIndex owned = null;
                 Map<String, String> credentials = Map.copyOf(host.configurationTarget(source).backendCredentials());
+                Object owner = host.fileSourceOwner(source);
                 String authority = startAuthority;
                 Object api = startApi;
                 long generation = lifetimeGeneration;
@@ -711,11 +715,12 @@ public final class StartSources implements AutoCloseable {
                 String serverId = reactor ? credentials.getOrDefault("identifier", "") : host.detailsTarget(server).id();
                 if (reactor && serverId.isBlank()) serverId = Objects.requireNonNullElse(server.identifier, "");
                 ReactorSessions sessions = remotelyClient.getApiClient() == null ? null : remotelyClient.getApiClient().reactorSessions();
-                if (reactor && sessions != null && index == null && !serverId.isBlank()) {
+                if (reactor && owner != null && sessions != null && index == null && !serverId.isBlank()) {
                     String target = serverId;
                     owned = new LiveFileIndex(() -> {
                         if (closed || generation != lifetimeGeneration || !authority.equals(currentStartAuthority())
-                                || api != remotelyClient.getApiClient() || sessions != remotelyClient.getApiClient().reactorSessions()) {
+                                || api != remotelyClient.getApiClient() || sessions != remotelyClient.getApiClient().reactorSessions()
+                                || host.fileSourceOwner(source) != owner) {
                             throw new IllegalStateException("File Source Changed");
                         }
                         return sessions.server(target);
@@ -723,7 +728,7 @@ public final class StartSources implements AutoCloseable {
                     index = owned;
                 }
                 binding = new StartFileBinding(identity.backendType(), identity.path(), credentials,
-                        host.fileSourceOwner(source), files, developer.fileWatch(), index, owned, authority, api, generation, serverId, sessions);
+                        owner, files, developer.fileWatch(), index, owned, authority, api, generation, serverId, sessions);
                 startBindings.put(scope, binding);
             }
             ServerScreenHost.StorageFiles files = binding.files();
@@ -1163,7 +1168,7 @@ public final class StartSources implements AutoCloseable {
     }
 
     private boolean currentStartSource(ServerModels.ClientServerView server, StartFileBinding binding) {
-        if (server == null || binding == null) return false;
+        if (server == null || binding == null || binding.owner() == null) return false;
         ServerScreenHost.ServerIdentity identity = host.identity(server);
         Object source = host.iconTarget(server);
         if (source == null) return false;
