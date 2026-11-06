@@ -105,6 +105,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
     @Override
     public void openTerminal(Object parent, Object instance, RemotelyClient client) {
         if (client == null) return;
+        if (!Config.desktopMode && ServerDetailsScreen.reuse(parent, client, instance instanceof Instance ? instance : null, false)) return;
         if (instance instanceof Instance value) {
             setScreen(new ServerDetailsScreen(parent, client, value));
         } else {
@@ -182,6 +183,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
     @Override
     public void openServerTwin(Object parent, Object instance, RemotelyClient client) {
         if (client != null && instance instanceof Instance value) {
+            if (!Config.desktopMode && ServerDetailsScreen.reuse(parent, client, value, false)) return;
             setScreen(new ServerDetailsScreen(parent, client, value));
         }
     }

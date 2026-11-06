@@ -1559,12 +1559,12 @@ public interface ServerScreenHost {
     default TerminalWidget createTerminal(RemotelyServerApi api, ServerModels.ClientServerView server, String id,
                                           int x, int y, int width, int height, TerminalSessionProvider provider) {
         TerminalSessionProvider resolved = provider == null ? terminalProvider(api, server) : provider;
-        return new ServerTerminal(this, api, server, x, y, width, height, resolved);
+        return ServerTerminal.createRetained(this, api, server, x, y, width, height, resolved);
     }
 
 
     default TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height) {
-        return new TerminalWidget(x, y, width, height, localTerminalProvider(id));
+        return TerminalWidget.createRetained(x, y, width, height, localTerminalProvider(id));
     }
 
     default TerminalSessionProvider localTerminalProvider(String id) { return TerminalWidget.localSession(); }
@@ -1574,15 +1574,15 @@ public interface ServerScreenHost {
     }
 
     default TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height, ViewLease lease) {
-        return new TerminalWidget(x, y, width, height, ServerTerminalPlatform.guard(localTerminalProvider(id), lease));
+        return TerminalWidget.createRetained(x, y, width, height, ServerTerminalPlatform.guard(localTerminalProvider(id), lease));
     }
 
     default TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height) {
-        return new TerminalWidget(x, y, width, height, shellTerminalProvider(shell));
+        return TerminalWidget.createRetained(x, y, width, height, shellTerminalProvider(shell));
     }
 
     default TerminalWidget createShellTerminal(NewTerminalTargetProvider.Shell shell, int x, int y, int width, int height, ViewLease lease) {
-        return new TerminalWidget(x, y, width, height, ServerTerminalPlatform.guard(shellTerminalProvider(shell), lease));
+        return TerminalWidget.createRetained(x, y, width, height, ServerTerminalPlatform.guard(shellTerminalProvider(shell), lease));
     }
 
     default void prepareTerminalStart(TerminalWidget terminal) {

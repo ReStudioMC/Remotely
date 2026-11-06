@@ -2530,11 +2530,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (!identifier.isBlank() && restudioBridgeViews.containsKey(identifier)) {
             recordRecentRestudioServer(identifier, identifier, server.name);
         }
-        if (current instanceof ServerDetailsScreen details) {
-            details.addInstanceTab(instance);
-            if (openDevelopment) details.openDevelopment(instance);
-            return true;
-        }
+        if (ServerDetailsScreen.reuse(current, client, instance, openDevelopment)) return true;
         long opening = Profiler.start();
         try { application().setScreen(new ServerDetailsScreen(current, client, instance, openDevelopment)); }
         finally { Profiler.end("remotely.details.open", opening); }
@@ -4477,8 +4473,9 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (guest != null) {
                 Grant grant = guest.admittedGrant();
                 TerminalPartition partition = TerminalPartition.guest(grant);
+                var matcher = partition.matcher();
                 BooleanSupplier current = () -> !closed && guest(target) == guest && guest.active()
-                        && partition.matches(guest.admittedGrant());
+                        && matcher.test(guest.admittedGrant());
                 return Async.completed(admitTerminal(List.of("guest", guest.sessionId(), guest.id()), partition, current, changed -> {
                     guest.capabilities().addCapabilityListener(changed);
                     addInstanceChangeListener(changed);
@@ -4730,7 +4727,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         Instance instance = resolve(server);
         TerminalSessionProvider resolved = provider == null && instance != null ? new DesktopTerminalSessionProvider(instance) : provider;
-        return new ServerTerminal(this, api, server, x, y, width, height, resolved);
+        return ServerTerminal.createRetained(this, api, server, x, y, width, height, resolved);
     }
 
     @Override
@@ -4742,7 +4739,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public TerminalWidget createLocalTerminal(String id, int x, int y, int width, int height) {
-        return new TerminalWidget(x, y, width, height, localTerminalProvider(id));
+        return TerminalWidget.createRetained(x, y, width, height, localTerminalProvider(id));
     }
 
     @Override

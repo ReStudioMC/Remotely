@@ -8,11 +8,16 @@ import redxax.oxy.remotely.agent.ui.AgentComposer;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.session.TerminalSessionManager;
+import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
+import redxax.oxy.remotely.session.TerminalSessionManager.TerminalPartition;
+import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
+import redxax.oxy.remotely.session.TerminalObservation;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistryStorage;
 import restudio.rebase.health.ServerHealth;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.ClipRect;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.IMatrixStack;
 import restudio.rescreen.platform.ITextRenderer;
@@ -78,7 +83,11 @@ class ServerDetailsTerminalStateTest {
                         if (method.getName().equals("getGameAssets")) return MinecraftGameAssets.EMPTY;
                         if (method.getName().equals("serverScreenHost")) return new ServerScreenHost() {
                             @Override public ApplicationHost application() { return (ApplicationHost) proxy; }
-                            @Override public CountingTerminal createLocalTerminal(String id, int x, int y, int w, int h) {
+                            @Override public Async<TerminalObservation.Admission> terminalAdmission(Object target) {
+                                TargetStamp stamp = new TargetStamp(TerminalPartition.selected("test", List.of("local")), (String) target, "1");
+                                return Async.completed(new TerminalObservation.Admission(stamp, () -> true, ignored -> () -> { }, ""));
+                            }
+                            @Override public CountingTerminal createLocalTerminal(String id, int x, int y, int w, int h, ViewLease lease) {
                                 CountingTerminal terminal = new CountingTerminal(x, y, w, h);
                                 terminals.add(terminal);
                                 return terminal;
@@ -134,7 +143,13 @@ class ServerDetailsTerminalStateTest {
                         if (method.isDefault()) return InvocationHandler.invokeDefault(proxy, method, args);
                         return method.getReturnType() == boolean.class ? false : null;
                     });
+            long readyDeadline = System.nanoTime() + 5_000_000_000L;
+            while (terminals.size() < 15 && System.nanoTime() < readyDeadline) {
+                manager.processTasks();
+                manager.render(context, -9999, -9999, Config.deltaTime, ScreenManager.RenderMode.SCREEN, false);
+            }
             for (int frame = 0; frame < 8; frame++) {
+                manager.processTasks();
                 manager.render(context, -9999, -9999, Config.deltaTime, ScreenManager.RenderMode.SCREEN, false);
             }
             assertEquals(15, terminals.size());

@@ -24,7 +24,7 @@ final class AgentLoginTerminal implements TerminalTransport {
 
     static TerminalWidget create(Login login, BooleanSupplier current) {
         TerminalSession session = new TerminalSession("agent-login:" + login.id(), new AgentLoginTerminal(login, current), new TerminalSize(80, 24));
-        TerminalWidget terminal = new TerminalWidget(0, 0, 320, 280, session);
+        TerminalWidget terminal = TerminalWidget.createRetained(0, 0, 320, 280, session);
         terminal.setSendExitOnShutdown(false);
         terminal.start();
         return terminal;

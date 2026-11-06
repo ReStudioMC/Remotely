@@ -117,6 +117,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private RemotelyConfigStore startHistoryConfig;
     private String startInventoryAuthority = "";
     private Object startInventoryApi;
+    private StartSources searchSources;
 
     private boolean networkOperationInFlight;
     private final Set<String> deletingServers = new HashSet<>();
@@ -368,9 +369,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
             } else {
                 removeReStudioTab();
             }
+            TabsManager.Tab activeTab = tabs().getActiveTab();
+            if (activeTab != null) setActiveContainer(activeTab.getContainer());
             updatePositions();
             if (networkAccountChanged()) refreshForAuthStateChange();
             else if (networkRefreshRequired) refreshNetworks();
+            loadServersForCurrentTab();
             return;
         }
         registerInstanceChangeListener();
@@ -537,6 +541,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void initNoServersOverlay() {
         if (noServersOverlay != null) {
+            if (!widgets.contains(noServersOverlay)) addDrawableChild(noServersOverlay);
             return;
         }
         DesktopBounds.Bounds contentBounds = desktopBounds().content();
@@ -2880,7 +2885,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private StartSources startSources() {
-        return remotelyClient.getComposition().startSources(remotelyClient);
+        searchSources = remotelyClient.getComposition().startSources(remotelyClient);
+        return searchSources;
     }
 
     StartSources.Inventory startInventory() {
@@ -3884,7 +3890,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void removed() {
-        startSources().detach(this);
+        StartSources sources = searchSources;
+        searchSources = null;
+        if (sources != null) sources.detach(this);
         reactiveRefreshEnabled = false;
         serverLoadsSuspended = true;
         cancelServerLoads();
@@ -3924,11 +3932,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void onSuspended() {
-        startSources().detach(this);
+        StartSources sources = searchSources;
+        searchSources = null;
+        if (sources != null) sources.detach(this);
         serverLoadsSuspended = true;
         clearLoadedTabs();
         cancelServerLoads();
-        startSources().changed();
+        if (sources != null) sources.changed();
         super.onSuspended();
     }
 
@@ -4084,10 +4094,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             return true;
         }
-        if (reactorInfo.isVisible() && reactorInfo.isHovered()) {
+        if (reactorInfo.isVisible() && reactorInfo.isMouseOver(event.x(), event.y())) {
             return reactorInfo.mouseClicked(event.retarget(reactorInfo, event.x(), event.y()));
         }
-        if (pteroInfo.isVisible() && pteroInfo.isHovered()) {
+        if (pteroInfo.isVisible() && pteroInfo.isMouseOver(event.x(), event.y())) {
             return pteroInfo.mouseClicked(event.retarget(pteroInfo, event.x(), event.y()));
         }
         return super.mouseClicked(event);

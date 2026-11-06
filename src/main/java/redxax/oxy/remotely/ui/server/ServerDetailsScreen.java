@@ -32,6 +32,7 @@ import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.collaboration.CollaborationService.Identity;
 import restudio.rebase.collaboration.CollaborationService.Presence;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
@@ -46,6 +47,8 @@ import restudio.rebase.ui.widgets.ViewSwitcherWidget;
 import restudio.rescreen.debug.IDebugInfoProvider;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReDropEvent;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -106,6 +109,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private Consumer<Presence> collaborationFollow;
     private boolean resetAnimForView;
     private boolean initializing;
+    private boolean presentationDirty;
     private Map<String, Integer> pendingViewIndices = Map.of();
     private List<DevelopmentRestoreState> pendingDevelopment = List.of();
     private int pendingActiveTab = -1;
@@ -166,6 +170,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private SearchMode resourcesSearchMode;
     private SearchMode playersSearchMode;
     private final Set<String> localControllerFailureNotices = new HashSet<>();
+    private final Set<String> sharedMetricsOutcomes = new HashSet<>();
     private final Map<String, Long> serverHealthChecksInFlight = new HashMap<>();
     private final HealthRepairRequestGate serverHealthRepairRequests = new HealthRepairRequestGate();
     private final Runnable serverHealthAuthStateListener = this::onServerHealthAuthStateChanged;
@@ -263,8 +268,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private ServerScreenHost.ServerState lifecycleState = ServerScreenHost.ServerState.UNKNOWN;
 
         MetricsRequest tryStart(long nowMs) {
+            return tryStart(nowMs, 1_000);
+        }
+
+        MetricsRequest tryStart(long nowMs, long intervalMs) {
             if (activeRequest != null && nowMs - lastRequestAtMs <= 5_000) return null;
-            if (nowMs - lastRequestAtMs < 1_000) return null;
+            if (nowMs - lastRequestAtMs < intervalMs) return null;
             lastRequestAtMs = nowMs;
             activeRequest = new MetricsRequest(++requestGeneration, lifecycleGeneration);
             return activeRequest;
@@ -354,6 +363,24 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     public boolean servesLifecycle(RemotelyClient client) {
         return !closed && remotelyClient == client;
+    }
+
+    public static boolean reuse(Object parent, RemotelyClient client, Object target, boolean development) {
+        if (client == null) return false;
+        Screen source = parent instanceof Screen screen ? screen : null;
+        if (source == null && !desktopMode) source = client.getHost().getCurrentScreen();
+        if (source == null) return false;
+        Screen match = desktopMode ? source : source.findNavigationScreen(screen -> screen instanceof ServerDetailsScreen details
+                && details.servesLifecycle(client) && !details.backgroundLifecycleOwner);
+        if (!(match instanceof ServerDetailsScreen details) || !details.servesLifecycle(client) || details.backgroundLifecycleOwner) return false;
+        if (details != source) {
+            client.getHost().setScreen(details);
+            if (!details.servesLifecycle(client) || !source.sharesNavigationWith(details)
+                    || !ScreenManager.getInstance().isScreenActive(details)) return true;
+        }
+        if (target != null) details.addInstanceTab(target);
+        if (development) details.openDevelopment(target);
+        return true;
     }
 
     public void requestLifecycle(Object target, LifecycleButtonWidget.Operation operation, ReScreen popupHost) {
@@ -566,6 +593,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void init(){
+        ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size()).debug("Server Details Initialized");
         terminalViewGeneration++;
         initializing = true;
         resetAnimForView = true;
@@ -810,7 +838,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     protected void setupHeader(){
         header().addRight("close.png", this::closeScreen, "Close");
-        header().addRight("history.png", this::showRecovery, "Review Recovery");
         if (screenHost().supports(ServerScreenHost.Action.RESYNC_STUDIO)) header().addRight("ReSync.png", this::openReSyncStudio, "ReSync");
         if (screenHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) header().addRight("explorer.png", this::exploreInstanceFiles, "File Explorer");
         if (screenHost().supports(ServerScreenHost.Action.SERVER_CONFIGURATION)) header().addRight("edit.png", this::openInstanceSettings, "Server Settings");
@@ -1225,6 +1252,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         TerminalObservation.Admission admission = ready == null ? null : ready.admission();
         if (admission == null || !admission.available()) {
             String reason = request.failure() == null ? admission == null ? "Terminal Access Is Unavailable" : admission.reason() : message(request.failure());
+            logTerminal("Terminal Admission Unavailable", ctx);
+            if (request.failure() != null) logTerminalFailure("Admission", ctx, request.failure());
             showTerminalMessage(ctx, viewId, reason);
             return null;
         }
@@ -1245,6 +1274,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         info.setHost(screenHost());
         try { lease.observation().bind(screenHost(), remotelyClient.getApiClient(), admission, lease); }
         catch (RuntimeException failure) {
+            logTerminalFailure("Bind", ctx, failure);
             releaseSession(info);
             terminalAdmissions.put(viewId, Async.failed(failure));
             readyAdmissions.add(viewId);
@@ -1268,6 +1298,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     addPlayersView(ctx, info, inst, statusPad);
                 }
             }
+            logTerminal("Terminal Admission Bound", ctx);
             return info;
         }
         try {
@@ -1294,8 +1325,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     addPlayersView(ctx, info, inst, statusPad);
                 }
             }
+            logTerminal("Terminal Admission Bound", ctx);
             return info;
         } catch (RuntimeException failure) {
+            logTerminalFailure("Create", ctx, failure);
             releaseSession(info);
             terminalAdmissions.put(viewId, Async.failed(failure));
             readyAdmissions.add(viewId);
@@ -1502,6 +1535,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             screenHost().application().setServerActivity(context.instance, viewName(activeView));
         } else if (info != null) {
             screenHost().application().setLocalTerminalActivity();
+        }
+        if (!ScreenManager.getInstance().presentationActive()) {
+            presentationDirty = true;
+            return;
         }
         boolean panel = server && screenHost().isPanel(context.instance);
         DevelopmentTabState development = developmentTabs.get(context);
@@ -1818,6 +1855,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void onTabClosed(TabsManager.Tab tab){
         TabContext context = tabContexts.remove(tab);
         if (context == null) return;
+        ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class)
+                .with("view", Objects.toString(contextViewIds.get(context), "")).with("guest", CollaborationComposition.isGuest(context.instance))
+                .with("remainingTabs", tabContexts.size()).debug("Terminal Tab Closed");
         pendingLifecycle.remove(context);
         if (sameInstance(context.instance, collaborationInitialTarget)) clearCollaborationInitialView();
         if (context instanceof ServerTabStatusContext statusContext) statusContext.invalidateMetricsRequest();
@@ -2394,6 +2434,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     public void addInstanceTab(Object instanceToAdd) {
+        if (closed) return;
         Object canonicalInstance = developmentSource(instanceToAdd);
         if (canonicalInstance == null) return;
         NewTerminalTargetProvider provider = screenHost().newTerminalTargetProvider();
@@ -2884,6 +2925,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void updateStartButton(TabContext context, TerminalSession info){
+        if (!ScreenManager.getInstance().presentationActive()) {
+            presentationDirty = true;
+            return;
+        }
         if (startIconButton == null || getActiveContext() != context) return;
         boolean visible = info != null && info.current() && !info.isLocalTerminalMode() && context != null && context.instance != null;
         startIconButton.setVisible(visible);
@@ -3679,6 +3724,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void tick() {
         super.tick();
+        if (presentationDirty && ScreenManager.getInstance().presentationActive()) {
+            presentationDirty = false;
+            TabContext context = getActiveContext();
+            ViewEntry active = context == null || context.views.isEmpty() ? null
+                    : context.views.get(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1));
+            onViewChanged(context, active);
+        }
         refreshTerminalViews(false);
         long now = System.currentTimeMillis();
         for (ViewLease lease : new ArrayList<>(viewLeases.values())) if (lease.current()) lease.observation().tick(now);
@@ -3827,14 +3879,18 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 : screenHost().metrics(remotelyClient.getApiClient(), target)).whenComplete((metrics, failure) ->
                 screenHost().application().execute(() -> {
                     if (terminalViewGeneration != generation || ctx.instance != target || !isCurrentStatusContext(ctx) || !statusCtx.isCurrentRequest(request)) {
+                        reportSharedMetrics(target, statusCtx.isCurrentRequest(request) ? "Dropped: View Changed" : "Dropped: Request Replaced");
                         statusCtx.finishRequest(request);
                         return;
                     }
                     if (failure == null && metrics != null && !isInactiveMetricsState(ctx.instance)) {
+                        reportSharedMetrics(target, metrics.memoryBytes() > 0 || metrics.uptimeMs() > 0 ? "Received Values" : "Received Empty Values");
                         ctx.metrics = metrics;
                         statusCtx.update(metrics);
                         updateActivityMetrics(ctx, metrics);
                     } else {
+                        reportSharedMetrics(target, failure != null ? "Failed: " + failure.getClass().getSimpleName() + ": " + message(failure)
+                                : metrics == null ? "Failed: No Result" : "Cleared: Server State " + stateOf(target));
                         clearStatusMetrics(ctx, statusCtx);
                     }
                     TerminalSession info = contextInfos.get(ctx);
@@ -3857,6 +3913,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     statusCtx.finishRequest(request);
                     updateStartButton(ctx, contextInfos.get(ctx));
                 }));
+    }
+
+    private void reportSharedMetrics(Object target, String outcome) {
+        if (!CollaborationComposition.isGuest(target) || sharedMetricsOutcomes.size() >= 32) return;
+        if (!sharedMetricsOutcomes.add(detailsTarget(target).id() + "|" + outcome)) return;
+        ReLog.logger(LogTypes.NETWORK).component(ServerDetailsScreen.class).operation("Shared Server Statistics")
+                .with("outcome", outcome).warn("Shared Server Statistics Outcome");
     }
 
     private boolean isInactiveMetricsState(Object target) {
@@ -3889,7 +3952,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private boolean shouldRefreshStatusResources(){
-        if (closed) return false;
+        if (closed || !Presentation.active()) return false;
         if (screenHost().application().getCurrentScreen() == this) return true;
         if (!isDesktopWindow()) return false;
         var overlay = client.getDesktopWindowsOverlay();
@@ -4378,7 +4441,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             }
             updateConnectionWidget();
             updateNetworkWidget();
-            builder.addLeft(connectionWidget);
+            builder.addLeftReserved(connectionWidget);
             builder.addLeft(networkWidget);
             builder.addRight(uptimeWidget);
             builder.addRight(cpuWidget);
@@ -4410,6 +4473,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 if (requestId != connectionRequestSequence) return;
                 connectionRequestInFlight = false;
                 if (closed || target() != target || !tabContexts.containsValue(this)) return;
+                reportSharedMetrics(target, failure != null ? "Address Failed: " + failure.getClass().getSimpleName() + ": " + message(failure)
+                        : value == null || value.isBlank() ? "Address Empty" : "Address Received");
                 updateConnectionInfo(failure == null ? value : "Unknown");
             }));
             refreshNetworkInfo(nowMs);
@@ -4499,7 +4564,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         private MetricsRequest tryStartRequest(long nowMs) {
-            return metricsRequests.tryStart(nowMs);
+            return metricsRequests.tryStart(nowMs, CollaborationComposition.isGuest(target()) ? 5_000 : 1_000);
         }
 
         private boolean isCurrentRequest(MetricsRequest request) {
@@ -4577,7 +4642,40 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     @Override
+    public void onSuspended() {
+        ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
+                .with("terminalViews", viewLeases.size()).debug("Server Details Suspended With Sessions Retained");
+        super.onSuspended();
+    }
+
+    @Override
+    public void onResumed() {
+        super.onResumed();
+        ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
+                .with("terminalViews", viewLeases.size()).debug("Server Details Resumed");
+        refreshTerminalViews(true);
+    }
+
+    private void logTerminal(String event, TabContext context) {
+        ViewId view = contextViewIds.get(context);
+        ViewLease lease = view == null ? null : viewLeases.get(view);
+        ReLog.logger(LogTypes.NETWORK).component(ServerDetailsScreen.class).operation("Terminal View")
+                .with("view", view == null ? "" : view.value()).with("guest", context != null && CollaborationComposition.isGuest(context.instance))
+                .with("current", lease != null && lease.current()).debug(event);
+    }
+
+    private void logTerminalFailure(String phase, TabContext context, Throwable failure) {
+        ViewId view = contextViewIds.get(context);
+        ReLog.logger(LogTypes.NETWORK).component(ServerDetailsScreen.class).operation("Terminal View")
+                .with("phase", phase).with("view", view == null ? "" : view.value())
+                .with("guest", context != null && CollaborationComposition.isGuest(context.instance))
+                .error("Terminal View Could Not Open", failure);
+    }
+
+    @Override
     public void removed(){
+        ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
+                .with("terminalViews", viewLeases.size()).debug("Server Details Removed And Terminal Views Released");
         terminalScrollbarController.handleMouseReleased();
         terminalScrollbarController.setScrollController(null);
         scrollbarTerminal = null;

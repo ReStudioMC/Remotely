@@ -752,18 +752,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     public boolean handleHistoryMouseButton(ReMouseEvent event) {
-        if (temporarilyHidden) {
-            return false;
-        }
-        if (event.button() == ReMouseButton.BACK) {
-            navigateHistoryBack();
-            return true;
-        }
-        if (event.button() == ReMouseButton.FORWARD) {
-            navigateHistoryForward();
-            return true;
-        }
-        return handleHistoryMouseButton(event.nativeButton());
+        return handleHistoryMouseButton(event.button());
     }
 
     private boolean handleHistoryMouseButton(ReMouseButton button) {

@@ -690,7 +690,7 @@ public class ServerConfigurationScreen extends ReScreen {
             }
         }
         settingsHandoff = true;
-        screenHost().application().setScreen(settingsScreen);
+        ScreenManager.getInstance().replaceScreen(this, settingsScreen);
     }
 
     private List<Setting> rewindSettings() {

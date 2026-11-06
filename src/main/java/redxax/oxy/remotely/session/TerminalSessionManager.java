@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 public class TerminalSessionManager {
     public record ViewId(String value) {
@@ -39,6 +40,23 @@ public class TerminalSessionManager {
                     && scopes.equals(value.scopes()) && owner == value.owner() && review == value.reviewRequired();
         }
 
+        public Predicate<Grant> matcher() {
+            return new Predicate<>() {
+                private volatile Match result;
+
+                @Override
+                public boolean test(Grant value) {
+                    Match cached = result;
+                    if (cached != null && cached.grant() == value) return cached.matches();
+                    boolean matched = TerminalPartition.this.matches(value);
+                    result = new Match(value, matched);
+                    return matched;
+                }
+            };
+        }
+
+        private record Match(Grant grant, boolean matches) { }
+
         public static TerminalPartition guest(Grant grant) {
             Objects.requireNonNull(grant);
             return new TerminalPartition("guest", List.of(), grant.stamp(), grant.permissions(), grant.scopes(), grant.owner(), grant.reviewRequired());
@@ -63,6 +81,10 @@ public class TerminalSessionManager {
 
     public TerminalSessionManager(TerminalSessionLifecycle lifecycle) {
         this.lifecycle = lifecycle == null ? TerminalSessionLifecycle.browser() : lifecycle;
+    }
+
+    public synchronized List<TerminalSession> sessions() {
+        return views.values().stream().map(view -> view.session).toList();
     }
 
     public ViewLease acquire(ViewId id, TargetStamp stamp, Object instance, String localId) {

@@ -8,13 +8,13 @@ import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.ui.screens.editor.completion.CompletionItem;
 import restudio.rebase.ui.widgets.TerminalWidget;
-import restudio.rescreen.config.Config;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconMessage;
@@ -132,12 +132,29 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private volatile long retainedOutputGeneration;
     private volatile boolean liveOutputObserved;
     private boolean retainedStoppedPaint;
-    private boolean stoppedPaint;
+    private Presentation presentation = Presentation.TERMINAL;
+    private IconMessage centeredMessage;
+
+    private enum Presentation {
+        TERMINAL,
+        ACCESS,
+        OPERATION,
+        RECONNECTING,
+        CONNECTING,
+        STOPPED
+    }
 
     private enum DesiredPower {
         UNKNOWN,
         RUNNING,
         STOPPED
+    }
+
+    public static ServerTerminal createRetained(ServerScreenHost host, RemotelyServerApi api, ServerModels.ClientServerView server,
+                                                int x, int y, int width, int height, TerminalSessionProvider provider) {
+        ServerTerminal terminal = new ServerTerminal(host, api, server, x, y, width, height, provider);
+        terminal.retainTerminalPaint();
+        return terminal;
     }
 
     public ServerTerminal(ServerScreenHost host, RemotelyServerApi api, ServerModels.ClientServerView server,
@@ -166,7 +183,6 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         addOutputListener(this::onTerminalOutput);
         setOnConnectionLost(this::handleConnectionLost);
         platform.configure(this);
-        retainedStoppedPaint = true;
     }
 
     public ServerTerminal(int x, int y, int width, int height, TerminalSessionProvider provider) {
@@ -239,37 +255,72 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     @Override
-    protected void preparePaint(IDrawContext context, int mouseX, int mouseY, float delta) {
-        advance();
-        boolean stopped = retainedStoppedPaint && hasStoppedPaint();
-        if (stoppedPaint != stopped) {
-            stoppedPaint = stopped;
-            invalidatePaint();
-        }
-        super.preparePaint(context, mouseX, mouseY, delta);
+    protected boolean livePaint() {
+        return liveTerminalPaint() || !retainsTerminalPaint()
+                && !(retainedStoppedPaint && !disposed && presentation == Presentation.STOPPED);
     }
 
     @Override
-    protected boolean livePaint() {
-        return !stoppedPaint || needsSettlement() || stoppedMessage.needsSettlement();
+    protected void prepareContent(int mouseX, int mouseY) {
+        super.prepareContent(mouseX, mouseY);
+        access = platform.access();
+        boolean fallback = access == null && !disposed && !isTerminalReady() && platform.canUseConsoleFallback(this);
+        Presentation next = terminalPresentation();
+        if (presentation != next || consoleFallbackVisible != fallback) {
+            presentation = next;
+            consoleFallbackVisible = fallback;
+            invalidatePaint();
+        }
+        centeredMessage = switch (presentation) {
+            case OPERATION -> operationMessage;
+            case RECONNECTING -> reconnectingMessage;
+            case CONNECTING -> connectingMessage;
+            case STOPPED -> stoppedMessage;
+            default -> null;
+        };
+        consoleFallbackY = getY() + getHeight() - consoleFallbackButton.getHeight() - 8;
+        if (presentation == Presentation.ACCESS) {
+            accessView.setPosition(getX(), getY());
+            accessView.setWidth(getWidth());
+            accessView.setHeight(getHeight());
+        } else if (centeredMessage != null) {
+            int contentHeight = centeredMessage.getContentHeight();
+            int groupHeight = contentHeight + (consoleFallbackVisible ? consoleFallbackButton.getHeight() + 12 : 0);
+            int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
+            centeredMessage.setPosition(getX() + (getWidth() - centeredMessage.getWidth()) / 2, top);
+            if (consoleFallbackVisible) consoleFallbackY = top + contentHeight + 12;
+        }
+        if (consoleFallbackVisible) {
+            consoleFallbackButton.setPosition(getX() + (getWidth() - consoleFallbackButton.getWidth()) / 2, consoleFallbackY);
+        }
     }
 
-    private boolean hasStoppedPaint() {
-        if (disposed || !platform.followsServerState() || platform.access() != null || reconnecting
-                || shouldShowOperationOverlay() || !isTerminalReady() && platform.canUseConsoleFallback(this)) return false;
+    private Presentation terminalPresentation() {
+        if (access != null) return Presentation.ACCESS;
+        if (!platform.followsServerState()) return Presentation.TERMINAL;
+        if (shouldShowOperationOverlay()) return Presentation.OPERATION;
         boolean hasContent = getHistoryLinesCount() > 0 || getCursorY() > 4;
-        if (isRunningState() && !isTerminalReady() && !explicitDisconnect && !forceStoppedView && !hasContent) return false;
+        if (reconnecting && !hasContent) return Presentation.RECONNECTING;
+        if (isRunningState() && !isTerminalReady() && !explicitDisconnect && !forceStoppedView && !hasContent) return Presentation.CONNECTING;
         boolean stopped = !"crashed".equals(state) && !"stopping".equals(state)
                 && ("stopped".equals(state) || "offline".equals(state) || desiredPower == DesiredPower.STOPPED
                 || forceStoppedView || explicitDisconnect);
-        return stopped && (!hasContent || forceStoppedView);
+        return stopped && (!hasContent || forceStoppedView) ? Presentation.STOPPED : Presentation.TERMINAL;
+    }
+
+    @Override
+    protected void collectPaintControls(List<Widget> controls) {
+        if (presentation == Presentation.ACCESS) controls.add(accessView);
+        else {
+            if (centeredMessage == null) super.collectPaintControls(controls);
+            else controls.add(centeredMessage);
+            if (consoleFallbackVisible) controls.add(consoleFallbackButton);
+        }
     }
 
     @Override
     public void tick() {
         super.tick();
-        consoleFallbackButton.tick();
-        accessView.tick();
         if (!current()) return;
         long now = System.currentTimeMillis();
         platform.tick(this, now);
@@ -295,45 +346,17 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-        access = platform.access();
-        if (access != null) {
-            consoleFallbackVisible = false;
-            accessView.setPosition(getX(), getY());
-            accessView.setWidth(getWidth());
-            accessView.setHeight(getHeight());
-            accessView.render(context, mouseX, mouseY, Config.deltaTime);
+        if (presentation == Presentation.ACCESS) {
+            accessView.submitPrepared(context, mouseX, mouseY, 0);
             return;
         }
-        consoleFallbackVisible = !disposed && !isTerminalReady() && platform.canUseConsoleFallback(this);
-        consoleFallbackY = getY() + getHeight() - consoleFallbackButton.getHeight() - 8;
         drawTerminalContent(context, mouseX, mouseY);
-        if (consoleFallbackVisible) renderConsoleFallback(context, mouseX, mouseY);
+        if (consoleFallbackVisible) consoleFallbackButton.submitPrepared(context, mouseX, mouseY, 0);
     }
 
     private void drawTerminalContent(IDrawContext context, int mouseX, int mouseY) {
-        if (!platform.followsServerState()) {
-            super.drawContent(context, mouseX, mouseY);
-            return;
-        }
-        if (shouldShowOperationOverlay()) {
-            renderCentered(operationMessage, context, mouseX, mouseY);
-            return;
-        }
-        boolean hasContent = getHistoryLinesCount() > 0 || getCursorY() > 4;
-        if (reconnecting && !hasContent) {
-            renderCentered(reconnectingMessage, context, mouseX, mouseY);
-            return;
-        }
-        if (isRunningState() && !isTerminalReady() && !explicitDisconnect && !forceStoppedView && !hasContent) {
-            renderCentered(connectingMessage, context, mouseX, mouseY);
-            return;
-        }
-        boolean crashed = "crashed".equals(state);
-        boolean stopping = "stopping".equals(state);
-        boolean stopped = !crashed && !stopping && ("stopped".equals(state) || "offline".equals(state)
-                || desiredPower == DesiredPower.STOPPED || forceStoppedView || explicitDisconnect);
-        if (stopped && (!hasContent || forceStoppedView)) {
-            renderCentered(stoppedMessage, context, mouseX, mouseY);
+        if (centeredMessage != null) {
+            centeredMessage.submitPrepared(context, mouseX, mouseY, 0);
             return;
         }
         if (consoleFallbackVisible) {
@@ -362,6 +385,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         private final BooleanSupplier current;
         private final IconMessage message = new IconMessage(0, 0, 64, 64, "", "server.png");
         private final AnimatedButton button = AnimatedButton.createRetained(0, 0, 150, 18, "Connect");
+        private final List<Widget> controls = List.of(message, button);
         private ServerTerminalPlatform.Access shown;
 
         AccessView(Supplier<ServerTerminalPlatform.Access> source, BooleanSupplier current) {
@@ -383,17 +407,21 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         }
 
         @Override
-        public void tick() {
-            super.tick();
-            if (!current.getAsBoolean()) button.setVisible(false);
-            button.tick();
+        protected boolean livePaint() {
+            return false;
         }
 
         @Override
-        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        protected void prepareContent(int mouseX, int mouseY) {
             ServerTerminalPlatform.Access access = source.get();
             button.setVisible(current.getAsBoolean() && actionable(access));
-            if (access == null) return;
+            if (access == null) {
+                if (shown != null) {
+                    shown = null;
+                    invalidatePaint();
+                }
+                return;
+            }
             if (shown != access) {
                 shown = access;
                 message.setMessage(access.message());
@@ -404,11 +432,27 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             int groupHeight = contentHeight + (button.isVisible() ? button.getHeight() + 12 : 0);
             int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
             message.setPosition(getX() + (getWidth() - message.getWidth()) / 2, top);
-            message.render(context, mouseX, mouseY, Config.deltaTime);
             if (button.isVisible()) {
                 button.setPosition(getX() + (getWidth() - button.getWidth()) / 2, top + contentHeight + 12);
-                button.render(context, mouseX, mouseY, Config.deltaTime);
             }
+        }
+
+        @Override
+        protected void prepareChildren(IDrawContext context, int mouseX, int mouseY, float delta) {
+            commitPaintChildren(controls);
+            for (Widget control : controls) control.advanceOwner(paintOwner(), this, context, mouseX, mouseY, delta);
+        }
+
+        @Override
+        protected void childPaintChanged(Widget child) {
+            invalidateComposition();
+        }
+
+        @Override
+        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+            if (shown == null) return;
+            message.submitPrepared(context, mouseX, mouseY, 0);
+            if (button.isVisible()) button.submitPrepared(context, mouseX, mouseY, 0);
         }
 
         @Override
@@ -769,20 +813,6 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             }
         }
         return candidates;
-    }
-
-    private void renderCentered(IconMessage message, IDrawContext context, int mouseX, int mouseY) {
-        int contentHeight = message.getContentHeight();
-        int groupHeight = contentHeight + (consoleFallbackVisible ? consoleFallbackButton.getHeight() + 12 : 0);
-        int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
-        message.setPosition(getX() + (getWidth() - message.getWidth()) / 2, top);
-        if (consoleFallbackVisible) consoleFallbackY = top + contentHeight + 12;
-        message.render(context, mouseX, mouseY, Config.deltaTime);
-    }
-
-    private void renderConsoleFallback(IDrawContext context, int mouseX, int mouseY) {
-        consoleFallbackButton.setPosition(getX() + (getWidth() - consoleFallbackButton.getWidth()) / 2, consoleFallbackY);
-        consoleFallbackButton.render(context, mouseX, mouseY, Config.deltaTime);
     }
 
     private void useConsoleFallback() {
