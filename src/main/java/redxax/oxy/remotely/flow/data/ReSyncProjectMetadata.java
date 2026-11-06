@@ -247,14 +247,17 @@ public class ReSyncProjectMetadata {
     }
 
     public static String normalizePath(String path) {
-        String normalized = safe(path).replace('\\', '/').replaceAll("/+", "/");
-        while (normalized.startsWith("/")) {
-            normalized = normalized.substring(1);
+        String value = safe(path);
+        StringBuilder normalized = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char current = value.charAt(index);
+            if (current == '\\') current = '/';
+            if (current == '/' && (normalized.isEmpty() || normalized.charAt(normalized.length() - 1) == '/')) continue;
+            normalized.append(current);
         }
-        while (normalized.endsWith("/")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
-        }
-        return normalized;
+        int end = normalized.length() - 1;
+        if (end >= 0 && normalized.charAt(end) == '/') normalized.setLength(end);
+        return normalized.toString();
     }
 
     private static String lastSegment(String path) {
