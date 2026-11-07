@@ -361,6 +361,11 @@ public class RemotelyClient {
     }
 
     public Async<Void> drainedClose() {
+        return drainedClose(Async.completed(null));
+    }
+
+    public Async<Void> drainedClose(Async<Void> services) {
+        Objects.requireNonNull(services);
         Async<Void> attempt;
         Async<Void> work;
         synchronized (this) {
@@ -377,7 +382,7 @@ public class RemotelyClient {
         invalidateAppearance();
         work.whenComplete((ignored, failure) -> {
             invalidateAppearance();
-            drainCollaboration(attempt);
+            drainCollaboration(attempt, services);
         });
         return observeClose(attempt);
     }
@@ -398,7 +403,7 @@ public class RemotelyClient {
         if (current != null) ThemeManager.invalidatePrepared(current);
     }
 
-    private void drainCollaboration(Async<Void> attempt) {
+    private void drainCollaboration(Async<Void> attempt, Async<Void> services) {
         CollaborationComposition current = collaboration;
         Async<Void> drain;
         try {
@@ -407,6 +412,9 @@ public class RemotelyClient {
                 .thenCompose(ignored -> {
                     closeStage = "ReSync Settlement";
                     return flowManager == null ? Async.completed(null) : flowManager.drainedShutdown();
+                }).thenCompose(ignored -> {
+                    closeStage = "Service Settlement";
+                    return services;
                 });
         } catch (Throwable failure) {
             failClose(attempt, failure);

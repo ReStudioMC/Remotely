@@ -91,6 +91,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -602,18 +603,25 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     private static CompletableFuture<Void> all(List<CompletableFuture<?>> work, String message) {
-        return CompletableFuture.allOf(work.stream().map(operation -> operation.handle((ignored, failure) -> null))
-                .toArray(CompletableFuture[]::new)).thenRun(() -> {
-            CompletionException errors = null;
-            for (CompletableFuture<?> operation : work) {
-                try { operation.join(); }
-                catch (Throwable failure) {
-                    if (errors == null) errors = new CompletionException(message, failure);
-                    else if (errors.getCause() != failure) errors.addSuppressed(failure);
-                }
-            }
-            if (errors != null) throw errors;
+        List<CompletableFuture<Throwable>> outcomes = work.stream().map(operation -> operation.handle((ignored, failure) -> failure)).toList();
+        return CompletableFuture.allOf(outcomes.toArray(CompletableFuture[]::new)).thenCompose(ignored -> {
+            List<Throwable> failures = new ArrayList<>();
+            IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+            for (CompletableFuture<Throwable> outcome : outcomes) collectFailure(outcome.join(), failures, seen);
+            if (failures.isEmpty()) return CompletableFuture.completedFuture(null);
+            if (failures.size() == 1) return CompletableFuture.failedFuture(failures.getFirst());
+            CompletionException errors = new CompletionException(message, failures.getFirst());
+            for (int index = 1; index < failures.size(); index++) errors.addSuppressed(failures.get(index));
+            return CompletableFuture.failedFuture(errors);
         });
+    }
+
+    private static void collectFailure(Throwable failure, List<Throwable> failures, IdentityHashMap<Throwable, Boolean> seen) {
+        if (failure == null || seen.put(failure, Boolean.TRUE) != null) return;
+        if (failure instanceof CompletionException && failure.getCause() != null) {
+            collectFailure(failure.getCause(), failures, seen);
+            for (Throwable suppressed : failure.getSuppressed()) collectFailure(suppressed, failures, seen);
+        } else failures.add(failure);
     }
 
     static void finish(CompletableFuture<Void> result, Throwable failure) {

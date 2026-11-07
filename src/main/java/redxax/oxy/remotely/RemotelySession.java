@@ -64,6 +64,11 @@ public final class RemotelySession implements AutoCloseable {
     }
 
     public Async<Void> drainedClose() {
+        return drainedClose(Async.completed(null));
+    }
+
+    public Async<Void> drainedClose(Async<Void> services) {
+        Objects.requireNonNull(services);
         Async<Void> attempt;
         synchronized (this) {
             if (closed) return Async.completed(null);
@@ -74,7 +79,7 @@ public final class RemotelySession implements AutoCloseable {
             closeAttempt = attempt;
         }
         Async<Void> drain;
-        try { drain = client.drainedClose(); }
+        try { drain = client.drainedClose(services); }
         catch (Throwable failure) {
             synchronized (this) { closeRunning = false; }
             attempt.fail(failure);

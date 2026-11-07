@@ -338,8 +338,8 @@ public class RemotelyInit {
             current.closing = attempt;
         }
         CompletableFuture<Void> drained = drain(current);
-        CompletableFuture<Void> proxy = step(current, current.closes, "proxy", () -> CompletableFuture.runAsync(RemotelyInit::closeReProxy));
-        CompletableFuture<Void> schedules = step(current, current.closes, "schedules", () -> current.drains.get("manager").thenCompose(ignored -> current.schedules == null
+        CompletableFuture<Void> proxy = step(current, current.closes, "proxy", () -> drained.thenRunAsync(RemotelyInit::closeReProxy));
+        CompletableFuture<Void> schedules = step(current, current.closes, "schedules", () -> drained.thenCompose(ignored -> current.schedules == null
                 ? CompletableFuture.completedFuture(null) : current.schedules.closeAsync()));
         CompletableFuture<Void> manager = step(current, current.closes, "manager", () -> RemotelyManager.all(List.of(proxy, schedules)).thenCompose(ignored -> current.manager == null
                 ? CompletableFuture.completedFuture(null) : current.manager.closeAsync()));

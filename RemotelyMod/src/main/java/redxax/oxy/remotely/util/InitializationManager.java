@@ -169,9 +169,10 @@ public final class InitializationManager {
             QuickServerManager.shutdownAll();
             ReProxyManager.stopAll();
         }) : Async.completed(null)).thenCompose(ignored -> {
+            Async<Void> services = RemotelyInit.drainCommon();
             RemotelySession session = startup.session();
-            return session == null ? Async.completed(null) : session.drainedClose();
-        }).thenCompose(ignored -> RemotelyInit.drainCommon()).thenCompose(ignored -> background(() -> {
+            return session == null ? services : session.drainedClose(services);
+        }).thenCompose(ignored -> background(() -> {
             RemotelyInit.closeCommon();
             State state = startup.state() == State.FAILED ? State.FAILED : State.CLOSED;
             startup = new Startup(state, null, null);

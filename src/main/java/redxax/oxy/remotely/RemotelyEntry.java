@@ -71,7 +71,7 @@ public class RemotelyEntry extends ReStudioEntry {
             try { common = JvmAsyncBridge.toFuture(RemotelyInit.drainCommon()); }
             catch (Throwable failure) { common = CompletableFuture.failedFuture(failure); }
             RemotelySession active = session;
-            try { client = active == null ? CompletableFuture.completedFuture(null) : JvmAsyncBridge.toFuture(active.drainedClose()); }
+            try { client = active == null ? CompletableFuture.completedFuture(null) : JvmAsyncBridge.toFuture(active.drainedClose(observeExit(common))); }
             catch (Throwable failure) { client = CompletableFuture.failedFuture(failure); }
             CompletableFuture<Void> closed = client.thenCompose(done -> RemotelyInit.closeCommonAsync()).thenRun(() -> assets = null);
             return RemotelyManager.all(List.of(common, client, closed));
