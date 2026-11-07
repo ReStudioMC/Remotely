@@ -52,6 +52,7 @@ import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
+import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.ImageWidget;
 import restudio.rescreen.ui.widgets.IconButton;
@@ -79,7 +80,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -664,6 +664,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         treeContainer = browser.treeContainer();
         treeExplorer = browser.treeExplorer();
         treeExplorer.setNailingEnabled(false);
+        treeExplorer.setDefaultExclusionsEnabled(false);
         treeExplorer.setToggleDirectoriesOnActivation(false);
         treeExplorer.setOnNodeActivated(this::activateTreeNode);
         treeExplorer.setOnNodeOpened(this::openTreeNode);
@@ -1945,33 +1946,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     private void rightClickTreeNode(WorkspaceTreeExplorer.NodeRef ref) {
-        pendingSelectionRestore = BrowserSelectionState.empty();
-        treeContainer.clearSelection();
-        if (ref != null) {
-            for (Object widget : treeContainer.getWidgets()) {
-                if (widget instanceof FileEntryWidget entry && ref.path().equals(entry.getFileEntry().path)) {
-                    treeContainer.addSelectedWidget(entry);
-                    break;
-                }
-            }
-        }
-        selectedFolder = null;
-        selectedResource = null;
-        selectedProjectRoot = false;
-        if (ref != null && ref.directory()) {
-            selectedFolder = treeProvider.folder(ref.path());
-            if (selectedFolder != null) {
-                nameInput.setText(selectedFolder.getName());
-            } else if (projectRoot.equals(ref.path())) {
-                selectedProjectRoot = true;
-                nameInput.setText("");
-            }
-        } else if (ref != null) {
-            selectedResource = treeProvider.resource(ref.path());
-            if (selectedResource != null) {
-                nameInput.setText(selectedResource.getId());
-            }
-        }
+        pendingSelectionRestore = captureTreeSelection();
+        applySelection(pendingSelectionRestore);
         showExplorerMenu(lastMouseX, lastMouseY);
     }
 
@@ -3166,13 +3142,33 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         List<ReSyncProjectMetadata.ResourceEntry> worldGenResources = resources.stream()
             .filter(resource -> ReSyncResourceDragPayload.WORLDGEN.equals(resource.getType())).toList();
         if (!worldGenResources.isEmpty()) {
-            if (worldGenResources.size() == 1 && resources.size() == 1 && selection.folders().isEmpty()) {
+            if (worldGenResources.size() != 1 || resources.size() != 1 || !selection.folders().isEmpty()) {
+                new Notification("Delete Failed", "Delete World Generation Separately", Notification.Type.ERROR);
+                return;
+            }
+        }
+        List<IconButton> entries = new ArrayList<>();
+        for (ReSyncProjectMetadata.FolderEntry folder : selection.folders()) {
+            entries.add(DeletionPopup.entry(folder.getName(), "explorer.png"));
+        }
+        for (ReSyncProjectMetadata.ResourceEntry resource : selection.resources()) {
+            String label = resource.getDisplayName().isBlank() ? resource.getId() : resource.getDisplayName();
+            entries.add(DeletionPopup.entry(label, iconPathFor(resource)));
+        }
+        String serverId = screen.studioServerId();
+        DeletionPopup.show(screen, entries, DeletionPopup.Action.permanent(popup -> {
+            popup.hide();
+            if (disposed || !serverId.equals(screen.studioServerId()) || FlowManager.getInstance() != manager) return;
+            if (!worldGenResources.isEmpty()) {
                 deleteWorldGenResource(manager, worldGenResources.getFirst());
             } else {
-                new Notification("Delete Failed", "Delete World Generation Separately", Notification.Type.ERROR);
+                deleteSelection(manager, selection, resources);
             }
-            return;
-        }
+        }));
+    }
+
+    private void deleteSelection(FlowManager manager, BrowserSelection selection,
+                                 List<ReSyncProjectMetadata.ResourceEntry> resources) {
         BrowserEditStart edit = beginBrowserEdit("Delete", resources);
         if (edit == null) return;
         Set<String> requestedKeys = new HashSet<>(resources.stream().map(ReSyncProjectMetadata.ResourceEntry::key).toList());

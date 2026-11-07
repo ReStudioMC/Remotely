@@ -8,6 +8,7 @@ import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.WorldUiSupport;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
@@ -99,11 +100,6 @@ public final class WorldResourceCreator {
             return;
         }
         List<String> fallbackOptions = fallbackWorldOptions(manager, serverId, worldName);
-        PopupWidget.Builder builder = new PopupWidget.Builder("Delete World | " + worldName)
-            .setResizable(false)
-            .setAntiOutOfBound(true)
-            .setBoundOffset(desktopMode ? 35 : 0)
-            .width(430);
         ToggleWidget deleteFiles = new ToggleWidget.Builder()
             .label("Delete Files")
             .toggled(false)
@@ -115,10 +111,9 @@ public final class WorldResourceCreator {
             .placeholder("Fallback World")
             .size(220, 18)
             .build();
-        builder.addRow("Files", deleteFiles);
-        builder.addRow("Fallback", fallbackInput);
-        PopupWidget[] popupRef = new PopupWidget[1];
-        Runnable delete = () -> {
+        DeletionPopup.show(screen, 430, List.of(DeletionPopup.entry(worldName, "earth.png"), deleteFiles,
+                DeletionPopup.entry("Fallback World", "earth.png"), fallbackInput),
+            DeletionPopup.Action.action("Delete World", "delete.png", true, popup -> {
                 String fallbackWorld = safeText(fallbackInput.getText()).trim();
                 if (!WorldUiSupport.containsIgnoreCase(fallbackOptions, fallbackWorld)) {
                     new Notification("World Action Failed", "Select A World From The Fallback List", Notification.Type.ERROR);
@@ -131,14 +126,8 @@ public final class WorldResourceCreator {
                 if (onDeleted != null) {
                     onDeleted.run();
                 }
-                if (popupRef[0] != null) {
-                    popupRef[0].hide();
-                }
-            };
-        builder.addTitleAction("Delete", delete, PopupWidget.TitleActionRole.DESTRUCTIVE);
-        popupRef[0] = builder.build();
-        screen.addDrawableChild(popupRef[0]);
-        popupRef[0].show();
+                popup.hide();
+            }));
     }
 
     public static boolean worldExists(FlowManager manager, String serverId, String worldName) {
