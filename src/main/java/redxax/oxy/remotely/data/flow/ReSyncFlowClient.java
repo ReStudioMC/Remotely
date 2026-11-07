@@ -270,6 +270,18 @@ public class ReSyncFlowClient {
         FAILED
     }
 
+    public record CatalogStatusStamp(String serverId, long ownerGeneration, int transportGeneration,
+                                     long authorityEpoch, long revision) {}
+
+    public record CatalogStatus(CatalogStatusStamp stamp, CatalogLoadState state, CatalogAuthority authority,
+                                long acquisition, CatalogCacheKey publicationKey, long publicationRevision,
+                                CatalogCacheKey acknowledgedKey, boolean acknowledged,
+                                ReSyncCatalogPublicationReceiptOutbox.PublicationIdentity publicationIdentity,
+                                boolean authenticated, boolean retired, boolean failed, boolean recovering,
+                                String diagnostic) {}
+
+    private record CatalogTransport(int generation, boolean connected, boolean connecting, boolean authenticated) {}
+
     public record TriggerUpdateOutcome(boolean accepted, boolean stale, boolean durable, boolean runtimeReady,
                                        long bindingEpoch, String bindingHash, List<TriggerBinding> bindings,
                                        String diagnostic) {
@@ -754,6 +766,15 @@ public class ReSyncFlowClient {
     private final Object coreOptionDispatchLock = new Object();
     private final Object catalogLifecycleLock = new Object();
     private CatalogAcquisition catalogAcquisition;
+    private long catalogOwnerGeneration;
+    private boolean catalogOwnerRetired;
+    private long catalogStatusRevision;
+    private long catalogMutationAuthorityEpoch;
+    private boolean catalogMutationAuthorityReady;
+    private CatalogTransport catalogTransport = new CatalogTransport(-1, false, false, false);
+    private volatile CatalogStatus catalogStatus;
+    private ReSyncCatalogPublicationProjection.Snapshot catalogStatusPublication;
+    private final BrowserSafeState.BooleanValue catalogStatusUiQueued = new BrowserSafeState.BooleanValue();
     private volatile SessionCatalogPublication sessionCatalogPublication;
     private CatalogDemand pendingCatalogDemand;
     private TaskScheduler.ScheduledTask catalogAcquisitionTimeout;
@@ -2512,21 +2533,112 @@ public class ReSyncFlowClient {
     }
 
     public CatalogLoadState catalogLoadState() {
-        int generation = activeTransportGeneration;
-        if (!isConnectedState()) {
-            return connecting.get() ? CatalogLoadState.CONNECTING : CatalogLoadState.DISCONNECTED;
-        }
-        boolean ready = isCatalogReady();
+        return catalogStatus.state();
+    }
+
+    public CatalogStatus catalogStatus() {
+        return catalogStatus;
+    }
+
+    void admitCatalogOwner(long generation) {
         synchronized (catalogLifecycleLock) {
-            if (currentCatalogAcquisitionLocked(catalogAcquisition) && catalogAcquisition.failed) {
-                return CatalogLoadState.FAILED;
+            if (catalogOwnerGeneration != 0L && catalogOwnerGeneration != generation || catalogOwnerRetired) {
+                throw new IllegalStateException("ReSync Catalog Owner Changed");
             }
-            if (ready && activeTransportGeneration == generation) {
-                return CatalogLoadState.READY;
-            }
-            return currentCatalogAcquisitionLocked(catalogAcquisition) && catalogAcquisition.resumeCache
-                ? CatalogLoadState.RECOVERING : CatalogLoadState.LOADING;
+            catalogOwnerGeneration = generation;
+            publishCatalogStatusLocked();
         }
+    }
+
+    void retireCatalogOwner(long generation) {
+        synchronized (catalogLifecycleLock) {
+            if (catalogOwnerGeneration != generation || catalogOwnerRetired) return;
+            catalogOwnerRetired = true;
+            publishCatalogStatusLocked();
+        }
+    }
+
+    private void publishCatalogConnection() {
+        synchronized (outboundLock) {
+            CatalogTransport transport = new CatalogTransport(activeTransportGeneration, isPublishedConnection(),
+                !shutdownRequested && connecting.get(), authenticated.get());
+            synchronized (catalogLifecycleLock) {
+                catalogTransport = transport;
+                publishCatalogStatusLocked();
+            }
+        }
+    }
+
+    private void publishCatalogAuthorityEpoch() {
+        int generation = connectionGeneration.get();
+        long epoch = handshakeAuthorityEpoch;
+        boolean ready = typedMutationAuthorityReady();
+        synchronized (catalogLifecycleLock) {
+            if (generation != connectionGeneration.get() || epoch != handshakeAuthorityEpoch) return;
+            catalogMutationAuthorityEpoch = epoch;
+            catalogMutationAuthorityReady = ready;
+            publishCatalogStatusLocked();
+        }
+    }
+
+    private void publishCatalogStatus() {
+        synchronized (catalogLifecycleLock) {
+            publishCatalogStatusLocked();
+        }
+    }
+
+    private void publishCatalogStatusLocked() {
+        long epoch = handshakeAuthorityEpoch;
+        boolean current = currentCatalogAcquisitionLocked(catalogAcquisition);
+        ReSyncCatalogPublicationProjection.Snapshot publication = catalogPublicationProjection.active().orElse(null);
+        CatalogCacheKey key = publication == null ? null : publication.publication().key();
+        CatalogCacheKey acknowledgedKey = catalogPublicationProjection.acknowledgedKey().orElse(null);
+        SessionCatalogPublication session = sessionCatalogPublication;
+        boolean acknowledged = session != null && session.acknowledged()
+            && session.generation() == catalogTransport.generation() && session.authorityEpoch() == epoch
+            && session.snapshot() == publication;
+        boolean ready = catalogAuthority == CatalogAuthority.LEGACY_COMPATIBILITY
+            || catalogAuthority == CatalogAuthority.TYPED_PUBLICATION && catalogMutationAuthorityReady
+                && catalogMutationAuthorityEpoch == epoch && authorityEpochAdvertised
+                && authorityEpochEstablished && epoch > 0L
+                && resourceRevisionReconciler.authorityEpoch(serverId) == epoch
+                && (!hasTypedCatalogPublicationKey(resourceCapabilities()) || acknowledged);
+        boolean retired = shutdownRequested || catalogOwnerRetired;
+        boolean failed = current && catalogAcquisition.failed;
+        boolean recovering = current && catalogAcquisition.resumeCache;
+        CatalogLoadState state = retired ? CatalogLoadState.DISCONNECTED
+            : !catalogTransport.connected() ? catalogTransport.connecting() ? CatalogLoadState.CONNECTING : CatalogLoadState.DISCONNECTED
+            : failed ? CatalogLoadState.FAILED
+            : ready ? CatalogLoadState.READY
+            : recovering ? CatalogLoadState.RECOVERING : CatalogLoadState.LOADING;
+        long acquisition = current ? catalogAcquisition.token : 0L;
+        long revision = publication == null ? -1L : publication.publication().revision();
+        ReSyncCatalogPublicationReceiptOutbox.PublicationIdentity identity = session != null
+            && session.snapshot() == publication ? session.identity() : null;
+        String diagnostic = catalogAuthorityDiagnostic == null ? "" : catalogAuthorityDiagnostic;
+        CatalogStatus previous = catalogStatus;
+        if (previous != null && previous.stamp().ownerGeneration() == catalogOwnerGeneration
+            && previous.stamp().transportGeneration() == catalogTransport.generation() && previous.stamp().authorityEpoch() == epoch
+            && previous.state() == state && previous.authority() == catalogAuthority && previous.acquisition() == acquisition
+            && catalogStatusPublication == publication && previous.publicationRevision() == revision
+            && Objects.equals(previous.publicationKey(), key) && Objects.equals(previous.acknowledgedKey(), acknowledgedKey)
+            && previous.acknowledged() == acknowledged && Objects.equals(previous.publicationIdentity(), identity)
+            && previous.authenticated() == catalogTransport.authenticated() && previous.retired() == retired
+            && previous.failed() == failed && previous.recovering() == recovering && previous.diagnostic().equals(diagnostic)) return;
+        catalogStatusPublication = publication;
+        catalogStatus = new CatalogStatus(new CatalogStatusStamp(serverId, catalogOwnerGeneration,
+            catalogTransport.generation(), epoch, ++catalogStatusRevision), state, catalogAuthority,
+            acquisition, key, revision, acknowledgedKey, acknowledged, identity, catalogTransport.authenticated(), retired,
+            failed, recovering, diagnostic);
+        if (catalogOwnerGeneration == 0L || !catalogStatusUiQueued.compareAndSet(false, true)) return;
+        ScreenManager.getInstance().execute(() -> {
+            catalogStatusUiQueued.set(false);
+            CatalogStatus delivered = catalogStatus;
+            FlowManager manager = client == null ? null : client.getFlowManager();
+            if (catalogStatus != delivered || manager == null || manager.existingFlowClient(serverId) != this) return;
+            GraphEditorScreen screen = GraphEditorScreen.getStudioScreen(serverId);
+            if (screen != null) screen.refreshStudioCatalogStatus();
+        });
     }
 
     public Optional<String> catalogAuthorityDiagnostic() {
@@ -2573,17 +2685,16 @@ public class ReSyncFlowClient {
     }
 
     private void setCatalogAuthoringAdvertised(boolean advertised) {
-        catalogAuthoringAdvertised = advertised;
-        if (catalogPublicationReceiptHandler != null) {
-            catalogPublicationReceiptHandler.setAuthoringRequired(advertised);
-        }
-        if (!advertised) {
-            synchronized (catalogLifecycleLock) {
-                if (catalogAuthoringProjection.active().isPresent()) {
-                    retireTypedInteractionProjection();
-                }
+        synchronized (catalogLifecycleLock) {
+            catalogAuthoringAdvertised = advertised;
+            if (catalogPublicationReceiptHandler != null) catalogPublicationReceiptHandler.setAuthoringRequired(advertised);
+            if (!advertised) {
+                if (catalogAuthoringProjection.active().isPresent()) retireTypedInteractionProjection();
                 catalogAuthoringProjection.clear();
             }
+            publishCatalogStatusLocked();
+        }
+        if (!advertised) {
             failPendingAuthoringTemplateRequests("Catalog authoring is not negotiated");
             failPendingCoreOptionRequests("Catalog authoring is not negotiated");
         }
@@ -2631,54 +2742,63 @@ public class ReSyncFlowClient {
     }
 
     private void refreshCatalogAuthority() {
-        Optional<String> identityDiagnostic = catalogPublicationProjection.identityDiagnostic();
-        if (identityDiagnostic.isPresent()) {
-            if (legacyCompatibilityProven) {
-                catalogAuthority = CatalogAuthority.LEGACY_COMPATIBILITY;
-                catalogAuthorityDiagnostic = identityDiagnostic.orElseThrow() + ";LEGACY_COMPATIBILITY";
-            } else {
+        synchronized (catalogLifecycleLock) {
+            try {
+                Optional<String> identityDiagnostic = catalogPublicationProjection.identityDiagnostic();
+                if (identityDiagnostic.isPresent()) {
+                    if (legacyCompatibilityProven) {
+                        catalogAuthority = CatalogAuthority.LEGACY_COMPATIBILITY;
+                        catalogAuthorityDiagnostic = identityDiagnostic.orElseThrow() + ";LEGACY_COMPATIBILITY";
+                    } else {
+                        catalogAuthority = CatalogAuthority.UNAVAILABLE;
+                        catalogAuthorityDiagnostic = identityDiagnostic.orElseThrow();
+                    }
+                    return;
+                }
+                if (typedCatalogAuthority()) {
+                    ReSyncResourceDropCapabilities.clearCatalog(serverId);
+                    catalogAuthority = CatalogAuthority.TYPED_PUBLICATION;
+                    catalogAuthorityDiagnostic = "";
+                    return;
+                }
+                if (catalogPublicationProjection.active().isPresent()) {
+                    catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
+                    catalogAuthorityDiagnostic = typedInteractionDiagnostic.isBlank()
+                        ? "CATALOG_PUBLICATION_RECONCILIATION_REQUIRED" : typedInteractionDiagnostic;
+                    return;
+                }
+                if (typedCatalogAuthorityAdvertised) {
+                    catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
+                    if (catalogAuthorityDiagnostic == null || catalogAuthorityDiagnostic.isBlank()) {
+                        catalogAuthorityDiagnostic = "CATALOG_TYPED_PUBLICATION_UNAVAILABLE";
+                    }
+                    return;
+                }
+                if (legacyCompatibilityProven) {
+                    catalogAuthority = CatalogAuthority.LEGACY_COMPATIBILITY;
+                    catalogAuthorityDiagnostic = "CATALOG_TYPED_PUBLICATION_UNAVAILABLE;LEGACY_COMPATIBILITY";
+                    return;
+                }
                 catalogAuthority = CatalogAuthority.UNAVAILABLE;
-                catalogAuthorityDiagnostic = identityDiagnostic.orElseThrow();
+                catalogAuthorityDiagnostic = "CATALOG_PUBLICATION_RECONCILIATION_REQUIRED";
+            } finally {
+                publishCatalogStatusLocked();
             }
-            return;
         }
-        if (typedCatalogAuthority()) {
-            ReSyncResourceDropCapabilities.clearCatalog(serverId);
-            catalogAuthority = CatalogAuthority.TYPED_PUBLICATION;
-            catalogAuthorityDiagnostic = "";
-            return;
-        }
-        if (catalogPublicationProjection.active().isPresent()) {
-            catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
-            catalogAuthorityDiagnostic = typedInteractionDiagnostic.isBlank()
-                ? "CATALOG_PUBLICATION_RECONCILIATION_REQUIRED" : typedInteractionDiagnostic;
-            return;
-        }
-        if (typedCatalogAuthorityAdvertised) {
-            catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
-            if (catalogAuthorityDiagnostic == null || catalogAuthorityDiagnostic.isBlank()) {
-                catalogAuthorityDiagnostic = "CATALOG_TYPED_PUBLICATION_UNAVAILABLE";
-            }
-            return;
-        }
-        if (legacyCompatibilityProven) {
-            catalogAuthority = CatalogAuthority.LEGACY_COMPATIBILITY;
-            catalogAuthorityDiagnostic = "CATALOG_TYPED_PUBLICATION_UNAVAILABLE;LEGACY_COMPATIBILITY";
-            return;
-        }
-        catalogAuthority = CatalogAuthority.UNAVAILABLE;
-        catalogAuthorityDiagnostic = "CATALOG_PUBLICATION_RECONCILIATION_REQUIRED";
     }
 
     private void beginTypedReconciliation(String reason) {
-        typedCatalogAuthorityAdvertised = true;
-        legacyCompatibilityProven = false;
-        catalogPublicationConfirmed = false;
-        clearTypedInteractionProjection();
+        synchronized (catalogLifecycleLock) {
+            typedCatalogAuthorityAdvertised = true;
+            legacyCompatibilityProven = false;
+            catalogPublicationConfirmed = false;
+            clearTypedInteractionProjection();
+            catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
+            catalogAuthorityDiagnostic = reason;
+            publishCatalogStatusLocked();
+        }
         retireLegacyRegistryProjection();
         ReSyncResourceDropCapabilities.clearCatalog(serverId);
-        catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
-        catalogAuthorityDiagnostic = reason;
         notifyCatalogAuthorityUpdated();
     }
 
@@ -2848,6 +2968,7 @@ public class ReSyncFlowClient {
             lastRetirementDiagnostic = "none";
             lastTransportFailureDiagnostic = "none";
             resetHandshakeAuthorityEpoch();
+            publishCatalogConnection();
         }
         observeHandshakeStage(generation, HandshakeStage.CONNECTING, "websocket_connecting");
         resetResourceListProjection(generation);
@@ -2980,6 +3101,7 @@ public class ReSyncFlowClient {
                         logger().operation("Connect").with("code", code).with("reason", reason).with("remote", remote).warn("ReSync WebSocket closed");
                         scheduleReconnect(generation + 1);
                         connecting.set(false);
+                        publishCatalogConnection();
                         runLifecycleListener("disconnect listener", disconnectListener);
                         });
                     }
@@ -3016,6 +3138,7 @@ public class ReSyncFlowClient {
                         }
                         scheduleReconnect(generation + 1);
                         connecting.set(false);
+                        publishCatalogConnection();
                         runLifecycleListener("disconnect listener", disconnectListener);
                         });
                     }
@@ -3030,6 +3153,7 @@ public class ReSyncFlowClient {
                 connectionSource = new ConnectionSource(generation);
                 generationWebSocket = client;
                 wsClient.set(client);
+                publishCatalogConnection();
             }
             ReSyncDirectSockets.connector.connect(client);
         } catch (Exception e) {
@@ -3174,6 +3298,7 @@ public class ReSyncFlowClient {
         }
         connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
         connecting.set(false);
+        publishCatalogConnection();
         if (!beginFrameRecovery(currentConnectionGeneration())) {
             publishTerminalFrameDisconnect(frameConnectionFailureMessage(), true);
         }
@@ -3332,6 +3457,7 @@ public class ReSyncFlowClient {
             activeTransportGeneration = generation;
             connectionSource = new ConnectionSource(generation);
             resetHandshakeAuthorityEpoch();
+            publishCatalogConnection();
         }
         observeHandshakeStage(generation, HandshakeStage.CONNECTING, "frame_transport_connecting");
         resetResourceListProjection(generation);
@@ -3374,6 +3500,7 @@ public class ReSyncFlowClient {
                 OptionCatalogCache.getInstance().markServerStale(serverId);
                 stopHeartbeat();
                 connecting.set(false);
+                publishCatalogConnection();
                 if (!recovering) {
                     publishTerminalFrameDisconnect(frameConnectionFailureMessage(), frameTransport.reconnectable());
                 }
@@ -3681,6 +3808,7 @@ public class ReSyncFlowClient {
         if (!submitConnectionEvent(source, task, BoundedTransportExecutor.Priority.TERMINAL,
             CALLBACK_RETAINED_BYTES, null, true)) {
             connecting.set(false);
+            publishCatalogConnection();
             completion.fail(new IllegalStateException("ReSync connection cleanup queue is full"));
         }
     }
@@ -8239,89 +8367,93 @@ public class ReSyncFlowClient {
     }
 
     private void hydrateHandshakeAuthorityEpoch(JsonObject capabilities) {
-        HandshakeEpochDeclaration declaration = parseHandshakeAuthorityEpoch(capabilities);
-        if (!declaration.advertised()) {
-            return;
-        }
-        boolean previousAdvertised = authorityEpochAdvertised;
-        boolean previousEstablished = authorityEpochEstablished;
-        long previousHandshakeEpoch = handshakeAuthorityEpoch;
-        ReSyncResourceRevisionReconciler.Snapshot previousReconciler = resourceRevisionReconciler.snapshot();
-        Map<String, Long> previousRevisionWatermarks = Map.copyOf(resourceRevisionWatermarks);
-        synchronized (worldGenAuthorityTransitionLock) {
-            authorityEpochAdvertised = true;
-            authorityEpochEstablished = false;
-            if (!declaration.valid()) {
-                logger().operation("Handshake").warn("ReSync advertised an invalid authority epoch; typed mutations remain blocked");
+        try {
+            HandshakeEpochDeclaration declaration = parseHandshakeAuthorityEpoch(capabilities);
+            if (!declaration.advertised()) {
                 return;
             }
-            WorldGenManager manager = WorldGenManager.getInstance();
-            long managerEpoch = manager.authorityEpoch(serverId);
-            long reconcilerEpoch = resourceRevisionReconciler.authorityEpoch(serverId);
-            if (managerEpoch != reconcilerEpoch) {
-                if (declaration.epoch() == managerEpoch && reconcilerEpoch < managerEpoch) {
-                    ReSyncResourceRevisionReconciler.EpochDecision decision = resourceRevisionReconciler
-                        .observeAuthorityEpoch(serverId, declaration.epoch());
-                    if (decision.accepted()
-                        && resourceRevisionReconciler.authorityEpoch(serverId) == declaration.epoch()) {
-                        if (decision.advanced()) {
-                            resourceRevisionWatermarks.clear();
+            boolean previousAdvertised = authorityEpochAdvertised;
+            boolean previousEstablished = authorityEpochEstablished;
+            long previousHandshakeEpoch = handshakeAuthorityEpoch;
+            ReSyncResourceRevisionReconciler.Snapshot previousReconciler = resourceRevisionReconciler.snapshot();
+            Map<String, Long> previousRevisionWatermarks = Map.copyOf(resourceRevisionWatermarks);
+            synchronized (worldGenAuthorityTransitionLock) {
+                authorityEpochAdvertised = true;
+                authorityEpochEstablished = false;
+                if (!declaration.valid()) {
+                    logger().operation("Handshake").warn("ReSync advertised an invalid authority epoch; typed mutations remain blocked");
+                    return;
+                }
+                WorldGenManager manager = WorldGenManager.getInstance();
+                long managerEpoch = manager.authorityEpoch(serverId);
+                long reconcilerEpoch = resourceRevisionReconciler.authorityEpoch(serverId);
+                if (managerEpoch != reconcilerEpoch) {
+                    if (declaration.epoch() == managerEpoch && reconcilerEpoch < managerEpoch) {
+                        ReSyncResourceRevisionReconciler.EpochDecision decision = resourceRevisionReconciler
+                            .observeAuthorityEpoch(serverId, declaration.epoch());
+                        if (decision.accepted()
+                            && resourceRevisionReconciler.authorityEpoch(serverId) == declaration.epoch()) {
+                            if (decision.advanced()) {
+                                resourceRevisionWatermarks.clear();
+                            }
+                            handshakeAuthorityEpoch = declaration.epoch();
+                            authorityEpochEstablished = true;
+                            return;
                         }
-                        handshakeAuthorityEpoch = declaration.epoch();
-                        authorityEpochEstablished = true;
-                        return;
                     }
+                    restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
+                        previousReconciler, previousRevisionWatermarks);
+                    logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
+                        .warn("ReSync authority authorities are out of sync; typed mutations remain blocked");
+                    return;
                 }
-                restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
-                    previousReconciler, previousRevisionWatermarks);
-                logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
-                    .warn("ReSync authority authorities are out of sync; typed mutations remain blocked");
-                return;
-            }
-            long currentEpoch = managerEpoch;
-            if (declaration.epoch() < currentEpoch) {
-                restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
-                    previousReconciler, previousRevisionWatermarks);
-                logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
-                    .warn("ReSync advertised a stale authority epoch; typed mutations remain blocked");
-                return;
-            }
-            handshakeAuthorityEpoch = currentEpoch;
-            if (declaration.epoch() == currentEpoch) {
-                authorityEpochEstablished = currentEpoch > 0L;
-                if (!authorityEpochEstablished) {
-                    logger().operation("Handshake").warn("ReSync authority epoch is not established; typed mutations remain blocked");
+                long currentEpoch = managerEpoch;
+                if (declaration.epoch() < currentEpoch) {
+                    restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
+                        previousReconciler, previousRevisionWatermarks);
+                    logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
+                        .warn("ReSync advertised a stale authority epoch; typed mutations remain blocked");
+                    return;
                 }
-                return;
-            }
-            WorldGenManager.EpochDecision decision = manager.acceptAuthorityEpoch(serverId, declaration.epoch(),
-                new WorldGenManager.AuthorityEpochTransition() {
-                    @Override
-                    public boolean prepare(long nextEpoch) {
-                        return canAdvanceWorldGenAuthorityEpoch(nextEpoch);
+                handshakeAuthorityEpoch = currentEpoch;
+                if (declaration.epoch() == currentEpoch) {
+                    authorityEpochEstablished = currentEpoch > 0L;
+                    if (!authorityEpochEstablished) {
+                        logger().operation("Handshake").warn("ReSync authority epoch is not established; typed mutations remain blocked");
                     }
+                    return;
+                }
+                WorldGenManager.EpochDecision decision = manager.acceptAuthorityEpoch(serverId, declaration.epoch(),
+                    new WorldGenManager.AuthorityEpochTransition() {
+                        @Override
+                        public boolean prepare(long nextEpoch) {
+                            return canAdvanceWorldGenAuthorityEpoch(nextEpoch);
+                        }
 
-                    @Override
-                    public boolean commit(long nextEpoch) {
-                        return advanceWorldGenAuthorityEpoch(nextEpoch);
-                    }
+                        @Override
+                        public boolean commit(long nextEpoch) {
+                            return advanceWorldGenAuthorityEpoch(nextEpoch);
+                        }
 
-                    @Override
-                    public void rollback(long previousEpoch, long nextEpoch) {
-                        restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
-                            previousReconciler, previousRevisionWatermarks);
-                    }
-                });
-            if (!decision.accepted() || manager.authorityEpoch(serverId) != declaration.epoch()
-                || resourceRevisionReconciler.authorityEpoch(serverId) != declaration.epoch()
-                || handshakeAuthorityEpoch != declaration.epoch()) {
-                restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
-                    previousReconciler, previousRevisionWatermarks);
-                logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
-                    .warn("ReSync authority epoch could not be committed atomically; typed mutations remain blocked");
-                return;
+                        @Override
+                        public void rollback(long previousEpoch, long nextEpoch) {
+                            restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
+                                previousReconciler, previousRevisionWatermarks);
+                        }
+                    });
+                if (!decision.accepted() || manager.authorityEpoch(serverId) != declaration.epoch()
+                    || resourceRevisionReconciler.authorityEpoch(serverId) != declaration.epoch()
+                    || handshakeAuthorityEpoch != declaration.epoch()) {
+                    restoreHandshakeAuthorityState(previousAdvertised, previousEstablished, previousHandshakeEpoch,
+                        previousReconciler, previousRevisionWatermarks);
+                    logger().operation("Handshake").with("authorityEpoch", declaration.epoch())
+                        .warn("ReSync authority epoch could not be committed atomically; typed mutations remain blocked");
+                    return;
+                }
+                authorityEpochEstablished = true;
             }
-            authorityEpochEstablished = true;
+        } finally {
+            publishCatalogAuthorityEpoch();
         }
     }
 
@@ -8821,6 +8953,7 @@ public class ReSyncFlowClient {
                 pendingStartupCompletionGeneration = -1;
                 completingStartupGeneration = -1;
                 terminalSuccess = true;
+                publishCatalogConnection();
             }
         } finally {
             if (!terminalSuccess) {
@@ -8899,11 +9032,14 @@ public class ReSyncFlowClient {
     }
 
     private void resetResourceListProjection(int generation) {
-        sessionCatalogPublication = null;
-        authoritativeResourceListTypes.clear();
-        authoritativeResourceListGeneration.set(generation);
-        sessionHydrationGeneration.set(-1);
-        sessionPublicationHydrationGeneration.set(-1);
+        synchronized (catalogLifecycleLock) {
+            sessionCatalogPublication = null;
+            authoritativeResourceListTypes.clear();
+            authoritativeResourceListGeneration.set(generation);
+            sessionHydrationGeneration.set(-1);
+            sessionPublicationHydrationGeneration.set(-1);
+            publishCatalogStatusLocked();
+        }
     }
 
     private void markResourceListProjection(ReSyncResourceType type, ResourceOperationKind operation,
@@ -9437,6 +9573,7 @@ public class ReSyncFlowClient {
             }
             authenticated.set(true);
             connecting.set(false);
+            publishCatalogConnection();
             connectionFailure.set(ConnectionFailure.NONE);
             consecutiveReconnectFailures.set(0);
             frameOpeningFailureHandled.set(false);
@@ -9513,6 +9650,7 @@ public class ReSyncFlowClient {
             connecting.set(true);
             lastRetirementDiagnostic = diagnostic == null || diagnostic.isBlank() ? "unspecified" : diagnostic;
             retirement = new ConnectionRetirement(true, socket, source);
+            publishCatalogConnection();
         }
         if (retirement.retired()) {
             retireRecoveryAdmission(generation);
@@ -9536,6 +9674,7 @@ public class ReSyncFlowClient {
             failPendingTriggerUpdates("ReSync Connection Failed");
             clearCatalogPublication("CATALOG_PUBLICATION_GENERATION_RETIRED");
             connecting.set(false);
+            publishCatalogConnection();
             return true;
         }
     }
@@ -9597,6 +9736,7 @@ public class ReSyncFlowClient {
                     }
                 } finally {
                     connecting.set(false);
+                    publishCatalogConnection();
                 }
                 });
             }
@@ -9840,6 +9980,7 @@ public class ReSyncFlowClient {
                     activity, expectedServer.orElseThrow(),
                     catalogPublicationProjection.active().orElse(null), catalogAuthoringProjection.active().orElse(null),
                     catalogPublicationProjection.acknowledgedKey().orElse(null), catalogAuthoringAdvertised);
+                publishCatalogStatusLocked();
             }
         }
         if (reconcile) {
@@ -10156,6 +10297,7 @@ public class ReSyncFlowClient {
                     markCatalogReconciliationLocked(diagnostic);
                     rejected = true;
                 }
+                publishCatalogStatusLocked();
             }
         }
         if (durableCacheCompletion != null) durableCacheCompletion.whenComplete((persistence, failure) -> {
@@ -10270,6 +10412,7 @@ public class ReSyncFlowClient {
         clearTypedInteractionProjection();
         catalogAuthority = CatalogAuthority.TYPED_RECONCILIATION;
         catalogAuthorityDiagnostic = diagnostic;
+        publishCatalogStatusLocked();
     }
 
     void releaseCatalogPublicationWork(long bytes) {
@@ -10904,6 +11047,7 @@ public class ReSyncFlowClient {
                 || publication.snapshot().publication().revision() != pending.revision()
                 || !publication.identity().equals(pending.identity())) return false;
             sessionCatalogPublication = new SessionCatalogPublication(generation, publication.authorityEpoch(), publication.snapshot(), publication.identity(), true);
+            publishCatalogStatusLocked();
             return true;
         }
     }
@@ -15457,6 +15601,7 @@ public class ReSyncFlowClient {
             acquisition.progressAt = now;
             acquisition.phase = "waiting";
             armCatalogAcquisitionTimeoutLocked(acquisition);
+            publishCatalogStatusLocked();
         }
     }
 
@@ -15523,6 +15668,7 @@ public class ReSyncFlowClient {
                 acquisition.followUpSequence = Math.max(acquisition.followUpSequence, demand.sequence());
                 acquisition.followUpFull |= demand.full();
             }
+            publishCatalogStatusLocked();
         }
         queueCatalogAcquisitionDrain();
         return true;
@@ -15569,6 +15715,7 @@ public class ReSyncFlowClient {
                         acquisition.followUpFull, acquisition.followUpSequence), catalogAcquisitionNanos());
                 catalogAcquisition = acquisition;
                 armCatalogAcquisitionTimeoutLocked(acquisition);
+                publishCatalogStatusLocked();
             }
             if (!acquisition.pending || acquisition.settled || acquisition.failed || acquisition.sendQueued) return;
             acquisition.sendQueued = true;
@@ -15752,6 +15899,7 @@ public class ReSyncFlowClient {
             } else {
                 armCatalogAcquisitionTimeoutLocked(acquisition);
             }
+            publishCatalogStatusLocked();
         }
         if (acquisition.failed) traceCatalogAcquisition(acquisition, "failed");
         queueCatalogAcquisitionDrain();
@@ -15797,6 +15945,7 @@ public class ReSyncFlowClient {
             cancelCatalogAcquisitionTimeoutLocked();
             catalogAcquisition = null;
             pendingCatalogDemand = null;
+            publishCatalogStatusLocked();
         }
     }
 
@@ -16234,6 +16383,7 @@ public class ReSyncFlowClient {
     }
 
     private void notifyCatalogAuthorityUpdated() {
+        publishCatalogStatus();
         submitCurrentConnectionCallback(() -> {
             int generation = activeTransportGeneration;
             if (isConnectionReadyGeneration(generation)) {
@@ -17028,41 +17178,45 @@ public class ReSyncFlowClient {
     private boolean acceptWorldGenAuthorityTransitionEpoch(long nextEpoch,
                                                              WorldGenManager.WorldGenMutationIdentity identity,
                                                              String message) {
-        synchronized (worldGenAuthorityTransitionLock) {
-            WorldGenManager manager = WorldGenManager.getInstance();
-            if (!authorityEpochAdvertised || !authorityEpochEstablished || nextEpoch < 1L
-                || nextEpoch <= handshakeAuthorityEpoch || identity == null
-                || manager.authorityEpoch(serverId) != handshakeAuthorityEpoch
-                || resourceRevisionReconciler.authorityEpoch(serverId) != handshakeAuthorityEpoch) {
-                return false;
+        try {
+            synchronized (worldGenAuthorityTransitionLock) {
+                WorldGenManager manager = WorldGenManager.getInstance();
+                if (!authorityEpochAdvertised || !authorityEpochEstablished || nextEpoch < 1L
+                    || nextEpoch <= handshakeAuthorityEpoch || identity == null
+                    || manager.authorityEpoch(serverId) != handshakeAuthorityEpoch
+                    || resourceRevisionReconciler.authorityEpoch(serverId) != handshakeAuthorityEpoch) {
+                    return false;
+                }
+                long previousHandshakeEpoch = handshakeAuthorityEpoch;
+                boolean previousEstablished = authorityEpochEstablished;
+                boolean previousAdvertised = authorityEpochAdvertised;
+                ReSyncResourceRevisionReconciler.Snapshot previousReconciler = resourceRevisionReconciler.snapshot();
+                Map<String, Long> previousRevisionWatermarks = Map.copyOf(resourceRevisionWatermarks);
+                return manager.acceptWorldGenAuthorityTransition(serverId, nextEpoch, identity, message,
+                    new WorldGenManager.AuthorityEpochTransition() {
+                        @Override
+                        public boolean prepare(long epoch) {
+                            return canAdvanceWorldGenAuthorityEpoch(epoch);
+                        }
+
+                        @Override
+                        public boolean commit(long epoch) {
+                            return advanceWorldGenAuthorityEpoch(epoch);
+                        }
+
+                        @Override
+                        public void rollback(long previousEpoch, long epoch) {
+                            handshakeAuthorityEpoch = previousHandshakeEpoch;
+                            authorityEpochEstablished = previousEstablished;
+                            authorityEpochAdvertised = previousAdvertised;
+                            resourceRevisionReconciler.restore(previousReconciler);
+                            resourceRevisionWatermarks.clear();
+                            resourceRevisionWatermarks.putAll(previousRevisionWatermarks);
+                        }
+                    });
             }
-            long previousHandshakeEpoch = handshakeAuthorityEpoch;
-            boolean previousEstablished = authorityEpochEstablished;
-            boolean previousAdvertised = authorityEpochAdvertised;
-            ReSyncResourceRevisionReconciler.Snapshot previousReconciler = resourceRevisionReconciler.snapshot();
-            Map<String, Long> previousRevisionWatermarks = Map.copyOf(resourceRevisionWatermarks);
-            return manager.acceptWorldGenAuthorityTransition(serverId, nextEpoch, identity, message,
-                new WorldGenManager.AuthorityEpochTransition() {
-                    @Override
-                    public boolean prepare(long epoch) {
-                        return canAdvanceWorldGenAuthorityEpoch(epoch);
-                    }
-
-                    @Override
-                    public boolean commit(long epoch) {
-                        return advanceWorldGenAuthorityEpoch(epoch);
-                    }
-
-                    @Override
-                    public void rollback(long previousEpoch, long epoch) {
-                        handshakeAuthorityEpoch = previousHandshakeEpoch;
-                        authorityEpochEstablished = previousEstablished;
-                        authorityEpochAdvertised = previousAdvertised;
-                        resourceRevisionReconciler.restore(previousReconciler);
-                        resourceRevisionWatermarks.clear();
-                        resourceRevisionWatermarks.putAll(previousRevisionWatermarks);
-                    }
-                });
+        } finally {
+            publishCatalogAuthorityEpoch();
         }
     }
 
@@ -23264,6 +23418,7 @@ public class ReSyncFlowClient {
                     publishTerminalFrameDisconnect(failureMessage, true);
                 }
                 connecting.set(false);
+                publishCatalogConnection();
                 return;
             }
             if (retirement.socket() != null) {
@@ -23272,6 +23427,7 @@ public class ReSyncFlowClient {
             scheduleReconnect(generation + 1);
             notifyConnectionErrorUnlessRetrying(failureMessage);
             connecting.set(false);
+            publishCatalogConnection();
             });
         }
     }
@@ -23316,6 +23472,7 @@ public class ReSyncFlowClient {
         if (owner) {
             synchronized (outboundLock) {
                 shutdownRequested = true;
+                publishCatalogConnection();
                 playerControlCapabilities = null;
                 deferredResourceLists.clear();
             }
@@ -23489,6 +23646,7 @@ public class ReSyncFlowClient {
         });
         authenticated.set(false);
         connecting.set(false);
+        publishCatalogConnection();
         failure = runShutdownStep(failure, () -> clearCatalogPublication("CATALOG_PUBLICATION_SHUTDOWN"));
         failure = runShutdownStep(failure, () -> pendingOpenResources.values().forEach(Set::clear));
         failure = runShutdownStep(failure, this::clearOpenIntents);

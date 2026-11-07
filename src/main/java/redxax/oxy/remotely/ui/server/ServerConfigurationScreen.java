@@ -627,6 +627,8 @@ public class ServerConfigurationScreen extends ReScreen {
 
         settingsScreen = new SettingsScreen(parent, configurationUi.title(), settingsByTab, this::saveConfiguration,
                 combinedCleanup, initialTab) {
+            { enableLegacyPaintCaching(); }
+
             @Override
             public boolean navigateRoute(String state) {
                 if (screenClosed || isEditMode && screenHost().configurationAccess(routeTarget) == ServerSettingsFeature.Access.NONE) return false;

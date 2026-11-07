@@ -26,7 +26,7 @@ import restudio.rescreen.util.ResourceManager;
 
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
-import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.awt.color.ColorSpace;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
@@ -171,7 +171,7 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     @Override public ModelImage decode(byte[] bytes) throws IOException {
         if (bytes == null || bytes.length == 0) return null;
         if (bytes.length > BYTE_LIMIT) throw new IOException("Model Image Is Too Large");
-        try (ImageInputStream input = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+        try (MemoryCacheImageInputStream input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
             var readers = ImageIO.getImageReaders(input);
             if (!readers.hasNext()) return null;
             ImageReader reader = readers.next();
@@ -240,13 +240,25 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     @Override public MinecraftRenderItem item(Object value) { return values.item(value); }
     @Override public MinecraftRenderEntity entity(Object value) { return values.entity(value); }
     @Override public Image reference(Object value) { return value instanceof Image image ? image : values.reference(value); }
-    @Override public ModelImage image(Image value) {
+    @Override public synchronized ModelImage image(Image value) {
         if (value instanceof OwnedImage owned) return owned.model();
         if (!(value instanceof Identifier id)) return null;
         ResourceManager resources = ResourceManager.getInstance();
-        BufferedImage source = resources.resolveImage(id);
-        referenceRevisions.putIfAbsent(id, resources.imageRevision(id));
-        return source == null || source == resources.getMissingTexture() ? null : image(source);
+        ResourceManager.ImageSnapshot snapshot = imageSnapshot(id);
+        BufferedImage source = snapshot.image();
+        ModelImage result = source == resources.getMissingTexture() ? null : image(source);
+        if (!resources.isImageCurrent(snapshot)) throw new RenderPending();
+        return result;
+    }
+
+    private ResourceManager.ImageSnapshot imageSnapshot(Identifier id) {
+        ResourceManager resources = ResourceManager.getInstance();
+        ResourceManager.ImageSnapshot snapshot = resources.snapshotImage(id);
+        if (!resources.imageReady(id) || !resources.isImageCurrent(snapshot)) throw new RenderPending();
+        Long reference = referenceRevisions.putIfAbsent(id, snapshot.revision());
+        Long content = imageRevisions.putIfAbsent(snapshot.image(), snapshot.contentRevision());
+        if (reference != null && reference != snapshot.revision() || content != null && content != snapshot.contentRevision()) throw new RenderPending();
+        return snapshot;
     }
 
     synchronized boolean imagesCurrent() {
@@ -256,15 +268,14 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
         return true;
     }
 
-    BufferedImage nativeImage(Image value) {
+    synchronized BufferedImage nativeImage(Image value) {
         if (value instanceof OwnedImage owned) return owned.nativeImage();
         if (!(value instanceof Identifier id)) return null;
         ResourceManager resources = ResourceManager.getInstance();
-        BufferedImage source = resources.resolveImage(id);
-        referenceRevisions.putIfAbsent(id, resources.imageRevision(id));
-        if (source == null || source == resources.getMissingTexture()) return null;
-        imageRevisions.putIfAbsent(source, resources.imageRevision(source));
-        return source;
+        ResourceManager.ImageSnapshot snapshot = imageSnapshot(id);
+        BufferedImage source = snapshot.image();
+        if (!resources.isImageCurrent(snapshot)) throw new RenderPending();
+        return source == resources.getMissingTexture() ? null : source;
     }
 
     @Override public synchronized Image register(ModelImage image) {

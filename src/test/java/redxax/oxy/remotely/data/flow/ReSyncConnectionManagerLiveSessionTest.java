@@ -683,7 +683,11 @@ class ReSyncConnectionManagerLiveSessionTest {
 
         assertThrows(RuntimeException.class, () -> manager.closeServerConnectionAtomically(
             serverId, onRetired, cacheClears::incrementAndGet));
-        assertSame(owner, manager.getFlowClient(serverId));
+        assertNull(manager.getFlowClient(serverId));
+        Object retained = flowClientOwners(manager).get(serverId);
+        Field client = retained.getClass().getDeclaredField("client");
+        client.setAccessible(true);
+        assertSame(owner, client.get(retained));
 
         assertDoesNotThrow(manager::shutdownAll);
         assertNull(manager.getFlowClient(serverId));
@@ -716,7 +720,7 @@ class ReSyncConnectionManagerLiveSessionTest {
     }
 
     @Test
-    void failedCurrentCloseRetainsExactOwnerForRetry() {
+    void failedCurrentCloseRetainsExactOwnerForRetry() throws Exception {
         ReSyncConnectionManager manager = new ReSyncConnectionManager(null, null);
         RetryingCloseTransport transport = new RetryingCloseTransport();
         String serverId = "close:failed";
@@ -724,7 +728,11 @@ class ReSyncConnectionManagerLiveSessionTest {
 
         assertThrows(RuntimeException.class, () -> manager.closeCurrentFlowClient(serverId, null));
 
-        assertSame(owner, manager.getFlowClient(serverId));
+        assertNull(manager.getFlowClient(serverId));
+        Object retained = flowClientOwners(manager).get(serverId);
+        Field client = retained.getClass().getDeclaredField("client");
+        client.setAccessible(true);
+        assertSame(owner, client.get(retained));
         assertEquals(1, transport.closeCalls.get());
 
         assertTrue(manager.closeCurrentFlowClient(serverId, null));
@@ -747,7 +755,11 @@ class ReSyncConnectionManagerLiveSessionTest {
         assertThrows(RuntimeException.class, () -> manager.closeServerConnectionAtomically(serverId,
             ignored -> retirements.incrementAndGet(), cacheClears::incrementAndGet));
 
-        assertSame(owner, manager.getFlowClient(serverId));
+        assertNull(manager.getFlowClient(serverId));
+        Object retained = flowClientOwners(manager).get(serverId);
+        Field client = retained.getClass().getDeclaredField("client");
+        client.setAccessible(true);
+        assertSame(owner, client.get(retained));
         assertSame(profile, manager.getProfile(serverId));
         assertEquals(0, retirements.get());
         assertEquals(0, cacheClears.get());
@@ -783,7 +795,11 @@ class ReSyncConnectionManagerLiveSessionTest {
 
         assertThrows(RuntimeException.class, () -> manager.closeServerConnectionAtomically(serverId, onRetired, onCacheClear));
 
-        assertSame(owner, manager.getFlowClient(serverId));
+        assertNull(manager.getFlowClient(serverId));
+        Object retained = flowClientOwners(manager).get(serverId);
+        Field client = retained.getClass().getDeclaredField("client");
+        client.setAccessible(true);
+        assertSame(owner, client.get(retained));
         assertSame(profile, manager.getProfile(serverId));
         assertEquals(1, transport.closeCalls.get());
         assertEquals(1, retirements.get());

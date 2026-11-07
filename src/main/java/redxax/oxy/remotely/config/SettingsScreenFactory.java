@@ -118,6 +118,8 @@ public final class SettingsScreenFactory {
             config.apply();
             runtime.afterApply();
         }, cleanup, "Membership".equals(initialTab) ? "Account" : initialTab) {
+            { enableLegacyPaintCaching(); }
+
             public String getDesktopAppId() { return "global-settings"; }
             public String getDesktopAppTitle() { return "Settings"; }
             public String getDesktopAppIconPath() { return "remotely.png"; }

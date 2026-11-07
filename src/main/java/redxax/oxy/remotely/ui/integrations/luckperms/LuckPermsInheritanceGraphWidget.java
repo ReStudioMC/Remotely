@@ -41,12 +41,18 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
     private final AnimatedButton surface;
     private final Map<String, Node> nodes = new LinkedHashMap<>();
     private List<GroupNode> groups = List.of();
+    private List<Node> ordered = List.of();
+    private List<Stroke> connections = List.of();
     private String connectingParent = "";
     private String disconnectingChild = "";
     private Node pressedNode;
     private Node draggingNode;
     private boolean wiring;
     private boolean layoutDirty = true;
+    private int layoutX;
+    private int layoutY;
+    private int layoutWidth;
+    private int layoutHeight;
     private boolean childrenActive = true;
     private double pressX;
     private double pressY;
@@ -74,11 +80,17 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
             .thenComparing(GroupNode::name, String.CASE_INSENSITIVE_ORDER)).toList();
         Set<String> visible = this.groups.stream().map(GroupNode::id).collect(Collectors.toSet());
         nodes.keySet().removeIf(id -> !visible.contains(id));
+        if (pressedNode != null && !visible.contains(pressedNode.group.id())) pressedNode = null;
+        if (draggingNode != null && !visible.contains(draggingNode.group.id())) draggingNode = null;
+        if (wiring && !visible.contains(connectingParent)) wiring = false;
+        List<Node> ordered = new ArrayList<>();
         for (GroupNode group : this.groups) {
             Node node = nodes.computeIfAbsent(group.id(), ignored -> createNode(group));
             node.group = group;
             updateNode(node);
+            ordered.add(node);
         }
+        this.ordered = List.copyOf(ordered);
         if (!visible.contains(connectingParent)) connectingParent = "";
         if (!visible.contains(disconnectingChild)) disconnectingChild = "";
         updateHeight();
@@ -185,8 +197,12 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
     }
 
     private void layout() {
-        if (!layoutDirty) return;
+        if (!layoutDirty && layoutX == getX() && layoutY == getY() && layoutWidth == getWidth() && layoutHeight == getHeight()) return;
         layoutDirty = false;
+        layoutX = getX();
+        layoutY = getY();
+        layoutWidth = getWidth();
+        layoutHeight = getHeight();
         int columns = columns(getWidth());
         for (int row = 0; row * columns < groups.size(); row++) {
             int first = row * columns;
@@ -208,6 +224,24 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
                 node.button.setSize(nodeWidth, NODE_HEIGHT);
             }
         }
+        List<Stroke> strokes = new ArrayList<>();
+        for (GroupNode child : groups) {
+            Node childNode = nodes.get(child.id());
+            if (childNode == null) continue;
+            for (String parent : child.parents()) {
+                Node parentNode = nodes.get(parent);
+                if (parentNode == null) continue;
+                int startX = childNode.button.getX() + childNode.button.getWidth() / 2;
+                int startY = childNode.button.getY();
+                int endX = parentNode.button.getX() + parentNode.button.getWidth() / 2;
+                int endY = parentNode.button.getY() + parentNode.button.getHeight();
+                int midY = startY + (endY - startY) / 2;
+                strokes.add(new Stroke(startX, Math.min(startY, midY), startX + 1, Math.max(startY, midY) + 1));
+                strokes.add(new Stroke(Math.min(startX, endX), midY, Math.max(startX, endX) + 1, midY + 1));
+                strokes.add(new Stroke(endX, Math.min(midY, endY), endX + 1, Math.max(midY, endY) + 1));
+            }
+        }
+        connections = List.copyOf(strokes);
     }
 
     @Override
@@ -217,19 +251,13 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
         surface.setSize(getWidth(), getHeight());
         surface.render(context, mouseX, mouseY, 0f);
         drawConnections(context);
-        orderedNodes().forEach(node -> node.button.render(context, mouseX, mouseY, 0f));
+        ordered.forEach(node -> node.button.render(context, mouseX, mouseY, 0f));
     }
 
     private void drawConnections(IDrawContext context) {
         int color = ThemeManager.getColor(ThemeColor.innerBorder);
-        for (GroupNode child : groups) {
-            Node childNode = nodes.get(child.id());
-            if (childNode == null) continue;
-            for (String parent : child.parents()) {
-                Node parentNode = nodes.get(parent);
-                if (parentNode != null) drawConnection(context, childNode.button.getX() + childNode.button.getWidth() / 2, childNode.button.getY(),
-                    parentNode.button.getX() + parentNode.button.getWidth() / 2, parentNode.button.getY() + parentNode.button.getHeight(), color);
-            }
+        for (Stroke stroke : connections) {
+            context.fill(stroke.left(), stroke.top(), stroke.right(), stroke.bottom(), color);
         }
         if (wiring && !connectingParent.isBlank()) {
             Node parent = nodes.get(connectingParent);
@@ -249,7 +277,6 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
     public boolean mouseClicked(ReMouseEvent event) {
         if (!isVisible() || !childrenActive || event.button() != ReMouseButton.LEFT) return super.mouseClicked(event);
         layout();
-        List<Node> ordered = orderedNodes();
         for (int i = ordered.size() - 1; i >= 0; i--) {
             Node node = ordered.get(i);
             if (node.connect.isMouseOver(event.x(), event.y())) {
@@ -321,7 +348,7 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
     }
 
     private Node nodeAt(double x, double y) {
-        List<Node> ordered = orderedNodes();
+        layout();
         for (int i = ordered.size() - 1; i >= 0; i--) if (ordered.get(i).button.isMouseOver(x, y)) return ordered.get(i);
         return null;
     }
@@ -346,17 +373,11 @@ public final class LuckPermsInheritanceGraphWidget extends AnimatedWidget {
         nodes.values().forEach(node -> node.button.setActive(active));
     }
 
-    private List<Node> orderedNodes() {
-        List<Node> ordered = new ArrayList<>();
-        groups.forEach(group -> {
-            Node node = nodes.get(group.id());
-            if (node != null) ordered.add(node);
-        });
-        return ordered;
-    }
-
     private static int columns(int width) {
         return Math.clamp(Math.max(1, (width - PADDING * 2 + NODE_GAP) / (NODE_WIDTH + NODE_GAP)), 1, 5);
+    }
+
+    private record Stroke(int left, int top, int right, int bottom) {
     }
 
     private static final class Node {

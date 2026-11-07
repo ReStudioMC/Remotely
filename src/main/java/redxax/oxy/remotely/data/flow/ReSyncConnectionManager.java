@@ -83,6 +83,7 @@ public class ReSyncConnectionManager {
     private final Object profileObject;
     private final Runnable profileInstanceChangeListener = this::invalidateProfileSources;
     private final Object connectionLifecycleAdmission = new Object();
+    private OwnerLifecycle ownerLifecycle = OwnerLifecycle.NONE;
     private volatile Consumer<String> connectionListener = serverId -> {};
     private volatile Consumer<String> disconnectListener = serverId -> {};
     private volatile boolean profileResolutionClosed;
@@ -93,6 +94,20 @@ public class ReSyncConnectionManager {
     private Async<Void> shutdownWork;
     private final BrowserSafeState.LongValue nextConnectionGeneration = new BrowserSafeState.LongValue();
     private final ThreadLocal<Integer> ownerLeaseDepth = ThreadLocal.withInitial(() -> 0);
+
+    interface OwnerLifecycle {
+        OwnerLifecycle NONE = new OwnerLifecycle() {
+            @Override public void admitted(ReSyncFlowClient source, long generation) {}
+            @Override public void retired(ReSyncFlowClient source, long generation) {}
+        };
+
+        void admitted(ReSyncFlowClient source, long generation);
+        void retired(ReSyncFlowClient source, long generation);
+    }
+
+    void setOwnerLifecycle(OwnerLifecycle lifecycle) {
+        ownerLifecycle = Objects.requireNonNull(lifecycle);
+    }
 
     private enum ErrorMode {
         NOTIFY,
@@ -111,6 +126,9 @@ public class ReSyncConnectionManager {
         private final long generation;
         private final ReSyncFrameTransport callbackTransport;
         private final Object leaseMonitor = new Object();
+        private final Object lifecycleLock = new Object();
+        private volatile boolean admitted;
+        private boolean retired;
         private int activeLeases;
         private boolean connectClaimed;
         private boolean connectInvoking;
@@ -281,22 +299,12 @@ public class ReSyncConnectionManager {
     }
 
     public ReSyncFlowClient getFlowClient(String serverId) {
-        if (serverId != null && staleProfileAliases.contains(serverId)) {
-            traceOwnerLifecycle(serverId, "connection_owner_lookup_rejected", null, "stale_profile_alias");
-            return null;
-        }
+        if (connectionLifecycleClosed || serverId != null && staleProfileAliases.contains(serverId)) return null;
         serverId = connectionKey(serverId);
-        if (serverId == null || serverId.isBlank()) {
-            traceOwnerLifecycle(serverId, "connection_owner_lookup_rejected", null, "server_id_unavailable");
-            return null;
-        }
-        if (pendingProfileReplacements.containsKey(serverId)) {
-            traceOwnerLifecycle(serverId, "connection_owner_lookup_rejected", flowClients.get(serverId),
-                "replacement_pending");
-            return null;
-        }
+        if (serverId == null || serverId.isBlank() || pendingProfileReplacements.containsKey(serverId)
+            || pendingRetirements.containsKey(serverId)) return null;
         OwnedFlowClient owner = flowClients.get(serverId);
-        return owner == null ? null : owner.client;
+        return owner == null || !owner.admitted || owner.callbacksSuppressed ? null : owner.client;
     }
 
     boolean hasFlowClients() {
@@ -508,6 +516,12 @@ public class ReSyncConnectionManager {
         boolean staleProfile = staleProfileAliases.contains(serverId);
         String ownerKey = connectionKey(serverId);
         OwnedFlowClient owner = flowClients.get(ownerKey);
+        ProfileReplacement replacement = pendingProfileReplacements.get(ownerKey);
+        if (replacement != null) {
+            dispatchProfileReplacement(replacement);
+            return null;
+        }
+        if (pendingRetirements.containsKey(ownerKey) || owner != null && (!owner.admitted || owner.callbacksSuppressed)) return null;
         if (!staleProfile && owner != null
             && owner.client.connectionState() != ReSyncFlowClient.ConnectionState.DISCONNECTED) {
             if (showNotifications) {
@@ -691,9 +705,10 @@ public class ReSyncConnectionManager {
     public ReSyncFlowClient getNetworkClient(ReSyncFrameTransport transport) {
         if (transport == null) return null;
         OwnedFlowClient owner = networkClients.get(transport);
-        if (owner == null) return null;
+        if (connectionLifecycleClosed || owner == null || !owner.admitted) return null;
         String serverId = owner.client.getServerId();
-        if (!isOwner(serverId, owner) || owner.callbacksSuppressed || pendingProfileReplacements.containsKey(serverId)) return null;
+        if (!isOwner(serverId, owner) || owner.callbacksSuppressed || pendingProfileReplacements.containsKey(serverId)
+            || pendingRetirements.containsKey(serverId)) return null;
         return owner.client;
     }
 
@@ -844,8 +859,7 @@ public class ReSyncConnectionManager {
         if (unpublished != null) {
             return null;
         }
-        finishOwnershipTransition(serverId, owner, connectClaim, shutdownFailure);
-        return owner.client;
+        return finishOwnershipTransition(serverId, owner, connectClaim, shutdownFailure) ? owner.client : null;
     }
 
     private ReSyncFlowClient ensureFlowClient(String serverId, ReSyncConnectionProfile profile, boolean showNotifications, boolean connectIfNeeded) {
@@ -905,8 +919,7 @@ public class ReSyncConnectionManager {
             }
             return null;
         }
-        finishOwnershipTransition(serverId, owner, connectClaim, null);
-        return owner.client;
+        return finishOwnershipTransition(serverId, owner, connectClaim, null) ? owner.client : null;
     }
 
     private ReSyncFlowClient createProfileFlowClient(String serverId, ReSyncConnectionProfile profile) {
@@ -1239,7 +1252,7 @@ public class ReSyncConnectionManager {
         }
         OwnershipLock ownership = acquireOwnership(serverId);
         try {
-            if (!isOwner(serverId, owner) || !owner.connectClaimed) {
+            if (ownership.retiring || !owner.admitted || !isOwner(serverId, owner) || !owner.connectClaimed) {
                 traceOwnerLifecycle(serverId, "connection_owner_connect_dropped", owner,
                     !isOwner(serverId, owner) ? "owner_generation_stale" : "claim_released");
                 claim.completion().complete(null);
@@ -1281,6 +1294,7 @@ public class ReSyncConnectionManager {
             return null;
         }
         try {
+            retireOwner(displaced);
             displaced.client.shutdown();
             if (displaced.callbackTransport != null) networkClients.remove(displaced.callbackTransport, displaced);
             return null;
@@ -1316,10 +1330,12 @@ public class ReSyncConnectionManager {
         }
     }
 
-    private void finishOwnershipTransition(String serverId, OwnedFlowClient owner, ConnectClaim connectClaim,
-                                           RuntimeException shutdownFailure) {
+    private boolean finishOwnershipTransition(String serverId, OwnedFlowClient owner, ConnectClaim connectClaim,
+                                              RuntimeException shutdownFailure) {
+        boolean admitted;
         try {
-            connectOwned(serverId, owner, connectClaim);
+            admitted = admitOwner(serverId, owner);
+            if (admitted) connectOwned(serverId, owner, connectClaim);
         } catch (RuntimeException error) {
             if (shutdownFailure != null) {
                 error.addSuppressed(shutdownFailure);
@@ -1328,6 +1344,35 @@ public class ReSyncConnectionManager {
         }
         if (shutdownFailure != null) {
             throw shutdownFailure;
+        }
+        return admitted;
+    }
+
+    private boolean admitOwner(String serverId, OwnedFlowClient owner) {
+        if (owner == null) return false;
+        boolean[] admitted = {false};
+        boolean current = withCurrentFlowClient(serverId, owner.client, ignored -> {
+            synchronized (owner.lifecycleLock) {
+                if (owner.retired) return;
+                if (!owner.admitted) {
+                    owner.client.admitCatalogOwner(owner.generation);
+                    ownerLifecycle.admitted(owner.client, owner.generation);
+                    owner.admitted = true;
+                }
+                admitted[0] = true;
+            }
+        });
+        return current && admitted[0];
+    }
+
+    private void retireOwner(OwnedFlowClient owner) {
+        if (owner == null) return;
+        synchronized (owner.lifecycleLock) {
+            owner.admitted = false;
+            owner.client.retireCatalogOwner(owner.generation);
+            if (owner.retired) return;
+            ownerLifecycle.retired(owner.client, owner.generation);
+            owner.retired = true;
         }
     }
 
@@ -1679,6 +1724,7 @@ public class ReSyncConnectionManager {
                 ownership.lock.unlock();
                 Throwable shutdownError = null;
                 try {
+                    retireOwner(owner);
                     owner.client.shutdown();
                 } catch (Throwable error) {
                     shutdownError = error;

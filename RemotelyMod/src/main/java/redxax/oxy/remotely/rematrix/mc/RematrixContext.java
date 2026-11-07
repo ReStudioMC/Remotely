@@ -326,7 +326,8 @@ public final class RematrixContext implements ReContext {
     ClipRect modelClip() {
         var window = Minecraft.getInstance().getWindow();
         ClipRect clip = new ClipRect(0, 0, window.getGuiScaledWidth(), window.getGuiScaledHeight());
-        float[] scissor = ((McScissorStack) scissors).stack.peek();
+        ClipEntry entry = ((McScissorStack) scissors).clip;
+        float[] scissor = entry == null ? null : entry.bounds;
         if (scissor != null) clip = clip.intersect(new ClipRect(scissor[0] * scissorScale, scissor[1] * scissorScale,
                 (scissor[0] + scissor[2]) * scissorScale, (scissor[1] + scissor[3]) * scissorScale));
         //#if MC >= 1.21.6
@@ -342,7 +343,8 @@ public final class RematrixContext implements ReContext {
     void submitModel(MinecraftModelBackend backend, Submission submission, int x, int y, int z, int width, int height) {
         //#if MC >= 1.21.6
         ScreenRectangle clip = null;
-        float[] scissor = ((McScissorStack) scissors).stack.peek();
+        ClipEntry entry = ((McScissorStack) scissors).clip;
+        float[] scissor = entry == null ? null : entry.bounds;
         if (scissor != null) {
             int left = (int) Math.floor(alignedScissorEdge(scissor[0] * scissorScale));
             int top = (int) Math.floor(alignedScissorEdge(scissor[1] * scissorScale));
@@ -2466,35 +2468,63 @@ public final class RematrixContext implements ReContext {
         }
     }
 
+    private static final class ClipEntry {
+        final float[] bounds;
+        final ClipEntry parent;
+        final int depth;
+        private ReScissorStack.ScissorBox box;
+
+        ClipEntry(float[] bounds, ClipEntry parent) {
+            this.bounds = bounds;
+            this.parent = parent;
+            this.depth = parent == null ? 1 : parent.depth + 1;
+        }
+
+        ReScissorStack.ScissorBox box() {
+            if (box == null) box = new ReScissorStack.ScissorBox((int) bounds[0], (int) bounds[1], (int) bounds[2], (int) bounds[3]);
+            return box;
+        }
+    }
+
+    private record ClipState(ClipEntry clip) { }
+
     private final class McScissorStack implements ReScissorStack {
-        private final Deque<float[]> stack = new ArrayDeque<>();
-        private final Deque<List<float[]>> stateStack = new ArrayDeque<>();
+        private ClipEntry clip;
+        private final Deque<ClipState> stateStack = new ArrayDeque<>();
+        private final Deque<ClipEntry> restoreStack = new ArrayDeque<>();
 
         @Override
         public void pushState() {
-            List<float[]> snapshot = new ArrayList<>(stack.size());
-            for (float[] entry : stack) {
-                snapshot.add(new float[]{entry[0], entry[1], entry[2], entry[3]});
-            }
-            stateStack.push(snapshot);
+            stateStack.push(new ClipState(clip));
         }
 
         @Override
         public void popState() {
             if (stateStack.isEmpty()) return;
-            List<float[]> snapshot = stateStack.pop();
-            while (nativeScissorDepth > 0) {
-                disableNativeScissor();
-                nativeScissorDepth--;
-            }
-            stack.clear();
-            for (float[] entry : snapshot) {
-                stack.addLast(new float[]{entry[0], entry[1], entry[2], entry[3]});
-            }
-            for (int i = snapshot.size() - 1; i >= 0; i--) {
-                if (applyScissor(snapshot.get(i))) {
-                    nativeScissorDepth++;
+            restore(stateStack.pop().clip());
+        }
+
+        private void restore(ClipEntry saved) {
+            if (clip == saved) return;
+            ClipEntry current = clip;
+            ClipEntry target = saved;
+            restoreStack.clear();
+            while (current != target) {
+                if (current != null && (target == null || current.depth >= target.depth)) current = current.parent;
+                else {
+                    restoreStack.push(target);
+                    target = target.parent;
                 }
+            }
+            try {
+                while (clip != current) disable();
+                while (!restoreStack.isEmpty()) {
+                    ClipEntry entry = restoreStack.pop();
+                    clip = entry;
+                    if (applyScissor(entry.bounds)) nativeScissorDepth++;
+                }
+            } finally {
+                restoreStack.clear();
             }
         }
 
@@ -2504,7 +2534,7 @@ public final class RematrixContext implements ReContext {
                 disableNativeScissor();
                 nativeScissorDepth--;
             }
-            stack.clear();
+            clip = null;
         }
 
         @Override
@@ -2514,8 +2544,8 @@ public final class RematrixContext implements ReContext {
             float reqW = x2 - x1;
             float reqH = y2 - y1;
 
-            if (!stack.isEmpty()) {
-                float[] parent = stack.peek();
+            if (clip != null) {
+                float[] parent = clip.bounds;
                 float parentX = parent[0];
                 float parentY = parent[1];
                 float parentW = parent[2];
@@ -2533,7 +2563,7 @@ public final class RematrixContext implements ReContext {
             }
 
             float[] entry = new float[]{reqX, reqY, reqW, reqH};
-            stack.push(entry);
+            clip = new ClipEntry(entry, clip);
             if (applyScissor(entry)) {
                 nativeScissorDepth++;
             }
@@ -2541,8 +2571,8 @@ public final class RematrixContext implements ReContext {
 
         @Override
         public void disable() {
-            if (stack.isEmpty()) return;
-            stack.pop();
+            if (clip == null) return;
+            clip = clip.parent;
             if (nativeScissorDepth > 0) {
                 disableNativeScissor();
                 nativeScissorDepth--;
@@ -2551,16 +2581,14 @@ public final class RematrixContext implements ReContext {
 
         @Override
         public boolean contains(int x, int y) {
-            if (stack.isEmpty()) return true;
-            float[] entry = stack.peek();
+            if (clip == null) return true;
+            float[] entry = clip.bounds;
             return x >= entry[0] && x < entry[0] + entry[2] && y >= entry[1] && y < entry[1] + entry[3];
         }
 
         @Override
         public ScissorBox getCurrent() {
-            if (stack.isEmpty()) return null;
-            float[] entry = stack.peek();
-            return new ScissorBox((int) entry[0], (int) entry[1], (int) entry[2], (int) entry[3]);
+            return clip == null ? null : clip.box();
         }
 
     }
@@ -2780,7 +2808,7 @@ public final class RematrixContext implements ReContext {
         //$$ Matrix4f saved = new Matrix4f(graphics.pose().last().pose());
         //$$ Matrix3f savedNormal = new Matrix3f(graphics.pose().last().normal());
         //#endif
-        List<float[]> captured = ((McScissorStack) scissors).stack.stream().map(float[]::clone).toList();
+        ClipEntry captured = ((McScissorStack) scissors).clip;
         Runnable overlay = () -> {
             McMatrixStack matrixStack = (McMatrixStack) matrices;
             McScissorStack scissorStack = (McScissorStack) scissors;
@@ -2796,11 +2824,7 @@ public final class RematrixContext implements ReContext {
                 //$$ graphics.pose().last().pose().set(saved);
                 //$$ graphics.pose().last().normal().set(savedNormal);
                 //#endif
-                scissors.clear();
-                for (int index = captured.size() - 1; index >= 0; index--) {
-                    float[] clip = captured.get(index);
-                    scissors.enable(clip[0], clip[1], clip[0] + clip[2], clip[1] + clip[3]);
-                }
+                scissorStack.restore(captured);
                 beginLayer();
                 draw.run();
             }, () -> restoreAfter(() -> {

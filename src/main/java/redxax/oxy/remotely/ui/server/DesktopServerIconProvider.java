@@ -414,8 +414,9 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             showErrorNotification("Icon Unavailable", "Server Icons Are Unavailable");
             return Async.failed(new IllegalStateException("Server Icons Are Unavailable"));
         }
-        BufferedImage icon = ResourceManager.getInstance().resolveImage(iconId);
-        if (icon == null) {
+        ResourceManager resources = ResourceManager.getInstance();
+        BufferedImage icon = resources.resolveImageNow(iconId);
+        if (icon == null || icon == resources.getMissingTexture()) {
             showErrorNotification("Icon Could Not Load", "Choose Another Icon And Try Again");
             return Async.failed(new IllegalArgumentException("Failed To Resolve Icon"));
         }

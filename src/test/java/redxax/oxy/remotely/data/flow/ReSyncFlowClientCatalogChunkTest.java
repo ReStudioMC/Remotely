@@ -88,8 +88,9 @@ class ReSyncFlowClientCatalogChunkTest {
         Thread startup = Thread.ofVirtual().start(() -> authenticate(client, transport, publication.key()));
         try {
             assertTrue(client.workspaceConnected.await(2, TimeUnit.SECONDS));
+            int requests = transport.catalogRequests().size();
             assertTrue(client.requestCatalogPublication(true));
-            assertEquals(0, transport.catalogRequests().size());
+            assertEquals(requests, transport.catalogRequests().size());
             Object acquisition = field(ReSyncFlowClient.class, "catalogAcquisition").get(client);
             assertFalse(field(acquisition.getClass(), "sendQueued").getBoolean(acquisition));
             client.workspaceRelease.countDown();

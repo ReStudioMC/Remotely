@@ -291,6 +291,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         Throwable failure = null;
         try {
         //#if MC >= 1.21.6
+        target.uploadUniforms(submission.commands, encoder);
         Allocation cell = submission.allocation;
         clear(target, new ModelCommand.Clear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT, new ModelCommand.Vector(0, 0, 0, 0), 1, true,
                 new ModelCommand.Rect(0, 0, target.width, target.height), new ModelCommand.Rect(cell.x - 1, cell.y - 1, cell.width + 2, cell.height + 2), true), encoder);
@@ -492,7 +493,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         float[] parameters = draw.parameters();
         //#if MC >= 1.21.5
         //#if MC >= 1.21.6
-        GpuBufferSlice uniforms = target.uniform(draw.slot(), parameters, encoder);
+        GpuBufferSlice uniforms = target.uniform(draw.slot());
         //#endif
         //#if MC >= 26.2
         try (RenderPass pass = encoder.createRenderPass(() -> "Remodel", target.colorView, Optional.empty(), target.depthView, OptionalDouble.empty())) {
@@ -1123,7 +1124,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         final List<UniformBlock> uniformBlocks = new ArrayList<>();
         int uniformSlots, uniformUsed;
         int cursorX, cursorY, rowHeight;
-        final ByteBuffer uniformData = ByteBuffer.allocateDirect(MinecraftModelShader.UNIFORM_BYTES).order(ByteOrder.nativeOrder());
+        private ByteBuffer uniformData;
         //#endif
         //#else
         //$$ RenderTarget target;
@@ -1193,10 +1194,52 @@ public final class MinecraftModelBackend implements AutoCloseable {
                 bytes += size; targetBytes += size;
             }
         }
-        GpuBufferSlice uniform(int slot, float[] values, CommandEncoder encoder) {
+        void uploadUniforms(List<PreparedCommand> commands, CommandEncoder encoder) {
+            UniformBlock selected = null;
+            int index = 0, start = 0, first = 0, count = 0;
+            for (PreparedCommand command : commands) {
+                if (!(command instanceof PreparedDraw draw)) continue;
+                int slot = draw.slot();
+                if (slot < 0 || slot >= uniformUsed) throw new CaptureException(CaptureException.Reason.STATE, "Reserved Model Uniform Slot Is Unavailable");
+                if (selected == null || slot >= start + selected.slots) {
+                    if (count != 0) uploadUniforms(selected, first, count, encoder);
+                    count = 0;
+                    if (selected != null) start += selected.slots;
+                    selected = null;
+                    while (index < uniformBlocks.size()) {
+                        UniformBlock block = uniformBlocks.get(index++);
+                        if (slot < start + block.slots) { selected = block; break; }
+                        start += block.slots;
+                    }
+                    if (selected == null || slot >= start + selected.slots) throw new CaptureException(CaptureException.Reason.STATE, "Reserved Model Uniforms Are Missing");
+                    int capacity = Math.multiplyExact(Math.min(32, selected.slots), selected.stride);
+                    if (uniformData == null || uniformData.capacity() < capacity) uniformData = ByteBuffer.allocateDirect(capacity).order(ByteOrder.nativeOrder());
+                }
+                if (count == 0) {
+                    uniformData.clear();
+                    first = slot - start;
+                }
+                uniformData.position(count * selected.stride);
+                uniformData.asFloatBuffer().put(draw.parameters());
+                if (++count == 32) {
+                    uploadUniforms(selected, first, count, encoder);
+                    count = 0;
+                }
+            }
+            if (count != 0) uploadUniforms(selected, first, count, encoder);
+        }
+        private void uploadUniforms(UniformBlock block, int first, int count, CommandEncoder encoder) {
+            int bytes = Math.addExact(Math.multiplyExact(count - 1, block.stride), MinecraftModelShader.UNIFORM_BYTES);
+            uniformData.position(0).limit(bytes);
+            //#if MC >= 1.21.11
+            GpuBufferSlice slice = block.buffer.slice((long) first * block.stride, bytes);
+            //#else
+            //$$ GpuBufferSlice slice = block.buffer.slice(first * block.stride, bytes);
+            //#endif
+            encoder.writeToBuffer(slice, uniformData);
+        }
+        GpuBufferSlice uniform(int slot) {
             if (slot < 0 || slot >= uniformUsed) throw new CaptureException(CaptureException.Reason.STATE, "Reserved Model Uniform Slot Is Unavailable");
-            uniformData.clear();
-            uniformData.asFloatBuffer().put(values);
             UniformBlock selected = null;
             for (UniformBlock block : uniformBlocks) {
                 if (slot < block.slots) { selected = block; break; }
@@ -1208,7 +1251,6 @@ public final class MinecraftModelBackend implements AutoCloseable {
             //#else
             //$$ GpuBufferSlice slice = selected.buffer.slice(slot * selected.stride, MinecraftModelShader.UNIFORM_BYTES);
             //#endif
-            encoder.writeToBuffer(slice, uniformData);
             return slice;
         }
         //#endif
@@ -1217,6 +1259,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
             List<AutoCloseable> resources = new ArrayList<>();
             //#if MC >= 1.21.6
             resources.addAll(uniformBlocks); uniformBlocks.clear();
+            uniformData = null;
             resources.add(colorView); colorView = null;
             resources.add(depthView); depthView = null;
             //#endif

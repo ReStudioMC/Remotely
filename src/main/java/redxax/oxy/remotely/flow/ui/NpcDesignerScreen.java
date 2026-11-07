@@ -12,10 +12,13 @@ import restudio.rescreen.game.MinecraftGameAssets;
 import redxax.restudio.Remodel.minecraft.MinecraftGameEntities;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import restudio.rescreen.render.FrameSchedule;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DoubleSliderWidget;
@@ -34,9 +37,18 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     private static final String ENTITY_TYPE_OPTIONS_SOURCE = "server:minecraft:entity_type";
     private static final int EQUIPMENT_SLOT_SIZE = 24;
     private static final int PREVIEW_PADDING = 24;
-    private final Map<String, Identifier> equipmentTextures = new LinkedHashMap<>();
-    private MinecraftGameAssets equipmentAssets;
-    private long equipmentAssetRevision;
+    private EquipmentImages equipmentImages;
+    private boolean equipmentClosed;
+
+    private record EquipmentImages(MinecraftGameAssets assets, long revision, long lifecycle, Map<String, EquipmentTexture> textures) {
+    }
+
+    private static final class EquipmentTexture {
+        private Async<MinecraftGameAssets.SpriteImage> pending;
+        private MinecraftGameAssets.SpriteImage image;
+        private boolean settled;
+        private long retryAt;
+    }
     private static final List<String> FALLBACK_ENTITY_TYPE_OPTIONS = List.of(
         "allay", "armadillo", "armor_stand", "axolotl", "bat", "bee",
         "blaze", "bogged", "breeze", "camel", "cat", "cave_spider",
@@ -346,6 +358,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     protected void renderNpcRealPreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
+        prepareNpcEquipmentTextures();
         if (npcEntityPreview == null) {
             npcEntityPreview = new EntityPreviewWidget();
             npcEntityPreview.setMaximumSize(Integer.MAX_VALUE);
@@ -465,23 +478,70 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     protected Identifier npcEquipmentSlotTexture(NpcEquipmentControl control) {
-        MinecraftGameAssets assets = getGameAssets();
-        long revision = assets != null ? assets.revision() : 0L;
-        if (equipmentAssets != assets || equipmentAssetRevision != revision) {
-            equipmentAssets = assets;
-            equipmentAssetRevision = revision;
-            equipmentTextures.clear();
-        }
-        return equipmentTextures.computeIfAbsent(control.slotTexture(), slot -> loadNpcEquipmentSlotTexture(assets, slot, control.fallbackIcon()));
+        EquipmentTexture texture = equipmentImages == null ? null : equipmentImages.textures().get(control.slotTexture());
+        Identifier image = texture == null || texture.image == null ? null : texture.image.image();
+        return image != null ? image : Identifier.icon(control.fallbackIcon());
     }
 
-    protected Identifier loadNpcEquipmentSlotTexture(MinecraftGameAssets assets, String slot, String fallbackIcon) {
-        if (assets == null) {
-            return Identifier.icon(fallbackIcon);
+    private void prepareNpcEquipmentTextures() {
+        if (equipmentClosed) return;
+        MinecraftGameAssets assets = getGameAssets();
+        long revision = assets != null ? assets.contentRevision() : 0L;
+        if (equipmentImages == null || equipmentImages.assets() != assets || equipmentImages.revision() != revision
+                || !isResourceLifecycle(equipmentImages.lifecycle())) {
+            releaseNpcEquipmentTextures();
+            Map<String, EquipmentTexture> textures = new LinkedHashMap<>();
+            for (NpcEquipmentControl control : npcEquipmentControls()) textures.put(control.slotTexture(), new EquipmentTexture());
+            equipmentImages = new EquipmentImages(assets, revision, resourceLifecycle(), textures);
         }
-        MinecraftAssetReference texture = assets.asset("minecraft", "textures/gui/sprites/container/slot/" + slot + ".png");
-        Identifier id = assets.exists(texture) ? assets.getImageId(texture) : null;
-        return id != null ? id : Identifier.icon(fallbackIcon);
+        if (assets == null || !assets.supportsSprites()) return;
+        EquipmentImages images = equipmentImages;
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, EquipmentTexture> slot : images.textures().entrySet()) {
+            EquipmentTexture texture = slot.getValue();
+            if (texture.settled || texture.pending != null) continue;
+            if (now < texture.retryAt) {
+                FrameSchedule.deadline(texture.retryAt);
+                continue;
+            }
+            MinecraftAssetReference reference = assets.asset("minecraft", "textures/gui/sprites/container/slot/" + slot.getKey() + ".png");
+            try {
+                texture.pending = assets.loadSprite(reference, revision);
+                texture.pending.whenComplete((image, failure) -> ScreenManager.getInstance().execute(() ->
+                    completeNpcEquipmentTexture(images, texture, image, failure)));
+            } catch (RuntimeException failure) {
+                completeNpcEquipmentTexture(images, texture, null, failure);
+            }
+        }
+    }
+
+    private void completeNpcEquipmentTexture(EquipmentImages images, EquipmentTexture texture, MinecraftGameAssets.SpriteImage image, Throwable failure) {
+        if (equipmentClosed || equipmentImages != images || !isResourceLifecycle(images.lifecycle())
+                || getGameAssets() != images.assets() || images.assets().contentRevision() != images.revision()) {
+            if (image != null) image.close();
+            FrameSchedule.request();
+            return;
+        }
+        texture.pending = null;
+        if (failure == null && image != null && image.revision() == images.revision() && image.image() != null) {
+            texture.image = image;
+            texture.settled = true;
+        } else {
+            if (image != null) image.close();
+            texture.settled = failure == null;
+            if (!texture.settled) texture.retryAt = System.currentTimeMillis() + 1000L;
+        }
+        FrameSchedule.request();
+    }
+
+    private void releaseNpcEquipmentTextures() {
+        EquipmentImages images = equipmentImages;
+        equipmentImages = null;
+        if (images == null) return;
+        for (EquipmentTexture texture : images.textures().values()) {
+            if (texture.pending != null) texture.pending.cancel();
+            if (texture.image != null) texture.image.close();
+        }
     }
 
     protected boolean npcBaby() {
@@ -539,6 +599,8 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     private void closePreview() {
+        equipmentClosed = true;
+        releaseNpcEquipmentTextures();
         if (npcEntityPreview != null) npcEntityPreview.close();
     }
 

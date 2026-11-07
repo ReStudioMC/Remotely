@@ -66,6 +66,9 @@ final class FlowManagerTestConnection {
         @SuppressWarnings("unchecked")
         Map<String, Object> owners = (Map<String, Object>) ownersField.get(connectionManager);
         owners.put(serverId, owner);
+        Method admit = ReSyncConnectionManager.class.getDeclaredMethod("admitOwner", String.class, owner.getClass());
+        admit.setAccessible(true);
+        admit.invoke(connectionManager, serverId, owner);
     }
 
     static void observeCurrent(FlowManager manager, ReSyncFlowClient client, Consumer<String> connected,

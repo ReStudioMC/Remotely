@@ -73,13 +73,13 @@ class FlowManagerLifecycleGuardTest {
         Field field = FlowManager.class.getDeclaredField("coreGraphListenerSubscriptions");
         field.setAccessible(true);
         @SuppressWarnings("unchecked")
-        Map<String, Object> subscriptions = (ConcurrentHashMap<String, Object>) field.get(manager);
+        Map<String, Object> subscriptions = (Map<String, Object>) field.get(manager);
         Class<?> subscriptionType = Class.forName(
             "redxax.oxy.remotely.data.flow.FlowManager$CoreGraphListenerSubscription");
         Constructor<?> constructor = subscriptionType.getDeclaredConstructor(
-            ReSyncFlowClient.class, long.class, CoreGraphResourceSubscription.class, CoreGraphListSubscription.class);
+            ReSyncFlowClient.class, long.class, long.class, CoreGraphResourceSubscription.class, CoreGraphListSubscription.class);
         constructor.setAccessible(true);
         CoreGraphListSubscription listSubscription = () -> {};
-        subscriptions.put(serverId, constructor.newInstance(null, 1L, subscription, listSubscription));
+        subscriptions.put(serverId, constructor.newInstance(null, 1L, 0L, subscription, listSubscription));
     }
 }

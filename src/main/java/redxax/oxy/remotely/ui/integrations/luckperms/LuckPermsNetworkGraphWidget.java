@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
     private static final int NODE_HEIGHT = 30;
@@ -34,7 +35,12 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
     private final Map<String, Node> nodes = new LinkedHashMap<>();
     private final MountableButtonWidget actions;
     private Snapshot snapshot;
+    private List<Node> ordered = List.of();
+    private List<Stroke> connections = List.of();
     private boolean layoutDirty = true;
+    private int layoutX;
+    private int layoutY;
+    private int layoutWidth;
     private boolean childrenActive = true;
 
     public LuckPermsNetworkGraphWidget(int x, int y, int width, Snapshot snapshot, Consumer<Map<String, Set<Delivery>>> onChange) {
@@ -63,14 +69,17 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
         this.snapshot = snapshot;
         icons.refresh();
         actions.setDescription(networkName(snapshot));
-        Set<String> visible = snapshot.targets().stream().map(Target::instanceId).collect(java.util.stream.Collectors.toSet());
+        Set<String> visible = snapshot.targets().stream().map(Target::instanceId).collect(Collectors.toSet());
         nodes.keySet().removeIf(instanceId -> !visible.contains(instanceId));
+        List<Node> ordered = new ArrayList<>();
         orderedTargets(snapshot).forEach(target -> {
             Node node = nodes.computeIfAbsent(target.instanceId(), ignored -> node(target));
             node.target = target;
             update(node);
             icons.load(target.instanceId(), node.button::setIcon);
+            ordered.add(node);
         });
+        this.ordered = List.copyOf(ordered);
         setHeight(preferredHeight(getWidth(), Math.max(0, snapshot.targets().size() - 1)));
         layoutDirty = true;
     }
@@ -193,13 +202,16 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
     }
 
     private void layout() {
-        if (!layoutDirty) {
+        if (!layoutDirty && layoutX == getX() && layoutY == getY() && layoutWidth == getWidth()) {
             return;
         }
         layoutDirty = false;
+        layoutX = getX();
+        layoutY = getY();
+        layoutWidth = getWidth();
+        connections = List.of();
         actions.setPosition(getX() + PADDING, getY() + PADDING);
         actions.setSize(Math.max(1, getWidth() - PADDING * 2), NODE_HEIGHT);
-        List<Node> ordered = orderedNodes();
         if (ordered.isEmpty()) {
             return;
         }
@@ -228,6 +240,7 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
                 button.setSize(nodeWidth, NODE_HEIGHT);
             }
         }
+        prepareConnections();
     }
 
     @Override
@@ -235,30 +248,37 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
         layout();
         drawConnections(context);
         actions.render(context, mouseX, mouseY, 0f);
-        orderedNodes().forEach(node -> node.button.render(context, mouseX, mouseY, 0f));
+        ordered.forEach(node -> node.button.render(context, mouseX, mouseY, 0f));
     }
 
-    private void drawConnections(IDrawContext context) {
-        List<Node> ordered = orderedNodes();
+    private void prepareConnections() {
         if (ordered.size() < 2) {
             return;
         }
         MountableButtonWidget source = ordered.getFirst().button;
-        int color = ThemeManager.getColor(ThemeColor.innerBorder);
         int sourceCenter = source.getX() + source.getWidth() / 2;
         Map<Integer, List<MountableButtonWidget>> rows = new LinkedHashMap<>();
         ordered.stream().skip(1).forEach(node -> rows.computeIfAbsent(node.button.getY(), ignored -> new ArrayList<>()).add(node.button));
         int lastBusY = rows.values().stream().mapToInt(row -> row.getFirst().getY() - 8).max().orElse(source.getY() + source.getHeight());
-        context.fill(sourceCenter, source.getY() + source.getHeight(), sourceCenter + 1, lastBusY + 1, color);
+        List<Stroke> strokes = new ArrayList<>();
+        strokes.add(new Stroke(sourceCenter, source.getY() + source.getHeight(), sourceCenter + 1, lastBusY + 1));
         for (List<MountableButtonWidget> row : rows.values()) {
             int busY = row.getFirst().getY() - 8;
             int left = row.getFirst().getX() + row.getFirst().getWidth() / 2;
             int right = row.getLast().getX() + row.getLast().getWidth() / 2;
-            context.fill(left, busY, right + 1, busY + 1, color);
+            strokes.add(new Stroke(left, busY, right + 1, busY + 1));
             row.forEach(button -> {
                 int center = button.getX() + button.getWidth() / 2;
-                context.fill(center, busY, center + 1, button.getY(), color);
+                strokes.add(new Stroke(center, busY, center + 1, button.getY()));
             });
+        }
+        connections = List.copyOf(strokes);
+    }
+
+    private void drawConnections(IDrawContext context) {
+        int color = ThemeManager.getColor(ThemeColor.innerBorder);
+        for (Stroke stroke : connections) {
+            context.fill(stroke.left(), stroke.top(), stroke.right(), stroke.bottom(), color);
         }
     }
 
@@ -267,7 +287,7 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
         if (!isVisible() || !childrenActive || event.button() != ReMouseButton.LEFT) {
             return super.mouseClicked(event);
         }
-        List<Node> ordered = orderedNodes();
+        layout();
         for (int index = ordered.size() - 1; index >= 0; index--) {
             if (ordered.get(index).button.mouseClicked(event)) {
                 return true;
@@ -297,10 +317,6 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
         actions.setActive(active);
         nodes.values().forEach(node -> node.button.setActive(active));
         nodes.values().forEach(this::update);
-    }
-
-    private List<Node> orderedNodes() {
-        return orderedTargets(snapshot).stream().map(target -> nodes.get(target.instanceId())).filter(node -> node != null).toList();
     }
 
     private static List<Target> orderedTargets(Snapshot snapshot) {
@@ -337,6 +353,9 @@ public final class LuckPermsNetworkGraphWidget extends AnimatedWidget {
     private static SquareButtonWidget action(String icon, String hint, Runnable action) {
         return new SquareButtonWidget.Builder().imagePath(icon).hint(hint).hintDelay(0.15f).onClick(action)
             .accentType(ThemeManager.getDefaultAccent()).animateElevation(false).size(18, 18).build();
+    }
+
+    private record Stroke(int left, int top, int right, int bottom) {
     }
 
     private static final class Node {

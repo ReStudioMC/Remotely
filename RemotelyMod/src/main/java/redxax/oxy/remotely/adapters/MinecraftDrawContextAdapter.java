@@ -13,6 +13,9 @@ import restudio.rescreen.platform.ClipRect;
 import restudio.rescreen.platform.FadeMask;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.assets.DrawImageOptions;
+import restudio.rescreen.platform.assets.ImageAsset;
+import restudio.rescreen.platform.desktop.DesktopImageAsset;
+import restudio.rescreen.platform.desktop.DesktopImageAssetRegistry.ImageReference;
 import restudio.rescreen.platform.ImageOpacity;
 import restudio.rescreen.platform.IMatrixStack;
 import restudio.rescreen.platform.TextDraw;
@@ -34,9 +37,11 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     private final ImageOpacity imageOpacity = new ImageOpacity();
 
     @Override public boolean imageReady(Identifier id) {
-        ResourceManager resources = ResourceManager.getInstance();
-        resources.resolveImage(id);
-        return resources.hasImage(id) || id == null || id.type() != Identifier.Type.GENERATED_IMAGE;
+        return ResourceManager.getInstance().imageReady(id);
+    }
+
+    @Override public boolean imageReady(ImageAsset image) {
+        return image instanceof ImageReference reference ? reference.ready() : image != null && image.width() > 0 && image.height() > 0;
     }
 
     @Override public float imageOpacity() { return imageOpacity.value(); }
@@ -463,7 +468,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     public void drawBufferedImage(Identifier identifier, float x, float y, float width, float height) {
         flushText();
         if (imageOpacity.value() < 1f) drawImage(identifier, new DrawImageOptions(x, y, width, height, false, 1f));
-        else drawBufferedImage(ResourceManager.getInstance().resolveImage(identifier), x, y, width, height);
+        else drawBufferedImage(ResourceManager.getInstance().acquireImage(identifier), x, y, width, height);
     }
 
     @Override
@@ -472,8 +477,20 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     }
 
     @Override
+    public boolean drawImageAsset(ImageAsset image, float x, float y, float width, float height, boolean pixelated) {
+        if (image instanceof ImageReference reference) {
+            drawImage(reference.id(), new DrawImageOptions(x, y, width, height, pixelated, 1f));
+            return true;
+        }
+        if (!(image instanceof DesktopImageAsset desktop) || desktop.image() == null) return false;
+        Identifier id = ResourceManager.getInstance().registerTransientImage(desktop.image());
+        drawImage(id, new DrawImageOptions(x, y, width, height, pixelated, 1f));
+        return true;
+    }
+
+    @Override
     public void drawImage(Identifier identifier, DrawImageOptions options) {
-        BufferedImage image = ResourceManager.getInstance().resolveImage(identifier);
+        BufferedImage image = ResourceManager.getInstance().acquireImage(identifier);
         if (image == null) return;
         drawImageRegion(identifier, options.x(), options.y(), options.width(), options.height(), 0, 0,
                 image.getWidth(), image.getHeight(), options.pixelated(), options.alpha());
@@ -487,7 +504,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
     @Override
     public void drawImageRegion(Identifier identifier, float x, float y, float width, float height, float sourceX, float sourceY, float sourceWidth, float sourceHeight, boolean pixelated, float alpha, int tint) {
         flushText();
-        BufferedImage image = ResourceManager.getInstance().resolveImage(identifier);
+        BufferedImage image = ResourceManager.getInstance().acquireImage(identifier);
         if (image == null) return;
         int color = Math.round(imageOpacity.apply(alpha) * 255f) << 24 | tint & 0xFFFFFF;
         int sx = Math.max(0, Math.min(image.getWidth() - 1, Math.round(sourceX)));

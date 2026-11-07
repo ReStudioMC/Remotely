@@ -255,6 +255,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     private AnimatedButton studioCatalogStatus;
     private ReSyncFlowClient studioCatalogClient;
     private ReSyncFlowClient.CatalogLoadState studioCatalogState;
+    private ReSyncFlowClient.CatalogStatusStamp studioCatalogStamp;
     private volatile AgentFocusStamp studioAgentStamp;
     private volatile AgentFocus studioAgentFocus = AgentFocus.empty();
     private record AgentFocusStamp(String target, String server, String type, String id, String title,
@@ -4750,18 +4751,24 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
     }
 
+    public void refreshStudioCatalogStatus() {
+        if (studioMode) updateStudioCatalogStatus();
+    }
+
     private void updateStudioCatalogStatus() {
         FlowManager manager = FlowManager.getInstance();
         ReSyncFlowClient client = manager == null ? null : manager.existingFlowClient(studioServerId());
-        ReSyncFlowClient.CatalogLoadState state = client == null
-            ? ReSyncFlowClient.CatalogLoadState.DISCONNECTED : client.catalogLoadState();
-        if (studioCatalogClient == client && studioCatalogState == state) {
-            return;
-        }
+        ReSyncFlowClient.CatalogStatus status = client == null ? null : client.catalogStatus();
+        ReSyncFlowClient.CatalogStatusStamp stamp = status == null ? null : status.stamp();
+        if (studioCatalogClient == client && Objects.equals(studioCatalogStamp, stamp) && studioCatalogState != null) return;
         studioCatalogClient = client;
+        studioCatalogStamp = stamp;
+        ReSyncFlowClient.CatalogLoadState state = status == null ? ReSyncFlowClient.CatalogLoadState.DISCONNECTED : status.state();
+        if (studioCatalogState == state) return;
         studioCatalogState = state;
-        studioCatalogStatus = null;
-        if (state != ReSyncFlowClient.CatalogLoadState.READY) {
+        if (state == ReSyncFlowClient.CatalogLoadState.READY) {
+            if (studioCatalogStatus != null) studioCatalogStatus.visible = false;
+        } else {
             String label = switch (state) {
                 case DISCONNECTED -> "Server Disconnected";
                 case CONNECTING -> "Connecting";
@@ -4777,14 +4784,21 @@ public class StudioScreen extends StudioInfiniteScreen {
                 case FAILED -> "Node Loading Stopped. Click To Retry Loading The Server Node Catalog.";
                 case READY -> "";
             };
-            studioCatalogStatus = new AnimatedButton.Builder().label(label).hint(hint).fitContent()
-                .entranceAnimation(false).onClick(() -> {
-                    ReSyncFlowClient current = studioCatalogClient;
-                    if (current != null && current.catalogLoadState() == ReSyncFlowClient.CatalogLoadState.FAILED) {
-                        current.requestCatalogPublication(true);
-                    }
+            if (studioCatalogStatus == null) {
+                studioCatalogStatus = new AnimatedButton.Builder().entranceAnimation(false).onClick(() -> {
+                    FlowManager currentManager = FlowManager.getInstance();
+                    String serverId = studioServerId();
+                    ReSyncFlowClient current = currentManager == null ? null : currentManager.existingFlowClient(serverId);
+                    if (current != null) currentManager.withCurrentFlowClientNow(serverId, current, live -> {
+                        if (live.catalogAcquisitionFailed()) live.requestCatalogPublication(true);
+                    });
                 }).build();
+            }
+            studioCatalogStatus.setMessage(label);
+            studioCatalogStatus.setWidth(tr.getWidth(label) + 6);
+            studioCatalogStatus.hint = hint;
             studioCatalogStatus.active = state == ReSyncFlowClient.CatalogLoadState.FAILED;
+            studioCatalogStatus.visible = true;
         }
         rebuildStudioHeaderButtons();
     }
@@ -4833,7 +4847,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
         header().reset();
         if (assistantPanel != null) header().addRight(assistantPanel.toggleButton());
-        if (studioCatalogStatus != null) header().addRight(studioCatalogStatus);
+        if (studioCatalogStatus != null && studioCatalogStatus.visible) header().addRight(studioCatalogStatus);
         for (AnimatedWidget button : headerButtons) {
             if (button != null) {
                 button.visible = false;

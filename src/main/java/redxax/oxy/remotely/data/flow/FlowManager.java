@@ -1238,6 +1238,15 @@ public class FlowManager {
         this.connectionManager = new ReSyncConnectionManager(client, apiClient, catalogPublicationCacheFactory,
             resolved.factory(), resolved.profileProvider(), resolved.notificationSink(), resolved.nodeRegistry(),
             resolved.context());
+        this.connectionManager.setOwnerLifecycle(new ReSyncConnectionManager.OwnerLifecycle() {
+            @Override public void admitted(ReSyncFlowClient source, long generation) {
+                attachCoreGraphListener(source, generation);
+            }
+
+            @Override public void retired(ReSyncFlowClient source, long generation) {
+                retireCoreGraphServer(source.getServerId(), source, false);
+            }
+        });
         this.debugController = new FlowDebugController(this);
         this.worldService = new ReSyncWorldService();
         this.playerService = new ReSyncPlayerService(connectionManager::connectionKey);
@@ -1249,7 +1258,7 @@ public class FlowManager {
             resetCreationTransactionsForReconnect(serverId);
             resumeCreationTransactions(serverId);
             ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
-            if (attachCoreGraphListener(flowClient)) {
+            if (hasCoreGraphListener(flowClient)) {
                 rebindRetainedResourceActivations(serverId, flowClient);
             }
             ScreenManager.getInstance().execute(() -> {
@@ -1347,9 +1356,7 @@ public class FlowManager {
     }
 
     public ReSyncFlowClient existingFlowClient(String serverId) {
-        ReSyncFlowClient flowClient = connectionManager.getFlowClient(serverId);
-        if (flowClient == null) return null;
-        return attachCoreGraphListener(flowClient) ? flowClient : null;
+        return closed ? null : connectionManager.getFlowClient(serverId);
     }
 
     public ServerConnectionToken networkConnectionToken(String serverId, ReSyncFrameTransport transport) {
@@ -1974,7 +1981,7 @@ public class FlowManager {
                         result.fail(new IllegalStateException("Resource Opening Was Cancelled"));
                         return;
                     }
-                    if (!attachCoreGraphListener(flowClient)) {
+                    if (!hasCoreGraphListener(flowClient)) {
                         result.fail(new IllegalStateException("Resource Connection Changed"));
                         return;
                     }
@@ -2046,7 +2053,7 @@ public class FlowManager {
             nameStudioServer(session.serverId(), session.displayName());
         }
         ReSyncFlowClient flowClient = connectionManager.activateLiveSession(session);
-        return attachCoreGraphListener(flowClient) ? flowClient : null;
+        return hasCoreGraphListener(flowClient) ? flowClient : null;
     }
 
     public void clearLiveReSyncSession(String serverId) {
@@ -2409,7 +2416,7 @@ public class FlowManager {
                             result.completeExceptionally(errorDuringAdmission);
                         }
                     });
-                } else if (attachCoreGraphListener(candidate)) {
+                } else if (hasCoreGraphListener(candidate)) {
                     awaitReSyncClient(serverId, candidate, admission, result, System.nanoTime() + 30_000_000_000L);
                 } else {
                     result.completeExceptionally(reSyncUnavailable("The ReSync connection changed during acquisition. Try again."));
@@ -2495,11 +2502,11 @@ public class FlowManager {
 
     public Async<ReSyncFlowClient> ensureFlowClientAsync(String serverId) {
         return connectionManager.ensureFlowClientAsync(serverId, true).thenApply(flowClient -> {
-            if (attachCoreGraphListener(flowClient)) {
+            if (hasCoreGraphListener(flowClient)) {
                 return flowClient;
             }
             ReSyncFlowClient current = connectionManager.getFlowClient(serverId);
-            return attachCoreGraphListener(current) ? current : null;
+            return hasCoreGraphListener(current) ? current : null;
         });
     }
 
@@ -2563,11 +2570,11 @@ public class FlowManager {
 
     private ReSyncFlowClient ensureSubscribedFlowClient(String serverId, boolean showNotifications) {
         ReSyncFlowClient flowClient = connectionManager.ensureFlowClient(serverId, showNotifications);
-        if (attachCoreGraphListener(flowClient)) {
+        if (hasCoreGraphListener(flowClient)) {
             return flowClient;
         }
         ReSyncFlowClient current = connectionManager.getFlowClient(serverId);
-        return attachCoreGraphListener(current) ? current : null;
+        return hasCoreGraphListener(current) ? current : null;
     }
 
     public FlowDebugController getDebugController() {
@@ -2578,7 +2585,9 @@ public class FlowManager {
         String ownerId = connectionManager.connectionKey(serverId);
         ReSyncFlowClient retiringSource = connectionManager.getFlowClient(ownerId);
         long retirementGeneration = beginServerRetirement(ownerId);
-        connectionManager.closeServerConnectionAtomically(ownerId, removed -> retireCoreGraphServer(ownerId, removed), () -> {
+        connectionManager.closeServerConnectionAtomically(ownerId, removed -> {
+            if (removed == null) retireCoreGraphServer(ownerId, null);
+        }, () -> {
             clearRetiredServerProjection(ownerId, retiringSource, retirementGeneration);
         });
     }
@@ -2717,34 +2726,26 @@ public class FlowManager {
         OptionCatalogCache.getInstance().markServerStale(serverId);
     }
 
-    private boolean attachCoreGraphListener(ReSyncFlowClient flowClient) {
-        if (flowClient == null || flowClient.getServerId() == null || flowClient.getServerId().isBlank()) {
-            return false;
-        }
-        String serverId = flowClient.getServerId();
-        boolean[] attached = {false};
-        CoreGraphListenerSubscription[] retired = {null};
-        boolean currentOwner;
-        synchronized (serverConnectionGenerationLock) {
-            currentOwner = connectionManager.withCurrentFlowClient(serverId, flowClient, ignored -> {
+    private boolean hasCoreGraphListener(ReSyncFlowClient source) {
+        if (closed || source == null || connectionManager.getFlowClient(source.getServerId()) != source) return false;
+        CoreGraphListenerSubscription current = coreGraphListenerSubscriptions.get(source.getServerId());
+        return current != null && current.source() == source;
+    }
+
+    private void attachCoreGraphListener(ReSyncFlowClient source, long ownerGeneration) {
+        String serverId = source.getServerId();
+        CoreGraphListenerSubscription retired;
+        boolean interrupted = false;
+        try {
+            synchronized (serverConnectionGenerationLock) {
                 synchronized (coreLifecycleLock) {
-                    if (closed) {
-                        return;
-                    }
+                    if (closed) throw new IllegalStateException("ReSync Is Closing");
                     CoreGraphListenerSubscription current = coreGraphListenerSubscriptions.get(serverId);
-                    if (current != null && current.source() == flowClient) {
-                        closingCoreServers.remove(serverId);
-                        attached[0] = true;
-                        return;
-                    }
+                    if (current != null && current.source() == source && current.ownerGeneration() == ownerGeneration) return;
                     ReSyncFlowClient generationSource = serverGenerationSources.get(serverId);
-                    if ((current != null && current.source() != flowClient)
-                        || (generationSource != null && generationSource != flowClient)) {
-                        clearPendingWorkspaceRefreshes(serverId);
-                    }
+                    if (current != null || generationSource != null && generationSource != source) clearPendingWorkspaceRefreshes(serverId);
                     closingCoreServers.add(serverId);
                     clearCoreUiTransitions(serverId);
-                    boolean interrupted = false;
                     while (activeCoreEffectsByServer.containsKey(serverId)) {
                         try {
                             coreLifecycleLock.wait();
@@ -2752,35 +2753,44 @@ public class FlowManager {
                             interrupted = true;
                         }
                     }
-                    if (closed) {
-                        if (interrupted) {
-                            TaskIdentities.access.interrupt();
-                        }
-                        return;
+                    if (closed) throw new IllegalStateException("ReSync Is Closing");
+                    long connectionGeneration = serverConnectionGenerations.getOrDefault(serverId, 0L);
+                    if (connectionGeneration <= 0L) {
+                        connectionGeneration = 1L;
+                    } else if (generationSource != null && generationSource != source) {
+                        coreGraphDocumentAuthoring.clearServer(serverId);
+                        markCoreGraphEditorSessionsStale(serverId);
+                        connectionGeneration = connectionGeneration == Long.MAX_VALUE ? 1L : connectionGeneration + 1L;
                     }
+                    serverConnectionGenerations.put(serverId, connectionGeneration);
+                    serverGenerationSources.put(serverId, source);
                     long generation = coreGraphListenerGeneration.incrementAndGet();
-                    ReSyncFlowClient.CoreGraphResourceSubscription resourceSubscription = flowClient.subscribeCoreGraphResource(
-                        transition -> onCoreGraphResourceTransition(flowClient, generation, transition));
-                    ReSyncFlowClient.CoreGraphListSubscription listSubscription = flowClient.subscribeCoreGraphList(
-                        snapshot -> onCoreGraphListComplete(flowClient, generation, snapshot));
-                    coreGraphListenerSubscriptions.put(serverId, new CoreGraphListenerSubscription(flowClient, generation,
-                        resourceSubscription, listSubscription));
-                    closingCoreServers.remove(serverId);
-                    retired[0] = current;
-                    attached[0] = true;
-                    if (interrupted) {
-                        TaskIdentities.access.interrupt();
+                    ReSyncFlowClient.CoreGraphResourceSubscription resources = source.subscribeCoreGraphResource(
+                        transition -> onCoreGraphResourceTransition(source, generation, transition));
+                    ReSyncFlowClient.CoreGraphListSubscription lists;
+                    try {
+                        lists = source.subscribeCoreGraphList(snapshot -> onCoreGraphListComplete(source, generation, snapshot));
+                    } catch (RuntimeException | Error failure) {
+                        resources.close();
+                        throw failure;
                     }
+                    coreGraphListenerSubscriptions.put(serverId, new CoreGraphListenerSubscription(source, generation,
+                        ownerGeneration, resources, lists));
+                    closingCoreServers.remove(serverId);
+                    retired = current;
                 }
-            });
+            }
+            if (retired != null) retired.close();
+        } finally {
+            if (interrupted) TaskIdentities.access.interrupt();
         }
-        if (retired[0] != null) {
-            retired[0].close();
-        }
-        return currentOwner && attached[0];
     }
 
     private void retireCoreGraphServer(String serverId, ReSyncFlowClient source) {
+        retireCoreGraphServer(serverId, source, true);
+    }
+
+    private void retireCoreGraphServer(String serverId, ReSyncFlowClient source, boolean clearSessions) {
         if (serverId == null || serverId.isBlank()) {
             return;
         }
@@ -2806,7 +2816,8 @@ public class FlowManager {
             subscription.close();
         }
         coreGraphDocumentAuthoring.clearServer(serverId);
-        clearCoreGraphEditorSessions(serverId);
+        if (clearSessions) clearCoreGraphEditorSessions(serverId);
+        else markCoreGraphEditorSessionsStale(serverId);
         coreGraphUiProjection.clearServer(serverId);
         if (interrupted) {
             TaskIdentities.access.interrupt();
@@ -13292,7 +13303,7 @@ public class FlowManager {
     private record CoreUiTransition(Runnable effect, boolean ownerManaged, ServerConnectionToken token) {
     }
 
-    private record CoreGraphListenerSubscription(ReSyncFlowClient source, long generation,
+    private record CoreGraphListenerSubscription(ReSyncFlowClient source, long generation, long ownerGeneration,
                                                   ReSyncFlowClient.CoreGraphResourceSubscription resourceSubscription,
                                                   ReSyncFlowClient.CoreGraphListSubscription listSubscription) {
         private void close() {
@@ -13529,7 +13540,7 @@ public class FlowManager {
         if (flowClient == null) {
             return;
         }
-        if (!attachCoreGraphListener(flowClient)) {
+        if (!hasCoreGraphListener(flowClient)) {
             return;
         }
         flowClient.coreGraphResourceCache().states().values().stream()
@@ -13558,7 +13569,7 @@ public class FlowManager {
             coreGraphHydrations.complete(key, token.generation(), authorityEpoch, true);
             return;
         }
-        if (!attachCoreGraphListener(flowClient)) {
+        if (!hasCoreGraphListener(flowClient)) {
             return;
         }
         ServerResourceLocator resource = coreGraphResource(serverId, type, id);
@@ -14555,7 +14566,7 @@ public class FlowManager {
 
     public void requestTypedMembership(ServerConnectionToken token, ReSyncResourceType type, boolean refresh) {
         if (type == null || !type.enabled() || type == ReSyncResourceType.PROJECT_METADATA) throw new IllegalArgumentException("A Supported ReSync Resource Type Is Required");
-        if (token == null || !isCurrentServerConnection(token) || !attachCoreGraphListener(token.source())) throw new IllegalStateException("The ReSync Connection Changed");
+        if (token == null || !isCurrentServerConnection(token) || !hasCoreGraphListener(token.source())) throw new IllegalStateException("The ReSync Connection Changed");
         if (!runIfCurrentServerConnection(token, () -> {
             if (!synchronizeAuthorityEpoch(token.serverId())) throw new IllegalStateException("ReSync Resource Access Is Not Ready");
             TypedMembershipState membership = typedMemberships.get(new TypedMembershipKey(token.serverId(), type));
