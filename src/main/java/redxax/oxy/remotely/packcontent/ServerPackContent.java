@@ -25,6 +25,9 @@ import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
 import redxax.restudio.Remodel.minecraft.MinecraftItemTexture;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.game.MinecraftRenderScope;
+import restudio.rescreen.logging.LogSource;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.assets.ImageAsset;
 import restudio.rescreen.platform.assets.ImageAssetRegistry;
@@ -375,6 +378,12 @@ public final class ServerPackContent implements MinecraftRenderScope {
             }
             @Override public Async<String> read(RemotePath path) {
                 if (!path.startsWith(workspace) || !current(ticket)) return Async.completed("");
+                RemoteFileSystemProvider source = files(ticket);
+                if (source.supportsBoundedRead()) return timed(source.readBounded(path, 256 * 1024)).thenApply(value -> {
+                    if (!current(ticket)) throw new IllegalStateException("Pack Asset Load Was Replaced");
+                    if (value.truncated()) throw new IllegalStateException("Pack Definition Is Too Large");
+                    return value.text();
+                });
                 return download(path, 256 * 1024, ticket).thenApply(bytes -> new String(bytes, StandardCharsets.UTF_8));
             }
             @Override public Async<List<PackSources.File>> list(RemotePath path) {
@@ -854,14 +863,24 @@ public final class ServerPackContent implements MinecraftRenderScope {
 
     private void diagnose(long ticket, String provider, String path, Throwable failure) {
         boolean first;
+        PackContentDiagnostic diagnostic = new PackContentDiagnostic(provider, path, failureMessage(failure));
         synchronized (this) {
-            if (closed || generation != ticket || diagnostics.size() >= 32) return;
+            if (closed || generation != ticket || diagnostics.size() >= 32 || diagnostics.contains(diagnostic)) return;
             first = diagnostics.isEmpty();
-            diagnostics.add(new PackContentDiagnostic(provider, path, Objects.requireNonNullElse(failure.getMessage(), "Pack Asset Could Not Load")));
+            diagnostics.add(diagnostic);
         }
+        ReLog.logger(LogTypes.FILESYSTEM).source(LogSource.server(serverId, serverId)).component(ServerPackContent.class)
+            .with("provider", provider).with("path", path).warn("Pack Asset Could Not Load", failure);
         if (first) ScreenManager.getInstance().execute(() -> {
             if (current(ticket)) host.application().notify("Pack Assets Unavailable", "Some Pack Assets Could Not Load. Refresh To Retry.", ReSyncNotificationLevel.WARN);
         });
+    }
+
+    private static String failureMessage(Throwable failure) {
+        Throwable cause = failure;
+        for (int depth = 0; depth < 8 && cause.getCause() != null && cause.getCause() != cause; depth++) cause = cause.getCause();
+        String message = cause.getMessage();
+        return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
     }
 
     private void dispatch(Runnable task) {
@@ -898,9 +917,11 @@ public final class ServerPackContent implements MinecraftRenderScope {
             pending.clear();
             requested.clear();
             issue = message;
-            if (diagnostics.size() < 32) diagnostics.add(new PackContentDiagnostic("", workspace.asString(), Objects.requireNonNullElse(failure.getMessage(), message)));
+            if (diagnostics.size() < 32) diagnostics.add(new PackContentDiagnostic("", workspace.asString(), failureMessage(failure)));
             revision++;
         }
+        ReLog.logger(LogTypes.FILESYSTEM).source(LogSource.server(serverId, serverId)).component(ServerPackContent.class)
+            .with("path", workspace.asString()).warn("Pack Assets Could Not Load", failure);
         cancelled.forEach(Async::cancel);
         ScreenManager.getInstance().execute(() -> host.application().notify("Pack Assets Unavailable", issue(), ReSyncNotificationLevel.WARN));
     }
