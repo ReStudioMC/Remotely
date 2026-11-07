@@ -17,11 +17,9 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DoubleSliderWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
-
-import static redxax.oxy.remotely.flow.ui.GuiEditOverlayState.snapshot;
 
 public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen implements CollaborativeSlotView {
     public TradeDesignerScreen(StudioScreen owner, String resourceId, JsonObject resource, String serverId, Object parent) {
@@ -30,12 +28,44 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
 
     @Override
     protected void onResourceSnapshotRestored() {
-        selectedTradeOfferIndex = 0;
+        selectedTradeOfferIndex();
+        keepSelectedTradeVisible();
+    }
+
+    @Override
+    protected boolean hasResourceHistory() {
+        return true;
+    }
+
+    @Override
+    protected boolean remountPanelOnFieldReload() {
+        return true;
+    }
+
+    @Override
+    protected boolean retainResourcePanelRows() {
+        return true;
+    }
+
+    @Override
+    protected void refreshResourcePanelFields() {
+        super.refreshResourcePanelFields();
+        if (tradeLevelSlider != null) {
+            int level = parseInt(jsonPathText("level"), 1, 1, 5);
+            tradeLevelSlider.label = "Level " + level;
+            tradeLevelSlider.setValue((level - 1) / 4.0);
+        }
+    }
+
+    @Override
+    protected boolean resourcePanelSaveButtonVisible() {
+        return false;
     }
 
     @Override
     protected void renderResourcePreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
         renderTradeRealPreview(context, previewX, previewY, previewWidth, previewHeight, text, muted);
+        drawTradeControls(context, mouseX, mouseY);
     }
 
     @Override
@@ -47,7 +77,8 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
         return appendRemainingSections(List.of(
             new ResourcePanelSection("", fields.stream().filter(field -> List.of("displayName", "profession", "villagerType", "level").contains(field)).toList()),
-            new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("offers.") || List.of("maxUses", "restockTicks", "lootTable").contains(field)).toList()),
+            new ResourcePanelSection("", fields.stream().filter(field -> List.of("maxUses", "restockTicks", "lootTable").contains(field)).toList()),
+            new ResourcePanelSection("Trade " + (selectedTradeOfferIndex() + 1), fields.stream().filter(field -> field.startsWith("offers.")).toList()),
             new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
         ), fields);
     }
@@ -111,7 +142,7 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     protected boolean handleResourceMouseClicked(ReMouseEvent event) {
         int mouseX = (int) event.x();
         int mouseY = (int) event.y();
-        if (event.button() == ReMouseButton.LEFT && handleTradePreviewClick(mouseX, mouseY)) {
+        if (event.button() == ReMouseButton.LEFT && handleTradePreviewClick(event)) {
             return true;
         }
         return event.button() == ReMouseButton.RIGHT && handleTradePreviewRightClick(mouseX, mouseY);
@@ -125,7 +156,14 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
 
     @Override
     protected boolean handleResourceKeyPressed(ReKeyEvent event) {
-        if ((event.key() == ReKey.DELETE || event.key() == ReKey.BACKSPACE) && !isStudioKeyboardInputFocused() && tradeOfferCount() > 0) {
+        if (!isStudioKeyboardInputFocused() && tradeOfferCount() > 0 && (event.key() == ReKey.UP || event.key() == ReKey.DOWN)) {
+            int selected = selectedTradeOfferIndex();
+            int next = selected < 0 ? 0 : Math.clamp(selected + (event.key() == ReKey.UP ? -1 : 1), 0, tradeOfferCount() - 1);
+            selectTradeOffer(next, "");
+            keepSelectedTradeVisible();
+            return true;
+        }
+        if ((event.key() == ReKey.DELETE || event.key() == ReKey.BACKSPACE) && !isStudioKeyboardInputFocused() && selectedTradeOfferIndex() >= 0) {
             deleteSelectedTradeOffer();
             return true;
         }
@@ -152,7 +190,8 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         return "Trade";
     }
 
-    protected int selectedTradeOfferIndex;
+    protected int selectedTradeOfferIndex = -1;
+    protected String selectedTradeItemField = "";
     protected int tradePreviewX;
     protected int tradePreviewY;
     protected int tradePreviewScale = 1;
@@ -163,8 +202,13 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     protected int tradePreviewAddY;
     protected int tradePreviewAddWidth;
     protected int tradePreviewAddHeight;
-    protected final int tradeItemHighlightAnimationScope = SlotInteractionGrid.animationScope();
     protected final SlotCollaborationAuthority slotCollaboration = new SlotCollaborationAuthority();
+    private final int tradeItemHighlightAnimationScope = SlotInteractionGrid.animationScope();
+    private DoubleSliderWidget tradeLevelSlider;
+    private final List<IconButton> tradeControls = List.of(
+        tradeControl("up", "Move Up", () -> moveSelectedTradeOffer(-1)),
+        tradeControl("down", "Move Down", () -> moveSelectedTradeOffer(1)),
+        tradeControl("delete.png", "Delete Trade", this::deleteSelectedTradeOffer));
 
     protected record TradeItemSlot(String field, SlotInteractionGrid.SlotRect rect) {
     }
@@ -187,6 +231,7 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             })
             .build();
         ref[0] = slider;
+        tradeLevelSlider = slider;
         ReSyncStudioPanelState.disableEntrance(slider);
         return studioPanelState.row(label, slider, rowWidth, jsonResourceDescription("level", label));
     }
@@ -194,7 +239,6 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     protected void renderTradeRealPreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int text, int muted) {
         MinecraftGameAssets gameAssets = getGameAssets();
         MinecraftAssetReference reference = gameAssets.asset("minecraft", "textures/gui/container/villager.png");
-        boolean hasTexture = gameAssets.exists(reference);
         int atlasWidth = 512;
         int atlasHeight = 256;
         int viewTextureWidth = 276;
@@ -207,23 +251,20 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         tradePreviewX = viewX;
         tradePreviewY = viewY;
         tradePreviewScale = scale;
-        if (hasTexture) {
-            drawMinecraftTexture(context, gameAssets, reference, gameAssets.getImageId(reference), viewX, viewY, viewWidth, viewHeight, 0, 0, viewTextureWidth, viewTextureHeight, atlasWidth, atlasHeight);
-        } else {
-            context.fill(viewX, viewY, viewX + viewWidth, viewY + viewHeight, 0xFFE8CFA6);
-            context.fill(viewX + 136 * scale, viewY, viewX + viewWidth, viewY + viewHeight, 0xFFE3D8C3);
-        }
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight,
+            0, 0, viewTextureWidth, viewTextureHeight, atlasWidth, atlasHeight, null);
         drawMerchantPreviewTrades(context, gameAssets, viewX, viewY, scale, text, muted);
         drawMerchantPreviewSummary(context, viewX, viewY, scale, text, muted);
     }
 
     protected void drawMerchantPreviewTrades(IDrawContext context, MinecraftGameAssets gameAssets, int viewX, int viewY, int scale, int text, int muted) {
-        List<JsonObject> offers = tradeOffers();
+        JsonArray offers = tradeOfferArray(false);
+        int count = offers != null ? offers.size() : 0;
         int selected = selectedTradeOfferIndex();
         int offerSlots = 6;
-        int maxOffset = Math.max(0, offers.size() - offerSlots);
+        int maxOffset = Math.max(0, count - offerSlots);
         int offset = Math.clamp(tradePreviewOfferScroll, 0, maxOffset);
-        int visibleOffers = Math.min(offerSlots, offers.size() - offset);
+        int visibleOffers = Math.min(offerSlots, count - offset);
         tradePreviewOfferScroll = offset;
         tradePreviewOfferOffset = offset;
         tradePreviewVisibleOffers = Math.max(0, visibleOffers);
@@ -231,26 +272,28 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             int offerIndex = offset + i;
             int buttonY = viewY + (18 + i * 20) * scale;
             int rowX = viewX + 5 * scale;
-            MinecraftUiPreviewRenderer.drawButton(context, gameAssets, rowX, buttonY, 88 * scale, 20 * scale, "", offerIndex == selected);
+            MinecraftUiPreviewRenderer.drawButton(context, gameAssets, rowX, buttonY, 88 * scale, 20 * scale, "", offerIndex == selected, null);
         }
-        drawTradeItemSlotHighlights(context);
+        drawTradeHighlights(context);
         for (int i = 0; i < visibleOffers; i++) {
             int offerIndex = offset + i;
-            JsonObject offer = offers.get(offerIndex);
+            JsonElement value = offers.get(offerIndex);
+            if (!value.isJsonObject()) {
+                continue;
+            }
+            JsonObject offer = value.getAsJsonObject();
             int buttonY = viewY + (18 + i * 20) * scale;
             int rowY = buttonY + scale;
             boolean disabled = !jsonText(offer, "enabled").isBlank() && !Boolean.parseBoolean(jsonText(offer, "enabled"));
-            drawRecipeItem(context, firstFilled(jsonText(offer, "cost"), "minecraft:emerald"), parseInt(jsonText(offer, "costAmount"), 1, 1, 64), viewX + 10 * scale, rowY + 2 * scale, scale);
+            drawRecipeItem(context, jsonText(offer, "cost"), parseInt(jsonText(offer, "costAmount"), 1, 1, 64), viewX + 10 * scale, rowY + 2 * scale, scale);
             String cost2 = jsonText(offer, "cost2");
             if (!cost2.isBlank()) {
                 drawRecipeItem(context, cost2, parseInt(jsonText(offer, "cost2Amount"), 1, 1, 64), viewX + 40 * scale, rowY + 2 * scale, scale);
             }
-            drawMinecraftSprite(context, gameAssets, disabled ? "container/villager/trade_arrow_out_of_stock" : "container/villager/trade_arrow", viewX + 60 * scale, rowY + 3 * scale, 10 * scale, 9 * scale,
-                paint -> paint.drawText(">", viewX + 61 * scale, rowY + 5 * scale, disabled ? muted : text, false));
-            drawRecipeItem(context, firstFilled(jsonText(offer, "result"), "minecraft:book"), parseInt(jsonText(offer, "resultAmount"), 1, 1, 64), viewX + 73 * scale, rowY + 2 * scale, scale);
+            drawMinecraftSprite(context, gameAssets, disabled ? "container/villager/trade_arrow_out_of_stock" : "container/villager/trade_arrow", viewX + 60 * scale, rowY + 3 * scale, 10 * scale, 9 * scale, null);
+            drawRecipeItem(context, jsonText(offer, "result"), parseInt(jsonText(offer, "resultAmount"), 1, 1, 64), viewX + 73 * scale, rowY + 2 * scale, scale);
             if (disabled) {
-                drawMinecraftSprite(context, gameAssets, "container/villager/out_of_stock", viewX + 187 * scale, viewY + 35 * scale, 28 * scale, 21 * scale,
-                    paint -> paint.drawText("X", viewX + 196 * scale, viewY + 41 * scale, 0xFFFF5555, false));
+                drawMinecraftSprite(context, gameAssets, "container/villager/out_of_stock", viewX + 187 * scale, viewY + 35 * scale, 28 * scale, 21 * scale, null);
             }
         }
         int addSlot = visibleOffers;
@@ -258,8 +301,8 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         tradePreviewAddY = viewY + (18 + addSlot * 20) * scale;
         tradePreviewAddWidth = 88 * scale;
         tradePreviewAddHeight = 20 * scale;
-        MinecraftUiPreviewRenderer.drawButton(context, gameAssets, tradePreviewAddX, tradePreviewAddY, tradePreviewAddWidth, tradePreviewAddHeight, "Add Trade", false);
-        if (offers.size() > offerSlots) {
+        MinecraftUiPreviewRenderer.drawButton(context, gameAssets, tradePreviewAddX, tradePreviewAddY, tradePreviewAddWidth, tradePreviewAddHeight, "Add Trade", false, null);
+        if (count > offerSlots) {
             int scrollerY = viewY + (18 + (maxOffset > 0 ? Math.round((float) offset / maxOffset * 92) : 0)) * scale;
             drawMinecraftSprite(context, gameAssets, "container/villager/scroller", viewX + 94 * scale, scrollerY, 6 * scale, 27 * scale, null);
         } else {
@@ -267,19 +310,53 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         }
     }
 
-    protected void drawTradeItemSlotHighlights(IDrawContext context) {
-        List<SlotInteractionGrid.SlotRect> rects = tradeVisibleItemSlots().stream().map(slot -> new SlotInteractionGrid.SlotRect(tradeOfferIndex(slot.field()),
-            slot.rect().x(), slot.rect().y(), slot.rect().size())).toList();
-        Set<Integer> selected = slotCollaboration.isFollowing() || tradeOfferCount() <= 0 ? Set.of() : Set.of(selectedTradeOfferIndex());
-        SlotInteractionGrid.drawCollaborativeHighlights(context, rects, Set.of(), selected, 0xFF000000,
-            ThemeManager.getDefaultAccent().getAccentColor(), slotCollaboration, tradeItemHighlightAnimationScope, "trade_item_slot",
-            tradePreviewX + 49 * tradePreviewScale, tradePreviewY + 78 * tradePreviewScale);
+    private IconButton tradeControl(String icon, String hint, Runnable action) {
+        return new IconButton.Builder().imagePath(icon).hint(hint).size(18, 18).entranceAnimation(false).onClick(action).build();
+    }
+
+    private void drawTradeHighlights(IDrawContext context) {
+        int selected = selectedTradeOfferIndex();
+        if (!tradeOfferVisible(selected)) {
+            return;
+        }
+        if (!slotCollaboration.isFollowing()) {
+            for (TradeItemSlot slot : tradeVisibleItemSlots()) {
+                if (slot.field().equals(selectedTradeItemField)) {
+                    SlotInteractionGrid.SlotRect rect = slot.rect();
+                    SlotInteractionGrid.drawHighlights(context, List.of(rect), ThemeManager.getDefaultAccent().getAccentColor(), true,
+                        SlotInteractionGrid.animationKey("trade_item_slot", tradeItemHighlightAnimationScope, rect.slot()));
+                }
+            }
+        }
+    }
+
+    private void drawTradeControls(IDrawContext context, int mouseX, int mouseY) {
+        int selected = selectedTradeOfferIndex();
+        if (!tradeOfferVisible(selected)) {
+            return;
+        }
+        int controlX = tradePreviewX + 101 * tradePreviewScale;
+        int rowY = tradePreviewY + (18 + (selected - tradePreviewOfferOffset) * 20) * tradePreviewScale;
+        int controlY = Math.min(rowY, tradePreviewY + 166 * tradePreviewScale - 62);
+        for (int i = 0; i < tradeControls.size(); i++) {
+            IconButton button = tradeControls.get(i);
+            button.setPosition(controlX, controlY + i * 22);
+            button.setActive(i == 2 || canMoveTradeOffer(i == 0 ? -1 : 1));
+            button.render(context, mouseX, mouseY, 0f);
+        }
+        for (IconButton button : tradeControls) {
+            button.renderHintOverlay(context);
+        }
+    }
+
+    private boolean tradeOfferVisible(int index) {
+        return index >= tradePreviewOfferOffset && index < tradePreviewOfferOffset + tradePreviewVisibleOffers;
     }
 
     @Override
     public JsonArray collaborationSlots() {
         JsonArray slots = new JsonArray();
-        if (!slotCollaboration.isFollowing() && tradeOfferCount() > 0) {
+        if (!slotCollaboration.isFollowing() && selectedTradeOfferIndex() >= 0) {
             slots.add(selectedTradeOfferIndex());
         }
         return slots;
@@ -289,8 +366,11 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     public void applyCollaborationSlots(List<RemoteSlotSelection> selections) {
         slotCollaboration.apply(selections);
         Integer followed = slotCollaboration.followedSlot();
-        if (followed != null && followed >= 0 && followed < tradeOfferCount()) {
+        if (followed != null && followed >= 0 && followed < tradeOfferCount() && followed != selectedTradeOfferIndex) {
             selectedTradeOfferIndex = followed;
+            selectedTradeItemField = "";
+            keepSelectedTradeVisible();
+            mountResourcePanel();
         }
     }
 
@@ -313,42 +393,17 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         };
     }
 
-    protected List<JsonObject> tradeOffers() {
-        JsonArray offers = resource.has("offers") && resource.get("offers").isJsonArray() ? resource.getAsJsonArray("offers") : new JsonArray();
-        List<JsonObject> result = new ArrayList<>();
-        for (JsonElement element : offers) {
-            if (element != null && element.isJsonObject()) {
-                result.add(element.getAsJsonObject());
-            }
-        }
-        return result;
-    }
-
-    protected List<JsonObject> editableTradeOffers() {
-        JsonArray offers = tradeOfferArray(false);
-        List<JsonObject> result = new ArrayList<>();
-        if (offers == null) {
-            return result;
-        }
-        for (JsonElement element : offers) {
-            if (element != null && element.isJsonObject()) {
-                result.add(element.getAsJsonObject());
-            }
-        }
-        return result;
-    }
-
     protected int tradeOfferCount() {
-        return editableTradeOffers().size();
+        JsonArray offers = tradeOfferArray(false);
+        return offers != null ? offers.size() : 0;
     }
 
     protected int selectedTradeOfferIndex() {
         int count = tradeOfferCount();
-        if (count <= 0) {
-            selectedTradeOfferIndex = 0;
-            return 0;
+        if (selectedTradeOfferIndex < 0 || selectedTradeOfferIndex >= count) {
+            selectedTradeOfferIndex = -1;
+            selectedTradeItemField = "";
         }
-        selectedTradeOfferIndex = Math.clamp(selectedTradeOfferIndex, 0, count - 1);
         return selectedTradeOfferIndex;
     }
 
@@ -365,7 +420,11 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     }
 
     protected void addTradeOffer() {
-        snapshot();
+        if (deferResourceMutation(this::addTradeOffer)) {
+            return;
+        }
+        slotCollaboration.markLocalInteraction();
+        captureResourceSnapshot();
         JsonArray offers = tradeOfferArray(true);
         JsonObject offer = new JsonObject();
         offer.addProperty("cost", "minecraft:emerald");
@@ -375,34 +434,89 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         offer.addProperty("weight", 1);
         offers.add(offer);
         selectedTradeOfferIndex = offers.size() - 1;
+        selectedTradeItemField = "";
         tradePreviewOfferScroll = Math.max(0, offers.size() - 6);
         mountResourcePanel();
     }
 
     protected void deleteSelectedTradeOffer() {
+        if (selectedTradeOfferIndex() < 0 || deferResourceMutation(this::deleteSelectedTradeOffer)) {
+            return;
+        }
         JsonArray offers = tradeOfferArray(false);
         if (offers == null || offers.size() == 0) {
             return;
         }
-        snapshot();
+        slotCollaboration.markLocalInteraction();
+        captureResourceSnapshot();
         int index = selectedTradeOfferIndex();
         offers.remove(index);
-        selectedTradeOfferIndex = Math.clamp(index, 0, Math.max(0, offers.size() - 1));
+        selectedTradeOfferIndex = offers.isEmpty() ? -1 : Math.min(index, offers.size() - 1);
+        selectedTradeItemField = "";
         tradePreviewOfferScroll = Math.clamp(tradePreviewOfferScroll, 0, Math.max(0, offers.size() - 6));
+        keepSelectedTradeVisible();
         mountResourcePanel();
     }
 
-    protected String tradeOfferSummary(JsonObject offer, int index) {
-        String cost = recipeItemSelectorLabel(firstFilled(jsonText(offer, "cost"), "minecraft:emerald"));
-        String result = recipeItemSelectorLabel(firstFilled(jsonText(offer, "result"), "minecraft:book"));
-        return "Trade " + (index + 1) + "  " + cost + " > " + result;
+    private boolean canMoveTradeOffer(int direction) {
+        int index = selectedTradeOfferIndex();
+        int target = index + direction;
+        return index >= 0 && target >= 0 && target < tradeOfferCount();
     }
 
-    protected boolean handleTradePreviewClick(int mouseX, int mouseY) {
+    private void moveSelectedTradeOffer(int direction) {
+        if (!canMoveTradeOffer(direction) || deferResourceMutation(() -> moveSelectedTradeOffer(direction))) {
+            return;
+        }
         slotCollaboration.markLocalInteraction();
+        captureResourceSnapshot();
+        int index = selectedTradeOfferIndex();
+        int target = index + direction;
+        JsonArray offers = tradeOfferArray(false);
+        JsonElement offer = offers.get(index);
+        offers.set(index, offers.get(target));
+        offers.set(target, offer);
+        selectedTradeOfferIndex = target;
+        if (!selectedTradeItemField.isBlank()) {
+            selectedTradeItemField = "offers." + target + selectedTradeItemField.substring(selectedTradeItemField.lastIndexOf('.'));
+        }
+        keepSelectedTradeVisible();
+        mountResourcePanel();
+    }
+
+    private void keepSelectedTradeVisible() {
+        int selected = selectedTradeOfferIndex();
+        if (selected >= 0) {
+            tradePreviewOfferScroll = Math.clamp(tradePreviewOfferScroll, Math.max(0, selected - 5), selected);
+        }
+    }
+
+    private void selectTradeOffer(int index, String field) {
+        slotCollaboration.markLocalInteraction();
+        if (selectedTradeOfferIndex == index && selectedTradeItemField.equals(field)) {
+            return;
+        }
+        selectedTradeOfferIndex = index;
+        selectedTradeItemField = field;
+        setFocusedWidget(null);
+        mountResourcePanel();
+    }
+
+    protected boolean handleTradePreviewClick(ReMouseEvent event) {
+        int mouseX = (int) event.x();
+        int mouseY = (int) event.y();
+        if (tradeOfferVisible(selectedTradeOfferIndex())) {
+            for (IconButton control : tradeControls) {
+                if (control.isMouseOver(mouseX, mouseY)) {
+                    control.mouseClicked(event);
+                    setFocusedWidget(null);
+                    return true;
+                }
+            }
+        }
         String itemField = tradePreviewItemFieldAt(mouseX, mouseY);
         if (!itemField.isBlank()) {
-            selectedTradeOfferIndex = tradeOfferIndex(itemField);
+            selectTradeOffer(tradeOfferIndex(itemField), itemField);
             showRecipeMaterialSelector(itemField, mouseX, mouseY);
             return true;
         }
@@ -414,10 +528,13 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             int rowX = tradePreviewX + 5 * tradePreviewScale;
             int rowY = tradePreviewY + (18 + i * 20) * tradePreviewScale;
             if (inside(mouseX, mouseY, rowX, rowY, 88 * tradePreviewScale, 20 * tradePreviewScale)) {
-                selectedTradeOfferIndex = tradePreviewOfferOffset + i;
-                mountResourcePanel();
+                selectTradeOffer(tradePreviewOfferOffset + i, "");
                 return true;
             }
+        }
+        if (inside(mouseX, mouseY, tradePreviewX, tradePreviewY, 276 * tradePreviewScale, 166 * tradePreviewScale)) {
+            selectTradeOffer(-1, "");
+            return true;
         }
         return false;
     }
@@ -427,6 +544,9 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         if (itemField.isBlank()) {
             return false;
         }
+        if (deferResourceMutation(() -> handleTradePreviewRightClick(mouseX, mouseY))) {
+            return true;
+        }
         slotCollaboration.markLocalInteraction();
         captureResourceSnapshot();
         putJsonText(itemField, "");
@@ -435,6 +555,7 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             removeJsonPath(amountField);
         }
         selectedTradeOfferIndex = tradeOfferIndex(itemField);
+        selectedTradeItemField = itemField;
         reloadFields();
         return true;
     }
@@ -457,9 +578,12 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         if (next == amount) {
             return false;
         }
+        if (deferResourceMutation(() -> changeTradePreviewItemAmount(mouseX, mouseY, verticalAmount))) {
+            return true;
+        }
         captureResourceSnapshot();
         putJsonText(amountField, String.valueOf(next));
-        selectedTradeOfferIndex = tradeOfferIndex(itemField);
+        selectTradeOffer(tradeOfferIndex(itemField), itemField);
         return true;
     }
 
@@ -530,9 +654,13 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
 
     protected List<String> tradeFields() {
         List<String> fields = new ArrayList<>(List.of("displayName", "profession", "villagerType", "level", "maxUses", "restockTicks", "lootTable"));
-        if (tradeOfferCount() > 0) {
+        if (selectedTradeOfferIndex() >= 0) {
             int index = selectedTradeOfferIndex();
             fields.add("offers." + index + ".weight");
+            if (!selectedTradeItemField.isBlank()) {
+                fields.add(selectedTradeItemField);
+                fields.add(tradePreviewAmountField(selectedTradeItemField));
+            }
         }
         fields.addAll(List.of("hooks.openAction", "hooks.completeAction", "hooks.deniedAction"));
         return fields;

@@ -21,9 +21,13 @@ public final class MinecraftUiPreviewRenderer {
     }
 
     static void drawButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, String label, boolean hovered) {
-        String sprite = hovered ? "widget/button_highlighted" : "widget/button";
-        drawSprite(context, gameAssets, sprite, x, y, width, height,
+        drawButton(context, gameAssets, x, y, width, height, label, hovered,
             paint -> Render.drawLayeredInnerBorder(paint, x, y, width, height, hovered ? 0xFF7F7F7F : 0xFF606060, 0xFF000000));
+    }
+
+    static void drawButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, String label, boolean hovered, Consumer<IDrawContext> fallback) {
+        String sprite = hovered ? "widget/button_highlighted" : "widget/button";
+        drawSprite(context, gameAssets, sprite, x, y, width, height, fallback);
         context.enableScissor(x + 4, y, x + width - 4, y + height);
         drawCenteredRichText(context, label, x, y + (height - TEXT_LINE_HEIGHT) / 2 + 1, width, 0xFFFFFFFF, true);
         context.disableScissor();

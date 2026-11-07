@@ -48,14 +48,27 @@ public final class ItemIconPreview {
         }
     }
 
-    public record Projection(Preview preview, String label) {
-        public Projection {
-            preview = preview != null ? preview : new Preview("stone", null, Map.of());
-            label = label != null && !label.isBlank() ? label : preview.material();
+    public static final class Projection {
+        private final Preview preview;
+        private final String label;
+        private final MinecraftRenderItem item;
+
+        public Projection(Preview preview, String label) {
+            this.preview = preview != null ? preview : new Preview("stone", null, Map.of());
+            this.label = label != null && !label.isBlank() ? label : this.preview.material();
+            this.item = this.preview.toRenderItem(this.label);
+        }
+
+        public Preview preview() {
+            return preview;
+        }
+
+        public String label() {
+            return label;
         }
 
         public MinecraftRenderItem toRenderItem() {
-            return preview.toRenderItem(label);
+            return item;
         }
     }
 
