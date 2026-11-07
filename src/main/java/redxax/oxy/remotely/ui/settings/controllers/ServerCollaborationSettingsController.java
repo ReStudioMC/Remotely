@@ -16,6 +16,8 @@ import restudio.rebase.collaboration.ServerCollaborationRuntime.Approval;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.ApprovalDecision;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Binding;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
+import restudio.rebase.restudio.community.ReStudioCommunityProvider;
+import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.ui.screens.collaboration.PermissionEditor;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
@@ -28,11 +30,13 @@ import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.time.Duration;
@@ -62,11 +66,12 @@ public final class ServerCollaborationSettingsController {
     private long projection;
     private long form;
     private PopupWidget popup;
-    private Runnable recoveryClose;
     private Screen formOwner;
     private Supplier<Boolean> popupCurrent;
     private View rendered;
     private final Map<String, ResidentRow> residents = new LinkedHashMap<>();
+    private final Map<MountableButtonWidget, Portrait> portraits = new LinkedHashMap<>();
+    private DropDownWidget<Sharing> sharing;
 
     public ServerCollaborationSettingsController(Supplier<Screen> popupOwner, ServerCollaborationSettingsProvider provider,
                                                  Runnable changed) {
@@ -121,7 +126,6 @@ public final class ServerCollaborationSettingsController {
         if (closed || next == null || !next.active() || !next.available() || next.runtime() == runtime || !provider.sourceId().equals(next.sourceId())) return;
         runtime.removeListener(listener);
         closePopup();
-        if (recoveryClose != null) { recoveryClose.run(); recoveryClose = null; }
         synchronized (this) {
             if (closed) return;
             provider = next;
@@ -167,21 +171,14 @@ public final class ServerCollaborationSettingsController {
         rendered = next;
         List<PopupRow> rows = new ArrayList<>();
         boolean ready = binding != null && binding.bound() && server != null;
-        rows.add(entry("enabled", "Allow ReCollab", "Share This Server With People Who Have Granted Access",
-                ready && server.enabled(), ready && !busy && !binding.busy(), "", null,
-                enabled -> {
-                    if (currentServer(server)) run("Update ReCollab", () -> runtime.enable(server.id(), enabled));
-                }));
+        rows.add(sharing(server, ready && !busy && !binding.busy()));
         if (ready) {
             Policy policy = server.policy();
             boolean active = !busy && !binding.busy();
-            rows.add(entry("always", "Always Share", "Keep Sharing When Remotely Is Closed. The Host Must Stay Online",
-                    policy.alwaysOn(), active, "", null, value -> updatePolicy(server, new Policy(value, policy.autoAccept(), policy.reviewRequired()))));
-            rows.add(entry("automatic", "Accept Automatically", "Let People With Granted Server Access Join Without A Prompt",
-                    policy.autoAccept(), active, "", null, value -> updatePolicy(server, new Policy(policy.alwaysOn(), value, policy.reviewRequired()))));
-            rows.add(entry("default-review", "Review Actions By Default", "Require Action Approval For New Participants",
-                    policy.reviewRequired(), active, "", null, value -> updatePolicy(server, new Policy(policy.alwaysOn(), policy.autoAccept(), value))));
-            rows.add(entry("access-limits", "Permissions And Scope", "Permissions Choose Features. Session Paths Limit Where They Can Act"));
+            rows.add(entry("joins", "Approve Joins", "Ask You Before Someone With Server Access Joins",
+                    !policy.autoAccept(), active, "", null, value -> updatePolicy(server, new Policy(policy.alwaysOn(), !value, policy.reviewRequired()))));
+            rows.add(entry("review", "Review Actions", "Apply Action Approval To Current Participants And New Joins",
+                    policy.reviewRequired() || reviewRequired, active, "", null, value -> updateReview(server, session, value)));
         }
         if (preparation) {
             rows.add(entry("prepare", "Set Up Server Sharing", "Approve Sharing With Your ReStudio Account Before Inviting People",
@@ -193,25 +190,19 @@ public final class ServerCollaborationSettingsController {
             rows.add(entry("state", "Updating ReCollab", "Wait For The Current Change To Finish"));
         }
         if (!error.isBlank()) rows.add(entry("error", "Collaboration Failed", error));
-        if (provider.reviewRecovery() != null) {
-            rows.add(entry("recovery", "Unfinished Requests", "Review Interrupted Server Changes Before Preparing Sharing",
-                    null, !busy, "Review Recovery", this::reviewRecovery, null));
-        }
         if (ready && server.enabled() && session == null && !binding.busy() && !busy) {
             rows.add(entry("start", "Sharing Is Paused", "Start A Session To Receive Join Requests", null, true, "Start Sharing", () -> {
                 if (currentServer(server)) run("Start Sharing", () -> runtime.enable(server.id(), true));
             }, null));
         }
         if (session != null) {
-            rows.add(entry("review", "Review Actions", "Off Uses Granted Permissions. Turn On To Approve Actions Individually",
-                    reviewRequired, !busy, "", null, required -> reviewSession(session, required)));
             int active = 0;
             int pending = 0;
             for (Participant participant : session.participants()) {
                 if ("PENDING".equals(participant.state())) {
                     pending++;
-                    rows.add(entry("join-" + participant.id(), name(participant), "Requests To Join " + server.name(),
-                            null, !busy, "Review Join", () -> showJoin(server, session, participant), null));
+                    rows.add(person("join-" + participant.id(), participant, "Requests To Join " + server.name(),
+                            !busy, "Review Join", () -> showJoin(server, session, participant)));
                 } else if ("ACCEPTED".equals(participant.state())) {
                     active++;
                     boolean owner = participant.userId().equals(session.ownerId());
@@ -222,21 +213,12 @@ public final class ServerCollaborationSettingsController {
                         case DISCONNECTED -> "Disconnected";
                         case UNKNOWN -> "Connection Unavailable";
                     };
-                    boolean disconnect = runtime.canDisconnect();
-                    rows.add(entry("participant-" + participant.id() + "-" + connection, name(participant),
-                            state + " · " + (owner ? "Owner Session · Full Owner Access" : participant.reviewRequired() ? "Review Actions Is On" : "Using Granted Permissions"),
-                            owner ? null : participant.reviewRequired(), !busy && disconnect,
-                            disconnect ? connection == Connection.CONNECTING ? "Cancel Connection" : "Disconnect" : "", disconnect ? () -> {
-                                if (currentParticipant(session, participant)) run("Disconnect", () -> runtime.disconnect(session.id(), participant.id()));
-                            } : null, owner ? null : required -> {
-                                if (currentParticipant(session, participant)) run("Update Review", () -> runtime.review(session.id(), participant.id(), required));
-                            }));
-                    rows.add(entry("access-" + participant.id(), owner ? "Owner Access" : PermissionEditor.summary(participant.permissions()),
-                            owner ? "Full Owner Access" : participant.scopes().size() + " Path Scopes · Host Checks Every Action",
-                            null, !busy, "View Access", () -> showAccess(server, session, participant), null));
+                    rows.add(person("participant-" + participant.id(), participant,
+                            state + " · " + (owner ? "Owner" : participant.reviewRequired() ? "Actions Need Approval" : "Using Granted Permissions"),
+                            !busy, "Manage", () -> showAccess(server, session, participant)));
                 }
             }
-            if (active == 0 && pending == 0) rows.add(entry("participants", "No Participants", "Every Join Needs Your Acceptance"));
+            if (active == 0 && pending == 0) rows.add(entry("participants", "No Participants", "People With Server Access Can Join While Sharing Is On"));
             for (Approval approval : approvals) {
                 rows.add(entry("approval-" + approval.id(), approval.displayName(), actionName(approval.action()) + " · " + approval.path(),
                         null, !busy, "Review Action", () -> showApproval(server, session, approval), null));
@@ -255,6 +237,8 @@ public final class ServerCollaborationSettingsController {
         List<PopupRow> previous = List.copyOf(setting.getRows());
         residents.entrySet().removeIf(entry -> {
             if (rows.contains(entry.getValue().row())) return false;
+            portraits.remove(entry.getValue().widget());
+            if (entry.getKey().equals("sharing")) sharing = null;
             entry.getValue().row().getWidgets().forEach(WidgetCleanup::cleanup);
             return true;
         });
@@ -267,6 +251,41 @@ public final class ServerCollaborationSettingsController {
 
     private PopupRow entry(String id, String title, String description) {
         return entry(id, title, description, null, false, "", null, null);
+    }
+
+    private PopupRow sharing(Server server, boolean active) {
+        Sharing selected = server == null || !server.enabled() ? Sharing.OFF : server.policy().alwaysOn() ? Sharing.ALWAYS : Sharing.OPEN;
+        PopupRow row = entry("sharing", "Sharing", selected == Sharing.ALWAYS
+                ? "Keep Sharing When Remotely Is Closed. The Host Must Stay Online"
+                : "Choose When People With Server Access Can Join");
+        if (sharing == null) {
+            sharing = new DropDownWidget.Builder<>(Sharing.OPTIONS).displayFunction(value -> value.label).selectedItem(selected).size(200, 20).build();
+            residents.get("sharing").widget().addMountedWidget(sharing);
+        }
+        if (sharing.getSelectedItem() != selected) sharing.setItems(Sharing.OPTIONS, selected);
+        sharing.setActive(active);
+        sharing.setOnSelectionChanged(value -> {
+            if (value != null && value != selected && active) updateSharing(server, value);
+        });
+        return row;
+    }
+
+    private PopupRow person(String id, Participant participant, String description, boolean active, String label, Runnable action) {
+        PopupRow row = entry(id, name(participant), description, null, active, label, action, null);
+        avatar(residents.get(id).widget(), participant);
+        return row;
+    }
+
+    private void avatar(MountableButtonWidget widget, Participant participant) {
+        ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+        Portrait portrait = new Portrait(provider, provider.userId(), participant.userId(), participant.avatarUrl());
+        if (portrait.equals(portraits.get(widget))) return;
+        portraits.put(widget, portrait);
+        widget.setIcon(Identifier.icon("steve.png"));
+        provider.loadAvatarId(participant.userId(), participant.avatarUrl()).whenComplete((icon, error) -> ScreenManager.getInstance().execute(() -> {
+            if (!closed && ReStudioCommunityProviders.current() == provider && portrait.account().equals(provider.userId())
+                    && portrait.equals(portraits.get(widget)) && icon != null) widget.setGeneratedIcon(icon);
+        }));
     }
 
     private PopupRow entry(String id, String title, String description, Boolean value, boolean active, String label,
@@ -303,8 +322,42 @@ public final class ServerCollaborationSettingsController {
         if (currentServer(server)) run("Update Sharing", () -> runtime.policy(server.id(), new PolicyRequest(server.revision(), policy)));
     }
 
-    private void reviewSession(Session session, boolean required) {
-        if (currentSession(session)) run("Update Review", () -> runtime.review(session.id(), "", required));
+    private void updateSharing(Server server, Sharing sharing) {
+        if (!currentServer(server)) return;
+        ServerCollaborationOwner owner = runtime;
+        run("Update Sharing", () -> {
+            if (sharing == Sharing.OFF) return owner.enable(server.id(), false);
+            long stamp = operation;
+            Screen screen = popupOwner.get();
+            Policy policy = new Policy(sharing == Sharing.ALWAYS, server.policy().autoAccept(), server.policy().reviewRequired());
+            Async<Server> update = policy.equals(server.policy()) ? Async.completed(server) : owner.policy(server.id(), new PolicyRequest(server.revision(), policy));
+            return update.thenCompose(updated -> {
+                if (!currentOperation(owner, stamp, screen)) return Async.failed(new IllegalStateException("Sharing Controls Changed"));
+                if (server.enabled()) return Async.completed(updated.session());
+                return owner.enable(updated.id(), true);
+            });
+        });
+    }
+
+    private void updateReview(Server server, Session session, boolean required) {
+        if (!currentServer(server) || session != null && !currentSession(session)) return;
+        ServerCollaborationOwner owner = runtime;
+        run("Update Review", () -> {
+            long stamp = operation;
+            Screen screen = popupOwner.get();
+            Policy policy = new Policy(server.policy().alwaysOn(), server.policy().autoAccept(), required);
+            Async<Server> update = policy.equals(server.policy()) ? Async.completed(server) : owner.policy(server.id(), new PolicyRequest(server.revision(), policy));
+            return update.thenCompose(updated -> {
+                if (!currentOperation(owner, stamp, screen)) return Async.failed(new IllegalStateException("Sharing Controls Changed"));
+                if (session == null) return Async.completed(null);
+                if (!currentSession(session)) return Async.failed(new IllegalStateException("Sharing Session Changed"));
+                return owner.review(session.id(), "", required);
+            });
+        });
+    }
+
+    private boolean currentOperation(ServerCollaborationOwner owner, long stamp, Screen screen) {
+        return !closed && busy && runtime == owner && operation == stamp && popupOwner.get() == screen && provider.active();
     }
 
     private void showJoin(Server server, Session session, Participant participant) {
@@ -327,10 +380,28 @@ public final class ServerCollaborationSettingsController {
     private void showAccess(Server server, Session session, Participant participant) {
         if (busy || !currentParticipant(session, participant) || popupOwner.get() == null) return;
         PopupWidget.Builder builder = form("Session Access", () -> currentParticipant(session, participant));
-        builder.addRow("", message(name(participant), server.name()));
+        MountableButtonWidget identity = message(name(participant), server.name());
+        avatar(identity, participant);
+        builder.addRow("", identity);
         builder.addRow("", message("Effective Access", participant.userId().equals(session.ownerId()) ? "Full Owner Access"
                 : participant.reviewRequired() ? "Granted Features And Paths Require Host Review" : "Granted Features Within The Paths Below"));
         accessDetails(builder, participant);
+        if (!participant.userId().equals(session.ownerId())) {
+            ToggleWidget review = toggle(participant.reviewRequired());
+            review.setHint("Review Actions For This Person");
+            review.onChange = () -> {
+                if (!currentParticipant(session, participant)) return;
+                boolean required = review.getValue();
+                closePopup();
+                run("Update Review", () -> runtime.review(session.id(), participant.id(), required));
+            };
+            builder.addRow("Review Actions For This Person", review);
+        }
+        if (runtime.canDisconnect()) builder.addTitleAction("Disconnect", () -> {
+            if (!currentParticipant(session, participant)) return;
+            closePopup();
+            run("Disconnect", () -> runtime.disconnect(session.id(), participant.id()));
+        }, PopupWidget.TitleActionRole.SECONDARY);
         show(builder);
     }
 
@@ -339,7 +410,7 @@ public final class ServerCollaborationSettingsController {
         builder.addRow("", message("Server", server.name()));
         accessDetails(builder, participant);
         ToggleWidget review = toggle(server.policy().reviewRequired() || participant.reviewRequired());
-        builder.addRow("Review Actions", review);
+        builder.addRow("Review Actions For This Person", review);
         builder.addRow("", message("Host Approval", "Review Adds Approval To Granted Features And Paths. It Does Not Grant Extra Access"));
         builder.addTitleAction("Accept", () -> accept.accept(review.getValue()), PopupWidget.TitleActionRole.PRIMARY);
         builder.addTitleAction("Deny", deny, PopupWidget.TitleActionRole.SECONDARY);
@@ -562,17 +633,6 @@ public final class ServerCollaborationSettingsController {
         if (popupOwner.get() instanceof SettingsScreen owner) owner.refreshTab("ReCollab");
     }
 
-    private void reviewRecovery() {
-        if (closed || busy || popupOwner.get() == null || provider.reviewRecovery() == null) return;
-        try {
-            closePopup();
-            if (recoveryClose != null) recoveryClose.run();
-            recoveryClose = provider.reviewRecovery().apply(popupOwner.get());
-        } catch (RuntimeException error) {
-            failure("Review Recovery", error);
-        }
-    }
-
     private AnimatedButton button(String label, Runnable action) {
         return new AnimatedButton.Builder().label(label).fitContent().active(!busy).onClick(action).build();
     }
@@ -599,7 +659,22 @@ public final class ServerCollaborationSettingsController {
     }
 
     private void clearRows(List<PopupRow> rows) {
-        rows.forEach(row -> row.getWidgets().forEach(WidgetCleanup::cleanup));
+        rows.forEach(row -> row.getWidgets().forEach(widget -> {
+            if (widget instanceof MountableButtonWidget entry) portraits.remove(entry);
+            WidgetCleanup.cleanup(widget);
+        }));
+    }
+
+    private enum Sharing {
+        OFF("Off"), OPEN("While Remotely Is Open"), ALWAYS("Always");
+
+        private static final List<Sharing> OPTIONS = List.of(values());
+        private final String label;
+
+        Sharing(String label) { this.label = label; }
+    }
+
+    private record Portrait(ReStudioCommunityProvider provider, String account, String userId, String avatarUrl) {
     }
 
     private record ResidentRow(PopupRow row, MountableButtonWidget widget, ToggleWidget toggle, AnimatedButton button) {
@@ -625,10 +700,11 @@ public final class ServerCollaborationSettingsController {
             sourceBinding = null;
         }
         if (runtime != null) runtime.removeListener(listener);
-        if (recoveryClose != null) { recoveryClose.run(); recoveryClose = null; }
         closePopup();
         clearRows(setting.getRows());
         residents.clear();
+        portraits.clear();
+        sharing = null;
         setting.setRows(List.of());
     }
 }
