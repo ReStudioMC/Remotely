@@ -14,7 +14,9 @@ import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.data.FlowGraph;
+import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
+import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.restudio.Remodel.math.Matrix4f;
@@ -39,6 +41,10 @@ import restudio.rescreen.text.rich.RichSprites;
 import restudio.rescreen.text.rich.RichStyle;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.ui.core.Widget;
+import restudio.rescreen.ui.collaboration.CollaborationAnchor;
+import restudio.rescreen.ui.collaboration.CollaborationParticipantState;
+import restudio.rescreen.ui.collaboration.CollaborationPresentation;
+import restudio.rescreen.ui.rescreen.ScreenSelection;
 import restudio.rescreen.ui.text.EditableTarget;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -83,14 +89,15 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScreen {
+public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScreen implements CollaborationParticipantState, CollaborationAnchor {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private static final List<String> CLICK_MODES = List.of("None", "Run Flow", "Run Function", "Run Command", "Open Menu", "Open Trade", "Open Dialog", "Custom Event");
     private static final Pattern TEXT_RESOURCE = Pattern.compile("%resync_(animation|text)[:_]([^%]+)%", Pattern.CASE_INSENSITIVE);
     private final EntityPreviewWidget subject = new EntityPreviewWidget();
     private final MinecraftScene scene = new MinecraftScene();
     private final MinecraftViewportWidget viewport = new MinecraftViewportWidget(scene);
-    private final Map<String, JsonObject> clickDrafts = new HashMap<>();
+    private record ClickDraft(String owner, String button) { }
+    private final Map<ClickDraft, JsonObject> clickDrafts = new HashMap<>();
     private final HologramGlyphPreview glyphPreview = new HologramGlyphPreview();
     private Set<String> spatialKeys = Set.of();
     private Map<String, Set<Integer>> glyphRequest = Map.of();
@@ -145,6 +152,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private String pagePreviewSelected = "";
     private String pagePreviewRestore = "";
     private int placementIndex = -1;
+    private String placementChoice = "";
     private boolean saveFonts;
     private long saveFontVersion;
     private String fontCaptureError = "";
@@ -191,6 +199,25 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private HologramDefinition preview;
     private String error = "";
     private final String playerName;
+    private record ViewState(Set<String> selected, String primary, boolean pageEditor, String page, String placement,
+                             String group, String tool, boolean player, boolean threeDimensions, MinecraftScene.Camera camera,
+                             boolean playing, long revision, long tick, long pageTick, HologramPages.Playback pages,
+                             Map<String, HologramDefinition.Transform> starts, Map<String, HologramDefinition.Transform> poses) { }
+    private record Peer(JsonObject source, int color, Set<String> selected, Map<String, HologramDefinition.Transform> starts,
+                        Map<String, HologramDefinition.Transform> poses, HologramPages.Playback pages) { }
+    private final Map<String, Peer> peers = new LinkedHashMap<>();
+    private ViewState publishedView;
+    private JsonObject publishedState;
+    private HologramPages.Playback publishedPages;
+    private JsonObject publishedPageState;
+    private JsonObject followedState;
+    private String followedSession = "";
+    private long followedVersion = Long.MIN_VALUE;
+    private long peerVersion;
+    private long previewPeerVersion = Long.MIN_VALUE;
+    private long previewPoseVersion = Long.MIN_VALUE;
+    private Map<String, HologramDefinition.Transform> previewDrag = Map.of();
+    private Map<String, HologramDefinition.Transform> previewPoses = Map.of();
 
     public HologramDesignerScreen(StudioScreen owner, String resourceId, JsonObject resource, String serverId, Object parent) {
         super(owner, ReSyncResourceDragPayload.HOLOGRAM_DEFINITION, resourceId, resource, serverId, parent);
@@ -260,6 +287,287 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             selection = "line";
             updateSelection(Set.of(sectionId + '/' + lineId));
         }
+        viewport.setCollaborationKey("hologram:viewport");
+        timeline.setCollaborationKey("hologram:timeline");
+        previewPages.setCollaborationKey("hologram:previewPages");
+        viewportButtons.forEach((key, button) -> button.setCollaborationKey("hologram:" + key));
+    }
+
+    @Override
+    public String collaborationScope() {
+        String target = pageEditor ? "pages:" + pageChoice : selection.equals("global") ? "settings:" + placementIdentity() : String.join(",", selectedIds.stream().sorted().toList());
+        return "hologram:" + target + ':' + propertyGroup;
+    }
+
+    @Override
+    public String collaborationScopeKey() {
+        return "hologram:objectPick";
+    }
+
+    @Override
+    public Map<String, Widget> collaborationContainers() {
+        Map<String, Widget> result = new LinkedHashMap<>(super.collaborationContainers());
+        result.put("hologram:viewport", viewport);
+        result.put("hologram:timeline", timeline);
+        for (AnimatedWidget button : visibleButtons) result.put(button.getCollaborationKey(), button);
+        return Map.copyOf(result);
+    }
+
+    private String placementIdentity() {
+        return placementChoice;
+    }
+
+    private void selectPlacement(int index) {
+        JsonArray placements = placementArray();
+        placementIndex = index >= 0 && index < placements.size() ? index : -1;
+        placementChoice = placementIndex < 0 ? "" : FlowJson.string(placements.get(placementIndex).getAsJsonObject(), "id", "");
+    }
+
+    private void restorePlacement() {
+        placementIndex = -1;
+        for (int index = 0; index < placementArray().size(); index++) {
+            if (placementChoice.equals(FlowJson.string(placementArray().get(index).getAsJsonObject(), "id", ""))) placementIndex = index;
+        }
+        if (placementIndex < 0) placementChoice = "";
+    }
+
+    @Override
+    public JsonObject collaborationParticipantState() {
+        if (disposed || !followedSession.isEmpty()) return null;
+        ViewState value = new ViewState(Set.copyOf(selectedIds), viewport.primarySelection(), pageEditor, pageChoice, placementIdentity(),
+            propertyGroup, transformKind, showPlayer, viewport.threeDimensions(), viewport.targetCamera(), playing, collaborationEditVersion(),
+            playing ? 0 : Math.round(clock), playing ? 0 : Math.round(pageClock), pages == null ? null : pages.playback(),
+            Map.copyOf(dragStarts), Map.copyOf(dragValues));
+        if (value.equals(publishedView)) return publishedState;
+        JsonObject state = new JsonObject();
+        state.addProperty("kind", "hologram");
+        JsonArray selected = new JsonArray();
+        value.selected().stream().sorted().forEach(selected::add);
+        state.add("selected", selected);
+        state.addProperty("primary", value.primary());
+        state.addProperty("pageEditor", value.pageEditor());
+        state.addProperty("page", value.page());
+        state.addProperty("placement", value.placement());
+        state.addProperty("group", value.group());
+        state.addProperty("tool", value.tool());
+        state.addProperty("player", value.player());
+        state.addProperty("threeDimensions", value.threeDimensions());
+        MinecraftScene.Camera view = value.camera();
+        JsonArray camera = new JsonArray();
+        for (float part : new float[]{view.yaw(), view.pitch(), view.distance(), view.x(), view.y(), view.z(), view.fov()}) camera.add(part);
+        state.add("camera", camera);
+        state.addProperty("playing", value.playing());
+        state.addProperty("tick", Math.round(clock));
+        state.addProperty("pageTick", Math.round(pageClock));
+        state.addProperty("sampledAt", System.currentTimeMillis());
+        if (value.pages() != null) state.add("pagePlayback", pagePlayback(value.pages()));
+        JsonObject starts = new JsonObject(), poses = new JsonObject();
+        value.starts().forEach((id, pose) -> starts.add(id, poseJson(pose)));
+        value.poses().forEach((id, pose) -> poses.add(id, poseJson(pose)));
+        state.add("starts", starts);
+        state.add("poses", poses);
+        publishedView = value;
+        publishedState = state;
+        return state;
+    }
+
+    @Override
+    public void applyParticipantStates(List<CollaborationPresentation.Participant> remotes) {
+        if (disposed) return;
+        Set<String> active = new LinkedHashSet<>();
+        for (CollaborationPresentation.Participant remote : remotes) {
+            if (!remote.available() || remote.state() == null || !"hologram".equals(FlowJson.string(remote.state(), "kind", ""))) continue;
+            active.add(remote.id());
+            Peer previous = peers.get(remote.id());
+            if (previous != null && previous.color() == remote.color() && previous.source().equals(remote.state())) continue;
+            try {
+                Set<String> selected = new LinkedHashSet<>(FlowJson.stringList(remote.state(), "selected"));
+                if (selected.size() > 80) { peers.remove(remote.id()); peerVersion++; continue; }
+                Map<String, HologramDefinition.Transform> starts = previous != null && Objects.equals(previous.source().get("starts"), remote.state().get("starts"))
+                    ? previous.starts() : remotePoses(remote.state(), "starts");
+                Map<String, HologramDefinition.Transform> poses = previous != null && Objects.equals(previous.source().get("poses"), remote.state().get("poses"))
+                    ? previous.poses() : remotePoses(remote.state(), "poses");
+                HologramPages.Playback pagePlayback = previous != null && Objects.equals(previous.source().get("pagePlayback"), remote.state().get("pagePlayback"))
+                    ? previous.pages() : readPagePlayback(remote.state());
+                peers.put(remote.id(), new Peer(remote.state(), remote.color(), Set.copyOf(selected), starts, poses, pagePlayback));
+                if (previous == null || !previous.starts().equals(starts) || !previous.poses().equals(poses)) peerVersion++;
+            } catch (RuntimeException invalid) { if (peers.remove(remote.id()) != null) peerVersion++; }
+        }
+        if (peers.keySet().retainAll(active)) peerVersion++;
+    }
+
+    private Map<String, HologramDefinition.Transform> remotePoses(JsonObject state, String field) {
+        JsonObject values = FlowJson.object(state, field);
+        if (values == null) return Map.of();
+        if (values.size() > 80) throw new IllegalArgumentException("Too Many Object Previews");
+        Map<String, HologramDefinition.Transform> result = new LinkedHashMap<>();
+        values.entrySet().forEach(entry -> result.put(entry.getKey(), readPose(entry.getValue().getAsJsonObject())));
+        return Map.copyOf(result);
+    }
+
+    private JsonObject pagePlayback(HologramPages.Playback value) {
+        if (value.equals(publishedPages)) return publishedPageState;
+        JsonObject result = new JsonObject();
+        JsonArray ids = new JsonArray();
+        value.pages().forEach(ids::add);
+        result.add("pages", ids);
+        result.addProperty("automatic", value.automatic());
+        result.addProperty("page", value.page());
+        result.addProperty("next", value.next());
+        result.addProperty("cyclePage", value.cyclePage());
+        result.addProperty("cycleStart", value.cycleStart());
+        result.addProperty("switchStart", value.switchStart());
+        result.addProperty("switchDuration", value.switchDuration());
+        result.addProperty("switchStyle", value.switchStyle());
+        for (String field : List.of("departing", "destinations")) {
+            JsonArray states = new JsonArray();
+            for (HologramPages.State state : field.equals("departing") ? value.departing() : value.destinations()) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("opacity", state.opacity());
+                entry.addProperty("active", state.active());
+                entry.add("transform", poseJson(state.transform()));
+                states.add(entry);
+            }
+            result.add(field, states);
+        }
+        publishedPages = value;
+        publishedPageState = result;
+        return result;
+    }
+
+    private HologramPages.Playback readPagePlayback(JsonObject state) {
+        JsonObject value = FlowJson.object(state, "pagePlayback");
+        if (value == null) return null;
+        List<String> ids = FlowJson.stringList(value, "pages");
+        if (ids.size() > 16) throw new IllegalArgumentException("Too Many Preview Pages");
+        List<List<HologramPages.State>> states = new ArrayList<>();
+        for (String field : List.of("departing", "destinations")) {
+            JsonArray entries = FlowJson.array(value, field);
+            if (entries.size() > 16) throw new IllegalArgumentException("Too Many Page Previews");
+            List<HologramPages.State> decoded = new ArrayList<>();
+            for (JsonElement entry : entries) {
+                JsonObject item = entry.getAsJsonObject();
+                decoded.add(new HologramPages.State(FlowJson.decimal(item, "opacity", 0), readPose(item.getAsJsonObject("transform")), FlowJson.bool(item, "active", false)));
+            }
+            states.add(decoded);
+        }
+        return new HologramPages.Playback(ids, FlowJson.bool(value, "automatic", false), FlowJson.integer(value, "page", -1),
+            FlowJson.integer(value, "next", -1), FlowJson.integer(value, "cyclePage", 0), FlowJson.decimal(value, "cycleStart", 0),
+            FlowJson.decimal(value, "switchStart", 0), FlowJson.decimal(value, "switchDuration", 0), FlowJson.string(value, "switchStyle", "none"), states.get(0), states.get(1));
+    }
+
+    private void followPeer() {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient source = manager == null ? null : manager.existingFlowClient(serverId);
+        String session = manager == null || manager.getClient() == null || manager.getClient().collaboration() == null ? ""
+            : manager.getClient().collaboration().followingReSyncSession(source);
+        Peer peer = peers.get(session);
+        if (peer == null) { followedSession = ""; followedState = null; return; }
+        if (session.equals(followedSession) && peer.source().equals(followedState) && followedVersion == collaborationEditVersion()) return;
+        refreshPreview();
+        if (preview == null) return;
+        JsonObject state = peer.source();
+        followedSession = session;
+        followedState = state;
+        followedVersion = collaborationEditVersion();
+        if (peer.pages() != null && !peer.pages().pages().equals(previewPageOptions)) return;
+        try {
+            JsonArray camera = state.getAsJsonArray("camera");
+            if (camera == null || camera.size() != 7) return;
+            MinecraftScene.Camera view = new MinecraftScene.Camera(camera.get(0).getAsFloat(), camera.get(1).getAsFloat(), camera.get(2).getAsFloat(),
+                camera.get(3).getAsFloat(), camera.get(4).getAsFloat(), camera.get(5).getAsFloat(), camera.get(6).getAsFloat());
+            applySelection(peer.selected(), FlowJson.string(state, "primary", ""), false);
+            pageEditor = FlowJson.bool(state, "pageEditor", false);
+            pageChoice = FlowJson.string(state, "page", "");
+            propertyGroup = FlowJson.string(state, "group", "content");
+            if (!List.of("content", "animation", "interaction").contains(propertyGroup)) propertyGroup = "content";
+            String tool = FlowJson.string(state, "tool", "translation");
+            if (List.of("translation", "rotation", "scale").contains(tool)) transformKind = tool;
+            placementChoice = FlowJson.string(state, "placement", "");
+            restorePlacement();
+            boolean player = FlowJson.bool(state, "player", true);
+            if (showPlayer != player) { showPlayer = player; previewVersion = Long.MIN_VALUE; }
+            viewport.setThreeDimensions(FlowJson.bool(state, "threeDimensions", false));
+            viewport.setCamera(view);
+            frameCamera = false;
+            long now = System.currentTimeMillis();
+            boolean playback = FlowJson.bool(state, "playing", false);
+            double elapsed = playback ? Math.clamp(now - FlowJson.longValue(state, "sampledAt", now), 0L, 86_400_000L) / 50.0 : 0;
+            clock = Math.clamp(FlowJson.longValue(state, "tick", 0), 0L, 1_000_000_000L) + elapsed;
+            pageClock = Math.clamp(FlowJson.longValue(state, "pageTick", 0), 0L, 1_000_000_000L) + elapsed;
+            lastTime = now;
+            refreshPreview();
+            playing = playback;
+            if (pages != null && peer.pages() != null) pages.restore(peer.pages(), pageClock);
+            reloadFields();
+            followedSession = session;
+            followedState = state;
+            followedVersion = collaborationEditVersion();
+        } catch (RuntimeException invalid) { }
+    }
+
+    @Override
+    public JsonObject collaborationAnchor(int mouseX, int mouseY) {
+        if (!inside(mouseX, mouseY, viewportX, viewportY, viewportWidth, viewportHeight)) return null;
+        JsonObject anchor = new JsonObject();
+        anchor.addProperty("space", "hologram");
+        anchor.addProperty("x", (mouseX - viewportX) / (double) viewportWidth);
+        anchor.addProperty("y", (mouseY - viewportY) / (double) viewportHeight);
+        return anchor;
+    }
+
+    @Override
+    public CollaborationPresentation.Pointer collaborationAnchorPosition(JsonObject anchor) {
+        if (!"hologram".equals(FlowJson.string(anchor, "space", "")) || viewportWidth <= 0 || viewportHeight <= 0) return null;
+        double x = FlowJson.decimal(anchor, "x", Double.NaN), y = FlowJson.decimal(anchor, "y", Double.NaN);
+        return Double.isFinite(x) && Double.isFinite(y) && x >= 0 && x <= 1 && y >= 0 && y <= 1
+            ? new CollaborationPresentation.Pointer(viewportX + (int) Math.round(x * viewportWidth), viewportY + (int) Math.round(y * viewportHeight)) : null;
+    }
+
+    @Override
+    protected AnimatedWidget fieldRow(String field, int width) {
+        AnimatedWidget row = super.fieldRow(field, width);
+        ReSyncStudioPanelState.identify(row, "hologram:" + field);
+        return row;
+    }
+
+    private Map<String, HologramDefinition.Transform> previewPoses() {
+        long version = collaborationEditVersion();
+        if (previewPeerVersion == peerVersion && previewPoseVersion == version && previewDrag.equals(dragValues)) return previewPoses;
+        Map<String, HologramDefinition.Transform> values = new LinkedHashMap<>();
+        for (Peer peer : peers.values()) peer.poses().forEach((id, pose) -> {
+            String path = pathFor(id);
+            if (path.isEmpty()) return;
+            JsonElement current = jsonPathElement(path + ".transform");
+            if (current != null && current.isJsonObject() && readPose(current.getAsJsonObject()).equals(peer.starts().get(id))) values.put(id, pose);
+        });
+        values.putAll(dragValues);
+        previewPoses = Map.copyOf(values);
+        previewDrag = Map.copyOf(dragValues);
+        previewPeerVersion = peerVersion;
+        previewPoseVersion = version;
+        return previewPoses;
+    }
+
+    private void drawPeerSelections(IDrawContext context) {
+        if (peers.isEmpty()) return;
+        context.pushScissorState();
+        try {
+            context.enableScissor(viewportX, viewportY, viewportX + viewportWidth, viewportY + viewportHeight);
+            for (MinecraftScene.Pick pick : scene.picks()) {
+                if (!Float.isFinite(pick.left()) || !Float.isFinite(pick.top()) || !Float.isFinite(pick.right()) || !Float.isFinite(pick.bottom())) continue;
+                int split = pick.id().indexOf('/');
+                String section = split < 0 ? "" : pick.id().substring(0, split + 1);
+                int offset = 1;
+                for (Peer peer : peers.values()) {
+                    if (!peer.selected().contains(pick.id()) && !peer.selected().contains(section)) continue;
+                    int color = 0xFF000000 | peer.color() & 0xFFFFFF;
+                    ScreenSelection.drawBox(context, viewportX + pick.left() - offset, viewportY + pick.top() - offset,
+                        viewportX + pick.right() + offset, viewportY + pick.bottom() + offset, color & 0xFFFFFF | 0x18000000, color);
+                    offset += 2;
+                }
+            }
+        } finally { context.popScissorState(); }
     }
 
     private void showExamples() {
@@ -498,7 +806,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (remove && placementIndex < 0 || !remove && placementArray().size() >= 128) return;
         captureResourceSnapshot();
         JsonArray next = placementArray().deepCopy();
-        if (remove) { next.remove(placementIndex); placementIndex = Math.min(placementIndex, next.size() - 1); }
+        int selected = placementIndex;
+        if (remove) { next.remove(placementIndex); selected = Math.min(placementIndex, next.size() - 1); }
         else {
             String id = "placement_1";
             for (int suffix = 2; containsId(next, id); suffix++) id = "placement_" + suffix;
@@ -506,9 +815,10 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             JsonObject value = new JsonObject();
             value.addProperty("id", id); value.addProperty("world", worlds.isEmpty() ? "world" : worlds.getFirst());
             value.addProperty("x", 0); value.addProperty("y", 64); value.addProperty("z", 0); value.addProperty("yaw", 0); value.addProperty("pitch", 0);
-            next.add(value); placementIndex = next.size() - 1;
+            next.add(value); selected = next.size() - 1;
         }
         putJsonPathElement("placements", next);
+        selectPlacement(selected);
         reloadFields();
     }
 
@@ -568,7 +878,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (selection.equals("global") || sections().isEmpty()) {
             fields.addAll(List.of("permission", "priority", "offsetY", "viewRange", "refreshTicks", "placementPick", "placementActions"));
             JsonArray placements = placementArray();
-            if (placementIndex >= placements.size()) placementIndex = placements.size() - 1;
+            if (placementIndex >= placements.size()) restorePlacement();
             if (placementIndex >= 0) {
                 String path = "placements." + placementIndex;
                 fields.addAll(List.of(path + ".id", path + ".world", "placementPosition", path + ".yaw", path + ".pitch"));
@@ -840,7 +1150,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     private String inspectorIdentity() {
         JsonElement projection = selection.equals("line") ? jsonPathElement(linePath() + ".projection") : null;
-        return pageEditor + "/" + pageChoice + '/' + placementIndex + '/' + (selectedIds.size() > 1) + '/' + selection + '/' + sectionId + '/' + lineId + '/' + projection + '/' + propertyGroup
+        return pageEditor + "/" + pageChoice + '/' + pageIndex() + '/' + placementIndex + '/' + (selectedIds.size() > 1) + '/' + selection + '/' + sectionId + '/' + lineId + '/' + projection + '/' + propertyGroup
+            + '/' + (selection.equals("global") ? "" : selectedPath())
             + (selection.equals("line") && propertyGroup.equals("content") ? '/' + textAnimation().mode() + '/' + textAnimation().motion() : "");
     }
 
@@ -960,7 +1271,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
                     else if (field.equals("pageTransition")) { if (!value.equals("$mixed")) putJsonText(field, value); refreshResourcePanelFields(); }
                     else if (pageLinkField(field)) { putJsonText(field, value); refreshResourcePanelFields(); }
                     else if (field.equals("sectionPage")) { putJsonText(field, value); reloadFields(); }
-                    else if (field.equals("placementPick")) { placementIndex = value.equals("none") ? -1 : Integer.parseInt(value); reloadFields(); }
+                    else if (field.equals("placementPick")) { selectPlacement(value.equals("none") ? -1 : Integer.parseInt(value)); reloadFields(); }
                     else if (field.equals("propertyGroup")) { propertyGroup = value; reloadFields(); }
                     else if (field.equals("transformKind")) { transformKind = value; reloadFields(); }
                     else if (field.equals("textPreset")) applyTextPreset(value);
@@ -1017,7 +1328,16 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         kind = kind.equals("functionRef") ? "function" : kind;
         String target = jsonPathTextRaw(field + (kind.equals("function") ? ".functionId" : ".target"));
         if (target.isBlank()) target = jsonPathTextRaw(field + ".target");
-        return target.isBlank() && clickDrafts.get(field) != action ? "none" : kind;
+        return target.isBlank() && clickDrafts.get(clickDraftKey(field)) != action ? "none" : kind;
+    }
+
+    private ClickDraft clickDraftKey(String field) {
+        int interaction = field.indexOf(".interaction.");
+        String owner = field.substring(0, interaction);
+        int line = owner.indexOf(".lines.");
+        String section = line < 0 ? owner : owner.substring(0, line);
+        return new ClickDraft(jsonPathTextRaw(section + ".id") + '/' + (line < 0 ? "" : jsonPathTextRaw(owner + ".id")),
+            field.substring(interaction + ".interaction.".length()));
     }
 
     private String clickMode(String field) {
@@ -1036,7 +1356,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private void selectClickMode(String field, String mode) {
         if (deferResourceMutation(() -> selectClickMode(field, mode))) return;
         captureResourceSnapshot();
-        if (mode.equals("None")) { clickDrafts.remove(field); removeJsonPath(field); }
+        if (mode.equals("None")) { clickDrafts.remove(clickDraftKey(field)); removeJsonPath(field); }
         else {
             String kind = switch (mode) {
                 case "Run Flow" -> "flow";
@@ -1052,7 +1372,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             if (kind.equals("function")) action.addProperty("functionId", "");
             else { action.addProperty("type", kind); action.addProperty("target", ""); }
             putJsonPathElement(field, action);
-            clickDrafts.put(field, action);
+            clickDrafts.put(clickDraftKey(field), action);
         }
         refreshResourcePanelFields();
     }
@@ -1381,8 +1701,10 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         boolean pageName = field.startsWith("pages.") && field.endsWith(".id");
         boolean sectionName = field.equals(sectionPath() + ".id");
         boolean lineName = field.equals(linePath() + ".id");
+        boolean placementName = field.equals("placements." + placementIndex + ".id");
         String oldSection = sectionId, oldLine = lineId;
         putJsonPathElement(field, element);
+        if (placementName) placementChoice = value;
         if (pageName) {
             if (pages != null && (pages.targetPageId().equals(pageChoice) || pagePreviewRestore.equals(pageChoice))) pagePreviewRestore = value;
             rewritePageLinks(pageChoice, value, false); pageChoice = value;
@@ -1529,6 +1851,15 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected void onResourceSnapshotRestored() {
+        finishDrag(false);
+        clickDrafts.entrySet().removeIf(entry -> {
+            String owner = pathFor(entry.getKey().owner());
+            JsonObject action = owner.isEmpty() ? null : jsonPathObject(owner + ".interaction." + entry.getKey().button());
+            if (!entry.getValue().equals(action)) return true;
+            entry.setValue(action);
+            return false;
+        });
+        restorePlacement();
         repairSelection();
         previewVersion = Long.MIN_VALUE;
     }
@@ -1796,6 +2127,10 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     }
 
     private void applySelection(Set<String> values, String preferred) {
+        applySelection(values, preferred, true);
+    }
+
+    private void applySelection(Set<String> values, String preferred, boolean refresh) {
         finishDrag(false);
         Set<String> next = new LinkedHashSet<>();
         for (String id : values) if (!pathFor(id).isEmpty() && (id.endsWith("/") || !values.contains(id.substring(0, id.indexOf('/') + 1)))) next.add(id);
@@ -1807,7 +2142,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         pageEditor = false;
         if (!List.of("content", "animation", "interaction").contains(propertyGroup)) propertyGroup = "content";
         updateSelection(next);
-        reloadFields();
+        if (refresh) reloadFields();
     }
 
     private void deleteSelection() {
@@ -1900,7 +2235,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         lastTime = now;
         scene.time(clock);
         if (gizmo.active() && dragVersion != collaborationEditVersion()) finishDrag(false);
-        poses.updateBases(clock, 0, 0, dragValues);
+        poses.updateBases(clock, 0, 0, previewPoses());
         pages.update(pageClock);
         List<MinecraftScene.Node> current = new ArrayList<>();
         if (showPlayer) {
@@ -2152,6 +2487,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     protected void renderResourcePreview(IDrawContext context, int x, int y, int width, int height, int mouseX, int mouseY, int text, int muted) {
         x -= 10; y -= 8; width += 20; height += 16;
         long now = System.currentTimeMillis();
+        followPeer();
         if (playing) FrameSchedule.animate();
         refreshPreview();
         syncPreviewControls();
@@ -2170,6 +2506,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         prepareGizmo();
         requestLiveText(now);
         viewport.render(context, mouseX, mouseY, 0);
+        drawPeerSelections(context);
         drawSelectionControls(context, mouseX, mouseY);
         String status = !gizmoError.isBlank() ? gizmoError : !fontCaptureError.isBlank() ? fontCaptureError : scene.diagnostic();
         if (status.isBlank() && !preview.pages().isEmpty() && preview.pages().get(pages.page()).sections().isEmpty()) status = "This Page Has No Exclusive Objects. Assign A Section To This Page To Add Them.";
@@ -2361,7 +2698,30 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         return viewport.mouseScrolled(event);
     }
 
-    private void disposePreview() { disposed = true; viewport.cleanup(); finishDrag(false); previewRequest++; previewCancel.run(); subject.close(); contents.clear(); nodes.clear(); liveText.clear(); renderedTexts.clear(); glyphPreview.clear(); saveFonts = false; }
+    private void disposePreview() {
+        disposed = true;
+        viewport.cleanup();
+        finishDrag(false);
+        previewRequest++;
+        previewCancel.run();
+        subject.close();
+        contents.clear();
+        nodes.clear();
+        liveText.clear();
+        renderedTexts.clear();
+        glyphPreview.clear();
+        clickDrafts.clear();
+        peers.clear();
+        previewPoses = Map.of();
+        previewDrag = Map.of();
+        publishedView = null;
+        publishedState = null;
+        publishedPages = null;
+        publishedPageState = null;
+        followedState = null;
+        followedSession = "";
+        saveFonts = false;
+    }
     @Override public void close() { disposePreview(); super.close(); }
     @Override public void closed() { disposePreview(); super.closed(); }
     @Override public void removed() { disposePreview(); super.removed(); }

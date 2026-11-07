@@ -27,7 +27,6 @@ public final class HologramTimeline extends DoubleSliderWidget {
         super(0, 0, 100, 18, "", 0);
         this.listener = Objects.requireNonNull(listener);
         entranceAnimationEnabled = false;
-        setCollaborationEnabled(false);
         setHint("Drag To Scrub. Space Plays Or Pauses. Arrow Keys Adjust The Time.");
     }
 

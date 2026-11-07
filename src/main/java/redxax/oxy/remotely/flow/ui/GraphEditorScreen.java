@@ -16059,12 +16059,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     protected boolean rendersWorkspaceCursor(String sessionId) {
         ReSyncWorkspaceClient.Awareness awareness = (delegatedWorkspaceAwareness == null ? workspaceAwareness : delegatedWorkspaceAwareness).get(sessionId);
-        if (awareness == null || !sharesWorkspaceScope(awareness)) return false;
+        if (awareness == null) return false;
         JsonObject state = workspaceState(awareness);
         if (state == null) return false;
-        if (booleanValue(state.get("graphPointer")) && state.has("x") && state.has("y")) return true;
+        if (sharesWorkspaceScope(awareness) && booleanValue(state.get("graphPointer")) && state.has("x") && state.has("y")) return true;
         WorkspacePointer pointer = workspaceDesignerCursorPositions.get(sessionId);
         return booleanValue(state.get("designer")) && state.has("pointer") && state.get("pointer").isJsonObject()
+            && (sharesWorkspaceScope(awareness) || hasDesignerAnchor(workspaceScreen(), state.getAsJsonObject("pointer")))
             && pointer != null && pointer.presented();
     }
 
@@ -16257,11 +16258,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         Set<String> activeSessions = new HashSet<>();
-        for (ReSyncWorkspaceClient.Awareness awareness : activeWorkspaceAwareness()) {
+        for (ReSyncWorkspaceClient.Awareness awareness : workspaceAwarenessValues()) {
             JsonObject state = workspaceState(awareness);
             if (state == null || !booleanValue(state.get("designer")) || !state.has("pointer") || !state.get("pointer").isJsonObject()) {
                 continue;
             }
+            if (!sharesWorkspaceScope(awareness) && !hasDesignerAnchor(screen, state.getAsJsonObject("pointer"))) continue;
             String sessionId = awareness.authorSessionId();
             ReSyncCollaborationClient.Presence presence = collaborationPresence(sessionId);
             if (presence == null || !presence.active() || overridesReSyncCursor(sessionId)
@@ -16276,6 +16278,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
         }
         workspaceDesignerCursorPositions.keySet().removeIf(sessionId -> !activeSessions.contains(sessionId));
+    }
+
+    private boolean hasDesignerAnchor(Screen screen, JsonObject pointer) {
+        if (!(screen instanceof CollaborationAnchor owner) || !pointer.has("anchor") || !pointer.get("anchor").isJsonObject()) return false;
+        try { return owner.collaborationAnchorPosition(pointer.getAsJsonObject("anchor")) != null; }
+        catch (RuntimeException invalid) { return false; }
     }
 
     private void renderWorkspaceNodeLabels(IDrawContext context) {

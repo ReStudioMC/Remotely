@@ -252,6 +252,22 @@ class FlowWorkspaceDocumentTest {
     }
 
     @Test
+    void hologramEditsMergeWithAnotherObjectEditAndReorder() {
+        JsonObject base = object("""
+            {"sections":[{"id":"main","lines":[{"id":"first","text":"First"},{"id":"second","text":"Second"}]}]}
+            """);
+        JsonObject local = base.deepCopy();
+        local.getAsJsonArray("sections").get(0).getAsJsonObject().getAsJsonArray("lines").get(0).getAsJsonObject().addProperty("text", "Local");
+        JsonObject remote = object("""
+            {"sections":[{"id":"main","lines":[{"id":"second","text":"Remote"},{"id":"first","text":"First"}]}]}
+            """);
+
+        assertEquals(object("""
+            {"sections":[{"id":"main","lines":[{"id":"second","text":"Remote"},{"id":"first","text":"Local"}]}]}
+            """), FlowWorkspaceDocument.rebase(base, local, remote));
+    }
+
+    @Test
     void rebaseReportsTheStableConflictPath() {
         JsonObject original = object("""
             {"nodes":{"first":{"type":"log","x":10}},"connections":[]}

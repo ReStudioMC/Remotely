@@ -1,10 +1,15 @@
 package redxax.oxy.remotely.test;
 
+import redxax.restudio.Remodel.minecraft.MinecraftScene;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.IMatrixStack;
 import restudio.rescreen.util.Identifier;
 
 public final class TestDrawContext implements IDrawContext {
+    @Override
+    public void drawMinecraftScene(MinecraftScene scene, int x, int y, int width, int height) {
+    }
+
     private final IMatrixStack matrices = new IMatrixStack() {
         @Override
         public void push() {

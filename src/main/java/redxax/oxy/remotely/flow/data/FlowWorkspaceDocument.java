@@ -19,6 +19,7 @@ public final class FlowWorkspaceDocument {
     private static final Set<String> STABLE_ARRAYS = Set.of(
         "connections", "functionInputs", "functionOutputs", "editorPassthroughs");
     private static final Set<String> ORDER_SENSITIVE_STABLE_ARRAYS = Set.of("functionInputs", "functionOutputs");
+    private static final Set<String> HOLOGRAM_ARRAYS = Set.of("sections", "pages", "placements");
     private static final Set<String> SERVER_MANAGED_ROOTS = Set.of(
         "id", "worldName", "flowId", "function", "resourceType", "resourceRevision", "resourceHash",
         "resourceMutationId", "enabled");
@@ -142,6 +143,10 @@ public final class FlowWorkspaceDocument {
         }
         if (before != null && after != null && before.isJsonArray() && after.isJsonArray()) {
             String field = path.startsWith("/") ? path.substring(1) : path;
+            if (hologramArray(path)) {
+                diffHologramArray(path, before.getAsJsonArray(), after.getAsJsonArray(), patches);
+                return;
+            }
             if (STABLE_ARRAYS.contains(field)) {
                 diffStableArray(path, field, before.getAsJsonArray(), after.getAsJsonArray(), patches);
                 return;
@@ -172,6 +177,23 @@ public final class FlowWorkspaceDocument {
         for (JsonElement value : remaining) {
             patches.add(new WorkspacePatch<>("array_remove", path, value));
         }
+    }
+
+    private static boolean hologramArray(String path) {
+        List<String> pathParts = segments(path);
+        return pathParts.size() == 1 && HOLOGRAM_ARRAYS.contains(pathParts.getFirst())
+            || pathParts.size() == 3 && pathParts.getFirst().equals("sections")
+                && pathParts.get(1).startsWith("@entry:") && pathParts.getLast().equals("lines");
+    }
+
+    private static void diffHologramArray(String path, JsonArray before, JsonArray after, List<WorkspacePatch<JsonElement>> patches) {
+        Map<String, JsonObject> previous = keyedObjects("entries", before);
+        Map<String, JsonObject> next = keyedObjects("entries", after);
+        if (previous == null || next == null || !List.copyOf(previous.keySet()).equals(List.copyOf(next.keySet()))) {
+            patches.add(new WorkspacePatch<>("set", path, after.deepCopy()));
+            return;
+        }
+        for (String id : previous.keySet()) diff(path + "/@" + escape(id), previous.get(id), next.get(id), patches);
     }
 
     private static void diffStableArray(String path, String field, JsonArray before, JsonArray after,
@@ -559,6 +581,10 @@ public final class FlowWorkspaceDocument {
         if (("editorPassthroughs".equals(field) || field.isBlank())
             && !text(value, "nodeId").isBlank() && !text(value, "inputPinId").isBlank()) {
             return "passthrough:" + join(value, "nodeId", "inputPinId");
+        }
+        if (field.isBlank() || "entries".equals(field)) {
+            JsonElement id = value.get("id");
+            if (id != null && id.isJsonPrimitive() && id.getAsJsonPrimitive().isString() && !id.getAsString().isBlank()) return "entry:" + id.getAsString();
         }
         return "";
     }
