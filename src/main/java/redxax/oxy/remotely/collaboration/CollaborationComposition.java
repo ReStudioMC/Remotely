@@ -23,6 +23,7 @@ import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
 import redxax.oxy.remotely.host.ApplicationHost;
 import restudio.rebase.ui.screens.collaboration.CollaborationScreen;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
+import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider.AccountSnapshot;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
@@ -512,11 +513,19 @@ public final class CollaborationComposition implements AutoCloseable {
                 String key = "join:" + session.id() + ":" + participant.id() + ":" + participant.revision();
                 pending.add(key);
                 if (notices.contains(key)) continue;
-                new Notification.Builder().message("Collaboration Join Request")
+                Notification notification = new Notification.Builder().message("User Requested To Join")
                         .description((participant.displayName().isBlank() ? participant.username() : participant.displayName())
                                 + " Wants To Join " + target.server().name())
-                        .type(Notification.Type.INFO).dismissAfterSeconds(20)
+                        .image(Identifier.icon("steve.png")).type(Notification.Type.INFO).dismissAfterSeconds(20)
+                        .action("Accept", Identifier.icon("checkmark.png"), () -> acceptJoin(client, account, key, session, participant))
+                        .action("Deny", Identifier.icon("close.png"), () -> respondJoin(client, account, key, session, participant, null))
                         .action("Review", () -> openJoin(client, account, key, target.server(), session, participant)).build();
+                ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+                provider.loadAvatarId(participant.userId(), participant.avatarUrl()).whenComplete((icon, error) -> client.getHost().execute(() -> {
+                    if (!closed && account.equals(currentAuthority()) && ReStudioCommunityProviders.current() == provider && icon != null) {
+                        notification.update().image(icon).commit();
+                    }
+                }));
             }
         }
         for (ServerCollaborationRuntime.Approval approval : snapshot.approvals()) {
@@ -548,7 +557,8 @@ public final class CollaborationComposition implements AutoCloseable {
                 .setMinSize(280, 0).setAntiOutOfBound(true).setResizable(false).virtualizeRows(true)
                 .padding(5).rowGap(4).onClose(() -> closeJoinPrompt(prompt));
         ServerCollaborationSettingsController.joinPrompt(builder, server, participant,
-                review -> decideJoin(client, prompt, review), () -> decideJoin(client, prompt, null));
+                review -> decideJoin(client, prompt, review), () -> decideJoin(client, prompt, null),
+                () -> joinPrompt == prompt && currentJoin(prompt));
         builder.build();
         popup.setOwnerScreen(owner);
         popup.setAnimateLayout(false);
@@ -559,13 +569,24 @@ public final class CollaborationComposition implements AutoCloseable {
 
     private synchronized void decideJoin(RemotelyClient client, JoinPrompt prompt, Boolean review) {
         if (joinPrompt != prompt || !currentJoin(prompt)) return;
-        closeJoinPrompt();
-        Participant participant = prompt.participant();
-        Async<Participant> result = review == null ? sessionOwner(prompt.session().id()).deny(prompt.session().id(), participant.id())
-                : sessionOwner(prompt.session().id()).accept(prompt.session().id(), participant.id(), new RespondRequest(participant.revision(), "ACCEPT",
+        respondJoin(client, prompt.account(), prompt.notice(), prompt.session(), prompt.participant(), review);
+    }
+
+    private synchronized void acceptJoin(RemotelyClient client, String account, String notice, Session session, Participant participant) {
+        if (!currentJoin(account, session, participant)) return;
+        boolean review = participant.reviewRequired() || ownerSnapshot(runtime.snapshot()).servers().stream()
+                .anyMatch(server -> server.id().equals(session.serverId()) && server.policy().reviewRequired());
+        respondJoin(client, account, notice, session, participant, review);
+    }
+
+    private synchronized void respondJoin(RemotelyClient client, String account, String notice, Session session, Participant participant, Boolean review) {
+        if (!notices.contains(notice) || !currentJoin(account, session, participant)) return;
+        if (joinPrompt != null && joinPrompt.notice().equals(notice)) closeJoinPrompt();
+        Async<Participant> result = review == null ? sessionOwner(session.id()).deny(session.id(), participant.id())
+                : sessionOwner(session.id()).accept(session.id(), participant.id(), new RespondRequest(participant.revision(), "ACCEPT",
                 participant.permissions(), participant.scopes(), review));
         result.whenComplete((accepted, failure) -> client.getHost().execute(() -> {
-            if (closed || !prompt.account().equals(currentAuthority())) return;
+            if (closed || !account.equals(currentAuthority())) return;
             if (failure != null) Notification.error("Join Request Failed", failure);
             else new Notification(review == null ? "Join Denied" : "Join Accepted",
                     participant.displayName().isBlank() ? participant.username() : participant.displayName(), Notification.Type.INFO);
@@ -573,16 +594,19 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     private boolean currentJoin(JoinPrompt prompt) {
-        if (closed || !prompt.account().equals(currentAuthority())) return false;
+        return currentJoin(prompt.account(), prompt.session(), prompt.participant());
+    }
+
+    private boolean currentJoin(String account, Session session, Participant participant) {
+        if (closed || !account.equals(currentAuthority())) return false;
         Snapshot current = ownerSnapshot(runtime.snapshot());
-        Session session = prompt.session();
         boolean bound = current.bindings().stream().anyMatch(binding -> binding.bound() && binding.server() != null
                 && binding.server().enabled() && binding.server().id().equals(session.serverId())
                 && binding.server().ownerId().equals(session.ownerId()));
         return bound && current.sessions().stream().anyMatch(value -> value.id().equals(session.id())
                 && value.serverId().equals(session.serverId()) && value.ownerId().equals(session.ownerId())
                 && value.generation().equals(session.generation()) && "ACTIVE".equals(value.state())
-                && value.participants().stream().anyMatch(participant -> participant.equals(prompt.participant()) && "PENDING".equals(participant.state())));
+                && value.participants().stream().anyMatch(peer -> peer.equals(participant) && "PENDING".equals(peer.state())));
     }
 
     private synchronized void closeJoinPrompt(JoinPrompt prompt) {

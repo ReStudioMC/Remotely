@@ -16,6 +16,10 @@ import restudio.rebase.collaboration.ServerCollaborationRuntime.Approval;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.ApprovalDecision;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Binding;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
+import restudio.rebase.restudio.collaboration.CollaborationClient;
+import restudio.rebase.restudio.collaboration.CollaborationModels.Access;
+import restudio.rebase.restudio.collaboration.CollaborationModels.Grant;
+import restudio.rebase.restudio.collaboration.CollaborationModels.Source;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.ui.screens.collaboration.PermissionEditor;
@@ -373,7 +377,7 @@ public final class ServerCollaborationSettingsController {
             if (!currentForm(stamp) || !currentParticipant(session, participant)) return;
             closePopup();
             run("Deny Join", () -> runtime.deny(session.id(), participant.id()));
-        });
+        }, () -> currentForm(stamp) && currentParticipant(session, participant));
         show(builder);
     }
 
@@ -405,15 +409,53 @@ public final class ServerCollaborationSettingsController {
         show(builder);
     }
 
-    public static void joinPrompt(PopupWidget.Builder builder, Server server, Participant participant, Consumer<Boolean> accept, Runnable deny) {
-        builder.addRow("", message(name(participant), participant.username().isBlank() ? participant.userId() : "@" + participant.username()));
+    public static void joinPrompt(PopupWidget.Builder builder, Server server, Participant participant, Consumer<Boolean> accept, Runnable deny, Supplier<Boolean> current) {
+        ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+        String account = provider.userId();
+        Supplier<Boolean> active = () -> current.get() && ReStudioCommunityProviders.current() == provider && account.equals(provider.userId());
+        MountableButtonWidget identity = message(name(participant), participant.username().isBlank() ? participant.userId() : "@" + participant.username());
+        identity.setIcon(Identifier.icon("steve.png"));
+        builder.addRow("", identity);
+        provider.loadAvatarId(participant.userId(), participant.avatarUrl()).whenComplete((icon, error) -> ScreenManager.getInstance().execute(() -> {
+            if (active.get() && icon != null) identity.setGeneratedIcon(icon);
+        }));
         builder.addRow("", message("Server", server.name()));
+        MountableButtonWidget preset = message("Permission Preset", "Loading Preset");
+        builder.addRow("", preset);
+        ScreenManager.getInstance().execute(() -> {
+            if (!active.get()) return;
+            CollaborationClient client = new CollaborationClient(provider);
+            long deadline = System.currentTimeMillis() + 15_000;
+            Async.withTimeout(client.access("SERVER", server.id()).thenCompose(access ->
+                    joinSources(client, server.id(), participant.userId(), 0, deadline, active).thenApply(sources -> presetNames(access, sources))),
+                    TaskSchedulers.current(), Duration.ofSeconds(15)).whenComplete((label, error) -> ScreenManager.getInstance().execute(() -> {
+                if (active.get()) preset.setDescription(error == null ? label : "Preset Unavailable");
+            }));
+        });
         accessDetails(builder, participant);
         ToggleWidget review = toggle(server.policy().reviewRequired() || participant.reviewRequired());
         builder.addRow("Review Actions For This Person", review);
         builder.addRow("", message("Host Approval", "Review Adds Approval To Granted Features And Paths. It Does Not Grant Extra Access"));
         builder.addTitleAction("Accept", () -> accept.accept(review.getValue()), PopupWidget.TitleActionRole.PRIMARY);
         builder.addTitleAction("Deny", deny, PopupWidget.TitleActionRole.SECONDARY);
+    }
+
+    private static Async<List<Source>> joinSources(CollaborationClient client, String serverId, String userId, int page, long deadline, Supplier<Boolean> current) {
+        if (!current.get() || System.currentTimeMillis() >= deadline) return Async.failed(new IllegalStateException("Preset Lookup Ended"));
+        return client.peopleWithAccess("SERVER", serverId, page).thenCompose(people -> {
+            for (var person : people.people()) if (person.user().id().equals(userId)) return Async.completed(person.sources());
+            return page + 1 < people.totalPages() ? joinSources(client, serverId, userId, page + 1, deadline, current) : Async.completed(List.of());
+        });
+    }
+
+    private static String presetNames(Access access, List<Source> sources) {
+        List<String> names = sources.stream().map(source -> {
+            Grant grant = access.grants().stream().filter(value -> value.id().equals(source.grantId())).findFirst().orElse(null);
+            if (grant == null) return "CUSTOM".equals(source.role()) ? "Custom Permissions" : PermissionEditor.roleName(source.role());
+            return !grant.presetName().isBlank() ? grant.presetName()
+                    : "CUSTOM".equals(grant.role()) ? "Custom Permissions" : PermissionEditor.roleName(grant.role());
+        }).distinct().toList();
+        return names.isEmpty() ? "No Preset Assigned" : String.join(" · ", names);
     }
 
     private void showApproval(Server server, Session session, Approval approval) {
@@ -452,7 +494,17 @@ public final class ServerCollaborationSettingsController {
     }
 
     private static void accessDetails(PopupWidget.Builder builder, Participant participant) {
-        PermissionEditor.preview(builder, participant.permissions());
+        MountableButtonWidget permissions = message("Granted Features", PermissionEditor.summary(participant.permissions()) + " · Click To Expand");
+        permissions.setOnClick(() -> {
+            if (permissions.hasEmbeddedBody()) permissions.setEmbeddedBody(null, !permissions.isEmbeddedBodyVisible());
+            else {
+                List<AnimatedWidget> details = new ArrayList<>();
+                participant.permissions().stream().distinct().sorted().forEach(key ->
+                        details.add(message(PermissionEditor.brief(key), PermissionEditor.capability(key) + " · " + key)));
+                permissions.setEmbeddedBody(details, true);
+            }
+        });
+        builder.addRow("", permissions);
         builder.addRow("", message("Path Scopes", "A Feature Needs Both Its Permission And A Matching Path And Action"));
         if (participant.scopes().isEmpty()) builder.addRow("", message("No Paths Granted", "This Session Cannot Use Scoped Actions"));
         for (Scope scope : participant.scopes()) {
