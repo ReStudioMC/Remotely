@@ -1,7 +1,5 @@
 package redxax.oxy.remotely.packcontent;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
@@ -11,6 +9,7 @@ import redxax.oxy.remotely.flow.ui.ItemOptionCatalog;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.restudio.Remodel.graphics.RenderPending;
+import redxax.restudio.Remodel.minecraft.MinecraftPackAsset;
 import redxax.restudio.Remodel.graphics.ModelImage;
 import redxax.restudio.Remodel.graphics.RenderPlatform;
 import redxax.restudio.Remodel.minecraft.MinecraftFont;
@@ -58,10 +57,9 @@ import java.util.HashSet;
 import java.util.function.Consumer;
 
 public final class ServerPackContent implements MinecraftRenderScope {
-    private static final Gson JSON = new Gson();
     private static final int MAX_ASSETS = 2048;
     private static final int MAX_PENDING = 128;
-    private static final int MAX_FILE_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_FILE_BYTES = MinecraftPackAsset.MAX_BYTES;
     private static final long MAX_RESIDENT_BYTES = 64L * 1024 * 1024;
     private static final long MAX_IMAGE_COST = 256L * 1024 * 1024;
     private static long nextImageOwner;
@@ -556,7 +554,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
     private Map<String, Object> json(String path) {
         Asset asset;
         synchronized (this) { asset = admitted.get(path); }
-        if (asset != null) return asset.json;
+        if (asset != null) return asset.value.json();
         if (request(path)) throw new RenderPending();
         return Map.of();
     }
@@ -587,10 +585,10 @@ public final class ServerPackContent implements MinecraftRenderScope {
             ticket = generation;
             while (loading < 4 && !pending.isEmpty()) { work.add(pending.removeFirst()); loading++; }
         }
-        for (String path : work) load(path, ticket, 0, -1, fontPath(path) ? new ArrayList<>() : null);
+        for (String path : work) load(path, ticket, 0, -1, fontPath(path) ? List.of() : null);
     }
 
-    private void load(String path, long ticket, int index, int folder, List<Object> providers) {
+    private void load(String path, long ticket, int index, int folder, List<Map<String, Object>> providers) {
         Source source;
         synchronized (this) {
             if (closed || generation != ticket) return;
@@ -598,7 +596,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
         }
         if (source == null) {
             Asset asset = null;
-            try { if (providers != null && !providers.isEmpty()) asset = fontAsset(providers); }
+            try { if (providers != null && !providers.isEmpty()) asset = new Asset(MinecraftPackAsset.font(providers)); }
             catch (RuntimeException invalid) { diagnose(ticket, "", path, invalid); }
             finish(path, ticket, asset);
             return;
@@ -641,26 +639,11 @@ public final class ServerPackContent implements MinecraftRenderScope {
         }));
     }
 
-    private void loaded(String path, long ticket, int index, String provider, Asset asset, List<Object> providers) {
+    private void loaded(String path, long ticket, int index, String provider, Asset asset, List<Map<String, Object>> providers) {
         if (providers == null) { finish(path, ticket, asset); return; }
-        try { addFont(providers, asset); }
+        try { providers = MinecraftPackAsset.addFont(providers, asset.value); }
         catch (RuntimeException invalid) { diagnose(ticket, provider, path, invalid); }
         load(path, ticket, index + 1, -1, providers);
-    }
-
-    private static void addFont(List<Object> providers, Asset asset) {
-        if (!(asset.json.get("providers") instanceof List<?> values) || values.stream().anyMatch(value -> !(value instanceof Map<?, ?>))) {
-            throw new IllegalArgumentException("Pack Font Providers Are Invalid");
-        }
-        if (providers.size() + values.size() > 4096) throw new IllegalArgumentException("Pack Font Has Too Many Providers");
-        providers.addAll(values);
-    }
-
-    private static Asset fontAsset(List<Object> providers) {
-        Map<String, Object> definition = Map.of("providers", List.copyOf(providers));
-        byte[] bytes = JSON.toJson(definition).getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > 1024 * 1024) throw new IllegalArgumentException("Pack Font Definition Is Too Large");
-        return new Asset(bytes, definition, null);
     }
 
     private byte[] font(String path, Asset asset, MinecraftGameAssets fallback, boolean worker) throws IOException {
@@ -673,15 +656,14 @@ public final class ServerPackContent implements MinecraftRenderScope {
             ticket = generation;
             vanilla = baseRevision;
         }
-        List<Object> providers = new ArrayList<>();
-        addFont(providers, asset);
+        List<Map<String, Object>> providers = MinecraftPackAsset.addFont(List.of(), asset.value);
         if (fallback != null) {
             byte[] bytes = null;
             try { bytes = worker ? fallback.readWorkerBytes(reference(path)) : fallback.readBytes(reference(path)); }
             catch (FileNotFoundException unavailable) { }
-            if (bytes != null && bytes.length != 0) addFont(providers, prepare(path, bytes));
+            if (bytes != null && bytes.length != 0) providers = MinecraftPackAsset.addFont(providers, prepare(path, bytes).value);
         }
-        byte[] bytes = fontAsset(providers).bytes;
+        byte[] bytes = MinecraftPackAsset.font(providers).bytes();
         synchronized (this) {
             if (closed || generation != ticket || admitted.get(path) != asset || base != fallback || baseRevision != vanilla) throw new RenderPending();
             byte[] retained = fonts.get(path);
@@ -694,37 +676,11 @@ public final class ServerPackContent implements MinecraftRenderScope {
     }
 
     private static boolean fontPath(String path) {
-        int slash = path.indexOf('/');
-        return slash >= 0 && path.startsWith("font/", slash + 1) && path.endsWith(".json");
+        return MinecraftPackAsset.fontPath(path);
     }
 
-    private Asset prepare(String path, byte[] bytes) {
-        if (bytes.length == 0) throw new IllegalArgumentException("Pack Asset Is Empty");
-        if (path.endsWith(".zip")) return new Asset(bytes, Map.of(), null);
-        if (path.endsWith(".json") || path.endsWith(".mcmeta")) {
-            if (bytes.length > 1024 * 1024) throw new IllegalArgumentException("Pack Definition Is Too Large");
-            String text = new String(bytes, StandardCharsets.UTF_8);
-            int depth = 0;
-            boolean quoted = false, escaped = false;
-            for (int index = 0; index < text.length(); index++) {
-                char value = text.charAt(index);
-                if (quoted) {
-                    if (escaped) escaped = false;
-                    else if (value == '\\') escaped = true;
-                    else if (value == '"') quoted = false;
-                } else if (value == '"') quoted = true;
-                else if (value == '{' || value == '[') { if (++depth > 64) throw new IllegalArgumentException("Pack Definition Is Too Deep"); }
-                else if (value == '}' || value == ']') depth--;
-            }
-            JsonElement parsed = JsonTreeParser.parseStrict(text);
-            if (!parsed.isJsonObject()) throw new IllegalArgumentException("Pack Definition Must Be An Object");
-            Map<String, Object> json = map(jsonValue(parsed));
-            return new Asset(bytes, json, null);
-        }
-        if (!path.endsWith(".png") || bytes.length < 24 || bytes[0] != (byte) 137 || bytes[1] != 'P' || bytes[2] != 'N' || bytes[3] != 'G') throw new IllegalArgumentException("Pack Image Must Be PNG");
-        int width = dimension(bytes, 16), height = dimension(bytes, 20);
-        if (width < 1 || height < 1 || width > 4096 || height > 4096 || (long) width * height > 16L * 1024 * 1024) throw new IllegalArgumentException("Pack Image Dimensions Are Too Large");
-        return new Asset(bytes, Map.of(), new MinecraftGameAssets.ImageDimensions(width, height));
+    private static Asset prepare(String path, byte[] bytes) {
+        return new Asset(MinecraftPackAsset.prepare(path, bytes, JsonTreeParser::parseStrict));
     }
 
     private void finish(String path, long ticket, Asset asset) {
@@ -734,9 +690,9 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 loading--;
                 settled.add(path);
                 revision++;
-                if (asset != null && residentBytes + asset.bytes.length <= MAX_RESIDENT_BYTES) {
+                if (asset != null && residentBytes + asset.value.size() <= MAX_RESIDENT_BYTES) {
                     admitted.put(path, asset);
-                    residentBytes += asset.bytes.length;
+                    residentBytes += asset.value.size();
                 } else if (asset != null) {
                     diagnose(ticket, "", path, new IllegalStateException("Pack Assets Exceeded The Preview Budget"));
                 }
@@ -761,7 +717,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
         }
         dispatch(() -> {
             if (!current(ticket)) { publishImage(path, ticket, null, load); return; }
-            String source = "data:image/png;base64," + Base64.getEncoder().encodeToString(asset.bytes);
+            String source = "data:image/png;base64," + Base64.getEncoder().encodeToString(asset.value.bytes());
             Async<ImageAsset> work = timed(ScreenManager.getInstance().imageAssets().prepareRemoteImage(source));
             boolean cancelled;
             synchronized (this) {
@@ -927,33 +883,12 @@ public final class ServerPackContent implements MinecraftRenderScope {
     }
 
     private static boolean validPath(String path) {
-        return path != null && path.length() <= 512 && path.matches("[a-z0-9_.-]+/[a-z0-9_./-]+")
-            && !path.contains("..") && (path.endsWith(".json") || path.endsWith(".png") || path.endsWith(".mcmeta") || path.endsWith(".zip"));
-    }
-
-    private static Object jsonValue(JsonElement value) {
-        if (value == null || value.isJsonNull()) return null;
-        if (value.isJsonObject()) {
-            Map<String, Object> result = new LinkedHashMap<>();
-            value.getAsJsonObject().entrySet().forEach(entry -> result.put(entry.getKey(), jsonValue(entry.getValue())));
-            return result;
-        }
-        if (value.isJsonArray()) {
-            List<Object> result = new ArrayList<>();
-            value.getAsJsonArray().forEach(child -> result.add(jsonValue(child)));
-            return result;
-        }
-        var primitive = value.getAsJsonPrimitive();
-        return primitive.isBoolean() ? primitive.getAsBoolean() : primitive.isNumber() ? primitive.getAsNumber() : primitive.getAsString();
+        return MinecraftPackAsset.validPath(path);
     }
 
     private static MinecraftAssetReference reference(String path) {
         int slash = path.indexOf('/');
         return slash < 0 ? MinecraftAssetReference.of(path) : MinecraftAssetReference.of(path.substring(0, slash), path.substring(slash + 1));
-    }
-
-    private static int dimension(byte[] bytes, int offset) {
-        return (bytes[offset] & 255) << 24 | (bytes[offset + 1] & 255) << 16 | (bytes[offset + 2] & 255) << 8 | bytes[offset + 3] & 255;
     }
 
     @SuppressWarnings("unchecked")
@@ -967,21 +902,20 @@ public final class ServerPackContent implements MinecraftRenderScope {
     }
 
     private static final class Asset {
-        private final byte[] bytes;
-        private final Map<String, Object> json;
+        private final MinecraftPackAsset value;
         private final MinecraftGameAssets.ImageDimensions dimensions;
         private boolean imageRequested;
         private boolean imageSettled;
         private Identifier image;
         private long imageCost() { return dimensions == null ? 0 : (long) dimensions.width() * dimensions.height() * 16; }
-        private Asset(byte[] bytes, Map<String, Object> json, MinecraftGameAssets.ImageDimensions dimensions) {
-            this.bytes = bytes;
-            this.json = json;
-            this.dimensions = dimensions;
+        private Asset(MinecraftPackAsset value) {
+            this.value = value;
+            dimensions = value.width() == 0 ? null : new MinecraftGameAssets.ImageDimensions(value.width(), value.height());
         }
     }
 
     private final class PackAssets implements MinecraftGameAssets {
+        @Override public String getMinecraftVersion() { MinecraftGameAssets current = base; return current == null ? "" : current.getMinecraftVersion(); }
         @Override public boolean pending(MinecraftAssetReference reference) {
             if (reference == null) return false;
             synchronized (ServerPackContent.this) {
@@ -1043,7 +977,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 asset = admitted.get(path);
                 current = base;
             }
-            if (asset != null) return fontPath(path) ? font(path, asset, current, worker) : asset.bytes.clone();
+            if (asset != null) return fontPath(path) ? font(path, asset, current, worker) : asset.value.bytes();
             if (request(path)) throw new RenderPending();
             return current == null ? null : worker ? current.readWorkerBytes(reference) : current.readBytes(reference);
         }

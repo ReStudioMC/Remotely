@@ -12,6 +12,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftAssets;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderAccess;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderer;
 import redxax.restudio.Remodel.model.CapeInfo;
 import redxax.restudio.Remodel.util.CapeFetcher;
 import redxax.restudio.Remodel.util.SkinFetcher;
@@ -29,10 +30,12 @@ import javax.imageio.stream.ImageInputStream;
 import java.awt.color.ColorSpace;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -99,6 +102,10 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     }
 
     MinecraftGameAssets gameAssets() { return source; }
+    @Override public String getMinecraftVersion() {
+        String version = source.getMinecraftVersion();
+        return version == null || version.isBlank() ? nativeAssets.getMinecraftVersion() : version;
+    }
     @Override public MinecraftFont font() { return scope == null ? null : scope.font(); }
     @Override public long getRevision() { return scope == null ? nativeAssets.contentRevision() : scope.contentRevision(); }
     @Override public long getReadinessRevision() { return source.revision(); }
@@ -112,9 +119,22 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     }
 
     @Override public byte[] readAsset(String path) throws IOException {
-        byte[] bytes = source.supportsWorkerReads() ? source.readWorkerBytes(reference(path)) : source.readBytes(reference(path));
+        if (path == null || path.isBlank()) return null;
+        MinecraftAssetReference asset = reference(path);
+        byte[] bytes;
+        try { bytes = source.supportsWorkerReads() ? source.readWorkerBytes(asset) : source.readBytes(asset); }
+        catch (FileNotFoundException missing) { bytes = null; }
         if (bytes != null && bytes.length > BYTE_LIMIT) throw new IOException("Model Asset Is Too Large");
-        return bytes;
+        if (bytes != null && bytes.length > 0) return bytes;
+        if (source.pending(asset)) throw new RenderPending();
+        try (InputStream input = MinecraftRenderer.class.getClassLoader().getResourceAsStream(path)) {
+            if (input != null) return read(input);
+        }
+        String bundled = asset.assetPath();
+        if (bundled.equals(path) || !bundled.startsWith("minecraft/entities/")) return bytes;
+        try (InputStream input = MinecraftRenderer.class.getClassLoader().getResourceAsStream(bundled)) {
+            return input == null ? bytes : read(input);
+        }
     }
 
     @Override public boolean supportsWorkerReads() { return source.supportsWorkerReads(); }
@@ -130,15 +150,15 @@ final class MinecraftModelAssets implements ModelAssets, MinecraftAssets, Minecr
     }
 
     @Override public byte[] read(String path) throws IOException {
-        if (path.indexOf('/') >= 0 || path.indexOf(':') >= 0) {
-            byte[] bytes = readAsset(path);
-            if (bytes != null && bytes.length > 0) return bytes;
+        byte[] bytes = readAsset(path);
+        if (bytes != null && bytes.length > 0) return bytes;
+        if (path == null || path.isBlank()) throw new IOException("Model Asset Is Unavailable: " + path);
+        try {
+            Path file = Path.of(path);
+            if (Files.isRegularFile(file)) try (InputStream input = Files.newInputStream(file)) { return read(input); }
+        } catch (InvalidPathException invalid) {
+            throw new IOException("Model Asset Is Unavailable: " + path, invalid);
         }
-        try (InputStream input = MinecraftModelAssets.class.getClassLoader().getResourceAsStream(path)) {
-            if (input != null) return read(input);
-        }
-        Path file = Path.of(path);
-        if (Files.isRegularFile(file)) try (InputStream input = Files.newInputStream(file)) { return read(input); }
         throw new IOException("Model Asset Is Unavailable: " + path);
     }
 

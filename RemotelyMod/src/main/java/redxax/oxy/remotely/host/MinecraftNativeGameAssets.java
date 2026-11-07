@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.host;
 
+import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.server.packs.PackResources;
 import net.minecraft.server.packs.PackType;
@@ -32,6 +33,14 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
     private MinecraftNativeGameAssets(boolean vanilla) { this.vanilla = vanilla; }
     public static MinecraftGameAssets vanilla() { return new MinecraftNativeGameAssets(true); }
 
+    @Override public String getMinecraftVersion() {
+        //#if MC >= 1.21.6
+        return SharedConstants.getCurrentVersion().name();
+        //#else
+        //$$ return SharedConstants.getCurrentVersion().getName();
+        //#endif
+    }
+
     public static void resourcesReloaded() {
         RESOURCE_REVISION.incrementAndGet();
         Minecraft minecraft = Minecraft.getInstance();
@@ -55,7 +64,7 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
             minecraft.execute(() -> {
                 try {
                 if (result.isDone()) return;
-                if (asset == null || RESOURCE_REVISION.get() != expectedRevision) { result.complete(null); return; }
+                if (!valid(asset) || RESOURCE_REVISION.get() != expectedRevision) { result.complete(null); return; }
                 var resources = minecraft.getResourceManager();
                 var identifier = identifier(asset);
                 Async<SpriteImage> loading = MinecraftSpriteLoader.load(expectedRevision, () -> {
@@ -82,7 +91,7 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
     }
 
     @Override protected byte[] loadBytes(MinecraftAssetReference asset) throws IOException {
-        if (asset == null) return null;
+        if (!valid(asset)) return null;
         if (vanilla) {
             var resource = vanillaResources().getResource(PackType.CLIENT_RESOURCES, identifier(asset));
             if (resource == null) return null;
@@ -111,7 +120,21 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
                 .sorted((first, second) -> first.namespacedPath().compareToIgnoreCase(second.namespacedPath())).toList();
     }
 
-    @Override public Object getNativeIdentifier(MinecraftAssetReference asset) { return asset == null ? null : vanilla ? getImageId(asset) : identifier(asset); }
+    @Override public Object getNativeIdentifier(MinecraftAssetReference asset) { return !valid(asset) ? null : vanilla ? getImageId(asset) : identifier(asset); }
+
+    private static boolean valid(MinecraftAssetReference asset) {
+        return asset != null && valid(asset.namespace(), false) && valid(asset.path(), true);
+    }
+
+    private static boolean valid(String value, boolean path) {
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character >= 'a' && character <= 'z' || character >= '0' && character <= '9'
+                    || character == '_' || character == '.' || character == '-' || path && character == '/') continue;
+            return false;
+        }
+        return true;
+    }
 
     private PackResources vanillaResources() {
         //#if MC >= 26.3

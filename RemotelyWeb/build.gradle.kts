@@ -408,15 +408,38 @@ val generatedMinecraftAssets = layout.buildDirectory.dir("generated/minecraft-as
 val minecraftAssetsVersion = providers.environmentVariable("REMOTELY_MINECRAFT_VERSION").orElse("latest-release")
 val browserModels = layout.buildDirectory.dir("generated/remodel")
 val prepareBrowserModels by tasks.registering {
-    val definitions = listOf("player", "player_slim", "cape", "elytra").associateWith { file("../../Remodel/src/main/resources/$it.bbmodel") }
-    inputs.files(definitions.values)
+    val resources = file("../../Remodel/src/main/resources")
+    val definitions = fileTree(resources) { include("**/*.bbmodel", "minecraft/entities/**/*.json") }
+    inputs.files(definitions)
     outputs.dir(browserModels)
     doLast {
-        val data = definitions.entries.joinToString(",") { (name, source) -> "\"$name\":" + source.readText() }
-        val identity = MessageDigest.getInstance("SHA-256").digest(data.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        fun quoted(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"")
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""
+        val inline = setOf("player.bbmodel", "player_slim.bbmodel", "cape.bbmodel", "elytra.bbmodel")
         val directory = browserModels.get().asFile
-        directory.mkdirs()
-        directory.resolve("models.js").writeText("window.ReModelBrowserModels={identity:\"$identity\",models:{$data}};")
+        directory.deleteRecursively()
+        val content = directory.resolve("content")
+        content.mkdirs()
+        val models = ArrayList<String>()
+        val index = ArrayList<String>()
+        val digest = MessageDigest.getInstance("SHA-256")
+        definitions.files.sortedBy { it.relativeTo(resources).invariantSeparatorsPath }.forEach { source ->
+            val name = source.relativeTo(resources).invariantSeparatorsPath
+            val bytes = source.readBytes()
+            require(bytes.isNotEmpty() && bytes.size <= 8 * 1024 * 1024) { "Browser Model Resource Is Too Large Or Empty: $name" }
+            val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            digest.update(name.toByteArray(Charsets.UTF_8))
+            digest.update(0.toByte())
+            digest.update(hash.toByteArray(Charsets.UTF_8))
+            digest.update(0.toByte())
+            if (name in inline) models.add("${quoted(name)}:" + bytes.toString(Charsets.UTF_8))
+            else {
+                content.resolve("$hash.json").writeBytes(bytes)
+                index.add("${quoted(name)}:[\"$hash\",${bytes.size}]")
+            }
+        }
+        val identity = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        directory.resolve("models.js").writeText("window.ReModelBrowserModels={identity:\"$identity\",root:new URL('content/',document.currentScript.src).href,models:{${models.joinToString(",")}},resources:{${index.joinToString(",")}}};window.ReModelBrowserResources.install();")
     }
 }
 val prepareMinecraftAssets by tasks.registering(Exec::class) {

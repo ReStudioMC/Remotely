@@ -13,11 +13,10 @@ import redxax.restudio.Remodel.graphics.ModelViewport;
 import redxax.restudio.Remodel.graphics.RenderPending;
 import redxax.restudio.Remodel.graphics.RenderPlatform;
 import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
-import redxax.restudio.Remodel.minecraft.MinecraftEntityRenderer;
-import redxax.restudio.Remodel.minecraft.MinecraftItemRenderer;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderAccess;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderer;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
 import redxax.restudio.Remodel.minecraft.RenderAvailability;
 import restudio.rescreen.game.MinecraftRenderScope;
@@ -118,6 +117,7 @@ public final class MinecraftModels {
     private record Failure(Stamp stamp, ModelStatus status, RuntimeException cause) {}
     private record Fallback(Stamp stamp, ModelStatus status, RuntimeException cause) {}
     private record Admission(Owner owner, Target target, Stamp stamp) {}
+    private record Skin(String name, ModelImage image, MinecraftRenderEntity entity) {}
 
     static Result item(RematrixContext context, MinecraftRenderItem item, int x, int y, int z, float scale, float rotationX, float rotationY, boolean preview) {
         Owner owner = owner();
@@ -126,10 +126,10 @@ public final class MinecraftModels {
         int width = preview ? Math.max(48, (int) Math.ceil(48 * Math.max(1, scale))) : 32;
         int padding = (width - 16) / 2;
         return capture(context, admission, x - padding, y - padding, z, width, width, context.modelScale(), () -> {
-            RenderAvailability availability = preview ? owner.items.availability(item, "fixed") : owner.items.availability(item);
+            RenderAvailability availability = preview ? owner.renderer.items().availability(item, "fixed") : owner.renderer.availability(item);
             if (availability != RenderAvailability.READY) return availability;
-            if (preview) owner.items.drawItemPreview(item, padding, padding, 0, scale, rotationX, rotationY);
-            else owner.items.drawItem(item, padding, padding, 0);
+            if (preview) owner.renderer.items().drawItemPreview(item, padding, padding, 0, scale, rotationX, rotationY);
+            else owner.renderer.items().drawItem(item, padding, padding, 0);
             return RenderAvailability.READY;
         });
     }
@@ -139,7 +139,7 @@ public final class MinecraftModels {
         if (owner == null) return new Result(ModelStatus.UNAVAILABLE, null, OWNER_CAPACITY);
         Admission admission = owner.admission(new ObjectIdentity(scene), 5);
         return capture(context, admission, x, y, 0, width, height, context.modelScale(), () -> {
-            owner.entities.drawScene(scene, 0, 0, width, height);
+            owner.renderer.entities().drawScene(scene, 0, 0, width, height);
             return RenderAvailability.READY;
         }, context.modelClip());
     }
@@ -154,11 +154,11 @@ public final class MinecraftModels {
         return capture(context, admission, x - padding, y - padding, z, width, width, context.modelScale(), () -> {
             MinecraftRenderEntity selected = owner.skin(entity);
             if (selected == null) return RenderAvailability.UNSUPPORTED;
-            RenderAvailability availability = owner.entities.availability(selected);
+            RenderAvailability availability = owner.renderer.availability(selected);
             if (availability != RenderAvailability.READY) return availability;
-            if (mouse && selected.isPlayer()) owner.entities.drawPlayerRelativeMousePreview(selected, padding, padding, 0, size, mouseX, mouseY, paused);
-            else if (mouse) owner.entities.drawEntityRelativeMousePreview(selected, padding, padding, 0, size, mouseX, mouseY, paused);
-            else owner.entities.drawEntityPreview(selected, padding, padding, 0, size, yaw, pitch, paused);
+            if (mouse && selected.isPlayer()) owner.renderer.entities().drawPlayerRelativeMousePreview(selected, padding, padding, 0, size, mouseX, mouseY, paused);
+            else if (mouse) owner.renderer.entities().drawEntityRelativeMousePreview(selected, padding, padding, 0, size, mouseX, mouseY, paused);
+            else owner.renderer.entities().drawEntityPreview(selected, padding, padding, 0, size, yaw, pitch, paused);
             return RenderAvailability.READY;
         }, context.modelClip());
     }
@@ -435,12 +435,12 @@ public final class MinecraftModels {
         private final Map<Target, Failure> failures = new LinkedHashMap<>(64, 0.75f, true);
         private final Map<Target, Fallback> fallbacks = new LinkedHashMap<>(64, 0.75f, true);
         private final Map<MinecraftRenderEntity, EntityIdentity> identities = new IdentityHashMap<>();
+        private final Map<MinecraftRenderEntity, Skin> skins = new IdentityHashMap<>();
         private final Map<MinecraftRenderItem, Target[]> itemIdentities = new IdentityHashMap<>();
         private final Map<PreparedModel<?>, ModelDraw> models = new LinkedHashMap<>(64, 0.75f, true);
         private final Set<PreparedModel<?>> preparing = Collections.newSetFromMap(new IdentityHashMap<>());
         private final MinecraftModelAssets assets;
-        private final MinecraftItemRenderer items;
-        private final MinecraftEntityRenderer entities;
+        private final MinecraftRenderer renderer;
         private final long assetRevision;
         private final long revision;
         private boolean closed;
@@ -451,8 +451,7 @@ public final class MinecraftModels {
             assetRevision = assets.getRevision();
             revision = ++nextRevision;
             try (RenderPlatform.Binding ignored = RenderPlatform.bind(capture, assets)) {
-                items = new MinecraftItemRenderer(assets, assets::resolve, assets);
-                entities = new MinecraftEntityRenderer(assets, items, assets);
+                renderer = new MinecraftRenderer(assets, assets::resolve, assets);
             }
         }
         Stamp stamp() {
@@ -490,12 +489,31 @@ public final class MinecraftModels {
         }
         MinecraftRenderEntity skin(MinecraftRenderEntity entity) {
             if (!entity.isPlayer() || entity.skin() != null || entity.texture() != null) return entity;
-            if (entity.name() == null || entity.name().isBlank()) return null;
-            if (entity.tag().containsKey("uuid") || entity.tag().containsKey("UUID") || entity.tag().containsKey("playerUuid")) return null;
-            ModelImage skin = assets.skin(entity.name());
-            if (skin == null) return null;
-            return new MinecraftRenderEntity(entity.id(), entity.name(), entity.texture(), assets.register(skin), entity.slim(), entity.baby(), entity.tag(), entity.animation(), entity.particles());
+            Skin resident = skins.get(entity);
+            if (resident == null) {
+                String name = null;
+                boolean custom = text(entity.tag().get("model")) != null || text(entity.tag().get("modelPath")) != null || text(entity.tag().get("bbmodel")) != null;
+                if (!custom) {
+                    if (entity.tag().get("skin") instanceof Map<?, ?> skin) name = text(skin.get("username"));
+                    if (name == null) name = text(entity.tag().get("skin.username"));
+                    if (name == null) name = text(entity.tag().get("skinUsername"));
+                    if (name == null) name = text(entity.name());
+                }
+                resident = new Skin(name, null, name == null ? entity : null);
+                if (skins.size() >= ADMISSION_LIMIT) skins.clear();
+                skins.put(entity, resident);
+            }
+            if (resident.name() == null) return resident.entity();
+            ModelImage image = assets.skin(resident.name());
+            if (image == null) return null;
+            if (resident.image() != image) {
+                MinecraftRenderEntity selected = new MinecraftRenderEntity(entity.id(), entity.name(), entity.texture(), assets.register(image), entity.slim(), entity.baby(), entity.tag(), entity.animation(), entity.particles());
+                resident = new Skin(resident.name(), image, selected);
+                skins.put(entity, resident);
+            }
+            return resident.entity();
         }
+        private static String text(Object value) { return value instanceof String string && !string.isBlank() ? string.trim() : null; }
         void forget(PreparedModel<?> handle) {
             ModelDraw model = models.remove(handle);
             handle.residents.remove(this);
@@ -511,8 +529,7 @@ public final class MinecraftModels {
         Throwable disposeRenderers(Throwable failure) {
             try (RenderPlatform.Binding ignored = RenderPlatform.bind(capture, assets)) {
                 failure = release(failure, this::closeModels);
-                if (entities != null) failure = release(failure, entities::close);
-                if (items != null) failure = release(failure, items::close);
+                if (renderer != null) failure = release(failure, renderer::close);
             } catch (RuntimeException | Error bindingFailure) {
                 if (failure == null) failure = bindingFailure;
                 else if (failure != bindingFailure) failure.addSuppressed(bindingFailure);
@@ -520,7 +537,7 @@ public final class MinecraftModels {
             return failure;
         }
         void clear() {
-            failures.clear(); fallbacks.clear(); identities.clear(); itemIdentities.clear();
+            failures.clear(); fallbacks.clear(); identities.clear(); skins.clear(); itemIdentities.clear();
         }
         @Override public void close() {
             if (closed) return;
