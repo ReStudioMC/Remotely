@@ -252,7 +252,7 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         tradePreviewY = viewY;
         tradePreviewScale = scale;
         MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight,
-            0, 0, viewTextureWidth, viewTextureHeight, atlasWidth, atlasHeight, null);
+            0, 0, viewTextureWidth, viewTextureHeight, atlasWidth, atlasHeight);
         drawMerchantPreviewTrades(context, gameAssets, viewX, viewY, scale, text, muted);
         drawMerchantPreviewSummary(context, viewX, viewY, scale, text, muted);
     }
@@ -272,7 +272,7 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             int offerIndex = offset + i;
             int buttonY = viewY + (18 + i * 20) * scale;
             int rowX = viewX + 5 * scale;
-            MinecraftUiPreviewRenderer.drawButton(context, gameAssets, rowX, buttonY, 88 * scale, 20 * scale, "", offerIndex == selected, null);
+            MinecraftUiPreviewRenderer.drawButton(context, gameAssets, rowX, buttonY, 88 * scale, 20 * scale, "", offerIndex == selected);
         }
         drawTradeHighlights(context);
         for (int i = 0; i < visibleOffers; i++) {
@@ -290,10 +290,10 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
             if (!cost2.isBlank()) {
                 drawRecipeItem(context, cost2, parseInt(jsonText(offer, "cost2Amount"), 1, 1, 64), viewX + 40 * scale, rowY + 2 * scale, scale);
             }
-            drawMinecraftSprite(context, gameAssets, disabled ? "container/villager/trade_arrow_out_of_stock" : "container/villager/trade_arrow", viewX + 60 * scale, rowY + 3 * scale, 10 * scale, 9 * scale, null);
+            drawMinecraftSprite(context, gameAssets, disabled ? "container/villager/trade_arrow_out_of_stock" : "container/villager/trade_arrow", viewX + 60 * scale, rowY + 3 * scale, 10 * scale, 9 * scale);
             drawRecipeItem(context, jsonText(offer, "result"), parseInt(jsonText(offer, "resultAmount"), 1, 1, 64), viewX + 73 * scale, rowY + 2 * scale, scale);
             if (disabled) {
-                drawMinecraftSprite(context, gameAssets, "container/villager/out_of_stock", viewX + 187 * scale, viewY + 35 * scale, 28 * scale, 21 * scale, null);
+                drawMinecraftSprite(context, gameAssets, "container/villager/out_of_stock", viewX + 187 * scale, viewY + 35 * scale, 28 * scale, 21 * scale);
             }
         }
         int addSlot = visibleOffers;
@@ -301,12 +301,12 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
         tradePreviewAddY = viewY + (18 + addSlot * 20) * scale;
         tradePreviewAddWidth = 88 * scale;
         tradePreviewAddHeight = 20 * scale;
-        MinecraftUiPreviewRenderer.drawButton(context, gameAssets, tradePreviewAddX, tradePreviewAddY, tradePreviewAddWidth, tradePreviewAddHeight, "Add Trade", false, null);
+        MinecraftUiPreviewRenderer.drawButton(context, gameAssets, tradePreviewAddX, tradePreviewAddY, tradePreviewAddWidth, tradePreviewAddHeight, "Add Trade", false);
         if (count > offerSlots) {
             int scrollerY = viewY + (18 + (maxOffset > 0 ? Math.round((float) offset / maxOffset * 92) : 0)) * scale;
-            drawMinecraftSprite(context, gameAssets, "container/villager/scroller", viewX + 94 * scale, scrollerY, 6 * scale, 27 * scale, null);
+            drawMinecraftSprite(context, gameAssets, "container/villager/scroller", viewX + 94 * scale, scrollerY, 6 * scale, 27 * scale);
         } else {
-            drawMinecraftSprite(context, gameAssets, "container/villager/scroller_disabled", viewX + 94 * scale, viewY + 18 * scale, 6 * scale, 27 * scale, null);
+            drawMinecraftSprite(context, gameAssets, "container/villager/scroller_disabled", viewX + 94 * scale, viewY + 18 * scale, 6 * scale, 27 * scale);
         }
     }
 

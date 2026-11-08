@@ -310,7 +310,8 @@ public final class ServerPackContent implements MinecraftRenderScope {
             if (Objects.equals(connection, next) && catalogRevision == catalog && Objects.equals(projectionStamp, projected)
                 && providerRevision == providers && baseRevision == vanilla && base == nextBase) return;
             boolean packChanged = !Objects.equals(connection, next) || providerRevision != providers;
-            if (packChanged || baseRevision != vanilla || base != nextBase) {
+            boolean assetsChanged = packChanged || baseRevision != vanilla || base != nextBase;
+            if (assetsChanged) {
                 fonts.clear();
                 fontBytes = 0;
                 releaseFontImages();
@@ -330,7 +331,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
             projections.clear();
             textures.clear();
             texts.clear();
-            contentRevision++;
+            if (assetsChanged) contentRevision++;
             revision++;
             if (!packChanged) return;
             generation++;
@@ -931,6 +932,26 @@ public final class ServerPackContent implements MinecraftRenderScope {
         @Override public boolean supportsSprites() { return active(); }
         @Override public Async<SpriteImage> loadSprite(MinecraftAssetReference reference, long expectedRevision) {
             if (reference == null || contentRevision() != expectedRevision) return Async.completed(null);
+            MinecraftGameAssets fallback;
+            boolean packed;
+            synchronized (ServerPackContent.this) {
+                if (closed || contentRevision != expectedRevision) return Async.completed(null);
+                Asset asset = admitted.get(reference.assetPath());
+                if (asset != null && asset.image != null) {
+                    ImageAssetRegistry registry = ScreenManager.getInstance().imageAssets();
+                    Identifier image = asset.image;
+                    registry.retainImage(image);
+                    int width = asset.dimensions.width();
+                    int height = asset.dimensions.height();
+                    return Async.completed(new SpriteImage(expectedRevision, image, image, width, Math.min(width, height), width, height,
+                        () -> registry.releaseImage(image)));
+                }
+                packed = asset != null;
+                fallback = base;
+            }
+            if (!packed && !request(reference.assetPath()) && fallback != null && fallback.supportsSprites()) {
+                return loadBaseSprite(fallback, reference, expectedRevision);
+            }
             Async<SpriteImage> result = Async.pending();
             MinecraftRenderAccess access = MinecraftRenderPlatform.access();
             MinecraftRenderAccess.Load load = access.sprite(expectedRevision, () -> supportsWorkerReads() ? readWorkerBytes(reference) : readBytes(reference),
@@ -951,6 +972,26 @@ public final class ServerPackContent implements MinecraftRenderScope {
                     if (!result.complete(ready)) ready.close();
                 });
             result.onCancel(load::cancel);
+            return result;
+        }
+        private Async<SpriteImage> loadBaseSprite(MinecraftGameAssets fallback, MinecraftAssetReference reference, long expectedRevision) {
+            long vanilla = fallback.contentRevision();
+            Async<SpriteImage> result = Async.pending();
+            Async<SpriteImage> load = fallback.loadSprite(reference, vanilla);
+            result.onCancel(load::cancel);
+            load.whenComplete((image, failure) -> {
+                if (failure != null) { result.completeExceptionally(failure); return; }
+                if (image == null) { result.complete(null); return; }
+                if (result.isDone() || !active() || contentRevision() != expectedRevision || base != fallback
+                    || fallback.contentRevision() != vanilla || image.revision() != vanilla) {
+                    image.close();
+                    result.complete(null);
+                    return;
+                }
+                SpriteImage ready = new SpriteImage(expectedRevision, image.nativeId(), image.image(), image.frameWidth(), image.frameHeight(),
+                    image.textureWidth(), image.textureHeight(), image::close);
+                if (!result.complete(ready)) ready.close();
+            });
             return result;
         }
         @Override public boolean supportsWorkerReads() {

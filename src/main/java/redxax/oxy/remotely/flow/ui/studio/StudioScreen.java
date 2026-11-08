@@ -5380,8 +5380,8 @@ public class StudioScreen extends StudioInfiniteScreen {
     protected void syncDebugHeaderVisibility() {
     }
 
-    protected void refreshStudioCatalogDocuments() {
-        if (renderScopeLease != null) renderScopeLease.refresh();
+    protected void refreshStudioCatalogDocuments(String sourceId) {
+        if (sourceId == null && renderScopeLease != null) renderScopeLease.refresh();
         for (StudioDocument document : studioDocuments) {
             if (document.view() instanceof StudioCatalogRefreshView refreshView) {
                 refreshView.onStudioCatalogRefreshed();

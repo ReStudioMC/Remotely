@@ -76,7 +76,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     private Map<String, Object> entityTag;
     protected final Map<String, IconButton> npcEquipmentButtons = new LinkedHashMap<>();
 
-    protected record NpcEquipmentControl(String field, String label, String slotTexture, String fallbackIcon) {
+    protected record NpcEquipmentControl(String field, String label, String slotTexture) {
     }
 
     public NpcDesignerScreen(StudioScreen owner, String resourceId, JsonObject resource, String serverId, Object parent) {
@@ -465,12 +465,12 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     private static final List<NpcEquipmentControl> EQUIPMENT_CONTROLS = List.of(
-            new NpcEquipmentControl("equipment.mainHand", "Main Hand", "sword", "item.png"),
-            new NpcEquipmentControl("equipment.offHand", "Off Hand", "shield", "item.png"),
-            new NpcEquipmentControl("equipment.helmet", "Helmet", "helmet", "armor.png"),
-            new NpcEquipmentControl("equipment.chestplate", "Chestplate", "chestplate", "armor.png"),
-            new NpcEquipmentControl("equipment.leggings", "Leggings", "leggings", "armor.png"),
-            new NpcEquipmentControl("equipment.boots", "Boots", "boots", "armor.png")
+            new NpcEquipmentControl("equipment.mainHand", "Main Hand", "sword"),
+            new NpcEquipmentControl("equipment.offHand", "Off Hand", "shield"),
+            new NpcEquipmentControl("equipment.helmet", "Helmet", "helmet"),
+            new NpcEquipmentControl("equipment.chestplate", "Chestplate", "chestplate"),
+            new NpcEquipmentControl("equipment.leggings", "Leggings", "leggings"),
+            new NpcEquipmentControl("equipment.boots", "Boots", "boots")
     );
 
     protected List<NpcEquipmentControl> npcEquipmentControls() {
@@ -479,8 +479,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
 
     protected Identifier npcEquipmentSlotTexture(NpcEquipmentControl control) {
         EquipmentTexture texture = equipmentImages == null ? null : equipmentImages.textures().get(control.slotTexture());
-        Identifier image = texture == null || texture.image == null ? null : texture.image.image();
-        return image != null ? image : Identifier.icon(control.fallbackIcon());
+        return texture == null || texture.image == null ? null : texture.image.image();
     }
 
     private void prepareNpcEquipmentTextures() {
@@ -505,6 +504,11 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
                 continue;
             }
             MinecraftAssetReference reference = assets.asset("minecraft", "textures/gui/sprites/container/slot/" + slot.getKey() + ".png");
+            if (assets.pending(reference)) {
+                assets.getImageId(reference);
+                FrameSchedule.animate();
+                continue;
+            }
             try {
                 texture.pending = assets.loadSprite(reference, revision);
                 texture.pending.whenComplete((image, failure) -> ScreenManager.getInstance().execute(() ->

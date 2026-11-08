@@ -681,8 +681,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         int sourceWidth = iconSize;
         int sourceHeight = iconSize;
         MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, iconX, iconY, iconSize, iconSize, 0, 0,
-            sourceWidth, sourceHeight, sourceWidth, sourceHeight,
-            paint -> MinecraftUiPreviewRenderer.drawImage(paint, gameAssets.getImageId(reference), iconX, iconY, iconSize, iconSize));
+            sourceWidth, sourceHeight, sourceWidth, sourceHeight);
     }
 
     private void renderGuiHighlights(IDrawContext context) {
@@ -2529,8 +2528,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void drawGuiTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight) {
-        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, 256, 256,
-            paint -> paint.fill(x, y, x + width, y + height, ThemeManager.getColor(ThemeColor.innerBackground)));
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, 256, 256);
     }
 
     private MinecraftAssetReference resolveMaterialTexture(Visual visual) {

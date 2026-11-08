@@ -643,9 +643,8 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
             MinecraftAssetReference backgroundReference = gameAssets.containerTexture("generic_54.png");
             int topHeight = CHEST_GUI_TOP_MARGIN + 3 * SLOT_SIZE;
             if (gameAssets.exists(backgroundReference) || gameAssets.pending(backgroundReference)) {
-                Identifier backgroundId = gameAssets.getImageId(backgroundReference);
-                drawMinecraftTexture(ctx, gameAssets, backgroundReference, backgroundId, baseX, baseY, CHEST_GUI_TEXTURE_WIDTH, topHeight, 0, 0, CHEST_GUI_TEXTURE_WIDTH, topHeight);
-                drawMinecraftTexture(ctx, gameAssets, backgroundReference, backgroundId, baseX, baseY + topHeight, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT, 0, CHEST_GUI_BOTTOM_TEXTURE_Y, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT);
+                drawMinecraftTexture(ctx, gameAssets, backgroundReference, baseX, baseY, CHEST_GUI_TEXTURE_WIDTH, topHeight, 0, 0, CHEST_GUI_TEXTURE_WIDTH, topHeight);
+                drawMinecraftTexture(ctx, gameAssets, backgroundReference, baseX, baseY + topHeight, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT, 0, CHEST_GUI_BOTTOM_TEXTURE_Y, CHEST_GUI_TEXTURE_WIDTH, CHEST_GUI_PLAYER_INV_HEIGHT);
             }
 
         } else {
@@ -667,7 +666,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
                         drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 75, 8, 101, 70);
                         drawInventoryRegion(ctx, gameAssets, backgroundReference, baseX, baseY, 0, 78, 176, 88);
                     } else {
-                        drawMinecraftTexture(ctx, gameAssets, backgroundReference, gameAssets.getImageId(backgroundReference), baseX, baseY, Math.round(bgW * scale), Math.round(bgH * scale), 0, 0, bgW, bgH);
+                        drawMinecraftTexture(ctx, gameAssets, backgroundReference, baseX, baseY, Math.round(bgW * scale), Math.round(bgH * scale), 0, 0, bgW, bgH);
                     }
                 } finally {
                     ctx.popScissorState();
@@ -1648,9 +1647,8 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         return MinecraftGameAssets.EMPTY;
     }
 
-    private void drawMinecraftTexture(IDrawContext ctx, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, Identifier fallbackId, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight) {
-        MinecraftUiPreviewRenderer.drawAssetRegion(ctx, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT,
-            paint -> MinecraftUiPreviewRenderer.drawImage(paint, fallbackId, x, y, width, height));
+    private void drawMinecraftTexture(IDrawContext ctx, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight) {
+        MinecraftUiPreviewRenderer.drawAssetRegion(ctx, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT);
     }
 
     private void drawInventoryRegion(IDrawContext context, MinecraftGameAssets assets, MinecraftAssetReference reference,
@@ -1660,7 +1658,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         context.pushScissorState();
         try {
             context.enableScissor(baseX + u + offsetX, baseY + v + offsetY, baseX + u + width + offsetX, baseY + v + height + offsetY);
-            drawMinecraftTexture(context, assets, reference, assets.getImageId(reference), baseX, baseY,
+            drawMinecraftTexture(context, assets, reference, baseX, baseY,
                 INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT, 0, 0, INV_TEXTURE_WIDTH, INV_TEXTURE_HEIGHT);
         } finally {
             context.popScissorState();

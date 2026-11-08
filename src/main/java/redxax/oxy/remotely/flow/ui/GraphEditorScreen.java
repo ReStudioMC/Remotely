@@ -135,8 +135,6 @@ import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.config.Config;
-import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
-import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
@@ -7718,7 +7716,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             widget.refreshOptionCatalog(sourceId);
         }
         refreshItemComponentEditorCatalog();
-        refreshStudioCatalogDocuments();
+        refreshStudioCatalogDocuments(sourceId);
     }
 
     private void onWorldSnapshotRefreshed() {
@@ -21747,12 +21745,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return RemotelyClient.tr.getWidth(clean);
         }
         return clean.length() * 6;
-    }
-
-    private void drawMinecraftTexture(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, Identifier fallbackId, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
-        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v,
-            regionWidth, regionHeight, textureWidth, textureHeight,
-            paint -> MinecraftUiPreviewRenderer.drawImage(paint, fallbackId, x, y, width, height));
     }
 
     private Long parseNullableLong(String value) {

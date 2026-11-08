@@ -3993,10 +3993,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void drawAdvancementBackground(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y) {
         MinecraftAssetReference window = gameAssets.asset("minecraft", "textures/gui/advancements/window.png");
-        drawAssetRegion(context, gameAssets, window, x, y, WINDOW_WIDTH, WINDOW_HEIGHT, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, 256, 256, paint -> {
-            paint.fill(x, y, x + WINDOW_WIDTH, y + WINDOW_HEIGHT, 0xFFC6C6C6);
-            paint.fill(x + VIEWPORT_X, y + VIEWPORT_Y, x + VIEWPORT_X + VIEWPORT_WIDTH, y + VIEWPORT_Y + VIEWPORT_HEIGHT, 0xFF000000);
-        });
+        drawAssetRegion(context, gameAssets, window, x, y, WINDOW_WIDTH, WINDOW_HEIGHT, 0, 0, WINDOW_WIDTH, WINDOW_HEIGHT, 256, 256);
         context.drawText(windowTitle(), x + 8, y + 6, 0xFF404040, false);
     }
 
@@ -4016,10 +4013,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private void drawTiledBackground(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, double viewPanX, double viewPanY) {
         String background = rootBackground();
         MinecraftAssetReference reference = assetReference(background, "textures/gui/advancements/backgrounds/stone.png");
-        if (!gameAssets.exists(reference)) {
-            context.fill(x, y, x + VIEWPORT_WIDTH, y + VIEWPORT_HEIGHT, 0xFF202020);
-            return;
-        }
+        if (!gameAssets.exists(reference) && !gameAssets.pending(reference)) return;
         int offsetX = (int) Math.floor(viewPanX) % BACKGROUND_TILE_SIZE;
         int offsetY = (int) Math.floor(viewPanY) % BACKGROUND_TILE_SIZE;
         for (int tileX = -1; tileX <= 15; tileX++) {
@@ -4159,27 +4153,18 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void drawSprite(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
         MinecraftAssetReference reference = gameAssets.asset("minecraft", "textures/gui/sprites/" + sprite + ".png");
-        drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, width, height, width, height, paint -> {
-            paint.fill(x, y, x + width, y + height, 0xFF1F1F1F);
-            paint.fill(x, y, x + width, y + 1, 0xFFFFFFFF);
-            paint.fill(x, y + height - 1, x + width, y + height, 0xFF555555);
-            paint.fill(x, y, x + 1, y + height, 0xFFFFFFFF);
-            paint.fill(x + width - 1, y, x + width, y + height, 0xFF555555);
-        });
+        drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, width, height, width, height);
     }
 
     private void drawSpriteSlice(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
         MinecraftAssetReference reference = gameAssets.asset("minecraft", "textures/gui/sprites/" + sprite + ".png");
-        if (drawNineSlice(context, gameAssets, reference, x, y, width, height)) {
-            return;
-        }
-        context.fill(x, y, x + width, y + height, 0xFF606060);
+        drawNineSlice(context, gameAssets, reference, x, y, width, height);
     }
 
-    private boolean drawNineSlice(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height) {
+    private void drawNineSlice(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height) {
         Object nativeIdentifier = gameAssets.getNativeIdentifier(reference);
         if (!gameAssets.exists(reference) && nativeIdentifier == null) {
-            return false;
+            return;
         }
         int border = Math.min(TOOLTIP_SLICE_BORDER, Math.min(width, height) / 2);
         int centerWidth = Math.max(0, width - border * 2);
@@ -4195,15 +4180,10 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         drawAssetRegion(context, gameAssets, reference, x, y + border + centerHeight, border, border, 0, TOOLTIP_SLICE_HEIGHT - TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_WIDTH, TOOLTIP_SLICE_HEIGHT);
         drawAssetRegion(context, gameAssets, reference, x + border, y + border + centerHeight, centerWidth, border, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_HEIGHT - TOOLTIP_SLICE_BORDER, sourceCenterWidth, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_WIDTH, TOOLTIP_SLICE_HEIGHT);
         drawAssetRegion(context, gameAssets, reference, x + border + centerWidth, y + border + centerHeight, border, border, TOOLTIP_SLICE_WIDTH - TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_HEIGHT - TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_BORDER, TOOLTIP_SLICE_WIDTH, TOOLTIP_SLICE_HEIGHT);
-        return true;
     }
 
     private void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
-        drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, null);
-    }
-
-    private void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight, Consumer<IDrawContext> fallback) {
-        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback);
+        MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
     }
 
     private String frameSprite(JsonObject node, boolean selected) {

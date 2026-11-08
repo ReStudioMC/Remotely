@@ -383,7 +383,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         Sprite sprite = sprites.get(key);
         if (sprite == null) return;
         MinecraftUiPreviewRenderer.drawAssetRegion(context, assets, sprite.reference(), x, y, sprite.width(), sprite.height(),
-            sprite.u(), sprite.v(), sprite.regionWidth(), sprite.regionHeight(), sprite.textureWidth(), sprite.textureHeight(), null);
+            sprite.u(), sprite.v(), sprite.regionWidth(), sprite.regionHeight(), sprite.textureWidth(), sprite.textureHeight());
     }
 
     @Override

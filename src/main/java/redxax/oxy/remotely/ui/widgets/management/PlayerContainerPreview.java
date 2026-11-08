@@ -304,7 +304,7 @@ public final class PlayerContainerPreview {
         if (width <= 0 || height <= 0) return;
         MinecraftAssetReference reference = assets.asset("minecraft", path);
         MinecraftUiPreviewRenderer.drawAssetRegion(context, assets, reference, x, y, width, height,
-                u, v, width, height, textureWidth, textureHeight, null);
+                u, v, width, height, textureWidth, textureHeight);
     }
 
     private void syncAssets() {

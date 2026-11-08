@@ -4,11 +4,8 @@ import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.PaintFragment;
-import restudio.rescreen.render.Render;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rescreen.util.Identifier;
-
-import java.util.function.Consumer;
 
 public final class MinecraftUiPreviewRenderer {
     static final int TEXT_LINE_HEIGHT = 9;
@@ -21,23 +18,15 @@ public final class MinecraftUiPreviewRenderer {
     }
 
     static void drawButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, String label, boolean hovered) {
-        drawButton(context, gameAssets, x, y, width, height, label, hovered,
-            paint -> Render.drawLayeredInnerBorder(paint, x, y, width, height, hovered ? 0xFF7F7F7F : 0xFF606060, 0xFF000000));
-    }
-
-    static void drawButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, String label, boolean hovered, Consumer<IDrawContext> fallback) {
         String sprite = hovered ? "widget/button_highlighted" : "widget/button";
-        drawSprite(context, gameAssets, sprite, x, y, width, height, fallback);
+        drawSprite(context, gameAssets, sprite, x, y, width, height);
         context.enableScissor(x + 4, y, x + width - 4, y + height);
         drawCenteredRichText(context, label, x, y + (height - TEXT_LINE_HEIGHT) / 2 + 1, width, 0xFFFFFFFF, true);
         context.disableScissor();
     }
 
     static void drawTextField(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, String value) {
-        drawSprite(context, gameAssets, "widget/text_field", x, y, width, height, paint -> {
-            paint.fill(x, y, x + width, y + height, 0xFF000000);
-            paint.fill(x + 1, y + 1, x + width - 1, y + height - 1, 0xFF303030);
-        });
+        drawSprite(context, gameAssets, "widget/text_field", x, y, width, height);
         if (value != null && !value.isBlank()) {
             context.enableScissor(x + 4, y + 2, x + width - 4, y + height - 2);
             context.drawRichText(value, x + 4, y + Math.max(2, (height - TEXT_LINE_HEIGHT) / 2 + 1), 0xFFFFFFFF, true);
@@ -47,60 +36,52 @@ public final class MinecraftUiPreviewRenderer {
 
     static void drawCheckbox(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int size, boolean checked) {
         String sprite = checked ? "widget/checkbox_selected" : "widget/checkbox";
-        drawSprite(context, gameAssets, sprite, x, y, size, size, paint -> {
-            paint.fill(x, y, x + size, y + size, 0xFF000000);
-            paint.fill(x + 1, y + 1, x + size - 1, y + size - 1, checked ? 0xFF55AA55 : 0xFF303030);
-            if (checked) {
-                paint.drawText("x", x + 5, y + 4, 0xFFFFFFFF, true);
-            }
-        });
+        drawSprite(context, gameAssets, sprite, x, y, size, size);
     }
 
     static void drawSlider(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y, int width, int height, float percent, String label, boolean hovered) {
-        drawSprite(context, gameAssets, hovered ? "widget/slider_highlighted" : "widget/slider", x, y, width, height,
-            paint -> paint.fill(x, y + height / 2 - 1, x + width, y + height / 2 + 1, 0xFF808080));
+        drawSprite(context, gameAssets, hovered ? "widget/slider_highlighted" : "widget/slider", x, y, width, height);
         int knobWidth = 8;
         int knobX = x + Math.round((width - knobWidth) * Math.clamp(percent, 0f, 1f));
-        drawSprite(context, gameAssets, hovered ? "widget/slider_handle_highlighted" : "widget/slider_handle", knobX, y, knobWidth, height,
-            paint -> drawButton(paint, gameAssets, knobX, y, knobWidth, height, "", hovered));
+        drawSprite(context, gameAssets, hovered ? "widget/slider_handle_highlighted" : "widget/slider_handle", knobX, y, knobWidth, height);
         context.enableScissor(x + 4, y, x + width - 4, y + height);
         drawCenteredRichText(context, label, x, y + (height - TEXT_LINE_HEIGHT) / 2 + 1, width, 0xFFFFFFFF, true);
         context.disableScissor();
     }
 
-    private static boolean drawLiveAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
+    private static void drawLiveAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
         if (width <= 0 || height <= 0 || regionWidth <= 0 || regionHeight <= 0) {
-            return true;
+            return;
         }
         if (gameAssets == null) {
-            return false;
+            return;
         }
         Object nativeIdentifier = gameAssets.getNativeIdentifier(reference);
         if (nativeIdentifier != null && context.drawNativeTexture(nativeIdentifier, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight)) {
-            return true;
+            return;
         }
         Identifier imageId = gameAssets.getImageId(reference);
         if (imageId != null && u == 0 && v == 0 && regionWidth == textureWidth && regionHeight == textureHeight) {
             context.drawPixelArt(imageId, x, y, width, height);
-            return true;
+            return;
         }
         Identifier regionId = gameAssets.getImageRegionId(reference, u, v, regionWidth, regionHeight);
         if (regionId == null) {
-            return false;
+            return;
         }
         context.drawPixelArt(regionId, x, y, width, height);
-        return true;
     }
 
-    static void drawSprite(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height, Consumer<IDrawContext> fallback) {
+    static void drawSprite(IDrawContext context, MinecraftGameAssets gameAssets, String sprite, int x, int y, int width, int height) {
+        if (gameAssets == null) return;
         MinecraftAssetReference reference = gameAssets.asset("minecraft", "textures/gui/sprites/" + sprite + ".png");
         MinecraftGameAssets.ImageDimensions dimensions = gameAssets.getImageDimensions(reference);
         int sourceWidth = dimensions != null ? dimensions.width() : width;
         int sourceHeight = dimensions != null ? dimensions.height() : height;
-        drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, sourceWidth, sourceHeight, sourceWidth, sourceHeight, fallback);
+        drawAssetRegion(context, gameAssets, reference, x, y, width, height, 0, 0, sourceWidth, sourceHeight, sourceWidth, sourceHeight);
     }
 
-    public static void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight, Consumer<IDrawContext> fallback) {
+    public static void drawAssetRegion(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
         if (gameAssets != null && width > 0 && height > 0 && textureWidth > 0 && textureHeight > 0) {
             Identifier image = gameAssets.getImageId(reference);
             if (image != null) {
@@ -111,24 +92,19 @@ public final class MinecraftUiPreviewRenderer {
                 return;
             }
             if (gameAssets.pending(reference)) {
-                context.drawGameTexture(gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback);
+                context.drawGameTexture(gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, null);
                 return;
             }
         }
         if (!PaintFragment.isRecording(context)) {
-            if (!drawLiveAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight) && fallback != null) {
-                fallback.accept(context);
-            }
+            drawLiveAssetRegion(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
             return;
         }
         if (width <= 0 || height <= 0 || regionWidth <= 0 || regionHeight <= 0) return;
-        if (gameAssets == null) {
-            if (fallback != null) fallback.accept(context);
-            return;
-        }
+        if (gameAssets == null) return;
         Object nativeIdentifier = gameAssets.getNativeIdentifier(reference);
         if (nativeIdentifier == null) {
-            drawAssetFallback(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback);
+            drawAssetImage(context, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
             return;
         }
         Identifier image = imageRegion(gameAssets, reference, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
@@ -140,15 +116,14 @@ public final class MinecraftUiPreviewRenderer {
         }
         PaintFragment alternative = new PaintFragment();
         alternative.prepare(context, 1, 0, 0, width, height,
-            paint -> drawAssetFallback(paint, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight, fallback));
+            paint -> drawAssetImage(paint, gameAssets, reference, x, y, width, height, u, v, regionWidth, regionHeight, textureWidth, textureHeight));
         PaintFragment.drawNative(context, new PaintFragment.NativeDraw.Texture(nativeIdentifier, x, y, width, height, u, v,
             regionWidth, regionHeight, textureWidth, textureHeight, alternative));
     }
 
-    private static void drawAssetFallback(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight, Consumer<IDrawContext> fallback) {
+    private static void drawAssetImage(IDrawContext context, MinecraftGameAssets gameAssets, MinecraftAssetReference reference, int x, int y, int width, int height, int u, int v, int regionWidth, int regionHeight, int textureWidth, int textureHeight) {
         Identifier image = imageRegion(gameAssets, reference, u, v, regionWidth, regionHeight, textureWidth, textureHeight);
         if (image != null) context.drawPixelArt(image, x, y, width, height);
-        else if (fallback != null) fallback.accept(context);
     }
 
     private static Identifier imageRegion(MinecraftGameAssets assets, MinecraftAssetReference reference, int u, int v, int width, int height, int textureWidth, int textureHeight) {

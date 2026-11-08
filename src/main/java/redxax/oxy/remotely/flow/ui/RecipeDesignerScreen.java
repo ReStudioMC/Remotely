@@ -18,8 +18,6 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
-import restudio.rescreen.render.Render;
-import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.CompactBindingWidget;
@@ -446,37 +444,11 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         recipePreviewY = viewY;
         recipePreviewScale = scale;
         recipePreviewLayout = layout;
-        if (reference == null) {
-            drawRecipeFallbackPanel(context, layout, viewX, viewY, viewWidth, viewHeight, muted, scale);
-        } else {
-            MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight, 0, 0, textureWidth, textureHeight, 256, 256,
-                paint -> drawRecipeFallbackPanel(paint, layout, viewX, viewY, viewWidth, viewHeight, muted, scale));
+        if (reference != null) {
+            MinecraftUiPreviewRenderer.drawAssetRegion(context, gameAssets, reference, viewX, viewY, viewWidth, viewHeight, 0, 0, textureWidth, textureHeight, 256, 256);
         }
         drawRecipeSlotHighlights(context, recipeType, layout, viewX, viewY, scale);
         drawRecipeStationItems(context, recipeType, layout, viewX, viewY, scale);
-    }
-
-    protected void drawRecipeFallbackPanel(IDrawContext context, RecipeStationLayout layout, int viewX, int viewY, int viewWidth, int viewHeight, int muted, int scale) {
-        int border = ThemeManager.getColor(ThemeColor.innerBorder);
-        for (RecipeSlotTarget target : recipeSlotTargets(normalizedRecipeType(), layout)) {
-            int[] point = target.point();
-            if (point == null || point.length < 2) {
-                continue;
-            }
-            int left = viewX + point[0] * scale;
-            int top = viewY + point[1] * scale;
-            int size = 16 * scale;
-            Render.drawLayeredInnerBorder(context, left, top, size, size, ThemeManager.getColor(ThemeColor.elementBackground), border);
-        }
-        if (layout.ingredients().length > 0 && layout.output() != null && layout.output().length >= 2) {
-            int[] input = layout.ingredients()[0];
-            int[] output = layout.output();
-            int centerY = viewY + (input[1] * scale) + 8 * scale;
-            int lineHeight = Math.max(1, scale);
-            int startX = viewX + (input[0] + 24) * scale;
-            int endX = viewX + (output[0] - 8) * scale;
-            context.fill(startX, centerY, endX, centerY + lineHeight, muted);
-        }
     }
 
     protected boolean handleRecipePreviewClick(int mouseX, int mouseY, int button) {

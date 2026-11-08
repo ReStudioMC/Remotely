@@ -36,7 +36,6 @@ import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
-import restudio.rescreen.render.Render;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -1346,10 +1345,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private void drawWarningButton(IDrawContext context, MinecraftGameAssets gameAssets, int x, int y) {
-        MinecraftUiPreviewRenderer.drawSprite(context, gameAssets, "dialog/warning_button", x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE, paint -> {
-            Render.drawLayeredInnerBorder(paint, x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE, 0xFF404040, 0xFF000000);
-            paint.drawText("!", x + 8, y + 6, 0xFFFFFF55, true);
-        });
+        MinecraftUiPreviewRenderer.drawSprite(context, gameAssets, "dialog/warning_button", x, y, WARNING_BUTTON_SIZE, WARNING_BUTTON_SIZE);
     }
 
     private int drawBody(IDrawContext context, MinecraftGameAssets gameAssets, JsonObject body, int index, int x, int y, int contentWidth) {
