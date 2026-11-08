@@ -165,20 +165,19 @@ final class PlayerDashboard {
         List<String> trendOptions = List.of("Play Time", "Sessions");
         trendMetric = new DropDownWidget.Builder<>(trendOptions).size(112, 14).animateElevation(false)
                 .onSelectionChanged(value -> { metricIndex = switch (value) { case "Players" -> 1; case "Joins" -> 2; case "Peak Online" -> 3; case "Sessions" -> 4; default -> 0; }; renderTrend(); }).build();
-        trend.setHeight(150);
+        trend.setHeight(180);
+        trend.setTitle("Daily Play Time");
         trend.setHeaderWidget(trendMetric);
-        trend.setPointHintsEnabled(false);
-        trend.setOnSelect(point -> { selectDay(Long.parseLong(point.key())); inspectPoint(point); });
+        trend.setOnSelect(point -> selectDay(Long.parseLong(point.key())));
         List<String> rhythmOptions = List.of("Hours", "Weekdays");
         rhythmMetric = new DropDownWidget.Builder<>(rhythmOptions).size(112, 14).animateElevation(false)
                 .onSelectionChanged(value -> { rhythmIndex = rhythmOptions.indexOf(value); renderRhythm(); }).build();
-        rhythm.setHeight(150);
+        rhythm.setHeight(180);
+        rhythm.setTitle("Activity By Hour");
         rhythm.setHeaderWidget(rhythmMetric);
-        rhythm.setPointHintsEnabled(false);
-        rhythm.setOnSelect(this::inspectPoint);
         rhythm.setMinimumSpacing(12);
         rhythm.setValueFormatter(PlayerDashboard::axisTime);
-        charts = new TitledRowWidget.Builder().gap(0).fieldSpacing(4).minFieldWidth(230)
+        charts = new TitledRowWidget.Builder().gap(0).fieldSpacing(4).minFieldWidth(320)
                 .addField("", trend)
                 .addField("", rhythm).width(600).autoHeight().build();
         sessionMore = more("Load More", () -> { sessionLimit += 40; tables(); });
@@ -189,12 +188,11 @@ final class PlayerDashboard {
                 .selectedItem("Lifetime Play Time").size(112, 14).animateElevation(false).onSelectionChanged(value -> { leaderLimit = 5; renderLeaderboard(); renderStats(); }).build();
         statisticMetric = new DropDownWidget.Builder<>(List.of("Blocks Mined", "Items Crafted", "Mobs Killed", "Items Used"))
                 .size(112, 14).animateElevation(false).onSelectionChanged(value -> renderStats()).build();
-        breakdown.setHeight(130);
+        breakdown.setHeight(160);
+        breakdown.setTitle("Blocks Mined");
         breakdown.setStyle(LineGraphWidget.Style.BAR);
         breakdown.setMinimumSpacing(62);
         breakdown.setHeaderWidget(statisticMetric);
-        breakdown.setPointHintsEnabled(false);
-        breakdown.setOnSelect(this::inspectPoint);
         RowWidget filters = new RowWidget.Builder().addWidget(timelineSearch).addWidget(eventFilter).addWidget(activityDetails).addWidget(clearDay)
                 .padding(4).size(600, 18).build();
         filters.setFixedWidth(eventFilter, () -> 116);
@@ -205,7 +203,7 @@ final class PlayerDashboard {
         rankingHeader.setHeight(18);
         rankingHeader.setClickableSurface(false);
         rankingControls = new PopupWidget.PopupRow.Builder("", rankingHeader).minHeight(18).build();
-        breakdownRow = new PopupWidget.PopupRow.Builder("", breakdown).minHeight(130).build();
+        breakdownRow = new PopupWidget.PopupRow.Builder("", breakdown).minHeight(160).build();
         serverOverviewRows = List.of(new PopupWidget.PopupRow.Builder("", serverSummary).minHeight(32).build(),
                 new PopupWidget.PopupRow.Builder("", serverDetails).minHeight(20).build());
         playerOverviewRows = List.of(new PopupWidget.PopupRow.Builder("", playerSummary).minHeight(32).build());
@@ -216,7 +214,7 @@ final class PlayerDashboard {
         history.setRows(List.of(row("loading-sessions", "Loading Activity", false).row()));
         statistics.setRows(List.of(coverageRow));
         renderLeaderboard();
-        container.replaceWidgets(List.of(overview, historyNotice, history, charts, statistics));
+        container.replaceWidgets(List.of(overview, charts, historyNotice, history, statistics));
         renderLayout();
     }
 
@@ -572,7 +570,7 @@ final class PlayerDashboard {
                 DAY_LABEL.format(Instant.ofEpochMilli(item.start())),
                 switch (metricIndex) { case 0 -> item.playTime(); case 1 -> item.players(); case 2 -> item.joins(); case 4 -> item.details().sessions(); default -> item.peak(); },
                 DATE.format(Instant.ofEpochMilli(item.start())) + "\n" + PlayerDetails.duration(item.playTime()) + " Play Time\n"
-                        + (server() ? item.players() + " Players · " + item.joins() + " Joins · Peak " + item.peak() : item.details().sessions() + " Recorded Sessions") + "\nClick To Inspect Sessions", dayDetails.get(item.start()))).toList());
+                        + (server() ? item.players() + " Players · " + item.joins() + " Joins · Peak " + item.peak() : item.details().sessions() + " Recorded Sessions") + "\nClick To Filter Timeline", dayDetails.get(item.start()))).toList());
         trend.setSelectedKey(day == 0 ? "" : Long.toString(day));
         clearDay.setActive(day != 0);
         clearDay.setHint(day == 0 ? "No Day Filter" : "Clear " + DATE.format(Instant.ofEpochMilli(day)));
@@ -597,8 +595,13 @@ final class PlayerDashboard {
             for (int other = 0; other < (rhythmIndex == 0 ? 7 : 24); other++) total += report.hours().get(rhythmIndex == 0 ? other * 24 + index : index * 24 + other);
             String name = rhythmIndex == 0 ? String.format(Locale.ROOT, "%02d:00", index) : names[index];
             if (total > busiest) { busiest = total; favorite = name; }
+            List<PlayerAnalytics.TimeRank> leaders = (rhythmIndex == 0 ? report.hourLeaders() : report.weekdayLeaders()).get(index);
+            List<LineGraphWidget.Detail> rows = leaders.stream().map(rank -> new LineGraphWidget.Detail(screen.playerFace(rank.player()),
+                    rank.name() + " · " + PlayerDetails.duration(rank.playTime()))).toList();
             points.add(new LineGraphWidget.Point(Integer.toString(index), rhythmIndex == 0 ? Integer.toString(index) : name.substring(0, 3), total,
-                    name + "\n" + PlayerDetails.duration(total) + " Combined Player Time"));
+                    name + "\n" + PlayerDetails.duration(total) + " Combined Player Time",
+                    new LineGraphWidget.Breakdown(name, PlayerDetails.duration(total), "Local Time", rangeLabel(),
+                            server() ? "Combined Player Time" : "Recorded Player Time", rows)));
         }
         rhythm.setTitle(rhythmIndex == 0 ? "Activity By Hour" : "Activity By Weekday");
         rhythm.setStyle(LineGraphWidget.Style.BAR);
@@ -1018,7 +1021,10 @@ final class PlayerDashboard {
         breakdown.setTitle(title);
         breakdown.setSummary("Top " + items.size() + " · All Time");
         breakdown.setPoints(items.stream().map(value -> new LineGraphWidget.Point(value.key(), PlayerDetails.label(value.id()), value.value(),
-                PlayerDetails.label(value.id()) + "\n" + statValue(value) + " " + title)).toList());
+                PlayerDetails.label(value.id()) + "\n" + statValue(value) + " " + title,
+                new LineGraphWidget.Breakdown(PlayerDetails.label(value.id()), statValue(value), title, "All Time",
+                        "Saved Player Statistics", List.of()),
+                value.category().equals("minecraft:killed") ? LineGraphWidget.Visual.entity(value.id()) : LineGraphWidget.Visual.item(value.id()))).toList());
         breakdownSource = recordedStats;
         breakdownQuery = query;
         breakdownMetric = selected;
@@ -1115,29 +1121,6 @@ final class PlayerDashboard {
         Row entry = row("inspection-" + key, name, true, 18);
         setValue(entry.value(), value);
         return entry.row();
-    }
-
-    private void inspectPoint(LineGraphWidget.Point point) {
-        List<PopupWidget.PopupRow> entries = new ArrayList<>();
-        LineGraphWidget.Breakdown detail = point.breakdown();
-        if (detail != null) {
-            Row summary = row("inspection-summary", detail.title(), false);
-            summary.widget().setDescription(detail.value() + " · " + detail.count());
-            entries.add(summary.row());
-            Row period = row("inspection-period", detail.subtitle(), false);
-            period.widget().setDescription(detail.description());
-            entries.add(period.row());
-            int index = 0;
-            for (LineGraphWidget.Detail player : detail.rows()) {
-                Row entry = row("inspection-leader-" + index++, player.label(), false, 18);
-                entry.widget().setGeneratedIcon(player.icon());
-                entries.add(entry.row());
-            }
-        } else {
-            String[] lines = point.hint().isBlank() ? new String[]{point.label(), Long.toString(Math.round(point.value()))} : point.hint().split("\n");
-            for (int index = 0; index < lines.length; index++) entries.add(row("inspection-value-" + index, lines[index], false, 18).row());
-        }
-        inspect("Activity Details", entries);
     }
 
     private void inspect(String title, List<PopupWidget.PopupRow> entries) {

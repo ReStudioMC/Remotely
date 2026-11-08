@@ -78,8 +78,10 @@ public final class PlayerAnalytics implements AutoCloseable {
     }
     public record Day(long start, int players, int joins, long playTime, int peak, DayDetails details) {}
     public record Rank(UUID player, String name, long playTime, int sessions, long lastSeen) {}
+    public record TimeRank(UUID player, String name, long playTime) {}
     public record Report(int active, int newcomers, int returning, int sessions, long playTime, long average, long median, long longest, int peak,
-                         int retained, int eligible, List<Day> days, List<Rank> ranks, List<Session> visits, List<Event> events, List<Long> hours, long since, long until) {}
+                         int retained, int eligible, List<Day> days, List<Rank> ranks, List<Session> visits, List<Event> events, List<Long> hours,
+                         List<List<TimeRank>> hourLeaders, List<List<TimeRank>> weekdayLeaders, long since, long until) {}
 
     private final IPlayerHistoryProvider history;
     private final Function<UUID, PlayerDossier> dossiers;
@@ -757,11 +759,15 @@ public final class PlayerAnalytics implements AutoCloseable {
         Map<UUID, Long> lasts = new HashMap<>();
         List<Long> durations = new ArrayList<>();
         long[] hours = new long[168];
+        Map<UUID, String> names = new HashMap<>();
+        List<Map<UUID, Long>> periods = new ArrayList<>();
+        for (int index = 0; index < 31; index++) periods.add(new HashMap<>());
         for (Session session : selected) {
             long start = Math.max(since, session.start());
             long end = end(session, now);
             if (end <= start) continue;
             long duration = end - start;
+            names.put(session.player(), session.name());
             durations.add(duration);
             active.add(session.player());
             times.merge(session.player(), duration, Long::sum);
@@ -772,7 +778,10 @@ public final class PlayerAnalytics implements AutoCloseable {
                 ZonedDateTime hour = Instant.ofEpochMilli(cursor).atZone(zone);
                 long next = Math.min(end, hour.withMinute(0).withSecond(0).withNano(0).plusHours(1).toInstant().toEpochMilli());
                 if (next <= cursor) break;
-                hours[(hour.getDayOfWeek().getValue() - 1) * 24 + hour.getHour()] += next - cursor;
+                int weekday = hour.getDayOfWeek().getValue() - 1;
+                hours[weekday * 24 + hour.getHour()] += next - cursor;
+                periods.get(hour.getHour()).merge(session.player(), next - cursor, Long::sum);
+                periods.get(24 + weekday).merge(session.player(), next - cursor, Long::sum);
                 cursor = next;
             }
         }
@@ -820,8 +829,13 @@ public final class PlayerAnalytics implements AutoCloseable {
                 .map(person -> new Rank(person.id(), person.name(), times.getOrDefault(person.id(), 0L), counts.getOrDefault(person.id(), 0), lasts.getOrDefault(person.id(), 0L)))
                 .sorted(Comparator.comparingLong(Rank::playTime).reversed()).toList();
         List<Event> events = snapshot.events().stream().filter(event -> (player == null || player.equals(event.player())) && event.time() >= since && event.time() <= now).toList();
+        List<List<TimeRank>> leaders = periods.stream().map(period -> period.entrySet().stream()
+                .map(entry -> new TimeRank(entry.getKey(), names.get(entry.getKey()), entry.getValue()))
+                .sorted(Comparator.comparingLong(TimeRank::playTime).reversed().thenComparing(TimeRank::name).thenComparing(TimeRank::player))
+                .limit(3).toList()).toList();
         return new Report(active.size(), newcomers, active.size() - newcomers, selected.size(), total, durations.isEmpty() ? 0L : total / durations.size(), median,
-                durations.isEmpty() ? 0L : durations.getLast(), peak(selected, since, now), retained, eligible, List.copyOf(daily), ranks, selected, events, Arrays.stream(hours).boxed().toList(), since, now);
+                durations.isEmpty() ? 0L : durations.getLast(), peak(selected, since, now), retained, eligible, List.copyOf(daily), ranks, selected, events,
+                Arrays.stream(hours).boxed().toList(), List.copyOf(leaders.subList(0, 24)), List.copyOf(leaders.subList(24, 31)), since, now);
     }
 
     private static long end(Session session, long now) { return session.end() <= 0 ? now : Math.min(now, session.end()); }

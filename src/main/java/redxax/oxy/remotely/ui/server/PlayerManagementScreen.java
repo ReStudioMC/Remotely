@@ -28,6 +28,8 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.ui.widgets.management.PlayerModelPreviewWidget;
 import restudio.rebase.ui.widgets.ViewSwitcherWidget;
 import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.platform.input.ReKey;
+import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -977,9 +979,19 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         super.removed();
     }
 
+    @Override public boolean keyPressed(ReKeyEvent event) {
+        if (super.keyPressed(event)) return true;
+        if (event.key() != ReKey.ESCAPE) return false;
+        close();
+        return true;
+    }
+
     @Override public void close() {
+        if (isDesktopWindow()) {
+            DesktopWindowsOverlay overlay = ScreenManager.getInstance().getDesktopWindowsOverlay();
+            if (overlay != null && overlay.requestCloseWindowForScreen(this)) return;
+        }
         disposePlayer();
-        if (isDesktopWindow()) { super.close(); return; }
         if (RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) { RemotelyClient.INSTANCE.getHost().openParentScreen(this, parent); return; }
         if (parent instanceof Screen screen) { ScreenManager.getInstance().setScreen(screen); return; }
         super.close();
