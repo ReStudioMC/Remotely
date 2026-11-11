@@ -5728,7 +5728,7 @@ public class ReSyncFlowClient {
         if (attempt > MAX_TYPED_MUTATION_RECOVERY_REPLAYS) {
             scheduledTypedMutationRecoveries.remove(pending.requestId());
             if (retainTypedTransportMutation(pending)) {
-                notifyError("ReSync Resource Update Awaits Recovery. Reconnect To Check Its Result.");
+                logger().operation("Resource Recovery").warn("ReSync Resource Update Awaits Recovery. Reconnect To Check Its Result.");
             }
             return;
         }
@@ -5755,7 +5755,7 @@ public class ReSyncFlowClient {
         } catch (RuntimeException exception) {
             scheduledTypedMutationRecoveries.remove(pending.requestId());
             if (retainTypedTransportMutation(pending)) {
-                notifyError("ReSync Resource Update Awaits Recovery. Reconnect To Check Its Result.");
+                logger().operation("Resource Recovery").warn("ReSync Resource Update Awaits Recovery. Reconnect To Check Its Result.");
             }
         }
     }
@@ -20907,7 +20907,7 @@ public class ReSyncFlowClient {
             }
             if (query != null && (query.cancelled || query.generation != generation || !query.retained.sameRequest(retained))
                 || query == null && mutationStatusQueries.size() >= 256) {
-                notifyError("Resource Recovery Is Busy. Reconnect To Check Its Original Request: " + retained.mutationId());
+                logger().operation("Resource Recovery").warn("Resource Recovery Is Busy. Reconnect To Check Its Original Request: " + retained.mutationId());
                 return null;
             }
             if (query == null) {
@@ -21057,7 +21057,7 @@ public class ReSyncFlowClient {
                 settlement.awaitingRecovery = true;
             }
         } else settlement.retirement.fail(failure);
-        notifyError((settlement.accepted != null && settlement.logical.isDone()
+        logger().operation("Resource Recovery").warn((settlement.accepted != null && settlement.logical.isDone()
             ? "Saved Resource Recovery Is Pending. Reconnect To Finish: "
             : "Resource Change Recovery Could Not Be Completed. Reconnect To Check Its Original Request: ")
             + query.retained.mutationId());
@@ -21176,7 +21176,7 @@ public class ReSyncFlowClient {
     private void recoverStoredMutation(UUID mutationId, int generation, int attempt) {
         if (!isConnectionReadyGeneration(generation)) return;
         if (!resourceAuthoringAvailable() || !typedMutationAuthorityReady()) {
-            notifyError("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + mutationId);
+            logger().operation("Resource Recovery").warn("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + mutationId);
             return;
         }
         catalogPublicationCache.retainedMutation(mutationId).whenComplete((retained, failure) -> {
@@ -21377,7 +21377,7 @@ public class ReSyncFlowClient {
                     resolve ? storedMutationResolution(retained, original) : null);
             }
         } catch (RuntimeException failure) {
-            notifyError("Original Resource Change Could Not Be Recovered: " + retained.mutationId());
+            logger().operation("Resource Recovery").warn("Original Resource Change Could Not Be Recovered: " + retained.mutationId());
             return Async.failed(failure);
         }
         boolean recovered = !mutationStores.containsKey(retained.mutationId());
@@ -21416,7 +21416,7 @@ public class ReSyncFlowClient {
                     response.authorityEpoch(), recoveryCatalogKey).thenAccept(retired -> {
                         settleStoredMutationFailure(retained,
                             Objects.toString(control.values().get("reason"), "Original Resource Change Was Rejected"));
-                        if (recovered) notifyStoredMutationRecovery(retained, generation, false);
+                        if (recovered) logStoredMutationRecovery(retained, generation, false);
                     });
                 AcceptedMutation accepted = new AcceptedMutation(Long.parseLong((String) control.values().get("revision")),
                     retained.mutationId(), new ContentHash((String) control.values().get("payloadHash")),
@@ -21435,7 +21435,7 @@ public class ReSyncFlowClient {
                                 ReSyncResourceType.byTypeId(retained.resource().resourceType().value()),
                                 retained.resource().id(), retained.mutationId().toString());
                             published[0] = true;
-                            if (recovered) notifyStoredMutationRecovery(retained, generation, true);
+                            if (recovered) logStoredMutationRecovery(retained, generation, true);
                         }) && published[0];
                     });
                 return completed ? recovery.settlement.retirement
@@ -21444,13 +21444,11 @@ public class ReSyncFlowClient {
         });
     }
 
-    private void notifyStoredMutationRecovery(ReSyncCatalogPublicationCache.RetainedMutation retained,
+    private void logStoredMutationRecovery(ReSyncCatalogPublicationCache.RetainedMutation retained,
                                               int generation, boolean applied) {
         if (!isConnectionReadyGeneration(generation)) return;
-        FlowManager manager = client != null ? client.getFlowManager() : null;
-        executeCurrentServerUi(manager, () -> new Notification("Resource Recovery", retained.resource().resourceType().value()
-            + ":" + retained.resource().id() + " · " + (applied ? "Saved" : "Rejected"),
-            applied ? Notification.Type.INFO : Notification.Type.WARN));
+        logger().operation("Resource Recovery").with("resource", retained.resource().canonicalText())
+            .with("mutationId", retained.mutationId()).with("applied", applied).debug("Background resource recovery settled");
     }
 
     private Async<ProtocolEnvelope<Map<String, Object>>> loadStoredMutationHead(ServerResourceLocator resource,
@@ -21673,11 +21671,11 @@ public class ReSyncFlowClient {
     private void retryStoredMutation(ReSyncCatalogPublicationCache.RetainedMutation retained, int generation, int attempt) {
         if (!isConnectionReadyGeneration(generation)) return;
         if (attempt >= MAX_STORED_MUTATION_RECOVERY_ATTEMPTS) {
-            notifyError("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + retained.mutationId());
+            logger().operation("Resource Recovery").warn("Resource Change Is Awaiting Recovery. Reconnect To Check Its Original Request: " + retained.mutationId());
             return;
         }
         try { heartbeatScheduler.schedule(() -> recoverStoredMutation(retained.mutationId(), generation, attempt + 1), Duration.ofSeconds(responseWaitSeconds(2L))); }
-        catch (RuntimeException failure) { notifyError("Resource Recovery Could Not Be Scheduled. Reconnect To Retry"); }
+        catch (RuntimeException failure) { logger().operation("Resource Recovery").warn("Resource Recovery Could Not Be Scheduled. Reconnect To Retry"); }
     }
 
     private boolean retainTypedTransportMutation(PendingTypedResourceRequest pending) {
