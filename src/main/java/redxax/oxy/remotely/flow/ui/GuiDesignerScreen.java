@@ -2623,6 +2623,11 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
 
         @Override
+        protected boolean handlesMiddleClick() {
+            return handler != null;
+        }
+
+        @Override
         public void onClick(double mouseX, double mouseY, int button) {
             if (handler != null) {
                 handler.onClick(slot, button);

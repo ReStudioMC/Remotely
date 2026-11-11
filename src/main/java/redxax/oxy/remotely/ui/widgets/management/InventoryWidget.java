@@ -375,6 +375,13 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     }
 
     @Override
+    public boolean capturesMiddleDrag(ReMouseEvent event) {
+        if (event.button() != ReMouseButton.MIDDLE || !visible || !canManipulateInventory() || heldItem == null || !creative()) return false;
+        SlotSelection selection = findSelection(event.x(), event.y());
+        return selection != null && selection.commandSlot != null;
+    }
+
+    @Override
     public boolean mouseClicked(ReMouseEvent event) {
         if (visible && !closed && recovery.isVisible() && dispatchMouseClicked(recovery, event)) return true;
         if (!visible || !canManipulateInventory()) return false;

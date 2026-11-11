@@ -436,6 +436,11 @@ public class ReSyncMarketplaceScreen extends ReScreen {
             }
 
             @Override
+            public boolean handlesMiddleClick(ReSyncProjectMetadata.InstalledBundleEntry resource) {
+                return true;
+            }
+
+            @Override
             public void open(ReSyncProjectMetadata.InstalledBundleEntry resource, int button) {
                 openInstalledBundle(resource);
             }
