@@ -30,6 +30,7 @@ import restudio.rebase.controller.jvm.DesktopSshController;
 import restudio.rebase.controller.jvm.ControllerEnrollment;
 import restudio.rescreen.debug.Profiler;
 import restudio.rebase.backend.BackendFeatures;
+import restudio.rebase.backend.BackendUnavailable;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.feature.ServerScheduleFeature;
 import restudio.rebase.platform.jvm.ServerScheduleEngine;
@@ -68,6 +69,7 @@ import java.util.function.Supplier;
 import java.util.function.Function;
 import restudio.rebase.backend.BackendFactory;
 import restudio.rebase.backend.BackendConfig;
+import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.backend.impl.LocalBackend;
 import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.backend.impl.SshBackend;
@@ -819,8 +821,12 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         if (config == null || config.credentials == null) return BackendFeatures.empty();
         SshOwner current = sshControllers.get(config.credentials.get("hostId"));
         if (current == null) return BackendFeatures.empty();
-        if (!current.binding().current()) throw new IllegalStateException("Reconnect The Registered SSH Controller Before Opening This Server");
-        return current.controller().features(instance);
+        if (!current.binding().current()) throw new BackendUnavailable(new IllegalStateException("Reconnect The Registered SSH Controller Before Opening This Server"));
+        try {
+            return current.controller().features(instance);
+        } catch (ControllerProjection.Unavailable unavailable) {
+            throw new BackendUnavailable(unavailable);
+        }
     }
 
     private <T> ControllerCall<T> catalogCall(T input) {
