@@ -176,6 +176,31 @@ class ReSyncCatalogPublicationCacheTest {
         ReSyncCatalogPublicationCache.CachedPublication restored = second.latest(SERVER).orElseThrow();
         assertSame(publication, restored.publication());
         assertArrayEquals(canonicalBytes, restored.canonicalBytes());
+
+        CatalogPublicationBytes shared = restored.byteValue();
+        byte[] prefix = new byte[]{'{'};
+        CatalogPublicationBytes envelope = shared.surround(prefix, new byte[]{'}'});
+        byte[] flattened = envelope.copy();
+        prefix[0] = '[';
+        canonicalBytes[0] ^= 1;
+        assertTrue(envelope.matches(flattened));
+        assertEquals(new CatalogPublicationBytes(flattened), envelope);
+        assertEquals(new CatalogPublicationBytes(flattened).hashCode(), envelope.hashCode());
+        ReSyncStorage storage = ReSyncStorage.memory(namespace + "-binary");
+        storage.writeBytes("payload", flattened);
+        flattened[0] = '[';
+        assertTrue(envelope.matches(storage.readBytes("payload")));
+        assertEquals(new String(envelope.copy(), StandardCharsets.ISO_8859_1), storage.read("payload"));
+        byte[] high = new byte[]{0, 127, (byte) 128, (byte) 255};
+        storage.writeBytes("binary", high);
+        byte[] observed = storage.readBytes("binary");
+        observed[0] = 1;
+        assertArrayEquals(high, storage.readBytes("binary"));
+        storage.write("unicode", "Café 🌍");
+        storage.readBytes("unicode");
+        assertEquals("Café 🌍", storage.read("unicode"));
+        storage.write("payload", " \n\t");
+        assertTrue(new ReSyncCatalogPublicationCache(storage).latest(SERVER).isEmpty());
     }
 
     @Test

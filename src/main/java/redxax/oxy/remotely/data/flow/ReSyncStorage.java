@@ -5,6 +5,7 @@ import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.platform.Async;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -17,6 +18,15 @@ import java.util.function.Supplier;
 public interface ReSyncStorage extends KeyValueStore {
     String MUTATION_RECOVERY_KEY = "mutation-recovery.v1";
     String MUTATION_BODY_PREFIX = "mutation-body.v1.";
+
+    default byte[] readBytes(String key) {
+        String value = read(key);
+        return value == null ? null : value.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    default void writeBytes(String key, byte[] value) {
+        write(key, value == null ? null : new String(value, StandardCharsets.ISO_8859_1));
+    }
 
     default Async<Void> ready() {
         return Async.completed(null);

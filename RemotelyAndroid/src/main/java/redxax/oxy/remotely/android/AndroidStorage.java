@@ -21,12 +21,15 @@ import redxax.oxy.remotely.flow.registry.NodeDefinition;
 import restudio.rescreen.platform.Async;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.StringReader;
@@ -98,13 +101,91 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
     private boolean closed;
     private RuntimeException failure;
 
-    private record Entry(String value, int bytes) { }
+    private static final class Entry {
+        private String value;
+        private byte[] binary;
+        private final int bytes;
+
+        private Entry(String value, int bytes) {
+            this.value = value;
+            this.bytes = bytes;
+        }
+
+        private Entry(byte[] value, int limit) {
+            if (value.length > limit) throw new IllegalArgumentException("Resource Storage Value Is Too Large");
+            int size = value.length;
+            for (byte element : value) if (element < 0) size++;
+            if (size > limit) throw new IllegalArgumentException("Resource Storage Value Is Too Large");
+            bytes = size;
+            binary = value.clone();
+        }
+
+        private int bytes() { return bytes; }
+
+        private String value() {
+            if (value == null) value = serializedValue();
+            return value;
+        }
+
+        private String serializedValue() {
+            return value != null ? value : new String(binary, StandardCharsets.ISO_8859_1);
+        }
+
+        private byte[] binary() {
+            if (binary == null) {
+                byte[] encoded = value.getBytes(StandardCharsets.ISO_8859_1);
+                for (int index = 0; index < value.length(); index++) if (value.charAt(index) > 255) return encoded;
+                binary = encoded;
+                value = null;
+            }
+            return binary;
+        }
+
+        private Reader reader() {
+            return value != null ? new StringReader(value) : new InputStreamReader(new ByteArrayInputStream(binary), StandardCharsets.ISO_8859_1);
+        }
+
+        private boolean blank() {
+            if (value != null) return value.isBlank();
+            for (byte element : binary) if (!Character.isWhitespace((char) (element & 255))) return false;
+            return true;
+        }
+
+        private boolean matches(String text) {
+            if (value != null) return value.equals(text);
+            if (text == null || binary.length != text.length()) return false;
+            for (int index = 0; index < binary.length; index++) if ((binary[index] & 255) != text.charAt(index)) return false;
+            return true;
+        }
+
+        private boolean matches(byte[] data) {
+            if (binary != null) return Arrays.equals(binary, data);
+            if (data == null || value.length() != data.length) return false;
+            for (int index = 0; index < data.length; index++) if (value.charAt(index) != (data[index] & 255)) return false;
+            return true;
+        }
+
+        @Override
+        public boolean equals(Object object) {
+            if (this == object) return true;
+            if (!(object instanceof Entry other) || bytes != other.bytes) return false;
+            return other.value != null ? matches(other.value) : matches(other.binary);
+        }
+
+        @Override
+        public int hashCode() {
+            if (value != null) return value.hashCode();
+            int hash = 0;
+            for (byte element : binary) hash = 31 * hash + (element & 255);
+            return hash;
+        }
+    }
     private record Snapshot(long revision, Map<String, Entry> values, long bytes) { }
     private record Owner(long device, long inode, int uid, int mode) { }
     private record Marker(Owner owner, long bytes, long modified, long modifiedNanos, long changed, long changedNanos) { }
     private record Body(String key, String value) { }
     private record MutationStamp(String identity, long generation, String source, String legacy, List<Body> bodies) { }
-    private record Legacy(String source, boolean journal) { }
+    private record Legacy(Entry source, boolean journal) { }
     private record Parsed(String source, JsonElement value) { }
 
     public AndroidStorage(Path file) {
@@ -228,6 +309,28 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
     }
 
     @Override
+    public synchronized byte[] readBytes(String key) {
+        requireAccess();
+        if (key == null) return null;
+        Entry value = values().get(key);
+        if (value == null) validKey(key);
+        return value == null ? null : value.binary().clone();
+    }
+
+    @Override
+    public synchronized void writeBytes(String key, byte[] value) {
+        requireAccess();
+        String valid = validKey(key);
+        Entry previous = values().get(valid);
+        boolean same = previous == null ? value == null : previous.matches(value);
+        if ("payload".equals(valid) && readLegacyMutationJournal() != null && !same) {
+            throw new IllegalStateException("Original Resource Recovery Storage Must Be Retired Before Replacement");
+        }
+        if (same) return;
+        change(valid, value == null ? null : new Entry(value, valid.startsWith(MUTATION_BODY_PREFIX) ? BODY_LIMIT : SNAPSHOT_LIMIT));
+    }
+
+    @Override
     public synchronized void write(String key, String value) {
         requireAccess();
         String valid = validKey(key);
@@ -243,14 +346,19 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
 
     private void change(String key, String value) {
         Entry previous = values().get(key);
-        if (Objects.equals(previous == null ? null : previous.value(), value)) return;
-        int size = value == null ? 0 : textSize(value, key.startsWith(MUTATION_BODY_PREFIX) ? BODY_LIMIT : SNAPSHOT_LIMIT);
-        long total = (staged == null ? snapshot.bytes() : stagedBytes) - (previous == null ? 0 : previous.bytes()) + size;
+        if (previous == null ? value == null : previous.matches(value)) return;
+        change(key, value == null ? null : new Entry(value, textSize(value, key.startsWith(MUTATION_BODY_PREFIX) ? BODY_LIMIT : SNAPSHOT_LIMIT)));
+    }
+
+    private void change(String key, Entry value) {
+        Entry previous = values().get(key);
+        if (Objects.equals(previous, value)) return;
+        long total = (staged == null ? snapshot.bytes() : stagedBytes) - (previous == null ? 0 : previous.bytes()) + (value == null ? 0 : value.bytes());
         if (total > SNAPSHOT_LIMIT) throw new IllegalStateException("Resource Storage Snapshot Is Too Large");
         if (value != null && previous == null && values().size() >= KEY_LIMIT) throw new IllegalStateException("Resource Storage Has Too Many Keys");
         Map<String, Entry> changed = staged == null ? new LinkedHashMap<>(snapshot.values()) : staged;
         if (value == null) changed.remove(key);
-        else changed.put(key, new Entry(value, size));
+        else changed.put(key, value);
         if (staged == null) publish(new Snapshot(Math.incrementExact(snapshot.revision()), Map.copyOf(changed), total));
         else { stagedBytes = total; invalidate(); }
     }
@@ -353,7 +461,7 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
         Set<String> kept = bodyKeys(retained);
         List<String> removed = values().keySet().stream().filter(key -> key.startsWith(MUTATION_BODY_PREFIX) && !kept.contains(key)).toList();
         if (removed.isEmpty()) return;
-        if (staged != null) removed.forEach(key -> change(key, null));
+        if (staged != null) removed.forEach(key -> change(key, (String) null));
         else {
             Map<String, Entry> compacted = new LinkedHashMap<>(snapshot.values());
             long total = snapshot.bytes();
@@ -372,12 +480,11 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
     public synchronized String readLegacyMutationJournal() {
         requireAccess();
         Entry payload = values().get("payload");
-        String value = payload == null ? null : payload.value();
-        if (legacy != null && Objects.equals(legacy.source(), value)) return legacy.journal() ? value : null;
+        if (legacy != null && legacy.source() == payload) return legacy.journal() ? payload.value() : null;
         boolean journal = false;
         boolean catalog = false;
-        if (value != null && !value.isBlank()) {
-            try (JsonReader reader = new JsonReader(new StringReader(value))) {
+        if (payload != null && !payload.blank()) {
+            try (JsonReader reader = new JsonReader(payload.reader())) {
                 reader.beginObject();
                 while (reader.hasNext()) {
                     String name = reader.nextName();
@@ -391,8 +498,8 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
                 throw new IllegalStateException("Original Resource Recovery Storage Is Invalid", error);
             }
         }
-        legacy = new Legacy(value, journal);
-        return journal ? value : null;
+        legacy = new Legacy(payload, journal);
+        return journal ? payload.value() : null;
     }
 
     @Override
@@ -404,7 +511,7 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
     public synchronized void retireLegacyMutationJournal(String original, Object expected, Set<String> bodies) {
         requireMutationStamp(expected, bodies);
         if (original == null || !original.equals(readLegacyMutationJournal())) throw new IllegalStateException("Original Resource Recovery Storage Changed");
-        change("payload", null);
+        change("payload", (String) null);
     }
 
     private void publish(Snapshot next) {
@@ -440,13 +547,13 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
         viewRevision++;
         stampRevision = -1;
         Entry payload = values().get("payload");
-        if (legacy != null && !Objects.equals(legacy.source(), payload == null ? null : payload.value())) legacy = null;
+        if (legacy != null && legacy.source() != payload) legacy = null;
     }
 
     private void trimParsed() {
         parsed.entrySet().removeIf(entry -> {
             Entry replacement = snapshot.values().get(entry.getKey());
-            return replacement == null || !replacement.value().equals(entry.getValue().source());
+            return replacement == null || !replacement.matches(entry.getValue().source());
         });
     }
 
@@ -465,7 +572,7 @@ public final class AndroidStorage implements ReSyncStorage, AutoCloseable {
             writer.name("identity").value(identity);
             writer.name("revision").value(value.revision());
             writer.name("values").beginObject();
-            for (Map.Entry<String, Entry> entry : value.values().entrySet()) writer.name(entry.getKey()).value(entry.getValue().value());
+            for (Map.Entry<String, Entry> entry : value.values().entrySet()) writer.name(entry.getKey()).value(entry.getValue().serializedValue());
             writer.endObject().endObject();
         }
         return output.bytes.toByteArray();

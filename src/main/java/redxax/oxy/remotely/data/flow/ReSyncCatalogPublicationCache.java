@@ -1220,7 +1220,7 @@ public final class ReSyncCatalogPublicationCache {
         CachedPublication left = first.encoded();
         CachedPublication right = second.encoded();
         return left == right || left.key().equals(right.key()) && left.revision() == right.revision()
-            && Arrays.equals(left.encodedEntry, right.encodedEntry);
+            && left.encodedEntry.equals(right.encodedEntry);
     }
 
     private void publishShared(Map<String, Map<String, CachedPublication>> values) {
@@ -1287,11 +1287,13 @@ public final class ReSyncCatalogPublicationCache {
 
     private Map<String, Map<String, CachedPublication>> readDisk() {
         try {
-            String persisted = storage.read("payload");
-            if (persisted == null || persisted.isBlank()) {
-                return Map.of();
+            byte[] encoded = storage.readBytes("payload");
+            if (encoded == null || encoded.length == 0) return Map.of();
+            boolean blank = true;
+            for (byte value : encoded) {
+                if (!Character.isWhitespace((char) (value & 255))) { blank = false; break; }
             }
-            byte[] encoded = persisted.getBytes(StandardCharsets.ISO_8859_1);
+            if (blank) return Map.of();
             return encoded.length <= MAX_CACHE_BYTES ? decode(encoded) : null;
         } catch (RuntimeException exception) {
             return null;
@@ -1327,10 +1329,7 @@ public final class ReSyncCatalogPublicationCache {
                         throw new IllegalArgumentException("Catalog publication cache key is not bound to its server");
                     }
                     CachedPublication admitted = decodeSnapshot(serverId, key, validated, cacheEntry.getValue());
-                    byte[] entry = validated.canonicalBytes(cacheEntry.getValue());
-                    CachedPublication checked = new CachedPublication(serverId, key, admitted.revision(), entry);
-                    admitted.encoded = checked;
-                    checked.remember(admitted);
+                    admitted.encoded();
                     serverSnapshots.put(cacheEntry.getKey(), admitted);
                 } catch (RuntimeException invalid) {
                     continue;
@@ -1529,7 +1528,9 @@ public final class ReSyncCatalogPublicationCache {
                 firstSnapshot = false;
                 append(output, JsonValue.of(key).canonicalBytes());
                 output.write(':');
-                append(output, values.get(server).get(key).encoded().encodedEntry);
+                CatalogPublicationBytes entry = values.get(server).get(key).encoded().encodedEntry;
+                if (entry.length() > MAX_CACHE_BYTES - output.size()) throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
+                entry.appendTo(output);
                 if (output.size() > MAX_CACHE_BYTES) {
                     throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
                 }
@@ -1691,10 +1692,10 @@ public final class ReSyncCatalogPublicationCache {
             if (encoded != null && encoded.length > MAX_CACHE_BYTES) {
                 return false;
             }
-            String payload = encoded == null ? "" : new String(encoded, StandardCharsets.ISO_8859_1);
+            byte[] payload = encoded == null ? new byte[0] : encoded;
             if (storage.readLegacyMutationJournal() != null) retained();
-            storage.write("payload", payload);
-            return payload.equals(storage.read("payload"));
+            storage.writeBytes("payload", payload);
+            return Arrays.equals(payload, storage.readBytes("payload"));
         } catch (RuntimeException exception) {
             return false;
         }
@@ -1915,7 +1916,7 @@ public final class ReSyncCatalogPublicationCache {
         private final CatalogAuthoringPublication authoringPublication;
         private final List<String> authoringCapabilities;
         private final long revision;
-        private final byte[] encodedEntry;
+        private final CatalogPublicationBytes encodedEntry;
         private final boolean admitted;
         private WeakReference<CachedPublication> resident = new WeakReference<>(null);
         private CachedPublication encoded;
@@ -1965,7 +1966,7 @@ public final class ReSyncCatalogPublicationCache {
             encodedEntry = null;
         }
 
-        private CachedPublication(ServerId serverId, CatalogCacheKey key, long revision, byte[] encodedEntry) {
+        private CachedPublication(ServerId serverId, CatalogCacheKey key, long revision, CatalogPublicationBytes encodedEntry, CatalogPublicationBytes canonicalBytes) {
             this.serverId = serverId;
             this.key = key;
             this.revision = revision;
@@ -1973,7 +1974,7 @@ public final class ReSyncCatalogPublicationCache {
             admitted = false;
             publication = null;
             hydrationProjection = null;
-            canonicalBytes = null;
+            this.canonicalBytes = canonicalBytes;
             authoringPublication = null;
             authoringCapabilities = null;
         }
@@ -2024,10 +2025,13 @@ public final class ReSyncCatalogPublicationCache {
             }
             CachedPublication value = resident.get();
             if (value == null) {
-                value = decodeSnapshot(serverId, key, encodedEntry);
+                value = decodeSnapshot(serverId, key, encodedEntry.copy());
                 if (revision != value.revision()) {
                     throw new IllegalArgumentException("Catalog publication cache revision mismatch");
                 }
+                if (!canonicalBytes.equals(value.canonicalBytes)) throw new IllegalArgumentException("Catalog publication cache bytes mismatch");
+                value = new CachedPublication(serverId, key, value.publication, value.hydrationProjection, canonicalBytes,
+                    value.authoringPublication, value.authoringCapabilities, value.admitted);
                 value.encoded = this;
                 resident = new WeakReference<>(value);
             }
@@ -2054,17 +2058,9 @@ public final class ReSyncCatalogPublicationCache {
                     append(output, codec.encodeBytes(hydrationProjection));
                 }
                 append(output, ",\"publication\":".getBytes(StandardCharsets.UTF_8));
-                if (admitted) {
-                    if (canonicalBytes.length() > MAX_CACHE_BYTES - output.size()) {
-                        throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
-                    }
-                    canonicalBytes.appendTo(output);
-                } else {
-                    append(output, codec.encodeBytes(publication));
-                }
-                output.write('}');
-                if (output.size() > MAX_CACHE_BYTES) throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
-                encoded = new CachedPublication(serverId, key, revision, output.toByteArray());
+                CatalogPublicationBytes publicationBytes = admitted ? canonicalBytes : new CatalogPublicationBytes(codec.encodeBytes(publication));
+                if (publicationBytes.length() >= MAX_CACHE_BYTES - output.size()) throw new IllegalArgumentException("Catalog publication cache exceeds its retention limit");
+                encoded = new CachedPublication(serverId, key, revision, publicationBytes.surround(output.toByteArray(), new byte[]{'}'}), publicationBytes);
                 encoded.resident = new WeakReference<>(this);
             }
             return encoded;
@@ -2249,35 +2245,86 @@ public final class ReSyncCatalogPublicationCache {
 }
 
 final class CatalogPublicationBytes {
-    private final byte[] value;
+    private final byte[][] parts;
+    private final int length;
+    private volatile boolean hashed;
+    private int hash;
 
     CatalogPublicationBytes(byte[] value) {
-        this.value = Objects.requireNonNull(value, "Catalog publication bytes are required").clone();
+        parts = new byte[][]{Objects.requireNonNull(value, "Catalog publication bytes are required").clone()};
+        length = value.length;
+    }
+
+    private CatalogPublicationBytes(byte[] before, CatalogPublicationBytes value, byte[] after) {
+        parts = new byte[value.parts.length + 2][];
+        parts[0] = before.clone();
+        System.arraycopy(value.parts, 0, parts, 1, value.parts.length);
+        parts[parts.length - 1] = after.clone();
+        length = Math.addExact(Math.addExact(before.length, value.length), after.length);
+    }
+
+    CatalogPublicationBytes surround(byte[] before, byte[] after) {
+        return new CatalogPublicationBytes(before, this, after);
     }
 
     byte[] copy() {
-        return value.clone();
+        byte[] copy = new byte[length];
+        int offset = 0;
+        for (byte[] part : parts) {
+            System.arraycopy(part, 0, copy, offset, part.length);
+            offset += part.length;
+        }
+        return copy;
     }
 
     int length() {
-        return value.length;
+        return length;
     }
 
     void appendTo(ByteArrayOutputStream output) {
-        output.write(value, 0, value.length);
+        for (byte[] part : parts) output.write(part, 0, part.length);
     }
 
     boolean matches(byte[] bytes) {
-        return Arrays.equals(value, bytes);
+        if (bytes == null || length != bytes.length) return false;
+        if (parts.length == 1) return Arrays.equals(parts[0], bytes);
+        int offset = 0;
+        for (byte[] part : parts) {
+            for (byte element : part) if (element != bytes[offset++]) return false;
+        }
+        return true;
     }
 
     @Override
     public boolean equals(Object object) {
-        return this == object || object instanceof CatalogPublicationBytes other && Arrays.equals(value, other.value);
+        if (this == object) return true;
+        if (!(object instanceof CatalogPublicationBytes other) || length != other.length) return false;
+        int left = 0;
+        int right = 0;
+        int leftOffset = 0;
+        int rightOffset = 0;
+        while (left < parts.length && right < other.parts.length) {
+            byte[] a = parts[left];
+            byte[] b = other.parts[right];
+            int count = Math.min(a.length - leftOffset, b.length - rightOffset);
+            if (a != b || leftOffset != rightOffset) {
+                for (int index = 0; index < count; index++) if (a[leftOffset + index] != b[rightOffset + index]) return false;
+            }
+            leftOffset += count;
+            rightOffset += count;
+            if (leftOffset == a.length) { left++; leftOffset = 0; }
+            if (rightOffset == b.length) { right++; rightOffset = 0; }
+        }
+        return true;
     }
 
     @Override
     public int hashCode() {
-        return Arrays.hashCode(value);
+        if (hashed) return hash;
+        int result = 1;
+        for (byte[] part : parts) for (byte value : part) result = 31 * result + value;
+        hash = result;
+        hashed = true;
+        return result;
     }
 }
