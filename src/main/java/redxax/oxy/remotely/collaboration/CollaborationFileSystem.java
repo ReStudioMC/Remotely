@@ -324,7 +324,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             if (!target.active()) return Async.failed(new IllegalStateException("Collaboration Session Has Ended"));
             return writeBytes("file.create", path, chunk.bytes(), 0, offset[0], chunk.last()).thenApply(ignored -> {
                 offset[0] = next;
-                progress.accept(next, source.size());
+                if (progress != null) progress.accept(next, source.size());
                 return chunk.last();
             });
         }), () -> null);
@@ -358,7 +358,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
                 if (next > MAX_TRANSFER_BYTES) throw new IllegalArgumentException("Shared File Transfer Exceeds Its Size Limit");
                 return sink.write(chunk).thenApply(ignored -> {
                     offset[0] = next;
-                    progress.accept(next, -1L);
+                    if (progress != null) progress.accept(next, -1L);
                     return chunk.last();
                 });
             });
