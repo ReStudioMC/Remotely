@@ -17,6 +17,7 @@
         android:networkSecurityConfig="@xml/crash_network"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <meta-data android:name="restudio.diagnostics.capture" android:value="${diagnosticCaptures}" />
         <service
             android:name=".AndroidConnectionService"
             android:exported="false"

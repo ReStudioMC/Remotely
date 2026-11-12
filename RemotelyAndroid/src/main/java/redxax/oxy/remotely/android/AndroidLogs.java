@@ -53,6 +53,7 @@ final class AndroidLogs implements AutoCloseable {
     private final AtomicInteger events = new AtomicInteger();
     private final AtomicLong droppedEvents = new AtomicLong();
     private Application application;
+    private boolean captureEnabled;
     private boolean studioTraced;
     private boolean hiddenTraced;
     private boolean terminalTraced;
@@ -71,6 +72,7 @@ final class AndroidLogs implements AutoCloseable {
         if (AndroidDiagnostics.enabled(application)) {
             logs = new AndroidLogs();
             logs.application = application;
+            logs.captureEnabled = AndroidDiagnostics.captures(application);
             logs.listener = ReLog.listen(logs::record);
         }
         ReLog.initialize(new LogSettings("Remotely", application.getFilesDir().toPath().resolve("logs"), 7,
@@ -98,7 +100,7 @@ final class AndroidLogs implements AutoCloseable {
     }
 
     private void observeScreen(LogEvent event) {
-        if (!"Screen Changed".equals(event.message())) return;
+        if (!captureEnabled || !"Screen Changed".equals(event.message())) return;
         screen = String.valueOf(event.fields().get("to"));
         if (!studioTraced && screen.startsWith("ReSync Studio")) {
             studioTraced = true;
@@ -172,6 +174,7 @@ final class AndroidLogs implements AutoCloseable {
     }
 
     private void trace(String state) {
+        if (!captureEnabled || closed) return;
         File file = new File(application.getCacheDir(), "remotely-" + state + ".trace");
         boolean tracing = false;
         try {
@@ -211,6 +214,7 @@ final class AndroidLogs implements AutoCloseable {
     }
 
     private void traceHidden() {
+        if (!captureEnabled || closed) return;
         if (Presentation.active()) { hiddenSince = 0; return; }
         long now = SystemClock.elapsedRealtime();
         if (hiddenSince == 0) hiddenSince = now;
@@ -221,6 +225,7 @@ final class AndroidLogs implements AutoCloseable {
     }
 
     private void heap() {
+        if (!captureEnabled || closed) return;
         Runtime runtime = Runtime.getRuntime();
         if (runtime.totalMemory() - runtime.freeMemory() < HEAP_BYTES) return;
         heapDumped = true;

@@ -10,6 +10,13 @@ plugins {
 
 apply(from = project(":rescreen").file("gradle/shared-sources.gradle.kts"))
 
+val androidAssets = tasks.register<Sync>("prepareAndroidAssets") {
+    from(projectDir.resolve("../src/main/resources"))
+    exclude("agent/linux-amd64/remotely-agent")
+    into(layout.buildDirectory.dir("generated/shared/assets"))
+}
+tasks.named("preBuild") { dependsOn(androidAssets) }
+
 android {
     namespace = "redxax.oxy.remotely.android"
     compileSdk = 36
@@ -20,6 +27,7 @@ android {
         targetSdk = 36
         versionCode = 44
         versionName = "0.1-canonical27"
+        manifestPlaceholders["diagnosticCaptures"] = providers.gradleProperty("restudio.android.capture").orElse("false").get()
     }
 
     buildTypes {
@@ -40,7 +48,7 @@ android {
 
     sourceSets.named("main") {
         java.srcDir(layout.buildDirectory.dir("generated/shared/java"))
-        assets.srcDir("../src/main/resources")
+        assets.srcDir(androidAssets)
         resources.srcDir("../src/main/resources")
         resources.include("server-settings/**", "assets/**")
     }
