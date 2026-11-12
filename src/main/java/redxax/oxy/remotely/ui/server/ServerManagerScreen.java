@@ -2172,9 +2172,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     showSelectedServersMenu(widget, selectedInstances);
                     return;
                 }
-                activeContainer.clearSelection();
-                activeContainer.addSelectedWidget(widget);
-
                 showServerContextMenu(widget, widget.getItem());
             }
         }
@@ -2188,6 +2185,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
         ++contextMenuRequestGeneration;
         if (!isCurrentContextWidget(requestedTab, widget, server)) return;
+        activeContainer.clearSelection();
+        if (activeContainer.getWidgets().contains(widget)) activeContainer.addSelectedWidget(widget);
         boolean running = isServerActive(server);
         ServerScreenHost.ServerIdentity identity = host.identity(server);
         boolean isPanel = host.isPanel(server);
@@ -2243,9 +2242,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private boolean isCurrentContextWidget(TabsManager.Tab tab, DesktopIconWidget<ServerModels.ClientServerView> widget,
                                            ServerModels.ClientServerView server) {
-        return tab != null && tab == tabs().getActiveTab() && activeContainer == tab.getContainer()
-                && tab.getContainer() != null && tab.getContainer().getWidgets().contains(widget)
-                && tab.getContainer().getSelectedWidgets().contains(widget) && widget.getItem() == server;
+        Container container = tab.getContainer();
+        if (tab != tabs().getActiveTab() || container == null || container != activeContainer
+                || !widget.isVisible() || widget.getItem() != server) return false;
+        List<AnimatedWidget> widgets = container.getWidgets();
+        return widgets.contains(widget) || groupWidgets(widgets.stream())
+                .anyMatch(group -> group.isVisible() && group.isExpanded() && group.getMembers().contains(widget));
     }
 
     private ServerModels.ClientServerView knownServerView(String id) {
