@@ -207,6 +207,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private long callbackGeneration;
     private long networkFetchGeneration;
     private boolean networkRefreshRequired;
+    private Notification networkRefreshFailure;
+    private Notification restudioRefreshFailure;
     private List<DesktopGroup> instanceGroups = new ArrayList<>();
     private List<ServerScreenHost.NetworkView> networkViews = List.of();
     private ServerScreenHost.AccountIdentity networkViewsAccount;
@@ -747,6 +749,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void refreshForAuthStateChange() {
+        clearRefreshFailures();
         cancelServerLoads();
         clearLoadedTabs();
         directInventory.keySet().removeIf(tab -> "RESTUDIO_MARKER".equals(tab.getData()));
@@ -819,8 +822,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (failure == null && networks != null) {
                 networkViews = List.copyOf(networks);
                 networkViewsAccount = account;
-            } else if (failure != null) {
-                Notification.error("Network Refresh Failed", rootMessage(failure), failure);
+                if (networkRefreshFailure != null) networkRefreshFailure.dismiss();
+                networkRefreshFailure = null;
+            } else if (failure != null && !(failure instanceof Async.Cancellation) && networkRefreshFailure == null) {
+                networkRefreshFailure = Notification.error("Network Refresh Failed", rootMessage(failure), failure);
             }
             if (afterRefresh != null) {
                 afterRefresh.run();
@@ -2084,12 +2089,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     restudioInventoryRevision = inventory.revision();
                     applyRestudioServers(inventory.servers(), requestAccount);
                 }
-                Notification.error("ReStudio Servers Could Not Load", rootMessage(e), e);
+                if (restudioRefreshFailure == null) restudioRefreshFailure = Notification.error("ReStudio Servers Could Not Load", rootMessage(e), e);
                 if (restudioTab != null && restudioTab.getWidget() != null) {
                     restudioTab.getWidget().setAccent(ThemeManager.getAccent("danger"));
                 }
                 return;
             }
+            if (restudioRefreshFailure != null) restudioRefreshFailure.dismiss();
+            restudioRefreshFailure = null;
             ServerScreenHost.RestudioInventory inventory = serverHost().restudioInventory(requestAllUsers);
             if (inventory != null) {
                 restudioInventoryRevision = inventory.revision();
@@ -3888,8 +3895,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverHost().openModpackBrowser(this, host, "RESTUDIO_MARKER".equals(data));
     }
 
+    private void clearRefreshFailures() {
+        if (networkRefreshFailure != null) networkRefreshFailure.dismiss();
+        if (restudioRefreshFailure != null) restudioRefreshFailure.dismiss();
+        networkRefreshFailure = null;
+        restudioRefreshFailure = null;
+    }
+
     @Override
     public void removed() {
+        clearRefreshFailures();
         StartSources sources = searchSources;
         searchSources = null;
         if (sources != null) sources.detach(this);

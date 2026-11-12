@@ -153,7 +153,8 @@ public class ReStudioServerApi implements RemotelyServerApi {
         ReStudio studio = ReStudio.getInstance();
         if (studio == null || !studio.isAuthenticated() || studio.getApi() != delegate
                 || studio.getUserId() == null || studio.getUserId().isBlank() || studio.getSessionId() == null) {
-            return Async.failed(new IllegalStateException("Hosted Network Account Is Unavailable"));
+            return Async.failed("GET".equals(method) ? new Async.Cancellation()
+                    : new IllegalStateException("Hosted Network Account Is Unavailable"));
         }
         UUID sessionId = studio.getSessionId();
         String userId = studio.getUserId();
@@ -172,7 +173,7 @@ public class ReStudioServerApi implements RemotelyServerApi {
         return delegate.async().hostedNetworkRequest(method, "/hosted-networks/views" + ("/networks".equals(path) ? "" : path.substring("/networks".length())), content, requestKey)
                 .thenApply(response -> {
                     if (!current.getAsBoolean()) {
-                        throw new IllegalStateException("Hosted Network Account Changed");
+                        throw new Async.Cancellation();
                     }
                     JsonElement result = JsonTreeParser.parse(response);
                     if (requestKey != null) clearNetworkRequestKey(mutation, requestKey);

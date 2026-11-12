@@ -84,6 +84,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Consumer;
@@ -146,6 +147,8 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     private final Runnable networkChanged = () -> execute(() -> List.copyOf(networkListeners).forEach(Runnable::run));
     private volatile long generation;
     private long revision;
+    private final Set<Boolean> inventoryFailures = new LinkedHashSet<>();
+    private volatile boolean networksFailed;
     private String liveRevision = "";
     private LiveSession live;
     private AutoCloseable liveEvents;
@@ -156,7 +159,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     private ItemSelectorWidget fileSelector;
 
     private record Stamp(String subject, UUID session, String endpoint) { }
-    private record Inventory(Stamp stamp, RestudioInventory value) { }
+    private record Inventory(Stamp stamp, long generation, RestudioInventory value) { }
     private record Read(Stamp stamp, long generation, Async<List<ServerModels.ClientServerView>> result) { }
 
     public AndroidHost(AndroidReScreenView view, HttpTransport http, WebSocketTransport sockets,
@@ -174,7 +177,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         studio.addListener(authListener);
         fallback = scheduler.scheduleAtFixedRate(() -> execute(() -> {
             if (!authenticated() || instanceListeners.isEmpty() && networkListeners.isEmpty() && runtimeListeners.isEmpty()) return;
-            if (live == null || !live.connected()) invalidateInventory();
+            if (!inventoryFailures.isEmpty() || networksFailed || live == null || !live.connected()) invalidateInventory();
         }), Duration.ofSeconds(30), Duration.ofSeconds(30));
     }
 
@@ -212,6 +215,9 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
             Stamp next = stamp();
             if (next.equals(observedAuthority)) return;
             observedAuthority = next;
+            inventories.clear();
+            inventoryFailures.clear();
+            networksFailed = false;
             invalidateInventory();
             files.clear();
             closeTerminals();
@@ -225,12 +231,22 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
 
     private void invalidateInventory() {
         generation++;
-        inventories.clear();
         List.copyOf(reads.values()).forEach(read -> read.result().fail(new Async.Cancellation()));
         reads.clear();
         List.copyOf(instanceListeners).forEach(Runnable::run);
         List.copyOf(networkListeners).forEach(Runnable::run);
         List.copyOf(runtimeListeners).forEach(Runnable::run);
+        if (!authenticated()) return;
+        Set<Boolean> demanded = new LinkedHashSet<>(inventories.keySet());
+        demanded.addAll(inventoryFailures);
+        Stamp captured = stamp();
+        for (boolean allUsers : demanded) {
+            restudioServers(allUsers).whenComplete((servers, failure) -> {
+                if (failure == null) execute(() -> {
+                    if (current(captured)) List.copyOf(instanceListeners).forEach(Runnable::run);
+                });
+            });
+        }
     }
 
     private void observeLive() {
@@ -290,7 +306,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
     @Override public boolean supportsDesktopIntegrations() { return false; }
     @Override public boolean shouldCloseRootScreen() { return false; }
-    @Override public boolean authenticated() { return !closed && studio.isAuthenticated(); }
+    @Override public boolean authenticated() { return !closed && studio.isAuthenticated() && studio.authority() != null; }
     @Override public void setScreen(Screen screen) {
         if (screen != null) screen.enableNavigation();
         Screen current = getCurrentScreen();
@@ -363,10 +379,12 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
 
     @Override
     public Async<List<ServerModels.ClientServerView>> restudioServers(boolean allUsers) {
+        CompletableFuture<Boolean> ready = studio.whenSessionReady();
+        if (!ready.isDone()) return afterRestore(ready, () -> restudioServers(allUsers));
         if (!authenticated()) return Async.completed(List.of());
         Stamp captured = stamp();
         Inventory resident = inventories.get(allUsers);
-        if (resident != null && captured.equals(resident.stamp())) return Async.completed(resident.value().servers());
+        if (resident != null && resident.generation() == generation && captured.equals(resident.stamp())) return Async.completed(resident.value().servers());
         Read pending = reads.get(allUsers);
         if (pending != null && pending.generation() == generation && captured.equals(pending.stamp())) return pending.result();
         Async<List<ServerModels.ClientServerView>> result = Async.pending();
@@ -378,9 +396,10 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
                 return;
             }
             reads.remove(allUsers);
-            if (failure != null) { result.fail(failure); return; }
+            if (failure != null) { inventoryFailures.add(allUsers); result.fail(failure); return; }
+            inventoryFailures.remove(allUsers);
             List<ServerModels.ClientServerView> values = servers == null ? List.of() : List.copyOf(servers);
-            inventories.put(allUsers, new Inventory(captured, new RestudioInventory(++revision, allUsers, values)));
+            inventories.put(allUsers, new Inventory(captured, generation, new RestudioInventory(++revision, allUsers, values)));
             if (!allUsers) retainTerminalSources(values);
             result.complete(values);
         }));
@@ -436,7 +455,42 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         return value != null && current(value.stamp()) ? value.value() : null;
     }
     @Override public void reloadInstances() { invalidateInventory(); }
-    @Override public Async<List<NetworkView>> networks() { return api().hostedNetworkViews(); }
+    @Override public Async<List<NetworkView>> networks() {
+        CompletableFuture<Boolean> ready = studio.whenSessionReady();
+        if (!ready.isDone()) return afterRestore(ready, this::networks);
+        if (!authenticated()) return Async.completed(List.of());
+        Stamp captured = stamp();
+        return api().hostedNetworkViews().whenComplete((networks, failure) -> {
+            if (current(captured)) networksFailed = failure != null && !(failure instanceof Async.Cancellation);
+        });
+    }
+
+    private <T> Async<T> afterRestore(CompletableFuture<Boolean> ready, Supplier<Async<T>> request) {
+        UUID session = studio.getSessionId();
+        String endpoint = studio.getApi().getBaseUrl();
+        Async<T> result = Async.pending();
+        ready.whenComplete((restored, failure) -> execute(() -> {
+            if (closed || ready != studio.whenSessionReady() || session != null && !session.equals(studio.getSessionId())
+                    || !endpoint.equals(studio.getApi().getBaseUrl())) {
+                result.fail(new Async.Cancellation());
+                return;
+            }
+            if (failure != null) {
+                result.fail(failure);
+                return;
+            }
+            try {
+                request.get().whenComplete((value, problem) -> {
+                    if (problem != null) result.fail(problem);
+                    else result.complete(value);
+                });
+            } catch (Throwable problem) {
+                result.fail(problem);
+            }
+        }));
+        return result;
+    }
+
     @Override public void addAuthStateListener(Runnable listener) { authListeners.add(listener); }
     @Override public void removeAuthStateListener(Runnable listener) { authListeners.remove(listener); }
     @Override public void addInstanceChangeListener(Runnable listener) { instanceListeners.add(listener); }
