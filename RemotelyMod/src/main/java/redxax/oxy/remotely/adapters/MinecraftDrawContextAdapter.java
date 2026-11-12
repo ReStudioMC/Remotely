@@ -466,6 +466,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
 
     @Override
     public void drawBufferedImage(Identifier identifier, float x, float y, float width, float height) {
+        if (!imageReady(identifier)) return;
         flushText();
         if (imageOpacity.value() < 1f) drawImage(identifier, new DrawImageOptions(x, y, width, height, false, 1f));
         else drawBufferedImage(ResourceManager.getInstance().acquireImage(identifier), x, y, width, height);
@@ -490,6 +491,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
 
     @Override
     public void drawImage(Identifier identifier, DrawImageOptions options) {
+        if (!imageReady(identifier)) return;
         BufferedImage image = ResourceManager.getInstance().acquireImage(identifier);
         if (image == null) return;
         drawImageRegion(identifier, options.x(), options.y(), options.width(), options.height(), 0, 0,
@@ -503,6 +505,7 @@ public class MinecraftDrawContextAdapter implements IDrawContext {
 
     @Override
     public void drawImageRegion(Identifier identifier, float x, float y, float width, float height, float sourceX, float sourceY, float sourceWidth, float sourceHeight, boolean pixelated, float alpha, int tint) {
+        if (!imageReady(identifier)) return;
         flushText();
         BufferedImage image = ResourceManager.getInstance().acquireImage(identifier);
         if (image == null) return;
