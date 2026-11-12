@@ -638,6 +638,15 @@ public final class AndroidSessionNotice implements AutoCloseable {
 
         private void refreshStatus(long now) {
             if (!current()) return;
+            CollaborationGuestTarget shared = sharedTarget();
+            if (shared != null) {
+                if (pendingStatus != null) pendingStatus.cancel();
+                pendingStatus = null;
+                statusObservation = null;
+                nextStatus = 0;
+                updateState(shared.active() ? shared.state() : ServerState.UNKNOWN, now);
+                return;
+            }
             if (pendingStatus != null && statusObservation != null
                     && (!statusObservation.current() || statusObservation.generation() != statusGeneration
                     || leases.stream().noneMatch(lease -> lease.current() && lease.observation() == statusObservation))) {
@@ -682,6 +691,12 @@ public final class AndroidSessionNotice implements AutoCloseable {
                 statusObservation = null;
                 updateState(ServerState.UNKNOWN, now);
             }
+        }
+
+        private CollaborationGuestTarget sharedTarget() {
+            if (guest != null) return guest;
+            try { return host.collaborationGuest(target); }
+            catch (RuntimeException unavailable) { return null; }
         }
 
         private void updateState(ServerState next, long now) {

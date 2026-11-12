@@ -11,17 +11,19 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 public final class NativeCollaborationAccount implements Supplier<String> {
+    private static final Current SIGNED_OUT = new Current("", "");
     private ReStudio studio;
     private ReStudioCommunityProvider provider;
     private String instance = "";
-    private String environment = "";
-    private UUID sessionId;
-    private String session = "";
-    private String user = "";
-    private String authority = "";
+    private ReStudio.Authority committed;
+    private ReStudioEnvironment environment;
+    private String subject;
+    private Current resident = SIGNED_OUT;
 
-    public synchronized String subject() {
-        return get().isBlank() ? "" : user;
+    public record Current(String authority, String subject) { }
+
+    public String subject() {
+        return current().subject();
     }
 
     public String recoveryAccount(String original, String subject) {
@@ -38,38 +40,38 @@ public final class NativeCollaborationAccount implements Supplier<String> {
     }
 
     @Override
-    public synchronized String get() {
+    public String get() {
+        return current().authority();
+    }
+
+    public synchronized Current current() {
         ReStudio current = ReStudio.getInstance();
         ReStudioCommunityProvider community = ReStudioCommunityProviders.current();
         if (studio != current || provider != community) {
             studio = current;
             provider = community;
             instance = UUID.randomUUID().toString();
-            authority = "";
+            forget();
         }
-        if (current == null || !current.isAuthenticated() || !community.isAuthenticated()) {
-            authority = "";
-            return authority;
-        }
+        if (current == null) return forget();
+        ReStudio.Authority authority = current.authority();
+        if (authority == null || !current.isAuthenticated() || !community.isAuthenticated()) return forget();
         ReStudioEnvironment target = current.getEnvironment();
-        UUID nextSession = current.getSessionId();
-        String nextUser = current.getUserId();
-        String subject = community.userId();
-        if (target == null || nextSession == null || nextUser == null || subject == null || subject.isBlank() || !nextUser.equals(subject)) {
-            authority = "";
-            return authority;
-        }
-        String nextEnvironment = target.name();
-        boolean sessionChanged = !nextSession.equals(sessionId);
-        if (sessionChanged) {
-            sessionId = nextSession;
-            session = nextSession.toString();
-        }
-        if (authority.isBlank() || !environment.equals(nextEnvironment) || sessionChanged || !user.equals(nextUser)) {
-            environment = nextEnvironment;
-            user = nextUser;
-            authority = instance + ":" + environment + ":" + session + ":" + user;
-        }
-        return authority;
+        String nextSubject = community.userId();
+        if (target == null || nextSubject == null || nextSubject.isBlank() || !nextSubject.equals(authority.userId())) return forget();
+        if (authority == committed && target == environment && nextSubject.equals(subject)) return resident;
+        committed = authority;
+        environment = target;
+        subject = nextSubject;
+        resident = new Current(instance + ":" + target.name() + ":" + authority.sessionId() + ":" + authority.userId(), authority.userId());
+        return resident;
+    }
+
+    private Current forget() {
+        committed = null;
+        environment = null;
+        subject = null;
+        resident = SIGNED_OUT;
+        return resident;
     }
 }

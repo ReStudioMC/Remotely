@@ -50,6 +50,7 @@ public final class CollaborationPresence implements AutoCloseable {
     private final CollaborationFollow follow;
     private final CollaborationAvatarResolver avatars = new CollaborationAvatarResolver();
     private final CollaborationRoom<Publication> room;
+    private final Runnable presentationListener = () -> ScreenManager.getInstance().execute(this::presentationChanged);
     private final Map<CollaborationService, Source> sources = new IdentityHashMap<>();
     private final Map<Screen, Page> pages = new WeakHashMap<>();
     private final Map<RemoteFileSystemProvider, FileLocations> fileLocations = new WeakHashMap<>();
@@ -83,6 +84,8 @@ public final class CollaborationPresence implements AutoCloseable {
         this.client = client;
         this.composition = composition;
         room = new CollaborationRoom<>(ScreenManager.getInstance()::execute, () -> { selectionDirty = true; FrameSchedule.request(); }, context -> new PublicationDecoder(), composition.scheduler()::execute);
+        ScreenManager.getInstance().addPresentationListener(presentationListener);
+        room.demand(ScreenManager.getInstance().presentationActive());
         account = composition.accountAuthority().get();
         follow = new CollaborationFollow(client, composition, screen -> {
             Page page = pages.get(screen);
@@ -639,8 +642,20 @@ public final class CollaborationPresence implements AutoCloseable {
         retireSources(null);
     }
 
+    private void presentationChanged() {
+        if (closed) return;
+        boolean active = ScreenManager.getInstance().presentationActive();
+        if (room.demanded() == active) return;
+        room.demand(active);
+        if (active) {
+            selectionDirty = true;
+            FrameSchedule.request();
+        }
+    }
+
     @Override public void close() {
         closed = true;
+        ScreenManager.getInstance().removePresentationListener(presentationListener);
         publicationPage = null;
         generation++;
         cancelNavigation();
