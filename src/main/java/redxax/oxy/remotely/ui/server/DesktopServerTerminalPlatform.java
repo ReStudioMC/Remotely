@@ -31,8 +31,10 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 public final class DesktopServerTerminalPlatform implements ServerTerminalPlatform {
+    private static final Pattern PERCENTAGE = Pattern.compile("\\d+%");
     private static final long LOCAL_START_GATE_MS = 15_000;
     private static final long LOCAL_START_GATE_POLL_MS = 250;
 
@@ -113,8 +115,10 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         operationListener = operation -> {
             boolean active = operation != null && operation.isActive()
                     && (operation.type() != InstanceOperation.Type.START || !terminal.isTerminalReady());
-            String message = operation == null ? "Working..." : operation.hasProgress()
-                    ? operation.message() + "\n" + operation.progress() + "%" : operation.message();
+            String message = operation == null ? "Working..." : operation.message();
+            if (operation != null && operation.hasProgress() && !PERCENTAGE.matcher(message).find()) {
+                message += "\n" + operation.progress() + "%";
+            }
             terminal.setPlatformOperation(active, message);
         };
         instance.addStateListener(stateListener);

@@ -176,6 +176,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         this.connectingMessage = new IconMessage(0, 0, 64, 64, "Connecting...", "reverse.png");
         this.connectingMessage.setIcon(Identifier.animatedIcon("loadingGreen"));
         this.operationMessage = new IconMessage(0, 0, 64, 64, "Working...", "remotely.png");
+        this.operationMessage.setFadeTextOverflow(true);
         this.reconnectingMessage = new IconMessage(0, 0, 64, 64, "Connection Lost\nReconnecting...", "reverse.png");
         this.consoleFallbackButton = AnimatedButton.createRetained(0, 0, 150, 18, "Use WebSocket Console");
         this.consoleFallbackButton.setAction(this::useConsoleFallback);
@@ -285,6 +286,9 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             accessView.setHeight(getHeight());
         } else if (centeredMessage != null) {
             int contentHeight = centeredMessage.getContentHeight();
+            if (presentation == Presentation.OPERATION) {
+                centeredMessage.setSize(Math.max(1, Math.min(620, getWidth() - 24)), contentHeight);
+            }
             int groupHeight = contentHeight + (consoleFallbackVisible ? consoleFallbackButton.getHeight() + 12 : 0);
             int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
             centeredMessage.setPosition(getX() + (getWidth() - centeredMessage.getWidth()) / 2, top);
