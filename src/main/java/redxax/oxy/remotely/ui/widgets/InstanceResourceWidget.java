@@ -41,9 +41,8 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     private ResourceDependencies.Stamp toggleStamp;
     private final Runnable refreshCallback;
     private final ReScreen parentScreen;
-    private volatile boolean iconLoading = false;
-    private String iconSource;
     private boolean iconAttempted;
+    private Identifier resolvedIcon;
     private long iconGeneration;
 
     public InstanceResourceWidget(ReScreen parentScreen, ResourceContainerProvider provider, ResourceContainerItem resource, Runnable refreshCallback) {
@@ -153,23 +152,31 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     }
 
     @Override
+    public void refresh() {
+        super.refresh();
+        ensureImage();
+    }
+
+    @Override
     public void setResource(ResourceContainerItem resource) {
         if (toggleRequest != null && !ResourceDependencies.Stamp.of(resource).equals(toggleStamp)) {
             toggleRequest.cancel();
             toggleRequest = null;
         }
-        cleanedUp = false;
-        if (resource != this.resource) {
+        if (cleanedUp || !resource.sameIconSource(this.resource)) {
             iconGeneration++;
-            iconLoading = false;
-            iconSource = null;
             iconAttempted = false;
+            resolvedIcon = null;
+        } else if (resolvedIcon != null) {
+            resource.setIconId(resolvedIcon);
         }
+        cleanedUp = false;
         forwardGeneration++;
         forwardBusy = false;
         forwardWaitingHint = "";
         forwardState = null;
         super.setResource(resource);
+        ensureImage();
     }
 
     @Override
@@ -178,24 +185,26 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
         toggleRequest = null;
         cleanedUp = true;
         iconGeneration++;
+        iconAttempted = false;
+        resolvedIcon = null;
         forwardGeneration++;
         super.cleanup();
     }
 
     private void ensureImage() {
-        if (cleanedUp || iconLoading) return;
+        if (cleanedUp || iconAttempted) return;
         String source = resource.getIconUrl();
-        if (iconAttempted && Objects.equals(source, iconSource)) return;
         if ((source == null || source.isBlank()) && resource.getIconId() != null) return;
-        iconLoading = true;
-        iconSource = source;
         iconAttempted = true;
-        ResourceContainerItem pending = resource;
         long generation = ++iconGeneration;
-        provider.resolveIcon(pending, icon -> ScreenManager.getInstance().execute(() -> {
-            if (cleanedUp || generation != iconGeneration || pending != resource) return;
-            iconLoading = false;
-            if (icon != null) pending.setIconId(icon);
+        provider.resolveIcon(resource, icon -> ScreenManager.getInstance().execute(() -> {
+            if (cleanedUp || generation != iconGeneration) return;
+            if (icon == null) {
+                iconAttempted = false;
+                return;
+            }
+            resolvedIcon = icon;
+            resource.setIconId(icon);
             refresh();
         }));
     }
@@ -281,7 +290,6 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
 
         @Override
         public Identifier iconId(ResourceContainerItem resource) {
-            if (owner != null) owner.ensureImage();
             return resource.getIconId();
         }
 
