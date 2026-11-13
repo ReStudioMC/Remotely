@@ -1657,18 +1657,30 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     public Async<Void> recoverCompletedJobs(Collection<Instance> instances) {
         Async<Void> recovery = Async.completed(null);
+        List<Throwable> failures = new ArrayList<>();
         for (NetworkJob job : jobManager.getJobs()) {
             if (job.status() == NetworkJobStatus.SUCCEEDED || job.status() == NetworkJobStatus.ROLLED_BACK
                     && enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"))) {
-                recovery = recovery.thenCompose(unused -> recoverCompletedJob(job, instances));
+                recovery = recovery.thenCompose(unused -> recoverCompletedJob(job, instances)).handle((unused, failure) -> {
+                    if (failure != null) failures.add(failure);
+                    return null;
+                });
             }
         }
         for (NetworkLifecycleJob job : lifecycleJobManager.getJobs()) {
             if (job.status() == NetworkLifecycleStatus.SUCCEEDED) {
-                recovery = recovery.thenCompose(unused -> recoverCompletedLifecycleJob(job, instances));
+                recovery = recovery.thenCompose(unused -> recoverCompletedLifecycleJob(job, instances)).handle((unused, failure) -> {
+                    if (failure != null) failures.add(failure);
+                    return null;
+                });
             }
         }
-        return recovery;
+        return recovery.thenRun(() -> {
+            if (failures.isEmpty()) return;
+            IllegalStateException failure = new IllegalStateException("Saved Network Recovery Did Not Finish", failures.getFirst());
+            failures.stream().skip(1).forEach(failure::addSuppressed);
+            throw failure;
+        });
     }
 
     private Async<Void> recoverCompletedJob(NetworkJob job, Collection<Instance> instances) {
@@ -3362,6 +3374,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 ? NetworkMemberManagement.EXTERNAL.name().equals(job.context().get("management")) ? Set.of() : removed.keySet()
                 : job.context().containsKey("managedMemberIds") ? commaSeparated(job.context().get("managedMemberIds")) : removed.keySet();
         for (String id : removed.keySet()) {
+            NetworkDefinition owner = networkCatalog.byInstanceId().get(id);
+            if (network == null && owner != null && !job.networkId().equals(owner.networkId())) continue;
             Instance instance = indexed.get(id);
             if (network != null && instance == null && requiredRemoved.contains(id)) return Async.failed(new IllegalStateException("Removed Server Is Unavailable For Metadata Update"));
             if (instance != null && instance.isTemporary()) return Async.failed(new IllegalStateException("Network Server Metadata Is Temporary"));

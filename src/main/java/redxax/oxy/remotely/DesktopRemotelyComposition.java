@@ -273,9 +273,10 @@ public final class DesktopRemotelyComposition {
                     long recovering = Profiler.start();
                     StartupTiming.mark("remotely.network-recovery.begin");
                     try {
-                        network.recoverCompletedJobs(snapshot).whenComplete((unused, failure) -> {
+                        network.recoverCompletedJobs(snapshot).handle((unused, failure) -> {
                             StartupTiming.mark(failure == null ? "remotely.network-recovery.ready" : "remotely.network-recovery.failed");
                             if (failure != null) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Saved Network Recovery Did Not Finish", failure);
+                            return null;
                         }).join();
                     } finally { Profiler.end("remotely.network-recovery", recovering); }
                     long reconciling = Profiler.start();

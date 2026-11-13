@@ -2,15 +2,22 @@ package redxax.oxy.remotely.network;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import redxax.oxy.remotely.DesktopRemotelyPaths;
+import restudio.rebase.instance.Instance;
+import restudio.rescreen.platform.TaskScheduler;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class NetworkJobRepositoryTest {
     @TempDir
@@ -58,5 +65,56 @@ class NetworkJobRepositoryTest {
         assertEquals(NetworkJobType.ROTATE_SECRET, loaded.type());
         assertEquals("new-reference", loaded.context().get("newSecretReference"));
         assertFalse(Files.readString(repository.getDirectory().resolve(job.jobId() + ".json")).contains("generated-secret-value"));
+    }
+
+    @Test
+    void recoversOldDissolvesWithoutClearingNewOwnersOrBlockingIndependentJobs() throws Exception {
+        Instance moved = new Instance("Proxy", "1.21.8", directory.resolve("proxy").toString());
+        Instance stale = new Instance("Lobby", "1.21.8", directory.resolve("lobby").toString());
+        Instance unknown = new Instance("Unknown", "1.21.8", directory.resolve("unknown").toString());
+        NetworkMember proxy = NetworkMember.proxy(moved.getInstanceId(), 25565);
+        NetworkMember lobby = new NetworkMember(stale.getInstanceId(), UUID.randomUUID().toString(), "lobby", NetworkMemberRole.LOBBY, "local", "127.0.0.1", 25566, 0, false);
+        NetworkDefinition base = NetworkDefinition.create("Current", moved.getInstanceId(), NetworkForwardingPolicy.secureDefault("current-secret"),
+                List.of(NetworkEntryPoint.primary(25565)), List.of(proxy, lobby));
+        RoutingGroup fallback = new RoutingGroup("fallback", "Fallback", RoutingStrategy.ORDERED, List.of(lobby.nodeId()), Map.of(), "", Set.of(), "");
+        NetworkDefinition current = new NetworkDefinition(base.schemaVersion(), base.networkId(), base.name(), base.revision(), base.proxyInstanceId(),
+                base.desiredState(), base.forwarding(), base.entryPoints(), base.members(), List.of(fallback), base.syncRealms(),
+                NetworkRuntimePolicy.disabled(), base.features(), base.createdAt(), base.updatedAt());
+        Path data = DesktopRemotelyPaths.dataDir(directory);
+        new NetworkRepository(data).save(current);
+        String oldNetworkId = UUID.randomUUID().toString();
+        moved.bindNetwork(current.networkId(), proxy.nodeId(), current.revision());
+        stale.bindNetwork(oldNetworkId, UUID.randomUUID().toString(), 1);
+        unknown.bindNetwork(UUID.randomUUID().toString(), UUID.randomUUID().toString(), 1);
+        NetworkJob completed = NetworkJob.create(new NetworkReconciliationPlan("", oldNetworkId, 1, 0, List.of(), List.of()), NetworkJobType.DELETE, "Test",
+                Map.of("operation", "dissolve", "memberIds", moved.getInstanceId() + "," + stale.getInstanceId())).withStatus(NetworkJobStatus.SUCCEEDED, "Completed");
+        NetworkJob conflict = NetworkJob.create(new NetworkReconciliationPlan("", UUID.randomUUID().toString(), 1, 0, List.of(), List.of()), NetworkJobType.DELETE, "Test",
+                Map.of("operation", "dissolve", "memberIds", unknown.getInstanceId())).withStatus(NetworkJobStatus.SUCCEEDED, "Completed", () -> completed.updatedAt() + 1);
+        NetworkJobRepository jobs = new NetworkJobRepository(data);
+        jobs.save(completed);
+        jobs.save(conflict);
+        DesktopNetworkManager manager = new DesktopNetworkManager(directory, TaskScheduler.direct());
+        List<String> cleaned = new ArrayList<>();
+        var secrets = DesktopNetworkManager.class.getDeclaredField("secretStore");
+        secrets.setAccessible(true);
+        secrets.set(manager, new NetworkSecretStore() {
+            @Override public void deleteEnrollmentToken(String networkId, String nodeId) { cleaned.add(networkId); }
+            @Override public void deleteRuntimeCredential(String networkId, String nodeId) { cleaned.add(networkId); }
+        });
+        try {
+            List<Instance> instances = List.of(moved, stale, unknown);
+            assertThrows(IllegalStateException.class, () -> manager.recoverCompletedJobs(instances).join());
+            assertEquals(current.networkId(), moved.getNetworkId());
+            assertEquals(proxy.nodeId(), moved.getNetworkNodeId());
+            assertEquals(oldNetworkId, stale.getNetworkId());
+            assertEquals(current, manager.getNetworkForInstance(stale.getInstanceId()).orElseThrow());
+            assertEquals(List.of(oldNetworkId, oldNetworkId), cleaned);
+            NetworkJob saved = jobs.loadAll().stream().filter(job -> job.jobId().equals(completed.jobId())).findFirst().orElseThrow();
+            assertTrue(saved.context().containsKey("metadataFinalizationV1"));
+            assertThrows(IllegalStateException.class, () -> manager.recoverCompletedJobs(instances).join());
+            assertEquals(List.of(oldNetworkId, oldNetworkId), cleaned);
+        } finally {
+            manager.close();
+        }
     }
 }
