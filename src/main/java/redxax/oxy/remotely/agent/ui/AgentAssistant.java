@@ -124,7 +124,7 @@ public final class AgentAssistant implements AutoCloseable {
                 return AgentFocus.file(serverId, focus.path(), focus.label(), editor.getWorkspaceRoot() == null ? "" : editor.getWorkspaceRoot().value());
             }, () -> editor.references().stream().map(focus ->
                     AgentFocus.file(serverId, focus.path(), focus.label(), editor.getWorkspaceRoot() == null ? "" : editor.getWorkspaceRoot().value())).toList())
-                    .bounds(editor::workspacePanelTop, () -> editor.workspacePanelBottom() + editor.getTotalBottomSidePanelHeight());
+                    .bounds(editor::workspacePanelTop, editor::workspacePanelBottom);
         });
     }
 
