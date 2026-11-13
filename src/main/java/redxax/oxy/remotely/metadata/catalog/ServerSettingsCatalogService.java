@@ -25,6 +25,9 @@ public final class ServerSettingsCatalogService {
     private static final Map<String, String> CATALOG_ALIASES = Map.of(
         "biome", "worldgen/biome",
         "material", "item",
+        "particle", "particle_type",
+        "potion_effect", "mob_effect",
+        "sound", "sound_event",
         "statistic", "custom_stat");
     private static final MetadataRepository.Request SETTINGS_REQUEST = new MetadataRepository.Request(
         Set.of(ServerSettingsBundle.ARTIFACT_FAMILY),

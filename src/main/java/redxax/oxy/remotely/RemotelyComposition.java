@@ -17,6 +17,7 @@ import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.flow.registry.NodeRegistry;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.metadata.catalog.ServerSettingsCatalogService;
+import redxax.oxy.remotely.metadata.catalog.SkriptRegistryValues;
 import redxax.oxy.remotely.session.TerminalSessionManager;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistryStorage;
@@ -26,6 +27,7 @@ import redxax.oxy.remotely.ui.server.ServerIconManager;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
+import restudio.rebase.ui.screens.editor.completion.skript.SkriptMinecraftValues;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.platform.TaskScheduler;
@@ -206,6 +208,18 @@ public final class RemotelyComposition {
         previousScheduler = TaskSchedulers.current();
         TaskSchedulers.configure(scheduler);
         FileExplorerProviders.installScheduler(this, scheduler);
+        if (serverSettingsCatalogService != null) {
+            SkriptMinecraftValues.installFactory(this, (target, filesystem) -> {
+                RemotelyClient client = RemotelyClient.INSTANCE;
+                if (client == null || client.getComposition() != this) return null;
+                ServerScreenHost screens = host.serverScreenHost(client);
+                var server = screens.serverView(target);
+                if (server == null) return null;
+                String serverId = screens.identity(target).id();
+                if (serverId.isBlank()) return null;
+                return new SkriptRegistryValues(serverSettingsCatalogService, client.getFlowManager(), serverId, server.version);
+            });
+        }
         if (environment == Environment.DESKTOP) {
             ServerIconManager icons = new ServerIconManager(serverIconProvider);
             FileExplorerProviders.installServerIconResolver(serverIconProvider, instance -> {
@@ -216,6 +230,7 @@ public final class RemotelyComposition {
     }
 
     public void closeResources() {
+        SkriptMinecraftValues.clearFactory(this);
         RuntimeException failure = null;
         failure = closeResource(failure, this::closeAgents);
         failure = closeResource(failure, this::closeLiveFeatures);
