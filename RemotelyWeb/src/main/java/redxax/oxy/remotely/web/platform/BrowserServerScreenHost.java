@@ -3916,7 +3916,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
         @Override
         public synchronized FileIndex fileIndex() {
-            if (!owner.isCurrent(context) || !authority.equals(BrowserLaunchSession.authorityKey()) || serverId.isBlank()) return null;
+            if (!current() || serverId.isBlank()) return null;
             ServerUiCapabilityProvider.Availability availability = capabilities.availability(server, "files.list");
             if (!availability.available() && !availability.retryable()) return null;
             if (index == null) index = api.fileIndex(serverId);
@@ -4234,10 +4234,16 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
 
         private <T> Async<T> operation(String action, Supplier<Async<T>> operation) {
-            return owner.capabilityOperation(server, action, operation);
+            if (!current()) return Async.failed(new IllegalStateException("The Server File View Changed"));
+            return owner.capabilityOperation(server, action, () -> current() ? operation.get()
+                    : Async.failed(new IllegalStateException("The Server File View Changed"))).thenApply(result -> {
+                if (!current()) throw new IllegalStateException("The Server File View Changed");
+                return result;
+            });
         }
 
         private CapabilityDescriptor capability(String id, String... actions) {
+            if (!current()) return CapabilityDescriptor.unavailable(id, "The Server File View Changed");
             for (String action : actions) {
                 ServerUiCapabilityProvider.Availability availability = capabilities.availability(server, action);
                 if (!availability.available()) {
@@ -4246,6 +4252,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 }
             }
             return CapabilityDescriptor.supported(id);
+        }
+
+        private boolean current() {
+            return owner.isCurrent(context) && authority.equals(BrowserLaunchSession.authorityKey());
         }
 
         private static ServerModels.ClientServerView server(String serverId) {

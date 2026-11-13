@@ -35,6 +35,10 @@ import redxax.oxy.remotely.collaboration.HostedCollaborationControls;
 import redxax.oxy.remotely.collaboration.HostedCollaborationFiles;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.backend.impl.LocalBackend;
+import restudio.rebase.backend.impl.ControllerTrashFileSystem;
+import restudio.rebase.backend.impl.LocalHostFileSystem;
+import restudio.rebase.platform.jvm.JvmFileSystemAdapter;
 import restudio.rebase.platform.jvm.JvmRemoteFileSystemProvider;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Session;
@@ -166,6 +170,10 @@ import restudio.rebase.backend.feature.ServerInfoFeature;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.localcontrol.LocalServerControllerModels;
 import restudio.rebase.localcontrol.LifecycleManager;
+import restudio.rebase.minecraft.MinecraftWorldPaths;
+import restudio.rebase.minecraft.nbt.LocalNbtFileSource;
+import restudio.rebase.minecraft.nbt.NbtEditorSource;
+import restudio.rebase.minecraft.nbt.RemoteNbtFileSource;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceOperation;
 import restudio.rebase.health.ServerHealth;
@@ -258,6 +266,7 @@ import java.util.function.BiConsumer;
 import java.util.UUID;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -437,6 +446,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         });
         ReProxyManager.configure(ReStudio.getInstance().getApi().reProxy(), JvmReProxyConnectorCapability.INSTANCE);
         FileExplorerProviders.installAdditionalRootGroups(this, this::reactorExplorerRootGroups);
+        FileExplorerProviders.installSavedNbt(this, this::savedNbtFile);
         RemotelyPackContentIntegration.install(binding -> {
             ResourceForwarding forwarding = serverResourceForwarding(binding.instance());
             return forwarding instanceof PluginForwarding flow ? flow : null;
@@ -504,6 +514,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         closeLocalSharing();
         preparedServers = List.of();
         FileExplorerProviders.clearAdditionalRootGroups(this);
+        FileExplorerProviders.clearSavedNbt(this);
         for (Runnable listener : List.copyOf(instanceListeners)) removeInstanceChangeListener(listener);
         for (Runnable listener : List.copyOf(authStateListeners.keySet())) removeAuthStateListener(listener);
         for (Runnable listener : List.copyOf(networkListeners.keySet())) removeNetworkChangeListener(listener);
@@ -5235,6 +5246,104 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         application().setScreen(PlayerManagementScreen.worldMap(current, instance, "world", client.getFlowManager(), serverId(server)));
+    }
+
+    private NbtEditorSource savedNbtFile(Object target, RemoteFileSystemProvider provider, RemotePath path) {
+        if (closed || !ScreenManager.getInstance().runtime().supportsDesktopIntegrations()) return null;
+        String name = path.fileName();
+        if (!name.endsWith(".dat") || !(provider instanceof JvmFileSystemAdapter)) return null;
+        FileSystemProvider opened = JvmRemoteFileSystemProvider.legacy(provider);
+        boolean device = provider == FileExplorerProviders.local() && opened instanceof LocalHostFileSystem files && files.deviceAccess();
+        Instance selected = instance(target);
+        if (opened instanceof ControllerTrashFileSystem controller && !controller.localAccess()) {
+            return controllerNbt(selected, controller, provider, path);
+        }
+        if (!device && !(opened instanceof LocalHostFileSystem || opened instanceof ControllerTrashFileSystem controller && controller.localAccess())) return null;
+        try {
+            Path file = Path.of(path.value());
+            if (!file.isAbsolute()) return null;
+            InstanceManager instances = InstanceManager.getInstance();
+            InstanceManager.Catalog catalog = instances.catalog();
+            Instance.Binding binding = instances.localFileTarget(file);
+            if (binding == null || !binding.settled() || !device && selected != null && binding.owner() != selected) return null;
+            SavedWorld world = savedWorld(binding);
+            if (world == null || !device && world.backend().getFileSystem() != opened || !LocalNbtFileSource.supports(world.folder(), file)) return null;
+            return world.backend().savedNbt(world.server(), world.folder(), file, () -> {
+                if (closed || device && provider != FileExplorerProviders.local() || !world.readOnlyReason().isEmpty()
+                        || !instances.catalogCurrent(catalog) && instances.localFileTarget(file) != binding) {
+                    throw new IOException("The Server Or World Changed. Reopen The Editor.");
+                }
+            }, world::readOnlyReason, world::worldRunning);
+        } catch (IOException | IllegalStateException | InvalidPathException unavailable) {
+            return null;
+        }
+    }
+
+    private NbtEditorSource controllerNbt(Instance instance, ControllerTrashFileSystem files, RemoteFileSystemProvider provider, RemotePath path) {
+        if (instance == null || !instance.isServer() || instance.isProxyServer() || instance.isTemporary()) return null;
+        Instance.Binding binding = instance.catalogBinding();
+        if (binding == null || !binding.settled() || binding.backend() == null || binding.backend().getFileSystem() != files) return null;
+        try {
+            RemotePath root = RemotePath.of(binding.metadata().path());
+            String level = MinecraftWorldPaths.levelName(instance.getServerProperties());
+            RemotePath world = root.resolve(level);
+            Runnable current = () -> {
+                if (closed || !binding.settled() || InstanceManager.getInstance().registeredBinding(binding.metadata().id()) != binding
+                        || instance.currentBackend() != binding.backend()) throw new IllegalStateException("The Server File Owner Changed. Reopen The Editor.");
+            };
+            if (!files.supportsControllerNbt() || !world.startsWith(root) || world.equals(root) || !path.startsWith(world)) {
+                return RemoteNbtFileSource.open(provider, path, current);
+            }
+            Path server = Path.of(root.asString());
+            Path folder = Path.of(world.asString());
+            Path file = Path.of(path.asString());
+            if (!LocalNbtFileSource.supports(folder, file)) return RemoteNbtFileSource.open(provider, path, current);
+            return files.savedNbt(server, folder, file, () -> {
+                current.run();
+                if (!level.equals(MinecraftWorldPaths.levelName(instance.getServerProperties()))) {
+                    throw new IOException("The Server Or World Changed. Reopen The Editor.");
+                }
+            }, () -> "", () -> instance.getState() != InstanceState.STOPPED && instance.getState() != InstanceState.CRASHED);
+        } catch (IOException | IllegalStateException | InvalidPathException unavailable) {
+            return null;
+        }
+    }
+
+    private static SavedWorld savedWorld(Instance.Binding binding) {
+        Instance instance = binding.owner();
+        if (!(binding.backend() instanceof LocalBackend backend) || !instance.isServer() || instance.isProxyServer()
+                || instance.isTemporary() || !isLocalInstance(instance)) return null;
+        Path server = Path.of(binding.metadata().path()).toAbsolutePath().normalize();
+        String level = MinecraftWorldPaths.levelName(instance.getServerProperties());
+        Path folder = MinecraftWorldPaths.worldRoot(server, level).normalize();
+        if (!folder.startsWith(server) || folder.equals(server)) return null;
+        return new SavedWorld(binding, backend, instance.getBackendConfig(), level, server, folder);
+    }
+
+    private record SavedWorld(Instance.Binding binding, LocalBackend backend, BackendConfig config, String level, Path server, Path folder) {
+        String readOnlyReason() {
+            Instance instance = binding.owner();
+            if (!binding.settled() || InstanceManager.getInstance().registeredBinding(binding.metadata().id()) != binding
+                    || instance.currentBackend() != backend || config != instance.getBackendConfig()
+                    || !level.equals(MinecraftWorldPaths.levelName(instance.getServerProperties()))) {
+                return "The Server Or World Changed. Reopen The Editor.";
+            }
+            return "";
+        }
+
+        boolean worldRunning() {
+            Instance instance = binding.owner();
+            InstanceState state = instance.getState();
+            if ((state != InstanceState.STOPPED && state != InstanceState.CRASHED) || LifecycleManager.activeOperationId(instance) != null) {
+                return true;
+            }
+            LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
+            return status == null || status.knownSession && (!isStopped(status) || "RUNNING".equalsIgnoreCase(status.desiredState));
+        }
+
+        private static boolean isStopped(LocalServerControllerModels.StatusResponse status) {
+            return "STOPPED".equalsIgnoreCase(status.state) || "CRASHED".equalsIgnoreCase(status.state);
+        }
     }
 
     @Override
