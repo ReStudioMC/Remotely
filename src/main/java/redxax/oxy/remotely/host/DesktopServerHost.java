@@ -5250,8 +5250,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private NbtEditorSource savedNbtFile(Object target, RemoteFileSystemProvider provider, RemotePath path) {
         if (closed || !ScreenManager.getInstance().runtime().supportsDesktopIntegrations()) return null;
-        String name = path.fileName();
-        if (!name.endsWith(".dat") || !(provider instanceof JvmFileSystemAdapter)) return null;
+        if (!(provider instanceof JvmFileSystemAdapter)) return null;
         FileSystemProvider opened = JvmRemoteFileSystemProvider.legacy(provider);
         boolean device = provider == FileExplorerProviders.local() && opened instanceof LocalHostFileSystem files && files.deviceAccess();
         Instance selected = instance(target);
