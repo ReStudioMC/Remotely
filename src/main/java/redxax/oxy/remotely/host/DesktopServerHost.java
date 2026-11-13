@@ -330,7 +330,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     private TaskScheduler.ScheduledTask restudioRefreshTask;
     private final Runnable restudioInventoryAuth = this::watchRestudioInventory;
 
-    private record RestudioSnapshot(ReStudio studio, ReStudio.Authority authority, String endpoint, RestudioInventory inventory) {
+    private record RestudioSnapshot(ReStudio studio, ReStudio.Authority authority, String endpoint, RestudioInventory inventory,
+                                    List<Instance> instances) {
         private boolean current(ReStudio studio, ReStudio.Authority authority) {
             return this.studio == studio && authority != null && this.authority.userId().equals(authority.userId())
                     && this.authority.sessionId().equals(authority.sessionId()) && endpoint.equals(studio.getApi().getBaseUrl());
@@ -2563,10 +2564,20 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public RestudioInventory restudioInventory(boolean allUsers) {
+        RestudioSnapshot snapshot = currentRestudioSnapshot(allUsers);
+        return snapshot == null ? null : snapshot.inventory();
+    }
+
+    public List<Instance> restudioInstances() {
+        RestudioSnapshot snapshot = currentRestudioSnapshot(false);
+        return snapshot == null ? List.of() : snapshot.instances();
+    }
+
+    private RestudioSnapshot currentRestudioSnapshot(boolean allUsers) {
         ReStudio studio = ReStudio.getInstance();
         RestudioSnapshot snapshot = restudioScopes.get(allUsers ? 1 : 0).snapshot;
         return !closed && studio != null && studio.isAuthenticated() && snapshot != null && snapshot.current(studio, studio.authority())
-                ? snapshot.inventory() : null;
+                ? snapshot : null;
     }
 
     @Override
@@ -2634,9 +2645,10 @@ public final class DesktopServerHost implements ServerScreenHost {
                     boolean denied = reason instanceof SecurityException || reason instanceof ReStudioApiException response
                             && (response.getStatus() == 401 || response.getStatus() == 403);
                     if (failure == null || denied) {
-                        published = new RestudioSnapshot(load.studio(), load.authority(), load.endpoint(),
-                                new RestudioInventory(requestGeneration, scope.allUsers, failure == null ? List.copyOf(views.values()) : List.of()));
-                        reconcileRestudioBridge(scope, published, observations);
+                        RestudioInventory inventory = new RestudioInventory(requestGeneration, scope.allUsers,
+                                failure == null ? List.copyOf(views.values()) : List.of());
+                        List<Instance> instances = reconcileRestudioBridge(scope, load, inventory, observations);
+                        published = new RestudioSnapshot(load.studio(), load.authority(), load.endpoint(), inventory, instances);
                         scope.snapshot = published;
                     }
                     if (failure == null) scope.admitted = true;
@@ -2680,17 +2692,18 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
     }
 
-    private void reconcileRestudioBridge(RestudioScope changed, RestudioSnapshot snapshot, List<RestudioObservation> observations) {
+    private List<Instance> reconcileRestudioBridge(RestudioScope changed, RestudioLoad load, RestudioInventory inventory,
+                                                   List<RestudioObservation> observations) {
         Map<String, ServerModels.ClientServerView> nextViews = new LinkedHashMap<>();
         for (RestudioScope scope : restudioScopes) {
-            RestudioSnapshot current = scope == changed ? snapshot : scope.snapshot;
-            if (current == null || !current.current(snapshot.studio(), snapshot.authority())) continue;
+            RestudioSnapshot current = scope.snapshot;
+            if (scope == changed || current == null || !current.current(load.studio(), load.authority())) continue;
             for (ServerModels.ClientServerView server : current.inventory().servers()) {
                 String identifier = restudioIdentifier(server);
                 nextViews.put(identifier, restudioBridgeViews.getOrDefault(identifier, server));
             }
         }
-        for (ServerModels.ClientServerView server : snapshot.inventory().servers()) nextViews.put(restudioIdentifier(server), server);
+        for (ServerModels.ClientServerView server : inventory.servers()) nextViews.put(restudioIdentifier(server), server);
         for (var iterator = nextViews.entrySet().iterator(); iterator.hasNext();) {
             Map.Entry<String, ServerModels.ClientServerView> entry = iterator.next();
             String identifier = entry.getKey();
@@ -2723,7 +2736,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (instance == null) {
                 instance = new Instance(name, "unknown", "");
             }
-            updateRestudioCredentials(instance, credentials, snapshot);
+            updateRestudioCredentials(instance, credentials, load);
             if (!instance.observeHostedMetadata(instance.getBackendConfig(), instance.catalogBinding(),
                     new Instance.HostedMetadata(identifier, name, version, software, environment.get("BUILD")))) {
                 ServerModels.ClientServerView previous = restudioBridgeViews.get(identifier);
@@ -2735,16 +2748,22 @@ public final class DesktopServerHost implements ServerScreenHost {
             restudioBridgeInstances.put(identifier, instance);
             observations.add(new RestudioObservation(identifier, instance, server, instance.getOperation()));
         }
-        if (closed || ReStudio.getInstance() != snapshot.studio() || !snapshot.studio().isAuthenticated()
-                || !snapshot.current(snapshot.studio(), snapshot.studio().authority())) throw new Async.Cancellation();
+        if (closed || !load.current()) throw new Async.Cancellation();
         for (Map.Entry<String, Instance> entry : List.copyOf(restudioBridgeInstances.entrySet())) {
             if (nextViews.containsKey(entry.getKey())) continue;
             restudioBridgeInstances.remove(entry.getKey(), entry.getValue());
             retireRestudioInstance(entry.getValue());
-            snapshot.studio().retireLiveSession(entry.getKey(), snapshot.authority(), snapshot.endpoint());
+            load.studio().retireLiveSession(entry.getKey(), load.authority(), load.endpoint());
         }
         restudioBridgeViews.clear();
         restudioBridgeViews.putAll(nextViews);
+        List<Instance> instances = new ArrayList<>();
+        for (ServerModels.ClientServerView server : inventory.servers()) {
+            String identifier = restudioIdentifier(server);
+            Instance instance = restudioBridgeInstances.get(identifier);
+            if (instance != null && nextViews.get(identifier) == server) instances.add(instance);
+        }
+        return List.copyOf(instances);
     }
 
     @Override
@@ -4980,7 +4999,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         return status;
     }
 
-    private static void updateRestudioCredentials(Instance instance, Map<String, String> credentials, RestudioSnapshot snapshot) {
+    private static void updateRestudioCredentials(Instance instance, Map<String, String> credentials, RestudioLoad load) {
         if (instance == null || credentials == null) return;
         BackendConfig config = instance.getBackendConfig();
         if (config == null || !"RESTUDIO".equalsIgnoreCase(config.type)) {
@@ -4994,7 +5013,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             }
         });
         if (!currentTerminalSource(config, "RESTUDIO", restudioTerminalSource(updated))) {
-            snapshot.studio().retireLiveSession(updated.get("identifier"), snapshot.authority(), snapshot.endpoint());
+            load.studio().retireLiveSession(updated.get("identifier"), load.authority(), load.endpoint());
             instance.setBackendConfig(new BackendConfig("RESTUDIO", updated));
             return;
         }

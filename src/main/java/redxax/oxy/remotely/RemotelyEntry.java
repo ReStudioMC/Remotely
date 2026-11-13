@@ -1,6 +1,7 @@
 package redxax.oxy.remotely;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
+import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.host.ReScreenApplicationHost;
 import redxax.oxy.remotely.ui.widgets.ServerPulseTitleExtension;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
@@ -203,7 +204,8 @@ public class RemotelyEntry extends ReStudioEntry {
         if (closing) return;
         RemotelyClient client = session.client();
         closeTitleExtensions();
-        windowTitleExtensions = List.of(new ServerPulseTitleExtension(DesktopNetworkAccess.manager(client)));
+        DesktopServerHost servers = (DesktopServerHost) client.getHost().serverScreenHost(client);
+        windowTitleExtensions = List.of(new ServerPulseTitleExtension(client, servers, DesktopNetworkAccess.manager(client)));
 
         client.getHost().ensureTextRenderer();
 

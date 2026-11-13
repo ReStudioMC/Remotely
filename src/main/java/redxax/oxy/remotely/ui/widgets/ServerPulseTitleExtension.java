@@ -9,6 +9,7 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.network.DesktopNetworkManager;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
 import redxax.oxy.remotely.ui.server.ServerIconManager;
@@ -24,9 +25,7 @@ import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.InstanceState;
-import restudio.rebase.instance.loaders.ModLoader;
-import restudio.rebase.restudio.ReStudio;
-import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.platform.input.ReMouseEvent;
@@ -44,16 +43,12 @@ import restudio.resync.network.NetworkEvent;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import restudio.rescreen.platform.Async;
-import restudio.rebase.platform.jvm.JvmAsyncBridge;
-
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -86,9 +81,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private static final int EVENT_HORIZONTAL_PADDING = 5;
     private static final long FACE_RETRY_MS = 30_000L;
     private static final Identifier MISSING_FACE = Identifier.icon("steve.png");
+    private final RemotelyClient client;
+    private final DesktopServerHost serverHost;
     private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue();
     private final ServerIconManager iconManager = new ServerIconManager(new DesktopServerIconProvider(DesktopRemotelyPaths.appDir()));
-    private final Map<String, Instance> reactorInstances = BrowserSafeState.map();
     private final Map<UUID, Identifier> playerFaces = BrowserSafeState.map();
     private final Map<UUID, Long> playerFaceRetryAt = BrowserSafeState.map();
     private final Set<UUID> requestedPlayerFaces = BrowserSafeState.set();
@@ -109,12 +105,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private float expandedContentHeight;
     private float expandedContentOpacity = 1f;
 
-    public ServerPulseTitleExtension() {
-        this(null);
-    }
-
-    public ServerPulseTitleExtension(DesktopNetworkManager networkManager) {
+    public ServerPulseTitleExtension(RemotelyClient client, DesktopServerHost serverHost, DesktopNetworkManager networkManager) {
         super(WindowTitleBarRenderer.BUTTON_WIDTH, WindowTitleBarRenderer.BUTTON_HEIGHT);
+        this.client = client;
+        this.serverHost = serverHost;
         bindNetworkEvents(networkManager);
         emptyRow.entranceAnimationEnabled = false;
         selectable = true;
@@ -249,83 +243,34 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
 
     private Async<List<Instance>> discoverInstances(long now) {
         InstanceManager manager = Rebase.get().getInstanceManager();
-        List<Async<Void>> discoveries = new ArrayList<>();
+        Async<?> discovery = Async.completed(null);
         if (now >= nextDiscoveryAt) {
             nextDiscoveryAt = now + DISCOVERY_INTERVAL_MS;
             for (RemoteHost host : manager.getRemoteHosts()) {
                 manager.fetchRemoteInstances(host);
             }
-            discoveries.add(AsyncTools.withTimeout(refreshReactorInstances(), TaskSchedulers.current(), Duration.ofSeconds(8)).exceptionally(ignored -> null));
+            discovery = AsyncTools.withTimeout(serverHost.restudioServers(), TaskSchedulers.current(), Duration.ofSeconds(8)).exceptionally(ignored -> null);
         }
-        return Async.allOf(discoveries.toArray(Async[]::new)).thenApply(ignored -> {
+        return discovery.thenApply(ignored -> {
             Map<String, Instance> instances = new LinkedHashMap<>();
             for (Instance instance : manager.getLocalInstances()) addDiscoveredInstance(instances, instance);
             for (RemoteHost host : manager.getRemoteHosts()) {
                 for (Instance instance : manager.getRemoteInstances(host)) addDiscoveredInstance(instances, instance);
             }
-            synchronized (reactorInstances) {
-                for (Instance instance : reactorInstances.values()) addDiscoveredInstance(instances, instance);
-            }
+            for (Instance instance : serverHost.restudioInstances()) instances.put(discoveryKey(instance), instance);
             return instances.values().stream().filter(this::shouldProbe).toList();
         });
     }
 
-    private Async<Void> refreshReactorInstances() {
-        if (!ReStudio.getInstance().isAuthenticated()) {
-            reactorInstances.clear();
-            return Async.completed(null);
-        }
-        return JvmAsyncBridge.fromFuture(ReStudio.getInstance().getApi().getServers().thenAccept(servers -> {
-            synchronized (ServerPulseTitleExtension.this) {
-                if (closed) return;
-                Set<String> identifiers = new HashSet<>();
-                if (servers != null) {
-                    for (ServerModels.ClientServerView server : servers) {
-                        if (server == null || server.identifier == null || server.identifier.isBlank()) continue;
-                        identifiers.add(server.identifier);
-                        Instance instance = reactorInstances.computeIfAbsent(server.identifier, ignored -> createReactorInstance(server));
-                        if (server.name != null && !server.name.isBlank()) instance.setName(server.name);
-                        applyServerType(instance, server.loader);
-                        if (server.isInstalling) instance.setState(InstanceState.INSTALLING);
-                        if (server.isSuspended) instance.setState(InstanceState.STOPPED);
-                    }
-                }
-                reactorInstances.keySet().retainAll(identifiers);
-            }
-        }));
-    }
-
-    private Instance createReactorInstance(ServerModels.ClientServerView server) {
-        Map<String, String> credentials = new HashMap<>();
-        credentials.put("identifier", server.identifier);
-        credentials.put("host", server.sftpIp == null ? "" : server.sftpIp);
-        credentials.put("port", String.valueOf(server.sftpPort));
-        credentials.put("user", server.sftpUser == null ? "" : server.sftpUser);
-        credentials.put("password", "");
-        Instance instance = new Instance(server.name == null || server.name.isBlank() ? server.identifier : server.name, "unknown", "");
-        instance.setBackendConfig(new BackendConfig("RESTUDIO", credentials));
-        instance.setServer(true);
-        applyServerType(instance, server.loader);
-        instance.setState(server.isInstalling ? InstanceState.INSTALLING : InstanceState.STOPPED);
-        return instance;
-    }
-
-    private void applyServerType(Instance instance, String loader) {
-        if (loader == null || loader.isBlank()) return;
-        instance.setServerSoftwareType(loader);
-        try {
-            instance.setModLoader(ModLoader.valueOf(loader.toUpperCase(Locale.ROOT)));
-        } catch (IllegalArgumentException ignored) {
-        }
-    }
-
     private void addDiscoveredInstance(Map<String, Instance> instances, Instance instance) {
-        if (instance == null) return;
+        if (instance != null) instances.putIfAbsent(discoveryKey(instance), instance);
+    }
+
+    private String discoveryKey(Instance instance) {
         BackendConfig config = instance.getBackendConfig();
         String identifier = config != null && config.credentials != null ? config.credentials.get("identifier") : null;
         String type = config == null || config.type == null ? "INSTANCE" : config.type.toUpperCase(Locale.ROOT);
-        String key = identifier == null || identifier.isBlank() ? instance.getInstanceId() : type + ":" + identifier;
-        instances.putIfAbsent(key, instance);
+        return identifier == null || identifier.isBlank() ? instance.getInstanceId() : type + ":" + identifier;
     }
 
     private boolean shouldProbe(Instance instance) {
@@ -345,7 +290,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         if (closed) return false;
         if (isLifecycleActive(snapshot.instance().getState())) return true;
         boolean hasUsage = snapshot.uptimeMs() > 0 || snapshot.cpuPercent() > 0 || snapshot.memoryBytes() > 0;
-        if (hasUsage) snapshot.instance().setState(InstanceState.RUNNING);
+        BackendConfig config = snapshot.instance().getBackendConfig();
+        if (hasUsage && (config == null || !"RESTUDIO".equalsIgnoreCase(config.type))) snapshot.instance().setState(InstanceState.RUNNING);
         return hasUsage;
     }
 
@@ -445,7 +391,6 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private DesktopNetworkManager currentNetworkManager() {
-        RemotelyClient client = RemotelyClient.INSTANCE;
         return DesktopNetworkAccess.manager(client);
     }
 
@@ -561,7 +506,6 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         playerFaceRetryAt.clear();
         requestedPlayerFaces.clear();
         playerEvents.clear();
-        reactorInstances.clear();
         rows.clear();
         snapshots = List.of();
     }
@@ -605,11 +549,11 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private void synchronizeRows(List<ServerSnapshot> servers) {
         rows.keySet().retainAll(servers.stream().map(server -> server.instance().getInstanceId()).toList());
         for (ServerSnapshot server : servers) {
-            rows.computeIfAbsent(server.instance().getInstanceId(), ignored -> {
+            rows.computeIfAbsent(server.instance().getInstanceId(), id -> {
                 Identifier quickIcon = iconManager.getQuickIconId(server.instance());
                 MountableButtonWidget row = new MountableButtonWidget.Builder(server.instance().getName())
                         .icon(quickIcon == null ? Identifier.icon("server.png") : quickIcon)
-                        .onClick(() -> openServerDetails(server.instance())).build();
+                        .onClick(() -> openServerDetails(id)).build();
                 row.entranceAnimationEnabled = false;
                 Consumer<Identifier> updateIcon = icon -> ScreenManager.getInstance().execute(() -> {
                     if (!closed && rows.get(server.instance().getInstanceId()) == row) row.setIcon(icon);
@@ -623,11 +567,9 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         }
     }
 
-    private void openServerDetails(Instance instance) {
+    private void openServerDetails(String id) {
         if (closed) return;
-        RemotelyClient client = RemotelyClient.INSTANCE;
-        if (client == null || instance == null) return;
-        Object parent = ScreenManager.getInstance().getCurrentScreen();
-        client.openInstanceInTerminal(parent, instance);
+        snapshots.stream().map(ServerSnapshot::instance).filter(instance -> id.equals(instance.getInstanceId())).findFirst()
+                .ifPresent(instance -> client.openInstanceInTerminal(ScreenManager.getInstance().getCurrentScreen(), instance));
     }
 }
