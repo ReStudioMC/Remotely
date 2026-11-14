@@ -516,7 +516,6 @@ public final class AgentService implements AutoCloseable {
                         accepted = !closed && !closing && authenticated && journals.containsKey(new JournalKey(owner, thread.id())) && !sessions.containsKey(thread.id());
                         if (accepted) {
                             sessions.put(thread.id(), new SessionEntry(restored, owner));
-                            if (session == null) session = restored;
                             sessionsRevision++;
                         }
                     }
@@ -642,7 +641,7 @@ public final class AgentService implements AutoCloseable {
             journalRevision++;
             journalAcks.put(journalRevision, completion);
             sessionsRevision++;
-            if (session == removed) session = sessions.values().stream().filter(value -> value.owner().equals(entry.owner())).map(SessionEntry::session).findFirst().orElse(null);
+            if (session == removed) session = null;
         }
         removed.close();
         if (threadStore == null) {
@@ -719,8 +718,7 @@ public final class AgentService implements AutoCloseable {
         AgentSession current;
         AgentThreadStore.Owner owner;
         synchronized (this) {
-            if (closed || closing || visible.isEmpty()) return null;
-            if (!visible.contains(session)) session = visible.getFirst();
+            if (closed || closing || session == null || !visible.contains(session)) return null;
             current = session;
             SessionEntry entry = sessions.get(current.snapshot().id());
             if (entry == null || entry.session() != current) return null;

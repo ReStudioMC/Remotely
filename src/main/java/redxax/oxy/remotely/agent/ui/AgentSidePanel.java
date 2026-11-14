@@ -202,7 +202,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         transcript = new AgentTranscript(screen, this::reviewLink, this::projectionCurrent);
         transcript.capabilities(this::capabilityTitle);
         transcript.embeds(assistant.embeds());
-        emptyMessage = new IconMessage(0, 0, 260, 110, "Regen\nYour Workspace, Within Reach", "Regen.png");
+        emptyMessage = new IconMessage(0, 0, 260, 110, "Regen", "Regen.png");
         emptyMessage.iconSize = 48;
         emptyMessage.entranceAnimationEnabled = false;
         emptyMessage.setAnimateLayout(false);
@@ -488,7 +488,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (!Objects.equals(displayedUser, user) || !Objects.equals(displayedOwner, draftOwner)) clearMentions();
         displayedUser = user;
         displayedOwner = draftOwner;
-        if (screen.isSidePanelShown(panel)) controls.backgroundFromPanel(focus.serverId());
+        if (screen.isSidePanelShown(panel)) controls.backgroundFromPanel();
         AgentService pollingService = assistant.service();
         AgentTargets.Availability availability = pollingService == null ? null : pollingService.targets().availability();
         boolean catalogReady = availability == null || availability.available();
@@ -622,12 +622,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             displayedHistoryFailure = historyFailure;
             if (!historyFailure.isBlank()) new Notification(historyReady ? "Conversation Save Failed" : "Conversations Unavailable", historyFailure, Notification.Type.INFO);
         }
-        String detail = !catalogReady ? catalogFailure : historyState != null && !historyReady ? historyState.detail() : !historyFailure.isBlank() ? historyFailure : snapshot == null ? "Choose An Agent To Begin" : snapshot.detail();
+        String detail = !catalogReady ? catalogFailure : historyState != null && !historyReady ? historyState.detail() : !historyFailure.isBlank() ? historyFailure : snapshot == null ? profile == null ? "Choose An Agent To Begin" : "Start A Conversation" : snapshot.detail();
         boolean requires = !catalogReady || !historyReady || !historyFailure.isBlank() || !nextAttention.isEmpty() || snapshot == null || snapshot.state() != AgentSession.State.READY;
         attention.setActive(!historyLoading && (!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED : snapshot == null || snapshot.state() != AgentSession.State.CONNECTING));
         boolean savedRecovery = snapshot != null && session.recoveryAvailable();
         attention.setText(!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED ? "Retry Server Catalog" : "Loading Servers" : historyLoading ? "Loading Conversations" : !historyReady ? "Retry Loading" : !historyFailure.isBlank() ? "Retry Saving" : savedRecovery ? "Continue With Saved Context" : !nextAttention.isEmpty() ? nextAttention.equals("Approvals") ? "Review Approval" : "Sign In"
-                : snapshot == null ? "Choose Agent" : snapshot.state() == AgentSession.State.CONNECTING ? "Connecting" : "Connect");
+                : snapshot == null ? profile == null ? "Choose Agent" : "New Conversation" : snapshot.state() == AgentSession.State.CONNECTING ? "Connecting" : "Connect");
         attention.setHint(detail);
         if (!nextAttention.equals(attentionStamp)) {
             attentionStamp = nextAttention;
@@ -641,7 +641,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         String provider = session != null && !session.controls().identity().title().isBlank() ? session.controls().identity().title() : profile == null ? "" : profile.title();
         String emptyStatus = !catalogReady ? "Regen\n" + catalogFailure : historyLoading ? "Regen\nLoading Conversations" : snapshot != null && snapshot.state() == AgentSession.State.CONNECTING
                 ? "Connecting" + (provider.isBlank() ? "" : "\n" + provider)
-                : "Regen\nYour Workspace, Within Reach" + (provider.isBlank() ? "" : "\n" + provider);
+                : provider.isBlank() ? "Regen" : "Regen | " + provider;
         if (!emptyStatus.equals(emptyMessage.getMessage())) {
             emptyMessage.setMessage(emptyStatus);
             empty.updateWidgetPositions();
@@ -768,7 +768,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentService service = assistant.service();
         AgentSession owner = service == null ? null : service.session();
         if (service != null && service.historyState().state() != AgentService.HistoryState.READY) return;
-        if (owner == null) { chooseAgent(); return; }
+        if (owner == null) {
+            if (service == null || service.directory().snapshot().selectedProfile() == null) { chooseAgent(); return; }
+            controls.newConversationFromPanel(focus.serverId());
+            conversation();
+            return;
+        }
         try { controls.newConversationFromPanel(owner, owner.context(), focus.serverId()); conversation(); }
         catch (RuntimeException unavailable) { }
     }

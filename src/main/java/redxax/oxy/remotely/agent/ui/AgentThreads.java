@@ -99,7 +99,8 @@ final class AgentThreads implements AutoCloseable {
             rows = List.copyOf(nextRows);
             revision++;
         }
-        boolean enabled = current != null && sessions.contains(current) && context(current) != null;
+        boolean enabled = service != null && service.historyState().state() == AgentService.HistoryState.READY
+                && (current == null || sessions.contains(current) && context(current) != null);
         if (create.active != enabled) {
             create.setActive(enabled);
             revision++;
@@ -108,11 +109,14 @@ final class AgentThreads implements AutoCloseable {
 
     private void create() {
         AgentService captured = service;
-        if (closed || captured == null || source.get() != captured) return;
+        if (closed || captured == null || source.get() != captured || captured.historyState().state() != AgentService.HistoryState.READY) return;
         AgentSession owner = captured.session();
-        if (owner == null || !captured.sessions().contains(owner)) return;
-        AgentContext context = context(owner);
-        if (context == null || !context.authority().current() || source.get() != captured || captured.session() != owner) return;
+        if (owner != null) {
+            if (!captured.sessions().contains(owner)) return;
+            AgentContext context = context(owner);
+            if (context == null || !context.authority().current()) return;
+        }
+        if (source.get() != captured || captured.session() != owner) return;
         newThread.run();
     }
 

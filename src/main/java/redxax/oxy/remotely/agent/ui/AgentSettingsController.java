@@ -192,27 +192,25 @@ public final class AgentSettingsController {
         syncing = false;
     }
 
-    public void backgroundFromPanel(String serverId) {
+    public void backgroundFromPanel() {
         AgentService owner = services.get();
         if (!active || owner == null) return;
         resumeOpen();
         if (pendingOpen != null || owner.historyState().state() != AgentService.HistoryState.READY
                 || owner.targets().admission() != AgentServerRegistry.Admission.READY) return;
         AgentSession current = owner.session();
-        AgentProfile saved = current == null ? owner.directory().snapshot().selectedProfile() : current.snapshot().profile();
-        if (saved == null || owner.availability(saved).state() != AgentAvailability.State.READY) return;
+        if (current == null) return;
+        AgentSession.Snapshot captured = current.snapshot();
+        AgentProfile saved = captured.profile();
+        if (owner.availability(saved).state() != AgentAvailability.State.READY) return;
         if (backgroundService == owner && backgroundSession == current && backgroundProfile != null
                 && backgroundProfile.id().equals(saved.id()) && backgroundProfile.agentId().equals(saved.agentId())
                 && backgroundProfile.launch().equals(saved.launch()) && backgroundProfile.integrations().equals(saved.integrations())) return;
         backgroundService = owner;
         backgroundSession = current;
         backgroundProfile = saved;
-        if (current == null) connect(serverId);
-        else {
-            AgentSession.Snapshot captured = current.snapshot();
-            if (captured.state() == AgentSession.State.NEW || captured.state() == AgentSession.State.DISCONNECTED
-                    && !captured.detail().equals("Disconnected By You")) operate(owner::reconnect);
-        }
+        if (captured.state() == AgentSession.State.NEW || captured.state() == AgentSession.State.DISCONNECTED
+                && !captured.detail().equals("Disconnected By You")) operate(owner::reconnect);
     }
 
     public void connectFromPanel() { connect(); }
