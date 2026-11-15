@@ -112,6 +112,11 @@ public final class ApiFiles implements RemoteFileSystemProvider {
     }
 
     @Override
+    public boolean canTransferNative(List<RemotePath> sources, RemoteFileSystemProvider destination, RemotePath directory, boolean move) {
+        return destination == this && operationCapability(move ? CapabilityIds.MOVE : CapabilityIds.COPY, sources, directory).available();
+    }
+
+    @Override
     public Async<Void> copy(List<RemotePath> sources, RemotePath destination) {
         if (sources == null || sources.isEmpty()) return Async.completed(null);
         if (destination == null || sources.stream().anyMatch(source -> source == null || source.isRoot() || !source.parent().equals(destination))) {

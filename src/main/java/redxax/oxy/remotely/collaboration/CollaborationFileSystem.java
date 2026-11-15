@@ -375,6 +375,11 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         return limit;
     }
 
+    @Override
+    public boolean canTransferNative(List<RemotePath> sources, RemoteFileSystemProvider destination, RemotePath directory, boolean move) {
+        return destination == this && operationCapability(move ? CapabilityIds.MOVE : CapabilityIds.COPY, sources, directory).available();
+    }
+
     @Override public Async<Void> copy(List<RemotePath> sources, RemotePath destination) {
         try {
             int[] remaining = { MAX_ENTRIES };

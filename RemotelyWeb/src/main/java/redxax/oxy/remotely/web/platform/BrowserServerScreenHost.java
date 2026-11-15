@@ -3963,6 +3963,11 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
 
         @Override
+        public boolean canTransferNative(List<RemotePath> sources, RemoteFileSystemProvider destination, RemotePath directory, boolean move) {
+            return destination == this && operationCapability(move ? CapabilityIds.MOVE : CapabilityIds.COPY, sources, directory).available();
+        }
+
+        @Override
         public CapabilityDescriptor externalOpenCapability(RemotePath path, boolean directory) {
             if (directory) {
                 return CapabilityDescriptor.unavailable(CapabilityIds.EXTERNAL_OPEN,
