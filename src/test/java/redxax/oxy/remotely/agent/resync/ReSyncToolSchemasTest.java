@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.agent.resync;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.agent.AgentInvocation;
@@ -17,6 +18,80 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncToolSchemasTest {
+    @Test
+    void validationResponsesAcceptWorldGenEvidenceAndStagedDiagnostics() {
+        JsonObject evidence = JsonParser.parseString("""
+            {"valid":true,"structurallyValid":true,"evaluationSupported":true,"worldGenerationVerified":false,
+             "supportScope":"Hybrid Pipeline Compilation","elapsedMillis":1,"omittedDiagnostics":0,
+             "diagnostics":[{"stage":"project","severity":"info","message":"World generation has not been verified"}]}
+            """).getAsJsonObject();
+        JsonObject response = JsonParser.parseString("""
+            {"status":"valid","valid":true}
+            """).getAsJsonObject();
+        response.add("diagnostics", evidence.get("diagnostics").deepCopy());
+        response.add("validation", evidence);
+        for (String tool : List.of("VALIDATE", "DIAGNOSTICS")) {
+            JsonObject result = response.deepCopy();
+            AgentSchema schema = ReSyncToolSchemas.output(tool);
+            assertDoesNotThrow(() -> schema.validate(result));
+            result.remove("validation");
+            result.getAsJsonArray("diagnostics").get(0).getAsJsonObject().remove("severity");
+            assertThrows(IllegalArgumentException.class, () -> schema.validate(result));
+            result.getAsJsonArray("diagnostics").get(0).getAsJsonObject().addProperty("code", "RESOURCE.INVALID_PAYLOAD");
+            assertDoesNotThrow(() -> schema.validate(result));
+        }
+        JsonObject plan = JsonParser.parseString("""
+            {"mutationId":"00000000-0000-0000-0000-000000000001","validated":true,"validationStatus":"valid"}
+            """).getAsJsonObject();
+        plan.addProperty("planId", "a".repeat(64));
+        plan.add("diagnostics", evidence.get("diagnostics").deepCopy());
+        plan.add("validation", evidence);
+        AgentSchema schema = ReSyncToolSchemas.output("PLAN");
+        assertDoesNotThrow(() -> schema.validate(plan));
+        plan.remove("validation");
+        assertDoesNotThrow(() -> schema.validate(plan));
+        JsonObject apply = new JsonObject();
+        apply.add("planId", plan.get("planId"));
+        assertDoesNotThrow(() -> ReSyncToolSchemas.input("APPLY").validate(apply));
+        assertDoesNotThrow(() -> ReSyncToolSchemas.output("APPLY").validate(JsonParser.parseString("{\"revision\":\"4\"}")));
+    }
+
+    @Test
+    void schemaResponsesAllowAnAbsentResourceWithoutAMutationOrPayloadHash() {
+        AgentSchema schema = ReSyncToolSchemas.output("SCHEMA");
+        for (String type : List.of("worldgen", "recipe_definition")) {
+            JsonObject response = JsonParser.parseString("""
+                {"revision":"0","exists":false,"definition":"restudio.resync/%s","definitionRevision":"1",
+                 "descriptor":{},"pointer":"","view":"value","complete":true,"nextOffset":0,"total":1}
+                """.formatted(type)).getAsJsonObject();
+            assertDoesNotThrow(() -> schema.validate(response));
+            response.addProperty("exists", true);
+            response.addProperty("revision", "1");
+            assertDoesNotThrow(() -> schema.validate(response));
+        }
+    }
+
+    @Test
+    void nodeDiscoveryAndFocusedInspectionHaveSeparateProjections() {
+        AgentSchema search = ReSyncToolSchemas.output("CATALOG");
+        JsonObject result = JsonParser.parseString("""
+                {"definitions":[{"definition":"restudio.resync/player","name":"Player"}],"complete":true,"next":""}
+                """).getAsJsonObject();
+        assertDoesNotThrow(() -> search.validate(result));
+        result.getAsJsonArray("definitions").get(0).getAsJsonObject().addProperty("description", "A player");
+        assertThrows(IllegalArgumentException.class, () -> search.validate(result));
+        AgentSchema inspect = ReSyncToolSchemas.output("DEFINITION");
+        assertDoesNotThrow(() -> inspect.validate(JsonParser.parseString("""
+                {"definition":"restudio.resync/player","name":"Player","description":"Select a player",
+                 "pins":[{"id":"player","direction":"output","type":"player"}],"complete":true}
+                """)));
+        AgentSchema edit = ReSyncToolSchemas.input("EDIT");
+        assertDoesNotThrow(() -> edit.validate(JsonParser.parseString("""
+                {"resourceKey":"restudio.resync/flow/sample","expectedRevision":"1",
+                 "operations":[{"op":"setInput","node":"existing","pin":"message","value":"Hello"}]}
+                """)));
+    }
+
     @Test
     void assistantToolsInitializeAndRequireDiscoverableResourceKeys() {
         try (ReSyncAgentTools tools = new ReSyncAgentTools(id -> null)) {
