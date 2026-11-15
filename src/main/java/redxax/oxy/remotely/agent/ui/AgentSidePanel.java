@@ -749,7 +749,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (alternate) mode = mode == AgentSession.SendMode.STEER ? AgentSession.SendMode.QUEUE : AgentSession.SendMode.STEER;
         Map<String, AgentFocus> sent = assistant.references(sessionId);
         try {
-            AgentSession.Submission submission = session.submit(value, assistant.reference(sessionId, captured), origin, mode);
+            AgentSession.Submission submission = session.submit(value, assistant.reference(sessionId, captured, origin), origin, mode);
             assistant.queued(session, submission.id(), origin, value);
             StringBuilder kept = new StringBuilder();
             sent.forEach((token, reference) -> {

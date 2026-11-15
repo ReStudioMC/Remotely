@@ -10,6 +10,7 @@ import java.util.regex.Pattern;
 
 record AgentToolFace(String name, String icon, String hint, String player) {
     private static final Pattern ID = Pattern.compile("[a-z][a-z0-9_-]*(\\.[a-z0-9_-]+)+");
+    private static final Pattern DIRECT_ACTION = Pattern.compile("(?<![a-z0-9.])(?:mcp\\.)?(?:restudio\\.)?actions\\.([a-z]+)(?![a-z0-9.])");
     private static final List<String> SUBJECTS = List.of("player", "playerName", "username", "user", "name", "path", "file", "resourceKey", "resource", "query", "command");
 
     private static final List<String[]> DOMAINS = List.of(
@@ -37,10 +38,26 @@ record AgentToolFace(String name, String icon, String hint, String player) {
             String player = id.contains("player") && !subject.isBlank() && subject.matches("[A-Za-z0-9_]{1,16}") ? subject : "";
             return new AgentToolFace(subject.isBlank() ? name : name + " · " + subject, domain(id), id.isBlank() ? hint : id + "\n" + hint, player);
         }
+        if (probe.contains("capabilities.batch")) return new AgentToolFace("Batch Independent Reads", "search.png", hint, "");
         if (probe.contains("capabilities.search")) return new AgentToolFace("Search ReStudio Tools", "search.png", hint, "");
         if (probe.contains("capabilities.context")) return new AgentToolFace("Read Workspace Context", "restudio.png", hint, "");
         if (probe.contains("capabilities.describe")) return new AgentToolFace("Read Tool Details", "info.png", hint, "");
         if (probe.contains("capabilities.request")) return new AgentToolFace("Check ReStudio Access", "restudio.png", hint, "");
+        var action = DIRECT_ACTION.matcher(probe);
+        if (action.find()) {
+            AgentToolFace face = switch (action.group(1)) {
+                case "status" -> new AgentToolFace("Read Server Status", "graph.png", hint, "");
+                case "install" -> new AgentToolFace("Install Resource", "download.png", hint, "");
+                case "installstatus" -> new AgentToolFace("Check Installation", "checkmark.png", hint, "");
+                case "resources" -> new AgentToolFace("List Installed Resources", "resources.png", hint, "");
+                case "players" -> new AgentToolFace("List Players", "steve.png", hint, "");
+                case "console" -> new AgentToolFace("Read Server Console", "terminal.png", hint, "");
+                case "restart" -> new AgentToolFace("Restart Server", "reload.png", hint, "");
+                case "restartstatus" -> new AgentToolFace("Check Restart", "checkmark.png", hint, "");
+                default -> null;
+            };
+            if (face != null) return face;
+        }
         if (probe.contains("invalid tool") || probe.contains("invalid.tool")) return new AgentToolFace("Unavailable Tool", "404.png", hint, "");
         if (payload.toolName().startsWith("resync.")) {
             String known = titles.apply(payload.toolName());
