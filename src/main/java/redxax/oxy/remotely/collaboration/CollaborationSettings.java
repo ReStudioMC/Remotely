@@ -211,7 +211,11 @@ public final class CollaborationSettings implements ServerScreenHost {
         JsonObject arguments = new JsonObject();
         arguments.add("expected", expected.deepCopy());
         if (!expectedRevision.isBlank()) arguments.addProperty("expectedRevision", expectedRevision);
-        JsonObject values = CollaborationSettingsData.values(target);
+        JsonObject draft = CollaborationSettingsData.values(target);
+        JsonObject values = draft.deepCopy();
+        if (!reinstall) {
+            for (String key : List.of("version", "software", "build", "loader", "loaderVersion")) values.add(key, expected.get(key).deepCopy());
+        }
         arguments.add("values", values);
         arguments.addProperty("repair", repair && (reinstall || CollaborationSettingsData.launchChanged(expected, values)));
         arguments.addProperty("reinstall", reinstall);
@@ -224,7 +228,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                 if (result.has(key)) snapshot.add(key, result.get(key).deepCopy());
             }
             CollaborationSettingsData.apply(original, expected);
-            rebase(target, values, expected);
+            rebase(target, draft, expected);
             return documents.save(target);
         });
     }

@@ -220,6 +220,13 @@ import restudio.rebase.ui.screens.resources.ResourceContainer;
 import restudio.rebase.ui.screens.resources.DesktopResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.backend.feature.ControllerUiAccess;
+import restudio.rebase.controller.ControllerOperation;
+import restudio.rebase.controller.ControllerRequest;
+import restudio.rebase.java.JvmProcessorCount;
+import restudio.rebase.settings.ControllerSettingsClient;
+import restudio.rebase.settings.ControllerSettingsModels.Change;
+import restudio.rebase.settings.ControllerSettingsModels.Snapshot;
+import restudio.rebase.settings.ControllerSettingsModels.Values;
 import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.content.ContentResourceContainerProvider;
 import restudio.rebase.content.ContentModels;
@@ -271,6 +278,7 @@ import java.nio.file.Path;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.IdentityHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionException;
 import java.util.function.BooleanSupplier;
@@ -289,6 +297,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final RemotelyClient client;
     private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
+    private final Map<Instance, JvmSettingsEdit> jvmSettingsEdits = new IdentityHashMap<>();
+    private record JvmSettingsEdit(ControllerUiAccess access, ControllerSettingsClient settings, Async<Snapshot> baseline,
+                                   AtomicInteger projectedCount) { }
     private ResourceMarketplaceProviderAdapter controllerMarketplace;
     private record OwnerView(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition, ControllerBinding binding,
                              String account, LoadingCollaborationOwner control) { }
@@ -507,6 +518,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void detachUi() {
         closed = true;
+        jvmSettingsEdits.values().forEach(edit -> edit.settings().close());
+        jvmSettingsEdits.clear();
         closeControllerOwners();
         closeRestudioInventory();
         clearRestudioBridge();
@@ -2074,20 +2087,41 @@ public final class DesktopServerHost implements ServerScreenHost {
         ContentResourceUi content = state.editMode() ? controllerResourceUi(state.original()) : null;
         ConfigurationUi ui = DesktopServerConfigurationUi.create(owner, state, settingsController, remoteVariables, extraFiles,
                 reloadDataDrivenSettings, allowServerSoftwareChange, defaultInstanceLocation(), content == null ? null : content.modpacks(content::unlockPack));
+        Instance original = instance(state.original());
+        Instance draft = instance(state.draft());
+        ControllerUiAccess access = original == null ? null : jvmSettingsAccess(original);
+        if (access != null && draft != null) {
+            ControllerSettingsClient settings = new ControllerSettingsClient(access.transport(), access::binding, () -> access.revision("settings"));
+            Async<Snapshot> baseline = Async.supply(() -> access.ready("settings")).thenCompose(ready -> ready).thenCompose(ignored -> settings.snapshot());
+            JvmSettingsEdit previous = jvmSettingsEdits.put(draft, new JvmSettingsEdit(access, settings, baseline,
+                    new AtomicInteger(JvmProcessorCount.value(draft.getJvmArgs()))));
+            if (previous != null) previous.settings().close();
+        }
+        if (access == null || draft == null) return appendProxySettings(owner, state, ui, ui.cleanup());
+        Runnable cleanup = () -> {
+            JvmSettingsEdit edit = jvmSettingsEdits.remove(draft);
+            if (edit != null) edit.settings().close();
+            ui.cleanup().run();
+        };
+        return appendProxySettings(owner, state, ui, cleanup);
+    }
+
+    private ConfigurationUi appendProxySettings(Screen owner, ConfigurationState state, ConfigurationUi ui, Runnable cleanup) {
         ControllerProxySettings controlled = state.editMode() ? controllerProxyUi(state.original()) : null;
         if (controlled != null) {
             controlled.owner(() -> owner);
             Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
             settings.put("ReProxy", controlled::settings);
-            return new ConfigurationUi(settings, () -> { controlled.pause(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
+            return new ConfigurationUi(settings, () -> { controlled.pause(); cleanup.run(); }, ui.title(), ui.planName(), ui.subdomain(),
                     ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
         }
         ReProxyTarget target = state.editMode() ? reProxyTarget(state.original()) : null;
-        if (target == null) return ui;
+        if (target == null) return cleanup == ui.cleanup() ? ui : new ConfigurationUi(ui.settings(), cleanup, ui.title(), ui.planName(), ui.subdomain(), ui.customPlan(),
+                ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
         ReProxyServerSettingsController proxy = new ReProxyServerSettingsController(this, state.original(), target);
         Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
         settings.put("ReProxy", proxy::getSettings);
-        return new ConfigurationUi(settings, () -> { proxy.cleanup(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
+        return new ConfigurationUi(settings, () -> { proxy.cleanup(); cleanup.run(); }, ui.title(), ui.planName(), ui.subdomain(),
                 ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
     }
 
@@ -2321,10 +2355,22 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     public Async<Void> reloadInstanceSettings(Instance instance, boolean remote) {
-        if (instance == null || !remote) {
-            return Async.completed(null);
-        }
-        return JvmAsyncBridge.fromFuture(instance.reloadSettingsFromBackend());
+        if (instance == null) return Async.completed(null);
+        JvmSettingsEdit edit = jvmSettingsEdits.get(instance);
+        int initial = JvmProcessorCount.value(instance.getJvmArgs());
+        Async<Void> base = remote ? JvmAsyncBridge.fromFuture(instance.reloadSettingsFromBackend()) : Async.completed(null);
+        if (edit == null || initial != edit.projectedCount().get()) return base;
+        return base.thenCompose(ignored -> {
+            int loaded = JvmProcessorCount.value(instance.getJvmArgs());
+            edit.projectedCount().set(loaded);
+            return edit.baseline().thenAccept(snapshot -> {
+                String current = instance.getJvmArgs();
+                if (JvmProcessorCount.value(current) != loaded) return;
+                int count = JvmProcessorCount.value(snapshot.values().settings().get("jvmArgs"));
+                if (loaded != count) instance.setJvmArgs(JvmProcessorCount.withValue(current, count));
+                edit.projectedCount().set(count);
+            });
+        });
     }
 
     public Async<List<String>> listInstanceFiles(Instance instance) {
@@ -2424,12 +2470,91 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (original == null || template == null || settingsController == null) {
             return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
         }
+        if (!reinstallSoftware && repairStartScript) template.preserveServerSoftwareFrom(original);
         Set<String> retained = new HashSet<>();
         original.getSettings().stringPropertyNames().stream().filter(key -> key.startsWith("reproxy.")).forEach(retained::add);
         template.getSettings().stringPropertyNames().stream().filter(key -> key.startsWith("reproxy.")).forEach(retained::add);
+        JvmSettingsEdit edit = jvmSettingsEdits.get(template);
+        boolean repair = repairStartScript && (reinstallSoftware || !sameJvmArgumentsExceptProcessorCount(original, template));
+        int count = JvmProcessorCount.value(template.getJvmArgs());
+        if (edit != null && count != edit.projectedCount().get()) {
+            return edit.baseline().thenCompose(snapshot -> {
+                String before = snapshot.values().settings().get("jvmArgs");
+                boolean processorOnly = !reinstallSoftware && sameExceptProcessorCount(original, template, newName, retained);
+                if (count == JvmProcessorCount.value(before)) {
+                    edit.projectedCount().set(count);
+                    if (processorOnly) return settingsController.save(original);
+                    return persistInstanceEdit(original, template, newName, repair, reinstallSoftware, notification, settingsController, retained);
+                }
+                if (jvmSettingsAccess(original) != edit.access()) return Async.failed(new IllegalStateException("Server Settings Owner Changed. Reopen Settings And Try Again"));
+                Async<Void> local = processorOnly ? settingsController.save(original)
+                        : persistInstanceEdit(original, template, newName, repair, reinstallSoftware, notification, settingsController, retained);
+                return local.thenCompose(ignored -> saveJvmProcessorCount(edit, snapshot, count))
+                        .thenCompose(ignored -> advanceJvmSettingsEdit(template, edit, count));
+            });
+        }
+        if (!reinstallSoftware && sameExceptProcessorCount(original, template, newName, retained)) {
+            if (edit != null) return settingsController.save(original);
+            return persistInstanceEdit(original, template, newName, false, false, notification, settingsController, retained);
+        }
+        return persistInstanceEdit(original, template, newName, repair, reinstallSoftware, notification, settingsController, retained);
+    }
+
+    private Async<Void> persistInstanceEdit(Instance original, Instance template, String newName, boolean repairStartScript, boolean reinstallSoftware,
+                                            Notification notification, ServerSettingsDataController settingsController, Set<String> retained) {
         return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().applyInstanceEdit(original, template, newName,
                         repairStartScript, reinstallSoftware, notification, retained))
                 .thenCompose(ignored -> settingsController.save(original));
+    }
+
+    private static ControllerUiAccess jvmSettingsAccess(Instance instance) {
+        ServerBackend backend = instance.currentBackend();
+        ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        return access != null && access.owner("settings") != ControllerOwner.CLIENT ? access : null;
+    }
+
+    private static boolean sameExceptProcessorCount(Instance original, Instance template, String newName, Set<String> retained) {
+        if (!Objects.equals(original.getName(), newName == null ? null : newName.trim()) || !original.getServerProperties().equals(template.getServerProperties())) return false;
+        Set<String> keys = new HashSet<>(original.getSettings().stringPropertyNames());
+        keys.addAll(template.getSettings().stringPropertyNames());
+        keys.removeAll(retained);
+        keys.remove("jvmArgs");
+        return keys.stream().allMatch(key -> Objects.equals(original.getSettings().getProperty(key), template.getSettings().getProperty(key)))
+                && sameJvmArgumentsExceptProcessorCount(original, template);
+    }
+
+    private static boolean sameJvmArgumentsExceptProcessorCount(Instance original, Instance template) {
+        return JvmProcessorCount.withValue(original.getJvmArgs(), 0).equals(JvmProcessorCount.withValue(template.getJvmArgs(), 0));
+    }
+
+    private static Async<Void> saveJvmProcessorCount(JvmSettingsEdit edit, Snapshot snapshot, int count) {
+        return Async.supply(() -> {
+            if (!snapshot.binding().equals(edit.access().binding())) throw new IllegalStateException("Server Settings Changed. Reopen Settings And Try Again");
+            Values before = snapshot.values();
+            Map<String, String> settings = new LinkedHashMap<>(before.settings());
+            settings.put("jvmArgs", JvmProcessorCount.withValue(settings.get("jvmArgs"), count));
+            Values after = new Values(before.name(), before.version(), before.software(), before.build(), before.loader(), before.loaderVersion(), settings);
+            return edit.settings().save(UUID.randomUUID().toString(), new Change(snapshot.revision(), before, after, false, false));
+        }).thenCompose(operation -> operation).thenCompose(operation -> {
+            ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), operation.id());
+            return edit.access().operations().await(operation.scope(), operation, request, ignored -> {});
+        }).thenCompose(operation -> operation.state() == ControllerOperation.State.SUCCEEDED
+                ? edit.access().refresh() : Async.failed(new IllegalStateException(operation.detail())));
+    }
+
+    private Async<Void> advanceJvmSettingsEdit(Instance draft, JvmSettingsEdit edit, int count) {
+        Async<Void> result = Async.pending();
+        application().execute(() -> {
+            if (jvmSettingsEdits.get(draft) != edit) { result.complete(null); return; }
+            edit.settings().invalidate();
+            Async<Snapshot> baseline = edit.access().ready("settings").thenCompose(ignored -> edit.settings().snapshot());
+            jvmSettingsEdits.put(draft, new JvmSettingsEdit(edit.access(), edit.settings(), baseline, new AtomicInteger(count)));
+            baseline.whenComplete((snapshot, failure) -> {
+                if (failure == null) result.complete(null);
+                else result.fail(failure);
+            });
+        });
+        return result;
     }
 
     public Async<Void> refreshRemoteInstance(RemoteHost remoteHost) {

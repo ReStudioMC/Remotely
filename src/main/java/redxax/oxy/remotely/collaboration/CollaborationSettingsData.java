@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
 import restudio.rebase.backup.BackupInfo;
+import restudio.rebase.java.JvmProcessorCount;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -24,7 +25,9 @@ public final class CollaborationSettingsData {
         for (String key : List.of("version", "software", "build", "loader", "loaderVersion")) if (!Objects.equals(before.get(key), after.get(key))) return true;
         JsonObject previous = before.getAsJsonObject("settings");
         JsonObject current = after.getAsJsonObject("settings");
-        return !Objects.equals(previous.get("jvmArgs"), current.get("jvmArgs")) || !Objects.equals(previous.get("javaPath"), current.get("javaPath"));
+        return !JvmProcessorCount.withValue(previous.has("jvmArgs") ? CollaborationWire.string(previous, "jvmArgs") : null, 0)
+                .equals(JvmProcessorCount.withValue(current.has("jvmArgs") ? CollaborationWire.string(current, "jvmArgs") : null, 0))
+                || !Objects.equals(previous.get("javaPath"), current.get("javaPath"));
     }
 
     public static JsonObject values(RemoteServerConfigurationTarget target) {

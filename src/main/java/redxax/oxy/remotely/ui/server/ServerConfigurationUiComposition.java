@@ -84,6 +84,10 @@ public final class ServerConfigurationUiComposition {
         PoolCreationPreview preview = state.resourcePoolCreation()
                 ? state.poolPreview() == null ? new PoolCreationPreview(state.poolView(), state.poolOptions(), state.poolShares()) : state.poolPreview() : null;
         VersionSettingsController version = new VersionSettingsController(platform.versionTarget(), platform.versionCatalog());
+        if (state.editMode() && !state.restudioBackend()) {
+            version.preserveExistingSelection();
+            if (owner instanceof ServerConfigurationScreen configuration) version.onSelectionEdited(configuration::markSoftwareSelectionEdited);
+        }
         if (state.restudioBackend() || state.restudioCreation()) {
             version.bindToRemoteVariables(remoteVariables);
         }
@@ -254,7 +258,7 @@ public final class ServerConfigurationUiComposition {
                             "0");
                 }, () -> {
                     java.refreshProjection();
-                    version.refreshRemoteVariables(remoteVariables);
+                    if (state.restudioBackend() || state.restudioCreation()) version.refreshRemoteVariables(remoteVariables);
                     if (profile == null) return;
                     ResourcePoolModels.DraftOptions available = options.get();
                     List<ProfileChoice> next = choices(available);

@@ -132,6 +132,7 @@ public class ServerConfigurationScreen extends ReScreen {
     private volatile boolean screenClosed;
     private volatile boolean creationInFlight;
     private boolean editInFlight;
+    private boolean softwareSelectionEdited;
     private PopupWidget updatePopup;
     private PopupWidget checkoutPopup;
     private boolean checkoutDismissed;
@@ -481,9 +482,12 @@ public class ServerConfigurationScreen extends ReScreen {
 
         if (host.usesInstanceMetadataReloads()) {
             if (!isReStudioBackend) {
-                observeConfigurationLoad(revision, "Server Settings",
-                        host.configurationLoad("Server Settings", host.reloadInstanceSettings(tempInstance.raw(), remote), () -> null),
-                        fixedSettingsSuppliers.keySet());
+                host.configurationLoad("Server Settings", host.reloadInstanceSettings(tempInstance.raw(), remote), () -> null)
+                        .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                            if (!acceptConfigurationLoad(revision, "Server Settings", failure)) return;
+                            configurationUi.startupLoaded().run();
+                            refreshConfigurationCategories(fixedSettingsSuppliers.keySet());
+                        }));
             }
             observeConfigurationLoad(revision, "Modpack Settings",
                     host.configurationLoad("Modpack Settings", host.loadInstanceModpack(tempInstance.raw()), () -> null),
@@ -1275,6 +1279,10 @@ public class ServerConfigurationScreen extends ReScreen {
         }
     }
 
+    void markSoftwareSelectionEdited() {
+        softwareSelectionEdited = true;
+    }
+
     private void editServer() {
         editServer(false);
     }
@@ -1301,27 +1309,30 @@ public class ServerConfigurationScreen extends ReScreen {
         String oldVersion = originalInstance.version();
         String oldServerSoftware = originalInstance.software();
         String oldServerBuild = originalInstance.build();
-        boolean versionChanged = !Objects.equals(oldLoader, tempInstance.modLoader()) || !Objects.equals(oldVersion, tempInstance.version())
-                || !Objects.equals(oldServerSoftware, tempInstance.software()) || !Objects.equals(oldServerBuild, tempInstance.build())
-                || !Objects.equals(originalInstance.modLoaderVersion(), tempInstance.modLoaderVersion());
-        if (versionChanged && !isReStudioBackend && !stopConfirmed && screenHost().state(originalInstance.raw()) == ServerScreenHost.ServerState.RUNNING) {
+        boolean versionChanged = (isReStudioBackend || softwareSelectionEdited)
+                && (!Objects.equals(oldLoader, tempInstance.modLoader()) || !Objects.equals(oldVersion, tempInstance.version())
+                    || !Objects.equals(oldServerSoftware, tempInstance.software()) || !Objects.equals(oldServerBuild, tempInstance.build())
+                    || !Objects.equals(originalInstance.modLoaderVersion(), tempInstance.modLoaderVersion()));
+        boolean reinstall = versionChanged && !isReStudioBackend;
+        if (reinstall && !stopConfirmed && screenHost().state(originalInstance.raw()) == ServerScreenHost.ServerState.RUNNING) {
             showUpdatePopup();
             return;
         }
         Set<String> allowedReStudioStartupChanges = isReStudioBackend
                 ? resolveAllowedReStudioStartupChanges(tempInstance, oldLoader, oldVersion, oldServerSoftware, oldServerBuild)
                 : Set.of();
-        Notification updateNotification = versionChanged && !isReStudioBackend
+        Notification updateNotification = reinstall
                 ? new Notification.Builder().message("Installing Server").description("Preparing Update").type(Notification.Type.INFO)
                         .loading(true).autoSlideOut(false).progress(0, 100).build()
                 : null;
 
         editInFlight = true;
         screenHost().applyInstanceEdit(originalInstance.raw(), tempInstance.raw(), newName, !isReStudioBackend,
-                versionChanged && !isReStudioBackend, updateNotification, settingsController)
+                reinstall, updateNotification, settingsController)
                 .thenCompose(ignored -> isReStudioBackend ? saveRemoteVariables(allowedReStudioStartupChanges) : Async.completed(null))
                 .thenRun(() -> ScreenManager.getInstance().execute(() -> {
                     editInFlight = false;
+                    softwareSelectionEdited = false;
                     if (configurationUi != null && configurationUi.startupLoaded() != null) configurationUi.startupLoaded().run();
                     if (settingsScreen != null) settingsScreen.refreshTab("Java");
                     if (versionChanged) {

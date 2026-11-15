@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.settings.controllers;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.ui.settings.controllers.ServerJvmSettingsProvider.RuntimeOption;
+import restudio.rebase.java.JvmProcessorCount;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.widgets.DoubleSliderWidget;
@@ -20,17 +21,46 @@ import java.util.regex.Pattern;
 public class ServerJvmSettingsController {
     private ServerJvmSettingsProvider provider;
     private static final int MIN_RAM_MB = 512;
+    private static final int CPU_SLIDER_MAX = 32;
     private Map<String, String> remoteVariables;
     private Setting setting;
     private TextInputWidget jarFileInput;
     private TextInputWidget maxRamInput;
     private TextInputWidget jvmArgsInput;
+    private DoubleSliderWidget processorSlider;
     private DropDownWidget<RuntimeOption> runtimeDropdown;
     private boolean runtimeLoading;
     private long projection;
 
     public void refreshProjection() {
         projection++;
+        if (processorSlider != null && !processorSlider.hasCollaborationState()) refreshProcessorCount();
+        refreshJvmArgs();
+        if (runtimeDropdown != null) {
+            ServerJvmSettingsProvider current = provider();
+            RuntimeOption fallback = new RuntimeOption(current.remote() ? "Auto-install compatible Java" : "Auto-detect (Default)", null, 0);
+            List<RuntimeOption> runtimes = new ArrayList<>();
+            runtimes.add(fallback);
+            runtimes.addAll(current.remote() ? current.remoteRuntimes() : current.runtimes());
+            String path = current.remote() ? parseRemoteJavaPath(getJvmArgs()) : parseJavaPath(getJvmArgs());
+            RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
+            if (selected == null && path != null) {
+                selected = new RuntimeOption("Configured Java", path, 0);
+                runtimes.add(selected);
+            }
+            runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
+        }
+        runtimeLoading = false;
+        if (setting != null && (setting.hasFocusedInput() || setting.hasPendingChanges() || processorSlider != null && processorSlider.hasCollaborationState())) return;
+        setting = null;
+        jarFileInput = null;
+        maxRamInput = null;
+        jvmArgsInput = null;
+        processorSlider = null;
+        runtimeDropdown = null;
+    }
+
+    private void refreshJvmArgs() {
         if (jvmArgsInput != null) {
             String before = jvmArgsInput.getText();
             String after = parseAdditionalArgs(getJvmArgs());
@@ -47,27 +77,6 @@ public class ServerJvmSettingsController {
                         remapSelection(previous.cursor(), prefix, before.length() - suffix, after.length() - suffix));
             }
         }
-        if (runtimeDropdown != null) {
-            ServerJvmSettingsProvider current = provider();
-            RuntimeOption fallback = new RuntimeOption(current.remote() ? "Auto-install compatible Java" : "Auto-detect (Default)", null, 0);
-            List<RuntimeOption> runtimes = new ArrayList<>();
-            runtimes.add(fallback);
-            runtimes.addAll(current.remote() ? current.remoteRuntimes() : current.runtimes());
-            String path = current.remote() ? parseRemoteJavaPath(getJvmArgs()) : parseJavaPath(getJvmArgs());
-            RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
-            if (selected == null && path != null) {
-                selected = new RuntimeOption("Configured Java", path, 0);
-                runtimes.add(selected);
-            }
-            runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
-        }
-        runtimeLoading = false;
-        if (setting != null && (setting.hasFocusedInput() || setting.hasPendingChanges())) return;
-        setting = null;
-        jarFileInput = null;
-        maxRamInput = null;
-        jvmArgsInput = null;
-        runtimeDropdown = null;
     }
 
     private static int remapSelection(int offset, int start, int beforeEnd, int afterEnd) {
@@ -211,9 +220,24 @@ public class ServerJvmSettingsController {
 
             builder.addRow("Memory (MB)", ramSlider, ramInput);
 
+            processorSlider = new DoubleSliderWidget.Builder()
+                    .fineStep(1.0 / CPU_SLIDER_MAX)
+                    .onChange(() -> updateProcessorCount((int) Math.round(processorSlider.getValue() * CPU_SLIDER_MAX)))
+                    .onTextCommit(this::enterProcessorCount)
+                    .hint("Drag From Automatic To " + CPU_SLIDER_MAX + ". Double Click To Enter An Exact Count")
+                    .size(230, 20)
+                    .build();
+            refreshProcessorCount();
+            builder.addRow(new PopupWidget.PopupRow.Builder("CPU Count", processorSlider)
+                    .description("Sets How Many CPUs Java Assumes When Sizing Worker Pools")
+                    .build());
+
             jvmArgsInput = new TextInputWidget.Builder()
                     .text(additionalArgs)
-                    .onChange(text -> updateJvmArgs(isRemote ? null : parseJavaPath(getJvmArgs()), parseRam(getJvmArgs()), text, isRemote ? parseRemoteJavaPath(getJvmArgs()) : null))
+                    .onChange(text -> {
+                        updateJvmArgs(isRemote ? null : parseJavaPath(getJvmArgs()), parseRam(getJvmArgs()), text, isRemote ? parseRemoteJavaPath(getJvmArgs()) : null);
+                        refreshProcessorCount();
+                    })
                     .build();
             builder.addRow("Additional JVM Arguments", jvmArgsInput);
         }
@@ -221,6 +245,31 @@ public class ServerJvmSettingsController {
         setting = builder.build();
         admitRemoteRows();
         return remoteVariables != null && setting.getRows().isEmpty() ? List.of() : List.of(setting);
+    }
+
+    private void updateProcessorCount(int count) {
+        showProcessorCount(count);
+        String current = getJvmArgs();
+        String updated = JvmProcessorCount.withValue(current, count);
+        if ((current == null && updated.isEmpty()) || Objects.equals(current, updated)) return;
+        setJvmArgs(updated);
+        refreshJvmArgs();
+    }
+
+    private void refreshProcessorCount() {
+        if (processorSlider != null) showProcessorCount(JvmProcessorCount.value(getJvmArgs()));
+    }
+
+    private void showProcessorCount(int count) {
+        processorSlider.label = count == 0 ? "Automatic" : Integer.toString(count);
+        processorSlider.setValue(Math.min(count, CPU_SLIDER_MAX) / (double) CPU_SLIDER_MAX);
+    }
+
+    private void enterProcessorCount(String text) {
+        try {
+            int count = text.isEmpty() || "Automatic".equals(text) ? 0 : Integer.parseInt(text);
+            if (count >= 0) updateProcessorCount(count);
+        } catch (NumberFormatException invalid) { }
     }
 
     private void admitRemoteRows() {
