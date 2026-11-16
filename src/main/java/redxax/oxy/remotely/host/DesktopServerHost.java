@@ -40,6 +40,7 @@ import restudio.rebase.backend.impl.ControllerTrashFileSystem;
 import restudio.rebase.backend.impl.LocalHostFileSystem;
 import restudio.rebase.platform.jvm.JvmFileSystemAdapter;
 import restudio.rebase.platform.jvm.JvmRemoteFileSystemProvider;
+import restudio.rebase.resource.ServerImportSource;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Session;
 import restudio.rebase.collaboration.ServerCollaborationRuntime;
@@ -53,6 +54,7 @@ import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.jvm.DesktopControllerSession;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rescreen.platform.Clock;
 import redxax.oxy.remotely.RemotelyServerApi;
@@ -131,6 +133,7 @@ import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerRecovery;
 import redxax.oxy.remotely.ui.server.ClientServerDetailsTarget;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
+import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import redxax.oxy.remotely.ui.settings.data.DesktopServerSettingsPackMatcher;
 import redxax.oxy.remotely.ui.settings.data.DesktopServerSettingsDataController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsController;
@@ -138,6 +141,7 @@ import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.ui.server.ServerConfigurationScreen;
 import redxax.oxy.remotely.ui.server.ServerConfigurationTarget;
+import redxax.oxy.remotely.ui.server.ServerCreationFiles;
 import redxax.oxy.remotely.ui.server.DesktopServerConfigurationUi;
 import redxax.oxy.remotely.ui.server.DesktopServerConfigurationTarget;
 import redxax.oxy.remotely.ui.server.DesktopTerminalSessionProvider;
@@ -158,6 +162,7 @@ import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.RootedFileSystem;
 import restudio.rebase.storage.StorageBreakdownIndex;
 import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.backend.ExecutionProvider;
@@ -187,7 +192,6 @@ import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.resource.InstanceDropImporter;
 import restudio.rebase.util.Executors;
-import restudio.rebase.util.FileUtils;
 import restudio.rebase.util.ssh.SSHManager;
 import restudio.rebase.util.ssh.SshControllerInstaller;
 import restudio.rebase.controller.jvm.DesktopSshController;
@@ -256,6 +260,8 @@ import java.time.Instant;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -265,6 +271,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -274,6 +281,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.UUID;
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
@@ -281,6 +289,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionException;
 import java.util.function.BooleanSupplier;
@@ -338,6 +347,22 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<Runnable, Consumer<List<NetworkDefinition>>> networkListeners = new IdentityHashMap<>();
     private final Map<Runnable, DesktopNetworkManager> networkListenerOwners = new IdentityHashMap<>();
     private final Map<Runnable, ReStudioServerApi> hostedNetworkListeners = new IdentityHashMap<>();
+    private final Object networkRefreshLock = new Object();
+    private HostedRefresh hostedRefresh;
+    private static final class HostedRefresh {
+        private final ReStudioServerApi api;
+        private final UUID session;
+        private final String account;
+        private long requested;
+        private long completed;
+        private List<ServerScreenHost.NetworkView> views = List.of();
+        private Notification warning;
+        private HostedRefresh(ReStudioServerApi api, UUID session, String account) {
+            this.api = api;
+            this.session = session;
+            this.account = account;
+        }
+    }
     private final Map<Runnable, Consumer<NetworkRuntimeSnapshot>> runtimeListeners = new IdentityHashMap<>();
     private final Map<Instance, Map<Consumer<ServerScreenHost.ServerState>, Consumer<InstanceState>>> stateListeners = new IdentityHashMap<>();
     private final Map<Runnable, AuthStateListener> authStateListeners = new IdentityHashMap<>();
@@ -430,6 +455,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         installed = true;
         ReStudio.getInstance().configureLiveSessions(client.getComposition().scheduler());
         addAuthStateListener(restudioInventoryAuth);
+        addAuthStateListener(this::clearHostedRefresh);
         addAuthStateListener(this::refreshControllerOwners);
         addInstanceChangeListener(this::refreshControllerOwners);
         watchRestudioInventory();
@@ -522,6 +548,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         closed = true;
         jvmSettingsEdits.values().forEach(edit -> edit.settings().close());
         jvmSettingsEdits.clear();
+        clearHostedRefresh();
         closeControllerOwners();
         closeRestudioInventory();
         clearRestudioBridge();
@@ -1405,7 +1432,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     observation == null ? null : observation.owner(), observation == null ? "" : observation.epoch(),
                     observation == null ? 0 : observation.generation(), observation == null ? 0 : observation.revision(),
                     () -> status.current(target), action -> status.apply(target, action));
-        }));
+        }, Executors.IO));
     }
 
     @Override
@@ -1894,6 +1921,19 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public Runnable observeInstallationProgress(Object value, Consumer<InstallationProgress> listener) {
+        Instance instance = instance(value);
+        if (instance == null) return () -> {};
+        Consumer<InstanceOperation> progress = operation -> {
+            if (operation != null && operation.type() == InstanceOperation.Type.INSTALL && operation.isActive()) {
+                listener.accept(new InstallationProgress(operation.message(), operation.progress()));
+            }
+        };
+        instance.addOperationListener(progress);
+        return () -> instance.removeOperationListener(progress);
+    }
+
+    @Override
     public void completeOperation(Object value, String operationId, Object state) {
         completeOperation(instance(value), operationId, state);
     }
@@ -1945,8 +1985,35 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Object> createLocalInstance(Object template, String location) {
+        ServerConfigurationTarget target = configurationTarget(template);
+        return createLocalInstance(template, location, ServerCreationFiles.localFiles(target, ServerSettingsDataController.unavailable(), null, null), null);
+    }
+
+    @Override
+    public Async<Object> createLocalInstance(Object template, String location, Map<String, String> files, Consumer<InstallationProgress> progress) {
         Instance value = instance(template);
-        return createLocalInstance(value, location).thenApply(result -> (Object) result);
+        if (value == null || !value.isServer()) return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
+        if (!(Rebase.get() instanceof RemotelyManager manager)) return Async.failed(new IllegalStateException("The Local Controller Is Unavailable"));
+        try {
+            Path root = (location == null || location.isBlank() ? manager.getInstancesDir() : Path.of(location)).toAbsolutePath().normalize();
+            Map<String, String> profile = new LinkedHashMap<>();
+            Properties properties = value.toProperties();
+            properties.stringPropertyNames().forEach(key -> profile.put(key, properties.getProperty(key)));
+            profile.remove("path");
+            profile.keySet().removeIf(key -> key.startsWith("backend.cred."));
+            ContentModels.ServerCreation creation = new ContentModels.ServerCreation(profile, files, root.toString());
+            return manager.contentPacks().createServer(creation, progress == null ? null :
+                    (message, percent) -> progress.accept(new InstallationProgress(message, percent))).thenApply(result -> (Object) result);
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    @Override
+    public Async<Void> readyCreatedServer(Object target) {
+        Instance instance = instance(target);
+        if (instance == null || !isLocalInstance(instance)) return Async.failed(new IllegalStateException("The Registered Local Server Is Unavailable"));
+        return localTerminal(instance).thenApply(ignored -> null);
     }
 
     @Override
@@ -2466,18 +2533,6 @@ public final class DesktopServerHost implements ServerScreenHost {
         return Rebase.get().getInstancesDir().toString();
     }
 
-    public Async<Instance> createLocalInstance(Instance template, String location) {
-        if (template == null) {
-            return Async.failed(new IllegalArgumentException("Server Template Is Unavailable"));
-        }
-        try {
-            Path root = location == null || location.isBlank() ? Rebase.get().getInstancesDir() : Path.of(location);
-            return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().createInstanceWithLogger(template, root));
-        } catch (RuntimeException exception) {
-            return Async.failed(exception);
-        }
-    }
-
     public Async<Instance> createRemoteInstance(Instance template, RemoteHost remoteHost) {
         if (template == null || remoteHost == null) {
             return Async.failed(new IllegalArgumentException("Remote Server Details Are Unavailable"));
@@ -2495,6 +2550,9 @@ public final class DesktopServerHost implements ServerScreenHost {
             : client.getFlowManager().currentServerConnectionToken(value.getInstanceId());
         var view = catalogs == null ? null : catalogs.open(value.getInstanceId(), token == null ? 0L : token.generation(),
             value.getVersionId());
+        if (value.getPath() == null || value.getPath().isBlank()) {
+            return DesktopServerSettingsDataController.forInstallation(value, snapshot, view);
+        }
         if (configurationAccess(value) == ServerSettingsFeature.Access.PROVIDER) {
             return DesktopServerSettingsDataController.forProvider(value, snapshot, RebaseApiFactory.get(value), view);
         }
@@ -2503,10 +2561,16 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ServerSettingsDataController createNewServerSettingsController(Object instance, ServerSettingsSnapshot snapshot) {
+        return createNewServerSettingsController(instance, snapshot, null);
+    }
+
+    @Override
+    public ServerSettingsDataController createNewServerSettingsController(Object instance, ServerSettingsSnapshot snapshot,
+                                                                          ServerSettingsDocumentStore documents) {
         if (!(instance instanceof Instance value)) return ServerSettingsDataController.unavailable();
         var catalogs = client.getComposition().serverSettingsCatalogService();
         var view = catalogs == null ? null : catalogs.open(value.getInstanceId(), 0L, value.getVersionId());
-        return DesktopServerSettingsDataController.forNewServer(value, snapshot, view);
+        return DesktopServerSettingsDataController.forNewServer(value, snapshot, view, documents);
     }
 
     public Async<Void> saveInstanceConfiguration(Instance instance, ServerSettingsDataController settingsController) {
@@ -2726,6 +2790,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         try { application().setScreen(new ServerDetailsScreen(current, client, instance, openDevelopment)); }
         finally { Profiler.end("remotely.details.open", opening); }
         return true;
+    }
+
+    @Override
+    public ServerModels.ClientServerView localServer(String instanceId) {
+        Instance instance = Rebase.get().getInstanceManager().getInstanceById(instanceId);
+        if (instance == null || instance.isHidden() || !instance.isServer()) return null;
+        BackendConfig config = instance.getBackendConfig();
+        return config == null || config.type == null || config.type.isBlank() || "LOCAL".equalsIgnoreCase(config.type) ? desktopServerView(instance) : null;
     }
 
     @Override
@@ -3188,32 +3260,70 @@ public final class DesktopServerHost implements ServerScreenHost {
         } catch (RuntimeException exception) {
             return Async.failed(exception);
         }
-        if (!(client.getApiClient() instanceof ReStudioServerApi api) || !authenticated()) return Async.completed(local);
+        if (!(client.getApiClient() instanceof ReStudioServerApi api) || !authenticated()) {
+            clearHostedRefresh();
+            return Async.completed(local);
+        }
         List<ServerScreenHost.NetworkView> localNetworks = local;
         ReStudio studio = ReStudio.getInstance();
         UUID session = studio.getSessionId();
         String account = hostedAccount();
-        BooleanSupplier current = () -> ReStudio.getInstance() == studio && studio.isAuthenticated()
+        BooleanSupplier current = () -> !closed && ReStudio.getInstance() == studio && studio.isAuthenticated()
                 && client.getApiClient() == api && Objects.equals(session, studio.getSessionId()) && account.equals(hostedAccount());
+        HostedRefresh refresh;
+        long request;
+        synchronized (networkRefreshLock) {
+            if (hostedRefresh == null || hostedRefresh.api != api || !Objects.equals(hostedRefresh.session, session) || !hostedRefresh.account.equals(account)) {
+                clearHostedRefresh();
+                hostedRefresh = new HostedRefresh(api, session, account);
+            }
+            refresh = hostedRefresh;
+            request = ++refresh.requested;
+        }
         return api.hostedNetworkViews().handle((hosted, failure) -> {
             if (!current.getAsBoolean()) throw new IllegalStateException("Hosted Network Account Changed");
-            if (failure != null) {
-                Throwable cause = failure;
-                while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
-                String detail = Objects.requireNonNullElse(cause.getMessage(), "Request Failed");
-                application().execute(() -> {
-                    if (current.getAsBoolean()) application().notify("Hosted Network Refresh Failed", "Local Networks Remain Available. " + detail, ReSyncNotificationLevel.WARN, failure);
-                });
-                return localNetworks;
+            List<ServerScreenHost.NetworkView> views;
+            synchronized (networkRefreshLock) {
+                if (hostedRefresh != refresh || !current.getAsBoolean()) throw new IllegalStateException("Hosted Network Account Changed");
+                if (request >= refresh.completed) {
+                    refresh.completed = request;
+                    if (failure == null) refresh.views = List.copyOf(hosted);
+                }
+                views = refresh.views;
             }
+            application().execute(() -> {
+                synchronized (networkRefreshLock) {
+                    if (hostedRefresh != refresh || request != refresh.completed || !current.getAsBoolean()) return;
+                    if (failure == null) {
+                        if (refresh.warning != null) refresh.warning.dismiss();
+                        refresh.warning = null;
+                    } else if (refresh.warning == null) {
+                        String detail = refresh.views.isEmpty() ? "Local Networks Remain Available. Try Refreshing Again"
+                                : "Showing Last Known Networks. Try Refreshing Again";
+                        refresh.warning = new Notification.Builder().message("Hosted Networks Unavailable").description(detail)
+                                .type(Notification.Type.WARN).cause(failure).autoSlideOut(false).build();
+                    }
+                }
+            });
             List<ServerScreenHost.NetworkView> merged = new ArrayList<>(localNetworks);
-            for (ServerScreenHost.NetworkView network : hosted) {
+            for (ServerScreenHost.NetworkView network : views) {
                 if (network == null || network.id().isBlank()) continue;
                 merged.add(new ServerScreenHost.NetworkView(HOSTED_NETWORK_PREFIX + network.id(), network.name(), network.status(),
                         network.description(), network.members(), network.managed(), network.proxyId()));
             }
             return List.copyOf(merged);
         });
+    }
+
+    private void clearHostedRefresh() {
+        synchronized (networkRefreshLock) {
+            HostedRefresh previous = hostedRefresh;
+            hostedRefresh = null;
+            if (previous != null && previous.warning != null) {
+                Notification warning = previous.warning;
+                application().execute(warning::dismiss);
+            }
+        }
     }
 
     @Override
@@ -3363,20 +3473,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private Async<FileExplorerProviders.Root> resolveReactorExplorerRoot(String identifier) {
-        ReStudio studio = ReStudio.getInstance();
         Instance instance = restudioBridgeInstances.get(identifier);
-        if (studio == null || !studio.isAuthenticated() || instance == null) {
-            return Async.failed(new IllegalStateException("Reactor Server Is Unavailable"));
-        }
-        return Async.supplyAsync(() -> {
-            if (ReStudio.getInstance() != studio || !studio.isAuthenticated()
-                    || restudioBridgeInstances.get(identifier) != instance) {
-                throw new IllegalStateException("Reactor Server Is Unavailable");
-            }
-            RemoteFileSystemProvider provider = FileExplorerProviders.forInstance(instance);
-            if (provider == null || !provider.operationCapability(CapabilityIds.FILES, List.of(), null).available()) {
-                throw new IllegalStateException("Reactor Server Files Are Unavailable");
-            }
+        return resolveReactorExplorerFiles(identifier, instance).thenApply(provider -> {
             iconManager.resolveIconPath(instance, true, null);
             String name = instance.getName() == null || instance.getName().isBlank() ? identifier : instance.getName();
             return new FileExplorerProviders.Root(name, RemotePath.root(), provider, instance, null,
@@ -3469,8 +3567,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (!target.startsWith(root) || !Objects.equals(target.getParent(), root)) {
                     return Async.failed(new IllegalArgumentException("Server Name Must Describe One Folder"));
                 }
-                if (!paths.add(target) || Files.exists(target)) {
-                    return Async.failed(new IllegalArgumentException("Server Folder Already Exists: " + target.getFileName()));
+                if (!paths.add(target)) {
+                    return Async.failed(new IllegalArgumentException("New Servers Must Use Different Folders"));
                 }
             }
             return Async.completed(null);
@@ -3484,22 +3582,16 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (server == null || server.existing()) return Async.failed(new IllegalArgumentException("New Server Configuration Is Required"));
         if (server.host() != null) return ServerScreenHost.super.createNetworkServer(server);
         Instance template = instance(server.template());
-        if (template == null) return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
-        try {
-            Path root = networkCreationRoot(server);
-            Path target = root.resolve(template.getName()).normalize();
-            if (!Files.isDirectory(root) || !target.startsWith(root) || !Objects.equals(target.getParent(), root)) {
-                return Async.failed(new IllegalArgumentException("Server Location Is Unavailable"));
-            }
-            Files.createDirectory(target);
-            template.setPath(target.toString());
-            template.setManagedExternal(!root.equals(Rebase.get().getInstancesDir().toAbsolutePath().normalize()));
-            return ServerScreenHost.super.createNetworkServer(server);
-        } catch (IOException error) {
-            return Async.failed(new IllegalStateException("Server Folder Could Not Be Reserved: " + template.getName(), error));
-        } catch (RuntimeException error) {
-            return Async.failed(error);
-        }
+        if (template == null || server.settings() == null) return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
+        ApplicationHost app = application();
+        return server.settings().ready().thenCompose(ignored -> createLocalInstance(template, server.location(),
+                ServerCreationFiles.localFiles(configurationTarget(template), server.settings(), app.getGameUUID(), app.getGameUserName()), null));
+    }
+
+    @Override
+    public Async<Void> finishCreatedNetworkServer(NetworkCreationPlan.Server plan, Object server) {
+        if (plan.host() != null) return ServerScreenHost.super.finishCreatedNetworkServer(plan, server);
+        return readyCreatedServer(server).thenCompose(ignored -> prepareCreatedNetworkServer(server));
     }
 
     @Override
@@ -3716,22 +3808,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (!Files.isDirectory(root) || !target.startsWith(root) || !Objects.equals(target.getParent(), root) || !target.equals(actual)) {
             return Async.failed(new IllegalStateException("Created Server Folder Cannot Be Verified"));
         }
-        if (Files.isRegularFile(target.resolve("instance.properties"))) {
-            return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance, true));
-        }
-        return JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
-            try {
-                FileUtils.deletePermanently(target);
-            } catch (IOException error) {
-                throw new CompletionException(error);
-            }
-            Rebase.get().getInstanceManager().unregisterInstance(instance);
-        }, Executors.IO));
+        return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance, true));
     }
 
     @Override
     public Async<Void> discardPartialNetworkServer(NetworkCreationPlan.Server plan) {
-        if (plan == null) return Async.completed(null);
+        if (plan == null || plan.host() == null) return Async.completed(null);
         return discardCreatedServer(plan, plan.template());
     }
 
@@ -4330,9 +4412,26 @@ public final class DesktopServerHost implements ServerScreenHost {
                 Notification notification = new Notification.Builder().message("Downloading Server Jar...").type(Notification.Type.INFO).loading(true).build();
                 yield JvmAsyncBridge.fromFuture(new InstanceFactory().downloadMissingServerJar(instance, notification));
             }
-            case "start-script" -> JvmAsyncBridge.fromFuture(InstanceRepairer.createStartScript(instance));
+            case "start-script" -> {
+                ControllerUiAccess access = jvmSettingsAccess(instance);
+                yield access == null ? JvmAsyncBridge.fromFuture(InstanceRepairer.createStartScript(instance)) : repairManagedStartup(access);
+            }
             default -> Async.failed(new IllegalArgumentException("Unknown Server Repair: " + repair));
         };
+    }
+
+    private static Async<Void> repairManagedStartup(ControllerUiAccess access) {
+        ControllerSettingsClient settings = new ControllerSettingsClient(access.transport(), access::binding, () -> access.revision("settings"));
+        return Async.supply(() -> access.ready("settings")).thenCompose(ready -> ready).thenCompose(ignored -> settings.snapshot())
+                .thenCompose(snapshot -> settings.save(UUID.randomUUID().toString(),
+                        new Change(snapshot.revision(), snapshot.values(), snapshot.values(), true, false)))
+                .thenCompose(operation -> {
+                    ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), operation.id());
+                    return access.operations().await(operation.scope(), operation, request, ignored -> { });
+                })
+                .thenCompose(operation -> operation.state() == ControllerOperation.State.SUCCEEDED
+                        ? access.refresh() : Async.<Void>failed(new IllegalStateException(operation.detail())))
+                .whenComplete((ignored, failure) -> settings.close());
     }
 
     @Override
@@ -4723,13 +4822,25 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (selected == null && target instanceof ServerModels.ClientServerView view) selected = resolve(view);
             if (selected == null) return Async.failed(new IllegalStateException("The Registered Server Is Unavailable"));
             Instance instance = selected;
+            Instance.Binding chosen = instance.catalogBinding();
+            if (chosen == null) return Async.failed(new SecurityException("The Registered Server Has No Committed Identity"));
+            if (isLocalInstance(instance)) {
+                return localTerminal(instance).thenApply(server -> admitInstance(instance, chosen.metadata(), server.backend(), server.access(), server));
+            }
             return Async.supplyAsync(instance::getBackend).thenCompose(backend -> {
                 if (backend == null || closed) return Async.failed(new IllegalStateException("The Server Backend Is Unavailable"));
                 ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
                 Async<Void> ready = access == null ? Async.completed(null) : access.ready("server-execution");
-                return ready.thenApply(ignored -> admitInstance(instance, backend, access));
+                return ready.thenApply(ignored -> admitInstance(instance, chosen.metadata(), backend, access, null));
             });
         } catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
+    private Async<DesktopControllerSession.TerminalServer> localTerminal(Instance instance) {
+        if (closed || !registeredTerminal(instance, null) || !(Rebase.get() instanceof RemotelyManager manager)) {
+            return Async.failed(new IllegalStateException("The Selected Local Server Changed"));
+        }
+        return JvmAsyncBridge.fromFuture(manager.readyLocalServer(instance));
     }
 
     private TerminalObservation.Admission admitLocalShell(RemotelyManager manager, String id) {
@@ -4761,14 +4872,20 @@ public final class DesktopServerHost implements ServerScreenHost {
         });
     }
 
-    private TerminalObservation.Admission admitInstance(Instance instance, ServerBackend backend, ControllerUiAccess access) {
+    private TerminalObservation.Admission admitInstance(Instance instance, Instance.Metadata chosen, ServerBackend backend,
+                                                         ControllerUiAccess access, DesktopControllerSession.TerminalServer local) {
         if (instance.currentBackend() != backend) throw new SecurityException("The Selected Server Backend Changed");
         Instance.Binding committed = instance.catalogBinding();
         if (committed == null) throw new SecurityException("The Registered Server Has No Committed Identity");
-        String id = committed.metadata().id();
-        String path = committed.metadata().path();
-        if (!id.equals(instance.getInstanceId()) || !path.equals(instance.getPath())) throw new SecurityException("Save The Server Target Before Opening Its Terminal");
+        String id = chosen.id();
+        String path = chosen.path();
+        if (!id.equals(committed.metadata().id()) || !path.equals(committed.metadata().path()) || !Objects.equals(chosen.backend(), committed.metadata().backend())
+                || !id.equals(instance.getInstanceId()) || !path.equals(instance.getPath())) throw new SecurityException("The Saved Terminal Target Changed");
         String connection = instance.backendStamp();
+        if (local != null && (!connection.equals(local.backendStamp()) || !local.binding().equals(access.binding())
+                || !local.featureRevision().equals(access.revision("server-execution")))) {
+            throw new SecurityException("The Selected Server Connection Changed");
+        }
         RemoteHost host = findHost(instance);
         TerminalHost sourceHost = host == null ? null : terminalHost(host);
         SSHManager ssh = host == null ? null : host.getExistingSshManager();
@@ -4796,7 +4913,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     && currentTerminalSource(instance.getBackendConfig(), "RESTUDIO", source)
                     && sameRestudioTerminalSource(restudioBridgeViews.get(identifier), source);
         } else if (access != null) {
-            ControllerBinding binding = access.binding();
+            ControllerBinding binding = local == null ? access.binding() : local.binding();
             partition = controllerPartition("controller", binding);
             selected = () -> registeredTerminal(instance, host) && instance.currentBackend() != null
                     && instance.currentBackend().getFeature(ControllerUiAccess.class).map(value -> sameTerminalBinding(binding, value.binding())).orElse(false);
@@ -4823,6 +4940,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 && id.equals(instance.getInstanceId()) && path.equals(instance.getPath()) && (sourceHost == null || sourceHost.current(host));
         BooleanSupplier current = () -> selection.getAsBoolean() && instance.currentBackend() == backend && connection.equals(instance.backendStamp())
                 && (access == null || backend.getFeature(ControllerUiAccess.class).orElse(null) == access)
+                && (local == null || local.featureRevision().equals(access.revision("server-execution")))
                 && backend.getFeature(TerminalFeature.class).orElse(null) == terminal
                 && (sshConnection == null || host.getExistingSshManager() == ssh && sshConnection.current());
         List<String> key = List.of(partition.composition(), host == null ? "" : Objects.toString(host.hostId, ""), id);
@@ -5832,6 +5950,228 @@ public final class DesktopServerHost implements ServerScreenHost {
                 return "explorer.png";
             }
         });
+    }
+
+    @Override
+    public void openServerImport(Screen current, BiConsumer<RemotePath, RemoteFileSystemProvider> selected) {
+        RemotePath directory = RemotePath.of(DesktopRemotelyPaths.appDir().toString());
+        FileExplorerScreen.ImportModeConfig mode = new FileExplorerScreen.ImportModeConfig(
+                "Import Server", "Select The Server Jar Or Linux Startup Script",
+                "No Server Jars Or Startup Scripts", "explorer.png", List.of("jar", "sh"), selected);
+        application().setScreen(new FileExplorerScreen(current, null, directory, directory, mode));
+    }
+
+    @Override
+    public Async<ImportSourceState> serverImportSourceState(RemotePath root, RemoteFileSystemProvider provider) {
+        String type = provider.getMetadata("type");
+        if ("LOCAL".equalsIgnoreCase(type) && root.isAbsolute()) {
+            return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> localImportTarget(root), Executors.IO))
+                    .thenCompose(binding -> binding == null ? worldImportState(root, provider) : localImportState(binding, root, provider));
+        }
+        if ("SSH".equalsIgnoreCase(type)) return sshImportState(root, provider);
+        if ("RESTUDIO".equalsIgnoreCase(type) && root.equals(RemotePath.root())) {
+            String serverId = provider.getMetadata("serverId");
+            RemotelyServerApi api = client.getApiClient();
+            if (serverId == null || serverId.isBlank() || api == null) return Async.completed(ImportSourceState.UNAVAILABLE);
+            return api.getServerStatus(serverId).thenApply(status -> {
+                if (status == null || client.getApiClient() != api) return ImportSourceState.UNAVAILABLE;
+                return status.installing ? ImportSourceState.ACTIVE : importSourceState(ServerState.parse(status.currentState));
+            });
+        }
+        return Async.completed(ImportSourceState.UNMANAGED);
+    }
+
+    private static Instance.Binding localImportTarget(RemotePath root) {
+        Path directory = Path.of(root.asString()).toAbsolutePath().normalize();
+        try {
+            Instance.Binding binding = InstanceManager.getInstance().localFileTarget(directory);
+            return binding != null && binding.metadata().server() ? binding : null;
+        } catch (IOException failure) {
+            throw new CompletionException(failure);
+        }
+    }
+
+    private Async<ImportSourceState> localImportState(Instance.Binding binding, RemotePath root, RemoteFileSystemProvider provider) {
+        Instance instance = binding.owner();
+        if (!currentLocalImportTarget(binding)) return Async.completed(ImportSourceState.UNAVAILABLE);
+        if (LifecycleManager.activeOperationId(instance) != null) return Async.completed(ImportSourceState.ACTIVE);
+        return localStatus(instance).thenCompose(status -> {
+            if (!currentLocalImportTarget(binding) || (status != null && !status.current())) return Async.completed(ImportSourceState.UNAVAILABLE);
+            if (LifecycleManager.activeOperationId(instance) != null || status != null && (status.hasActiveProcesses()
+                    || "RUNNING".equalsIgnoreCase(status.desiredState()))) return Async.completed(ImportSourceState.ACTIVE);
+            boolean originalFolder = Path.of(root.asString()).toAbsolutePath().normalize().equals(Path.of(binding.metadata().path()).toAbsolutePath().normalize());
+            if (status != null && status.controllerAvailable()) {
+                ImportSourceState observed = status.noKnownSession() ? ImportSourceState.STOPPED : importSourceState(ServerState.parse(status.state()));
+                if (observed != ImportSourceState.STOPPED || originalFolder) return Async.completed(observed);
+                return checkLocalWorldImportState(binding, root, provider, true);
+            }
+            ImportSourceState cached = importSourceState(parseState(instance.getState()));
+            if (cached == ImportSourceState.ACTIVE) return Async.completed(cached);
+            return checkLocalWorldImportState(binding, root, provider, false);
+        });
+    }
+
+    private static Async<ImportSourceState> checkLocalWorldImportState(Instance.Binding binding, RemotePath root, RemoteFileSystemProvider provider,
+                                                                       boolean controllerStopped) {
+        return worldImportState(root, provider).thenApply(state -> {
+            if (!currentLocalImportTarget(binding)) return ImportSourceState.UNAVAILABLE;
+            Instance instance = binding.owner();
+            if (LifecycleManager.activeOperationId(instance) != null || (!controllerStopped && importSourceState(parseState(instance.getState())) == ImportSourceState.ACTIVE)) {
+                return ImportSourceState.ACTIVE;
+            }
+            return state;
+        });
+    }
+
+    private static boolean currentLocalImportTarget(Instance.Binding binding) {
+        return binding.settled() && InstanceManager.getInstance().registeredBinding(binding.metadata().id()) == binding;
+    }
+
+    private static Async<ImportSourceState> worldImportState(RemotePath root, RemoteFileSystemProvider provider) {
+        if (!(provider instanceof JvmFileSystemAdapter)) return Async.completed(ImportSourceState.UNMANAGED);
+        FileSystemProvider local = JvmRemoteFileSystemProvider.legacy(provider);
+        if (!(local instanceof LocalHostFileSystem || local instanceof ControllerTrashFileSystem controller && controller.localAccess())) {
+            return Async.completed(ImportSourceState.UNMANAGED);
+        }
+        RootedFileSystem files = provider.rooted();
+        if (files == null) return Async.completed(ImportSourceState.UNMANAGED);
+        return files.read(root, root.resolve("server.properties"), 64 * 1024).thenCompose(properties -> {
+            if (!properties.exists()) return Async.completed(ImportSourceState.UNMANAGED);
+            return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
+                Properties configuration = new Properties();
+                try { configuration.load(new StringReader(properties.text())); }
+                catch (IOException | IllegalArgumentException invalid) { return ImportSourceState.UNMANAGED; }
+                Path server = Path.of(root.asString());
+                try {
+                    Path world = MinecraftWorldPaths.worldRoot(server, configuration);
+                    return switch (LocalNbtFileSource.worldSession(server, world)) {
+                        case INACTIVE -> ImportSourceState.STOPPED;
+                        case ACTIVE -> ImportSourceState.ACTIVE;
+                        case UNKNOWN -> ImportSourceState.UNMANAGED;
+                    };
+                } catch (InvalidPathException invalid) { return ImportSourceState.UNMANAGED; }
+            }, Executors.IO));
+        }).exceptionally(failure -> ImportSourceState.UNMANAGED);
+    }
+
+    private static Async<ImportSourceState> sshImportState(RemotePath root, RemoteFileSystemProvider provider) {
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> sshImportTarget(root, provider), Executors.IO))
+                .thenCompose(target -> {
+                    if (target == null) return Async.completed(ImportSourceState.UNMANAGED);
+                    Instance.Binding binding = target.binding();
+                    Instance instance = binding.owner();
+                    if (!currentSshImportTarget(target, provider) || binding.backend() == null) return Async.completed(ImportSourceState.UNAVAILABLE);
+                    ExecutionProvider execution = binding.backend().getExecution();
+                    if (execution == null) return Async.completed(ImportSourceState.UNAVAILABLE);
+                    if (LifecycleManager.activeOperationId(instance) != null) return Async.completed(ImportSourceState.ACTIVE);
+                    return JvmAsyncBridge.fromFuture(execution.getStatus()).thenApply(status -> {
+                        if (status == null || !currentSshImportTarget(target, provider)) return ImportSourceState.UNAVAILABLE;
+                        if (LifecycleManager.activeOperationId(instance) != null) return ImportSourceState.ACTIVE;
+                        return status.state() == InstanceState.STOPPED && !status.detail().isBlank() && ServerState.parse(status.detail()) == ServerState.UNKNOWN
+                                ? ImportSourceState.UNAVAILABLE : importSourceState(parseState(status.state()));
+                    });
+                });
+    }
+
+    private static SshImportTarget sshImportTarget(RemotePath root, RemoteFileSystemProvider provider) {
+        InstanceManager instances = InstanceManager.getInstance();
+        RemoteHost host = findHostById(instances, provider.getMetadata("hostId"));
+        if (host == null || !sameSshImportHost(host, provider)) return null;
+        RemotePath directory = provider.canonicalPath(root);
+        List<Instance> matches = instances.getRemoteInstances(host).stream().filter(Instance::isServer)
+                .filter(instance -> !instance.isTemporary() && instance.getPath() != null && !instance.getPath().isBlank())
+                .filter(instance -> directory.equals(provider.canonicalPath(RemotePath.of(instance.getPath())))).toList();
+        if (matches.isEmpty()) return null;
+        if (matches.size() != 1) throw new IllegalStateException("Select A Source Folder With One Registered Server");
+        Instance.Binding binding = matches.getFirst().catalogBinding();
+        if (binding == null) throw new IllegalStateException("The Source Server Identity Is Unavailable");
+        return new SshImportTarget(host, binding);
+    }
+
+    private static boolean currentSshImportTarget(SshImportTarget target, RemoteFileSystemProvider provider) {
+        InstanceManager instances = InstanceManager.getInstance();
+        RemoteHost host = target.host();
+        Instance.Binding binding = target.binding();
+        return binding.settled() && findHostById(instances, host.hostId) == host && sameSshImportHost(host, provider)
+                && instances.getRemoteInstancesById(host, binding.metadata().id()).contains(binding.owner());
+    }
+
+    private static boolean sameSshImportHost(RemoteHost host, RemoteFileSystemProvider provider) {
+        return !host.isPanelHost() && Objects.equals(host.hostId, provider.getMetadata("hostId")) && Objects.equals(host.getIp(), provider.getMetadata("host"))
+                && Objects.equals(host.getUser(), provider.getMetadata("user"))
+                && Integer.toString(host.getPort()).equals(provider.getMetadata("port"));
+    }
+
+    private record SshImportTarget(RemoteHost host, Instance.Binding binding) { }
+
+    private static ImportSourceState importSourceState(ServerState state) {
+        return switch (state) {
+            case STOPPED, CRASHED -> ImportSourceState.STOPPED;
+            case UNKNOWN -> ImportSourceState.UNAVAILABLE;
+            default -> ImportSourceState.ACTIVE;
+        };
+    }
+
+    @Override
+    public Async<RemoteFileSystemProvider> serverImportFiles(String serverId) {
+        if (serverId == null || serverId.isBlank()) {
+            return Async.failed(new IllegalArgumentException("Import Server Identity Is Required"));
+        }
+        RestudioSnapshot resident = currentRestudioSnapshot(false);
+        if (resident != null && resident.inventory().servers().stream().anyMatch(server -> serverId.equals(restudioIdentifier(server)))) {
+            return resolveReactorExplorerFiles(serverId, restudioBridgeInstances.get(serverId));
+        }
+        return restudioServers().thenCompose(servers -> {
+            if (servers.stream().noneMatch(server -> serverId.equals(restudioIdentifier(server)))) {
+                return Async.failed(new IllegalStateException("Import Server Is Unavailable"));
+            }
+            return resolveReactorExplorerFiles(serverId, restudioBridgeInstances.get(serverId));
+        });
+    }
+
+    private Async<RemoteFileSystemProvider> resolveReactorExplorerFiles(String identifier, Instance instance) {
+        ReStudio studio = ReStudio.getInstance();
+        if (studio == null || instance == null) return Async.failed(new IllegalStateException("Reactor Server Is Unavailable"));
+        String authority = restudioAccountKey(studio, studio.authority());
+        return Async.supplyAsync(() -> {
+            if (ReStudio.getInstance() != studio || !studio.isAuthenticated() || authority.isBlank()
+                    || !authority.equals(restudioAccountKey(studio, studio.authority())) || restudioBridgeInstances.get(identifier) != instance) {
+                throw new IllegalStateException("Reactor Server Is Unavailable");
+            }
+            RemoteFileSystemProvider provider = FileExplorerProviders.forInstance(instance);
+            if (!provider.operationCapability(CapabilityIds.FILES, List.of(), null).available()) {
+                throw new IllegalStateException("Reactor Server Files Are Unavailable");
+            }
+            return provider;
+        });
+    }
+
+    @Override
+    public ImportArchive serverImportArchive(long sourceBytes, Supplier<Async<Void>> beforeUpload, Runnable extracting) {
+        return new ReactorImportArchive(this::importArchiveBackend, sourceBytes, beforeUpload, extracting);
+    }
+
+    private ReStudioBackend importArchiveBackend(RemoteFileSystemProvider destination) {
+        String identifier = destination.getMetadata("serverId");
+        Instance instance = identifier == null ? null : restudioBridgeInstances.get(identifier);
+        if (instance == null || !(instance.currentBackend() instanceof ReStudioBackend backend)
+                || backend.getFileSystem().logical() != destination) return null;
+        return backend;
+    }
+
+    @Override
+    public Supplier<ServerImportSource.Digest> serverImportDigest() {
+        return () -> {
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                return new ServerImportSource.Digest() {
+                    @Override public void update(byte[] bytes) { digest.update(bytes); }
+                    @Override public String finish() { return HexFormat.of().formatHex(digest.digest()); }
+                };
+            } catch (NoSuchAlgorithmException failure) {
+                throw new IllegalStateException("SHA-256 Is Unavailable", failure);
+            }
+        };
     }
 
     private void openRemoteImportExplorer(Screen current, RemoteHost host, Instance selected) {

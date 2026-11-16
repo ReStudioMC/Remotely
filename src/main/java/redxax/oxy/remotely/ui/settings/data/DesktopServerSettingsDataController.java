@@ -22,6 +22,7 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
     private final Instance source;
     private final Path sourcePath;
     private final RebaseAPI sourceApi;
+    private final boolean installation;
 
     public DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot) {
         this(instance, snapshot, RebaseApiFactory.get(Objects.requireNonNull(instance, "instance")));
@@ -38,7 +39,18 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
 
     public static DesktopServerSettingsDataController forNewServer(Instance instance, ServerSettingsSnapshot snapshot,
                                                                     ServerSettingsCatalogService.View catalogs) {
-        return new DesktopServerSettingsDataController(instance, snapshot, null, catalogs, true, false);
+        return forNewServer(instance, snapshot, catalogs, null);
+    }
+
+    public static DesktopServerSettingsDataController forNewServer(Instance instance, ServerSettingsSnapshot snapshot,
+                                                                    ServerSettingsCatalogService.View catalogs,
+                                                                    ServerSettingsDocumentStore documents) {
+        return new DesktopServerSettingsDataController(instance, snapshot, null, catalogs, true, false, documents);
+    }
+
+    public static DesktopServerSettingsDataController forInstallation(Instance instance, ServerSettingsSnapshot snapshot,
+                                                                       ServerSettingsCatalogService.View catalogs) {
+        return new DesktopServerSettingsDataController(instance, snapshot, null, catalogs, true, false, null, true);
     }
 
     public static DesktopServerSettingsDataController forProvider(Instance instance, ServerSettingsSnapshot snapshot,
@@ -48,18 +60,31 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
 
     private DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot, RebaseAPI api,
                                                 ServerSettingsCatalogService.View catalogs, boolean newServer, boolean writeProperties) {
-        super(target(instance), snapshot, newServer ? emptyStore() : store(instance, api), writeProperties,
+        this(instance, snapshot, api, catalogs, newServer, writeProperties, null);
+    }
+
+    private DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot, RebaseAPI api,
+                                                ServerSettingsCatalogService.View catalogs, boolean newServer, boolean writeProperties,
+                                                ServerSettingsDocumentStore documents) {
+        this(instance, snapshot, api, catalogs, newServer, writeProperties, documents, false);
+    }
+
+    private DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot, RebaseAPI api,
+                                                ServerSettingsCatalogService.View catalogs, boolean newServer, boolean writeProperties,
+                                                ServerSettingsDocumentStore documents, boolean installation) {
+        super(target(instance), snapshot, documents != null ? documents : newServer ? emptyStore() : store(instance, api), writeProperties,
                 new DesktopStructuredDocumentParser(), catalogs, newServer ? ScreenManager.getInstance()::execute : null);
         source = instance;
         sourcePath = normalizedPath(instance.getPath());
         sourceApi = api;
+        this.installation = installation;
     }
 
     @Override
     public Async<Void> save(Object target) {
         if (!(target instanceof Instance instance)) return Async.failed(new IllegalArgumentException("A desktop server instance is required"));
-        if (sourceApi == null) return Async.failed(new IllegalStateException("New Server Settings Must Be Included In Creation"));
-        boolean sameTarget = Objects.equals(sourcePath, normalizedPath(instance.getPath()));
+        if (sourceApi == null && !installation) return Async.failed(new IllegalStateException("New Server Settings Must Be Included In Creation"));
+        boolean sameTarget = sourceApi != null && Objects.equals(sourcePath, normalizedPath(instance.getPath()));
         return ready().thenCompose(ignored -> saveTo(sameTarget ? store(source, sourceApi)
                 : store(instance, RebaseApiFactory.get(instance)), sameTarget));
     }
@@ -167,7 +192,7 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
     private static Path resolve(Instance instance, String relativePath) {
         if (relativePath == null || relativePath.isBlank()) return null;
         String root = instance.getPath();
-        if (root == null || root.isBlank()) return Path.of(relativePath);
+        if (root == null || root.isBlank()) return null;
         Path base = Path.of(root).toAbsolutePath().normalize();
         Path target = base.resolve(relativePath).normalize();
         if (!target.startsWith(base)) throw new IllegalArgumentException("Configuration path escapes the instance: " + relativePath);

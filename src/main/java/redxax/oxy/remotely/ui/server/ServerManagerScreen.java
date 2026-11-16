@@ -3004,10 +3004,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void showServerCreationOptions() {
         Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
         boolean isPanelTab = data instanceof ServerScreenHost.HostView host && host.panel();
-        boolean isReStudioTab = "RESTUDIO_MARKER".equals(data);
         addServerPopup.setRowVisibility("createServerRow", !isPanelTab);
         addServerPopup.setRowVisibility("modpackServerRow", !isPanelTab);
-        addServerPopup.setRowVisibility("importServerRow", !isReStudioTab && !isPanelTab);
+        addServerPopup.setRowVisibility("importServerRow", !isPanelTab);
         addServerPopup.setX((width - addServerPopup.getWidth()) / 2);
         addServerPopup.setY((height - addServerPopup.getHeight()) / 2);
         addServerPopup.show();
@@ -3050,7 +3049,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             .imagePath("explorer.png")
             .onClick(() -> {
                 addServerPopup.hide();
-                openImportFileExplorer();
+                Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
+                if ("RESTUDIO_MARKER".equals(data)) remotelyClient.serverImports().open(this);
+                else openImportFileExplorer();
             })
             .build();
 

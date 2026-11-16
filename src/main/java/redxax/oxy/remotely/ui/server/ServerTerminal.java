@@ -12,6 +12,7 @@ import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.input.ReMouseEvent;
+import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
@@ -19,6 +20,7 @@ import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.theme.ThemeManager;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.function.BooleanSupplier;
@@ -100,7 +103,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private final ServerModels.ClientServerView server;
     private final IconMessage stoppedMessage;
     private final IconMessage connectingMessage;
-    private final IconMessage operationMessage;
+    private final OperationView operationView;
     private final IconMessage reconnectingMessage;
     private final AnimatedButton consoleFallbackButton;
     private final AccessView accessView;
@@ -127,8 +130,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private int consoleFallbackY;
     private String state = "stopped";
     private DesiredPower desiredPower = DesiredPower.UNKNOWN;
-    private boolean platformOperationActive;
-    private String platformOperationMessage = "Working...";
+    private volatile ServerTerminalPlatform.Operation platformOperation;
+    private Supplier<ServerTerminalPlatform.Operation> operationSource = () -> null;
+    private Runnable operationRefresh = () -> { };
+    private long lastOperationPoll;
+    private ServerTerminalPlatform.Operation shownOperation;
+    private final ServerTerminalPlatform.Operation installation = new ServerTerminalPlatform.Operation("installation", "Preparing Server", "Preparing Java And Server Runtime", "", -1, null, null, true);
     private volatile long retainedOutputGeneration;
     private volatile boolean liveOutputObserved;
     private boolean retainedStoppedPaint;
@@ -175,8 +182,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         };
         this.connectingMessage = new IconMessage(0, 0, 64, 64, "Connecting...", "reverse.png");
         this.connectingMessage.setIcon(Identifier.animatedIcon("loadingGreen"));
-        this.operationMessage = new IconMessage(0, 0, 64, 64, "Working...", "remotely.png");
-        this.operationMessage.setFadeTextOverflow(true);
+        this.operationView = new OperationView(() -> shownOperation, this::current, () -> this.host.application().getCurrentScreen());
         this.reconnectingMessage = new IconMessage(0, 0, 64, 64, "Connection Lost\nReconnecting...", "reverse.png");
         this.consoleFallbackButton = AnimatedButton.createRetained(0, 0, 150, 18, "Use WebSocket Console");
         this.consoleFallbackButton.setAction(this::useConsoleFallback);
@@ -265,6 +271,13 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     protected void prepareContent(int mouseX, int mouseY) {
         super.prepareContent(mouseX, mouseY);
         access = platform.access();
+        ServerTerminalPlatform.Operation operation = current() ? operationSource.get() : null;
+        if (operation == null) operation = platformOperation;
+        if (operation == null && operationActive()) operation = installation;
+        if (shownOperation != operation) {
+            shownOperation = operation;
+            invalidatePaint();
+        }
         boolean fallback = access == null && !disposed && !isTerminalReady() && platform.canUseConsoleFallback(this);
         Presentation next = terminalPresentation();
         if (presentation != next || consoleFallbackVisible != fallback) {
@@ -273,22 +286,22 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             invalidatePaint();
         }
         centeredMessage = switch (presentation) {
-            case OPERATION -> operationMessage;
             case RECONNECTING -> reconnectingMessage;
             case CONNECTING -> connectingMessage;
             case STOPPED -> stoppedMessage;
             default -> null;
         };
         consoleFallbackY = getY() + getHeight() - consoleFallbackButton.getHeight() - 8;
-        if (presentation == Presentation.ACCESS) {
+        if (presentation == Presentation.OPERATION) {
+            operationView.setPosition(getX(), getY());
+            operationView.setWidth(getWidth());
+            operationView.setHeight(getHeight());
+        } else if (presentation == Presentation.ACCESS) {
             accessView.setPosition(getX(), getY());
             accessView.setWidth(getWidth());
             accessView.setHeight(getHeight());
         } else if (centeredMessage != null) {
             int contentHeight = centeredMessage.getContentHeight();
-            if (presentation == Presentation.OPERATION) {
-                centeredMessage.setSize(Math.max(1, Math.min(620, getWidth() - 24)), contentHeight);
-            }
             int groupHeight = contentHeight + (consoleFallbackVisible ? consoleFallbackButton.getHeight() + 12 : 0);
             int top = getY() + Math.max(0, (getHeight() - groupHeight) / 2);
             centeredMessage.setPosition(getX() + (getWidth() - centeredMessage.getWidth()) / 2, top);
@@ -315,6 +328,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     @Override
     protected void collectPaintControls(List<Widget> controls) {
         if (presentation == Presentation.ACCESS) controls.add(accessView);
+        else if (presentation == Presentation.OPERATION) controls.add(operationView);
         else {
             if (centeredMessage == null) super.collectPaintControls(controls);
             else controls.add(centeredMessage);
@@ -327,6 +341,10 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         super.tick();
         if (!current()) return;
         long now = System.currentTimeMillis();
+        if (now - lastOperationPoll >= STATUS_POLL_MS) {
+            lastOperationPoll = now;
+            operationRefresh.run();
+        }
         platform.tick(this, now);
         if (platform.followsServerState()) loadPlayers();
         access = platform.access();
@@ -350,6 +368,10 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        if (presentation == Presentation.OPERATION) {
+            operationView.submitPrepared(context, mouseX, mouseY, 0);
+            return;
+        }
         if (presentation == Presentation.ACCESS) {
             accessView.submitPrepared(context, mouseX, mouseY, 0);
             return;
@@ -378,10 +400,116 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
+        if (presentation == Presentation.OPERATION) return operationView.mouseClicked(event);
         if (accessView.mouseClicked(event)) return true;
         if (platform.access() != null) return false;
         if (consoleFallbackVisible && platform.canUseConsoleFallback(this) && consoleFallbackButton.mouseClicked(event)) return true;
         return super.mouseClicked(event);
+    }
+
+    @Override
+    public boolean keyPressed(ReKeyEvent event) {
+        return presentation == Presentation.OPERATION ? operationView.keyPressed(event) : super.keyPressed(event);
+    }
+
+    static final class OperationView extends AnimatedWidget {
+        private static final Pattern PERCENTAGE = Pattern.compile("\\d+%");
+        private final Supplier<ServerTerminalPlatform.Operation> source;
+        private final BooleanSupplier current;
+        private final Supplier<Screen> screen;
+        private final IconMessage message = new IconMessage(0, 0, 64, 64, "", "remotely.png");
+        private final AnimatedButton resume = AnimatedButton.createRetained(0, 0, 150, 22, "Resume Import");
+        private final AnimatedButton cancel = AnimatedButton.createRetained(0, 0, 150, 22, "Cancel Upload");
+        private final List<Widget> controls = List.of(message, resume, cancel);
+        private ServerTerminalPlatform.Operation shown;
+
+        OperationView(Supplier<ServerTerminalPlatform.Operation> source, BooleanSupplier current, Supplier<Screen> screen) {
+            super(0, 0, 0, 0, "");
+            this.source = source;
+            this.current = current;
+            this.screen = screen;
+            transparent = true;
+            autoSetHovered = false;
+            entranceAnimationEnabled = false;
+            message.setFadeTextOverflow(true);
+            resume.setAccent(ThemeManager.getAccent("nice"));
+            resume.setAction(() -> invoke(true));
+            cancel.setAction(() -> invoke(false));
+        }
+
+        private void invoke(boolean primary) {
+            ServerTerminalPlatform.Operation operation = source.get();
+            Screen target = screen.get();
+            if (!current.getAsBoolean() || operation == null || shown == null || !operation.id().equals(shown.id()) || target == null) return;
+            ServerTerminalPlatform.Action action = primary ? operation.resume() : operation.cancel();
+            if (action != null) action.run().accept(target);
+        }
+
+        @Override protected boolean livePaint() { return false; }
+
+        @Override
+        protected void prepareContent(int mouseX, int mouseY) {
+            ServerTerminalPlatform.Operation operation = source.get();
+            if (operation == null) return;
+            if (shown != operation) {
+                shown = operation;
+                message.setMessage(operationMessage(operation));
+                resume.setVisible(operation.resume() != null);
+                cancel.setVisible(operation.cancel() != null);
+                if (resume.isVisible()) resume.setMessage(operation.resume().label());
+                if (cancel.isVisible()) cancel.setMessage(operation.cancel().label());
+            }
+            int width = Math.max(1, Math.min(620, getWidth() - 24));
+            boolean stacked = width < 310 && resume.isVisible() && cancel.isVisible();
+            int actions = resume.isVisible() || cancel.isVisible() ? stacked ? 50 : 26 : 0;
+            int contentHeight = message.getContentHeight();
+            int top = getY() + Math.max(0, (getHeight() - contentHeight - actions) / 2);
+            message.setPosition(getX() + (getWidth() - width) / 2, top);
+            message.setSize(width, contentHeight);
+            top += contentHeight;
+            int buttonWidth = Math.min(150, width);
+            resume.setWidth(buttonWidth);
+            cancel.setWidth(buttonWidth);
+            int totalWidth = resume.isVisible() && cancel.isVisible() && !stacked ? buttonWidth * 2 + 8 : buttonWidth;
+            int buttonLeft = getX() + (getWidth() - totalWidth) / 2;
+            resume.setPosition(buttonLeft, top);
+            cancel.setPosition(resume.isVisible() && !stacked ? buttonLeft + buttonWidth + 8 : buttonLeft, stacked ? top + 26 : top);
+        }
+
+        private static String operationMessage(ServerTerminalPlatform.Operation operation) {
+            String title = operation.title();
+            String detail = operation.detail();
+            String transfer = operation.transfer();
+            StringBuilder text = new StringBuilder(title);
+            if (detail != null && !detail.isBlank() && !title.equals(detail.strip())) text.append('\n').append(detail);
+            if (!transfer.isBlank()) text.append('\n').append(transfer);
+            if (operation.progress() >= 0 && !PERCENTAGE.matcher(text).find()) {
+                text.append(transfer.isBlank() ? "\n" : " • ").append(operation.progress()).append('%');
+            }
+            return text.toString();
+        }
+
+        @Override
+        protected void prepareChildren(IDrawContext context, int mouseX, int mouseY, float delta) {
+            commitPaintChildren(controls);
+            for (Widget control : controls) control.advanceOwner(paintOwner(), this, context, mouseX, mouseY, delta);
+        }
+
+        @Override protected void childPaintChanged(Widget child) { invalidateComposition(); }
+
+        @Override
+        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+            if (shown == null) return;
+            for (Widget control : controls) if (control.isVisible()) control.submitPrepared(context, mouseX, mouseY, 0);
+        }
+
+        @Override
+        public boolean mouseClicked(ReMouseEvent event) {
+            if (!current.getAsBoolean()) return false;
+            return resume.isVisible() && resume.mouseClicked(event) || cancel.isVisible() && cancel.mouseClicked(event);
+        }
+
+        @Override public boolean canBeFocused() { return false; }
     }
 
     static final class AccessView extends AnimatedWidget {
@@ -649,12 +777,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     }
 
     private boolean operationActive() {
-        return desiredPower == DesiredPower.RUNNING && "installing".equals(state) && !isTerminalReady();
+        return "installing".equals(state);
     }
 
     private boolean shouldShowOperationOverlay() {
-        if (isTerminalReady() || getHistoryLinesCount() > 0 || getCursorY() > 4) return false;
-        return platformOperationActive || operationActive();
+        if (shownOperation == null) return false;
+        return shownOperation.blocking() || !isTerminalReady() && getHistoryLinesCount() == 0 && getCursorY() <= 4;
     }
 
     private void setObservedState(ServerScreenHost.ServerState observedState) {
@@ -665,10 +793,17 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         }
     }
 
-    void setPlatformOperation(boolean active, String message) {
-        platformOperationActive = active;
-        platformOperationMessage = message == null || message.isBlank() ? "Working..." : message;
-        operationMessage.setMessage(platformOperationMessage);
+    void setPlatformOperation(ServerTerminalPlatform.Operation operation) { platformOperation = operation; }
+
+    public void setOperationSource(Supplier<ServerTerminalPlatform.Operation> source, Runnable refresh) {
+        operationSource = Objects.requireNonNull(source);
+        operationRefresh = Objects.requireNonNull(refresh);
+        operationRefresh.run();
+    }
+
+    public boolean importPending() {
+        ServerTerminalPlatform.Operation operation = current() ? operationSource.get() : null;
+        return operation != null && operation.blocking();
     }
 
     void acceptPlatformState(String value) {

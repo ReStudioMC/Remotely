@@ -3,8 +3,10 @@ package redxax.oxy.remotely.ui.server;
 import com.google.gson.JsonElement;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.RemotelyCapabilityException;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rebase.restudio.api.ReStudioApiException;
 import restudio.rebase.resource.ResourcePoolClient;
+import restudio.rebase.resource.ServerImportModels;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.restudio.live.LiveSession;
 import restudio.rebase.restudio.live.ReactorSessions;
@@ -252,6 +254,7 @@ public final class ResourcePoolController {
     private final Map<String, Async<?>> pageReads = new LinkedHashMap<>();
     private final Map<String, PendingMutation> mutations = new LinkedHashMap<>();
     private final Map<UUID, UUID> activationIds = new LinkedHashMap<>();
+    private final Map<UUID, ResourcePoolModels.DiscardDraftRequest> discardRequests = BrowserSafeState.map();
     private final Map<UUID, ResourcePoolModels.Offer> purchaseOffers = new LinkedHashMap<>();
     private final Map<UUID, PurchaseIntent> purchaseIntents = new LinkedHashMap<>();
     private final Map<UUID, PendingPurchase> purchaseRequests = new LinkedHashMap<>();
@@ -408,6 +411,7 @@ public final class ResourcePoolController {
             purchaseActions.clear();
             mutations.values().removeIf(request -> !request.accountId.equals(accountId));
             activationIds.clear();
+            discardRequests.clear();
             purchaseOffers.clear();
             purchaseIntents.clear();
             rates = List.of();
@@ -1355,6 +1359,14 @@ public final class ResourcePoolController {
                                                        Map<String, String> settings,
                                                        Map<String, String> initialFiles,
                                                        ResourcePoolModels.DraftModpack modpack, String subdomain) {
+        return createDraft(creation, name, resources, settings, initialFiles, modpack, subdomain, null);
+    }
+
+    public Async<ResourcePoolModels.Draft> createDraft(Creation creation, String name,
+                                                       ServerScreenHost.PoolResources resources,
+                                                       Map<String, String> settings, Map<String, String> initialFiles,
+                                                       ResourcePoolModels.DraftModpack modpack, String subdomain,
+                                                       ServerImportModels.Source serverImport) {
         Objects.requireNonNull(creation, "creation");
         validate(resources);
         String label = subdomain == null ? "" : subdomain.strip().toLowerCase(Locale.ROOT);
@@ -1363,7 +1375,7 @@ public final class ResourcePoolController {
         }
         ResourcePoolModels.CreateDraftRequest request = new ResourcePoolModels.CreateDraftRequest(
                 creation.createRequestId(), creation.draftId(), name, resources.gameId(), resources.profileId(),
-                settings == null ? Map.of() : settings, initialFiles == null ? Map.of() : initialFiles, modpack, label.isBlank() ? null : label);
+                settings == null ? Map.of() : settings, initialFiles == null ? Map.of() : initialFiles, modpack, label.isBlank() ? null : label, serverImport);
         Async<ResourcePoolModels.Draft> result = Async.pending();
         String accountId = currentAccount();
         timed(api.createDraft(creation.poolId(), request)).whenComplete((admission, failure) -> {
@@ -1390,7 +1402,7 @@ public final class ResourcePoolController {
                     return;
                 }
                 if (!draft.metadata().equals(new ResourcePoolModels.DraftMetadata(request.name(), request.gameId(),
-                        request.profileId(), request.settings(), request.initialFiles(), request.modpack(), request.subdomain()))) {
+                        request.profileId(), request.settings(), request.initialFiles(), request.modpack(), request.subdomain(), request.serverImport()))) {
                     result.fail(new IllegalStateException("Server Draft Identity Does Not Match"));
                     return;
                 }
@@ -1401,12 +1413,79 @@ public final class ResourcePoolController {
         return result;
     }
 
+    public Async<ResourcePoolModels.Draft> discard(ResourcePoolModels.Draft draft) {
+        Objects.requireNonNull(draft, "draft");
+        if (disposed) return Async.failed(new IllegalStateException("Open Resources Again To Discard This Draft"));
+        if (draft.state() == ResourcePoolModels.DraftState.ABANDONED) return Async.completed(draft);
+        if (draft.state() != ResourcePoolModels.DraftState.DRAFT || draft.activationRequestId() != null) {
+            return Async.failed(new IllegalStateException("This Draft Has Started Activation. Review Its Server Status Before Removing It"));
+        }
+        String accountId = currentAccount();
+        if (accountId.isBlank() || !accountId.equals(snapshot.accountId())) return Async.failed(new IllegalStateException("Sign In Before Discarding This Draft"));
+        ResourcePoolModels.DiscardDraftRequest request = discardRequests.computeIfAbsent(draft.id(), ignored ->
+                new ResourcePoolModels.DiscardDraftRequest(UUID.randomUUID(), draft.revision(), draft.metadata().name()));
+        Async<ResourcePoolModels.Draft> result = Async.pending();
+        Async<ResourcePoolModels.DraftAdmission> submission;
+        try { submission = timed(api.discardDraft(draft.poolId(), draft.id(), request)); }
+        catch (RuntimeException failure) { submission = Async.failed(failure); }
+        submission.whenComplete((admission, failure) -> {
+            if (!accountId.equals(currentAccount())) {
+                result.fail(new IllegalStateException("Account Changed While Discarding The Draft"));
+                return;
+            }
+            if (failure == null) {
+                finishDiscard(draft.id(), admission.draft(), result);
+                return;
+            }
+            Async<ResourcePoolModels.Draft> discovery;
+            try { discovery = timed(api.getDraft(draft.poolId(), draft.id())); }
+            catch (RuntimeException error) { discovery = Async.failed(error); }
+            discovery.whenComplete((found, discoveryFailure) -> {
+                if (!accountId.equals(currentAccount())) {
+                    result.fail(new IllegalStateException("Account Changed While Discarding The Draft"));
+                } else if (discoveryFailure != null) {
+                    result.fail(unknown("Draft Discard", failure));
+                } else if (found.state() == ResourcePoolModels.DraftState.ABANDONED) {
+                    finishDiscard(draft.id(), found, result);
+                } else {
+                    result.fail(failure);
+                    refresh(false);
+                }
+            });
+        });
+        return result;
+    }
+
+    private void finishDiscard(UUID draftId, ResourcePoolModels.Draft draft, Async<ResourcePoolModels.Draft> result) {
+        if (draft.state() != ResourcePoolModels.DraftState.ABANDONED) {
+            result.fail(new IllegalStateException("Draft Discard Could Not Be Confirmed. Refresh Resources Before Retrying"));
+            return;
+        }
+        discardRequests.remove(draftId);
+        activationIds.remove(draftId);
+        PoolView current = pool(draft.poolId());
+        if (current != null) replacePool(current, new PoolView(current.pool(), current.drafts().stream()
+                .map(value -> value.id().equals(draftId) ? draft : value).toList(), current.allocations(), current.progress(),
+                current.draftPages(), current.allocationPages()));
+        result.complete(draft);
+        refresh(false);
+    }
+
     public Async<ResourcePoolModels.Draft> activate(ResourcePoolModels.Draft draft,
                                                      ServerScreenHost.PoolResources resources) {
+        return activate(resume(draft), draft, resources);
+    }
+
+    public Async<ResourcePoolModels.Draft> activate(Creation creation, ResourcePoolModels.Draft draft,
+                                                     ServerScreenHost.PoolResources resources) {
+        Objects.requireNonNull(creation, "creation");
         Objects.requireNonNull(draft, "draft");
+        if (!creation.poolId().equals(draft.poolId()) || !creation.draftId().equals(draft.id())) {
+            throw new IllegalArgumentException("Server Activation Identity Does Not Match");
+        }
         validate(resources);
         Async<ResourcePoolModels.Draft> result = Async.pending();
-        activate(resume(draft), draft, resources, result, currentAccount());
+        activate(creation, draft, resources, result, currentAccount());
         return result;
     }
 
@@ -1764,6 +1843,7 @@ public final class ResourcePoolController {
         purchaseRequests.values().forEach(ResourcePoolController::cancelPurchase);
         purchaseRequests.clear();
         purchaseOffers.clear();
+        discardRequests.clear();
         listener = ignored -> {};
     }
 

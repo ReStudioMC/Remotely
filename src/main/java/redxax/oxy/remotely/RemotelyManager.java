@@ -20,6 +20,7 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rebase.util.ssh.SshControllerInstaller;
 import restudio.rebase.content.app.DesktopPackRuntime;
 import restudio.rebase.content.app.DesktopContentPacks;
+import restudio.rebase.content.app.ContentPacks;
 import restudio.rebase.cache.CacheManager;
 import restudio.rebase.config.RebaseConfigManager;
 import restudio.rebase.instance.InstanceManager;
@@ -108,6 +109,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final CacheManager cacheManager;
     private final JavaManager javaManager;
     private final DesktopControllerSession controller;
+    private final DesktopContentPacks contentPacks;
     private final DesktopControllerOwners controllerOwners = new DesktopControllerOwners();
     private record SshOwner(SSHManager.ConnectionBinding binding, DesktopSshController controller) { }
     private final Map<String, SshOwner> sshControllers = new HashMap<>();
@@ -224,10 +226,11 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
             this.instanceResourceManager = new InstanceResourceManager(resourceMetadataManager, cacheManager, resourceProviders, resourceStateManager, configManager);
             this.updateManager = new UpdateManager(applicationDir);
-            DesktopContentPacks content = new DesktopContentPacks(controller, instanceManager, applicationDir);
-            instanceManager.installPackRuntime(new DesktopPackRuntime(controller, applicationDir, instanceManager, javaManager, resourceMetadataManager, resourceProviders, ignored -> content.packs()), isServerEnvironment());
+            this.contentPacks = new DesktopContentPacks(controller, instanceManager, applicationDir);
+            instanceManager.installPackRuntime(new DesktopPackRuntime(controller, applicationDir, instanceManager, javaManager, resourceMetadataManager, resourceProviders, ignored -> contentPacks.packs()), isServerEnvironment());
             init();
             instanceManager.addChangeListener(controllerInstances);
+            instanceManager.localServerRetirement(server -> controller.retireLocalServer(server, Instant.now().plus(CONTROLLER_DRAIN)));
             controller.serverAvailabilityChanged(this::controllerProjectionChanged);
             controller.projection().addChangeListener(controllerChanges);
             if (bootstrap.start()) start();
@@ -272,6 +275,36 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         if (servicesClosed || servicesDraining || controllerProfile == null || controllerConnection == null
                 || !controllerConnection.isDone() || controllerConnection.isCompletedExceptionally()) return false;
         return controller.profileReady(controllerProfile);
+    }
+
+    public CompletableFuture<DesktopControllerSession.TerminalServer> readyLocalServer(Instance instance) {
+        CompletableFuture<Void> connecting;
+        synchronized (this) {
+            try {
+                requireServicesOpen();
+                if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+                if (!controllerConnected()) start();
+                connecting = controllerConnection == null ? controllerStartup : controllerConnection;
+            } catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
+        }
+        return connecting.thenComposeAsync(ignored -> {
+            ControllerBinding binding;
+            synchronized (this) {
+                if (connecting != controllerConnection || !controllerConnected()) {
+                    return CompletableFuture.failedFuture(new IOException("The Local Controller Connection Changed"));
+                }
+                binding = controllerProfile;
+            }
+            return controller.readyLocalServer(instanceManager, (ControllerBackupManager) backupManager, instance, binding, Instant.now().plus(CONTROLLER_START))
+                    .thenApply(server -> {
+                        synchronized (this) {
+                            if (connecting != controllerConnection || !binding.equals(controllerProfile) || !controllerConnected()) {
+                                throw new CompletionException(new IOException("The Local Controller Connection Changed"));
+                            }
+                        }
+                        return server;
+                    });
+        });
     }
 
     public synchronized Runnable observeController(Consumer<CompletableFuture<Void>> observer) {
@@ -369,6 +402,9 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                 controllerProfile = null;
                 long connecting = Profiler.start();
                 controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), deadline)
+                        .thenComposeAsync(workspace -> JvmAsyncBridge.toFuture(contentPacks.restoreCreatedServers(workspace, failure ->
+                                ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Could Not Restore Saved Server", failure)))
+                                .thenApply(ignored -> workspace))
                         .thenAcceptAsync(workspace -> {
                             synchronized (this) {
                                 requireControllerAttempt(generation);
@@ -796,6 +832,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     public DesktopControllerSession controller() { return controller; }
+
+    public ContentPacks contentPacks() { return contentPacks.packs(); }
     public DesktopControllerOwners controllerOwners() { return controllerOwners; }
     public synchronized DesktopSshController sshController(RemoteHost host, Consumer<ControllerEnrollment.Progress> progress) {
         requireServicesOpen();

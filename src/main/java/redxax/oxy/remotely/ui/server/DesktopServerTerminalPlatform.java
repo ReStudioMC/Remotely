@@ -19,6 +19,7 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rebase.localcontrol.LifecycleManager;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.localcontrol.LocalServerControllerModels;
+import restudio.rebase.service.ServerJarInstallationService;
 import restudio.rebase.ui.widgets.TerminalTextDecoration;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.Async;
@@ -31,10 +32,8 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.regex.Pattern;
 
 public final class DesktopServerTerminalPlatform implements ServerTerminalPlatform {
-    private static final Pattern PERCENTAGE = Pattern.compile("\\d+%");
     private static final long LOCAL_START_GATE_MS = 15_000;
     private static final long LOCAL_START_GATE_POLL_MS = 250;
 
@@ -111,20 +110,33 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         attached = true;
         view = terminal;
         prepareGlyphs(terminal);
+        long generation = attachment;
         stateListener = state -> applyState(terminal, state);
         operationListener = operation -> {
+            if (!attached || attachment != generation || view != terminal || !terminal.current()) return;
+            if (operation != null && operation.type() == InstanceOperation.Type.INSTALL && !operation.isActive()
+                    && operation.status() != InstanceOperation.Status.SUCCEEDED) {
+                terminal.setPlatformOperation(new Operation(operation.id(), "Download Needs Attention",
+                        operation.error() == null ? operation.message() : operation.error(), "", operation.progress(),
+                        new Action("Retry Download", screen -> retryDownload(terminal, operation)), null, true));
+                return;
+            }
             boolean active = operation != null && operation.isActive()
                     && (operation.type() != InstanceOperation.Type.START || !terminal.isTerminalReady());
-            String message = operation == null ? "Working..." : operation.message();
-            if (operation != null && operation.hasProgress() && !PERCENTAGE.matcher(message).find()) {
-                message += "\n" + operation.progress() + "%";
-            }
-            terminal.setPlatformOperation(active, message);
+            terminal.setPlatformOperation(active ? new Operation(operation.id(), operation.message(), "", "", operation.progress(),
+                    null, null, operation.type() == InstanceOperation.Type.INSTALL) : null);
         };
         instance.addStateListener(stateListener);
         instance.addOperationListener(operationListener);
         applyState(terminal, instance.getState());
         applyOperation(terminal, instance.getOperation());
+    }
+
+    private void retryDownload(ServerTerminal terminal, InstanceOperation operation) {
+        if (!attached || !terminal.current() || view != terminal || instance.getOperation() != operation) return;
+        ServerJarInstallationService.getInstance().installServerJarWithLogger(instance).whenComplete((path, failure) -> {
+            if (failure != null) ScreenManager.getInstance().execute(() -> Notification.error("Download Needs Attention", failure));
+        });
     }
 
     @Override
@@ -182,7 +194,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         if (stopOperationId == null) return;
         instance.setState(InstanceState.STOPPING);
         if (!isLocal()) return;
-        ReProxyManager.stop(JvmReProxyConnectorCapability.server(instance), null);
+        ReProxyManager.stopQuietly(JvmReProxyConnectorCapability.server(instance), null);
         Thread.ofVirtual().name("Remotely Local Server Stop").start(() -> {
             try {
                 LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.stop(instance);

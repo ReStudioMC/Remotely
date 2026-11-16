@@ -18,6 +18,7 @@ import redxax.oxy.remotely.flow.registry.NodeRegistry;
 import redxax.oxy.remotely.ui.server.PanelServerProvider;
 import redxax.oxy.remotely.ui.server.RemoteHostConnectionProvider;
 import redxax.oxy.remotely.ui.server.ServerManagerScreen;
+import redxax.oxy.remotely.ui.server.ServerImportCoordinator;
 import redxax.oxy.remotely.ui.server.ServerTerminal;
 import redxax.oxy.remotely.ui.server.rewind.RewindEditor;
 import restudio.rebase.storage.StorageBreakdownIndex;
@@ -61,6 +62,7 @@ public class RemotelyClient {
     private final Map<String, ClientServerView> restudioServerViews = BrowserSafeState.map();
     private StorageBreakdownIndex storageBreakdownIndex;
     private RewindEditor rewindEditor;
+    private ServerImportCoordinator serverImports;
     private volatile CollaborationComposition collaboration;
     private volatile boolean initialized;
     private enum StartupState { NEW, PREPARING, PREPARED, INSTALLING, READY, FAILED }
@@ -81,6 +83,12 @@ public class RemotelyClient {
 
     public StorageBreakdownIndex storageBreakdownIndex() {
         return storageBreakdownIndex;
+    }
+
+    public synchronized ServerImportCoordinator serverImports() {
+        if (stopping || resourcesClosed) throw new IllegalStateException("Remotely Is Closing");
+        if (serverImports == null) serverImports = new ServerImportCoordinator(this);
+        return serverImports;
     }
 
     public RemotelyClient(RemotelyComposition composition) {
@@ -500,6 +508,7 @@ public class RemotelyClient {
                 rewindEditor = null;
             }
         });
+        failure = closeResource(failure, "Server Imports", () -> { if (serverImports != null) serverImports.close(); });
         failure = closeResource(failure, "Platform", () -> composition.cleanupPlatform(this));
         failure = closeResource(failure, "Agents", composition::closeAgents);
         failure = closeResource(failure, "Server Terminals", () -> { if (installed) ServerTerminal.shutdownAll(); });

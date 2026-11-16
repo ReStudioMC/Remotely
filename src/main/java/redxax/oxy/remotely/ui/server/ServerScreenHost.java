@@ -37,6 +37,7 @@ import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentTarget;
+import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rebase.api.unified.internal.StandardOutputStateParser;
@@ -49,6 +50,7 @@ import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.restudio.api.ReStudioAdminClient;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePoolClient;
+import restudio.rebase.resource.ServerImportSource;
 import restudio.rebase.health.ServerHealth;
 import restudio.rebase.ui.session.FileTree;
 import restudio.rebase.ui.widgets.TerminalWidget;
@@ -1004,6 +1006,8 @@ public interface ServerScreenHost {
         return false;
     }
 
+    default ServerModels.ClientServerView localServer(String instanceId) { return null; }
+
     default Async<List<ServerModels.ClientServerView>> localServers() {
         return Async.completed(List.of());
     }
@@ -1348,7 +1352,7 @@ public interface ServerScreenHost {
                     resolved.put(server, value);
                     try {
                         if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
-                        return Objects.requireNonNull(saveInstanceConfiguration(value, server.settings()), "Server configuration save result is required");
+                        return Objects.requireNonNull(finishCreatedNetworkServer(server, value), "Server configuration save result is required");
                     } catch (RuntimeException error) {
                         return Async.failed(error);
                     }
@@ -1391,6 +1395,10 @@ public interface ServerScreenHost {
 
     default Async<Void> prepareCreatedNetworkServer(Object server) {
         return Async.completed(null);
+    }
+
+    default Async<Void> finishCreatedNetworkServer(NetworkCreationPlan.Server plan, Object server) {
+        return saveInstanceConfiguration(server, plan.settings());
     }
 
     private String networkServerId(NetworkCreationPlan.Server server, Map<NetworkCreationPlan.Server, Object> resolved) {
@@ -1515,6 +1523,30 @@ public interface ServerScreenHost {
     default void openImportExplorer(Screen current, HostView host, ServerModels.ClientServerView server) {
         importServer(current);
     }
+
+    default void openServerImport(Screen current, BiConsumer<RemotePath, RemoteFileSystemProvider> selected) {
+        unavailable(Action.IMPORT_SERVER);
+    }
+
+    enum ImportSourceState { STOPPED, ACTIVE, UNAVAILABLE, UNMANAGED }
+
+    default Async<ImportSourceState> serverImportSourceState(RemotePath root, RemoteFileSystemProvider provider) {
+        return Async.completed(ImportSourceState.UNMANAGED);
+    }
+
+    default Async<RemoteFileSystemProvider> serverImportFiles(String serverId) {
+        return Async.failed(new UnsupportedOperationException("Server Import Files Are Unavailable"));
+    }
+
+    interface ImportArchive extends ServerImportSource.Archive {
+        void bind(RemoteFileSystemProvider destination);
+    }
+
+    default ImportArchive serverImportArchive(long sourceBytes, Supplier<Async<Void>> beforeUpload, Runnable extracting) {
+        return null;
+    }
+
+    default Supplier<ServerImportSource.Digest> serverImportDigest() { return null; }
 
     default void openInbox(Screen current) {
         unavailable(Action.INBOX);
@@ -1760,8 +1792,22 @@ public interface ServerScreenHost {
         return Async.failed(new UnsupportedOperationException("Local Server Creation Is Unavailable"));
     }
 
+    default Async<Object> createLocalInstance(Object template, String location, Map<String, String> files, Consumer<InstallationProgress> progress) {
+        return Async.failed(new UnsupportedOperationException("Local Server Creation Is Unavailable"));
+    }
+
     default Async<Object> createRemoteInstance(Object template, HostView remoteHost) {
         return Async.failed(new UnsupportedOperationException("Remote Server Creation Is Unavailable"));
+    }
+
+    record InstallationProgress(String message, int percent) {}
+
+    default Runnable observeInstallationProgress(Object instance, Consumer<InstallationProgress> listener) {
+        return () -> {};
+    }
+
+    default Async<Void> readyCreatedServer(Object instance) {
+        return Async.completed(null);
     }
 
     default Async<Void> saveInstanceConfiguration(Object instance, ServerSettingsDataController settingsController) {
@@ -1774,6 +1820,11 @@ public interface ServerScreenHost {
 
     default ServerSettingsDataController createNewServerSettingsController(Object instance, ServerSettingsSnapshot snapshot) {
         return createServerSettingsController(instance, snapshot);
+    }
+
+    default ServerSettingsDataController createNewServerSettingsController(Object instance, ServerSettingsSnapshot snapshot,
+                                                                           ServerSettingsDocumentStore documents) {
+        return ServerSettingsDataController.unavailable();
     }
 
     default Async<Void> applyInstanceEdit(Object original, Object template, String newName,

@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
 import restudio.rebase.resource.ResourcePoolModels;
+import restudio.rebase.resource.ServerImportSource.SourceSelection;
 import restudio.rebase.ui.widgets.ExternalLinkActions;
 import restudio.rebase.ui.screens.feedback.CreateFeedbackPopup;
 import restudio.rebase.resource.marketplace.HostedModpackSelection;
@@ -49,6 +50,7 @@ public final class ResourcePoolScreen extends ReScreen {
     private final ResourcePoolController controller;
     private final ServerIconManager iconManager;
     private final HostedModpackSelection modpack;
+    private SourceSelection serverImport;
     private final Map<UUID, PoolAllocationEditor> editors = new HashMap<>();
     private final Map<String, MountableButtonWidget> serverRows = new HashMap<>();
     private final Map<UUID, List<ResourceAllocationBarWidget>> poolBars = new HashMap<>();
@@ -56,6 +58,9 @@ public final class ResourcePoolScreen extends ReScreen {
     private final Map<String, List<Runnable>> editorSync = new HashMap<>();
     private final Map<String, boolean[]> editorValidity = new HashMap<>();
     private final Map<UUID, MountableButtonWidget> draftRows = new HashMap<>();
+    private final Map<UUID, IconButton> draftDiscards = new HashMap<>();
+    private final Map<UUID, AnimatedButton> draftResumes = new HashMap<>();
+    private final Set<UUID> discardingDrafts = new HashSet<>();
     private Map<String, ResourcePoolModels.Draft> serverDrafts = Map.of();
     private Map<String, String> allocationNames = Map.of();
     private final List<PoolWatch> poolWatches = new ArrayList<>();
@@ -105,6 +110,7 @@ public final class ResourcePoolScreen extends ReScreen {
     private Setting purchaseHistory;
     private IconButton buyResources;
     private PurchaseView purchaseView;
+    private long importRevision = -1;
 
     private static final class PendingChange {
         private final UUID poolId;
@@ -147,18 +153,31 @@ public final class ResourcePoolScreen extends ReScreen {
         ScreenManager.getInstance().replaceScreen(parent, resources);
     }
 
+    public static void openImport(Screen parent, RemotelyClient client, SourceSelection source) {
+        ResourcePoolScreen resources = new ResourcePoolScreen(parent, client);
+        resources.serverImport = Objects.requireNonNull(source);
+        resources.createRequested = true;
+        ScreenManager.getInstance().replaceScreen(parent, resources);
+    }
+
     private void continueCreation(ResourcePoolController.Snapshot snapshot) {
         if (!createRequested || closed || snapshot.loading() || snapshot.poolPages().loading() || snapshot.generation() == 0 || !snapshot.message().isBlank()) return;
-        if (snapshot.pools().isEmpty()) return;
+        if (snapshot.pools().isEmpty()) {
+            if (!snapshot.poolPages().hasMore()) abandonImport();
+            return;
+        }
         createRequested = false;
         if (snapshot.pools().size() == 1 && !snapshot.poolPages().hasMore()) {
             create(snapshot.pools().getFirst().pool().id());
             return;
         }
         PopupWidget[] popup = new PopupWidget[1];
-        PopupWidget.Builder builder = new PopupWidget.Builder(modpack == null ? "Choose A Resource Pool" : "Choose A Modpack Pool")
+        PopupWidget.Builder builder = new PopupWidget.Builder(serverImport != null ? "Choose An Import Pool" : modpack == null ? "Choose A Resource Pool" : "Choose A Modpack Pool")
                 .width(430).virtualizeRows(true)
-                .onClose(() -> popup[0].hide());
+                .onClose(() -> {
+                    abandonImport();
+                    popup[0].hide();
+                });
         for (ResourcePoolController.PoolView view : snapshot.pools()) {
             ResourcePoolModels.Pool pool = view.pool();
             ResourcePoolModels.Resources available = pool.balance().available();
@@ -185,6 +204,14 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private ServerScreenHost host() {
         return remotelyClient.getHost().serverScreenHost(remotelyClient);
+    }
+
+    private void abandonImport() {
+        if (serverImport == null) return;
+        remotelyClient.serverImports().abandon(serverImport);
+        serverImport = null;
+        createRequested = false;
+        displayed = null;
     }
 
     private String accountId() {
@@ -315,6 +342,7 @@ public final class ResourcePoolScreen extends ReScreen {
         display(controller.snapshot());
         ServerScreenHost.AccountIdentity identity = host().accountIdentity();
         if (observedAuthenticated != identity.authenticated() || !observedAccount.equals(accountId())) {
+            abandonImport();
             if (purchaseFlow != null) purchaseFlow.close();
             observedAccount = accountId();
             observedAuthenticated = identity.authenticated();
@@ -332,11 +360,14 @@ public final class ResourcePoolScreen extends ReScreen {
 
     private void display(ResourcePoolController.Snapshot snapshot) {
         if (closed || content == null) return;
+        long imports = remotelyClient.serverImports().revision();
+        boolean importChanged = importRevision != imports;
+        importRevision = imports;
         List<ResourcePoolModels.Rate> rates = controller.rates();
-        if (displayed == snapshot && displayedRates.equals(rates)) return;
+        if (displayed == snapshot && displayedRates.equals(rates) && !importChanged) return;
         if (purchaseView != null) purchaseView.update(snapshot);
         boolean retryNames = namesGeneration != snapshot.generation() && !serverNames.keySet().containsAll(namesStamp);
-        if (!sameContent(displayed, snapshot) || !displayedRates.equals(rates) || retryNames) render(snapshot);
+        if (!sameContent(displayed, snapshot) || !displayedRates.equals(rates) || retryNames || importChanged) render(snapshot);
         displayed = snapshot;
         displayedRates = rates;
     }
@@ -368,6 +399,9 @@ public final class ResourcePoolScreen extends ReScreen {
             editorSync.clear();
             editorValidity.clear();
             draftRows.clear();
+            draftDiscards.clear();
+            draftResumes.clear();
+            discardingDrafts.clear();
             serverNames = Map.of();
             serverViews = Map.of();
             serverDrafts = Map.of();
@@ -388,6 +422,11 @@ public final class ResourcePoolScreen extends ReScreen {
                 if (!allocation.name().isBlank()) names.put(allocation.serverId(), allocation.name());
             }
             for (ResourcePoolModels.Draft draft : view.drafts()) {
+                remotelyClient.serverImports().observe(draft);
+                if (draft.state() == ResourcePoolModels.DraftState.ABANDONED) {
+                    remotelyClient.serverImports().discarded(draft);
+                    continue;
+                }
                 if (draft.serverId() != null && !draft.serverId().isBlank()) drafts.put(draft.serverId(), draft);
             }
         }
@@ -466,7 +505,7 @@ public final class ResourcePoolScreen extends ReScreen {
                     .append(view.allocationPages().loading()).append(view.draftPages().hasMore())
                     .append(view.draftPages().loading());
             visibleAllocations(view.allocations()).forEach(allocation -> stamp.append('|').append(allocation.serverId()).append(allocation.state()));
-            view.drafts().stream().filter(draft -> draft.state() != ResourcePoolModels.DraftState.ACTIVE)
+            view.drafts().stream().filter(this::visibleDraft)
                     .forEach(draft -> stamp.append('|').append(draft.id()));
         }
         return stamp.toString();
@@ -607,8 +646,8 @@ public final class ResourcePoolScreen extends ReScreen {
             addSettingRow(capacity, new MountableButtonWidget.Builder("Allocation Key")
                     .description("Hover For Capacity • Hatched: Disabled Disk • *: Stop Or Restart To Free RAM").build());
             capacity.fitContentHeight();
-            create = new MountableButtonWidget.Builder(modpack == null ? "Create Server" : "Create Modpack Server")
-                    .description(modpack == null ? "Allocate Resources From This Pool" : modpack.name()).onClick(() -> create(poolId)).build();
+            create = new MountableButtonWidget.Builder(serverImport != null ? "Import Server" : modpack == null ? "Create Server" : "Create Modpack Server")
+                    .description(serverImport != null ? serverImport.source().name() : modpack == null ? "Allocate Resources From This Pool" : modpack.name()).onClick(() -> create(poolId)).build();
             empty = new MountableButtonWidget.Builder("No Active Servers").description("Create A Server To Allocate Resources").build();
             expand = ResourcePurchaseFlow.information("Expand Pool", "Choose Your New Resource Capacity", "Reactor.png");
             expand.setCursorHoverReactive(true);
@@ -619,11 +658,20 @@ public final class ResourcePoolScreen extends ReScreen {
         }
 
         private void accept(ResourcePoolController.PoolView view) {
+            create.setName(serverImport != null ? "Import Server" : modpack == null ? "Create Server" : "Create Modpack Server");
+            create.setDescription(serverImport != null ? serverImport.source().name()
+                    : modpack == null ? "Allocate Resources From This Pool" : modpack.name());
             List<ResourcePoolModels.Allocation> allocations = orderedAllocations(visibleAllocations(view.allocations()));
             bars.forEach(bar -> bar.setAllocations(allocations));
             List<PopupWidget.PopupRow> activeRows = new ArrayList<>();
             List<PopupWidget.PopupRow> disabledRows = new ArrayList<>();
             for (ResourcePoolModels.Allocation allocation : allocations) {
+                ResourcePoolModels.Draft draft = serverDrafts.get(allocation.serverId());
+                if (pendingImport(draft)) {
+                    MountableButtonWidget row = updateDraft(draft);
+                    (allocation.state() == ResourcePoolModels.AllocationState.DISABLED ? disabledRows : activeRows).add(settingRow(row, 30));
+                    continue;
+                }
                 MountableButtonWidget row = serverRows.computeIfAbsent(allocation.serverId(), ignored -> new MountableButtonWidget.Builder(serverName(allocation.serverId()))
                         .onClick(() -> selectServer(editor, allocation.serverId())).build());
                 row.setName(serverName(allocation.serverId()));
@@ -648,7 +696,9 @@ public final class ResourcePoolScreen extends ReScreen {
             inactive.fitContentHeight();
             List<PopupWidget.PopupRow> pendingRows = new ArrayList<>();
             for (ResourcePoolModels.Draft draft : view.drafts()) {
-                if (draft.state() == ResourcePoolModels.DraftState.ACTIVE) continue;
+                if (!visibleDraft(draft)) continue;
+                if (draft.state() == ResourcePoolModels.DraftState.ACTIVE
+                        && allocations.stream().anyMatch(allocation -> allocation.serverId().equals(draft.serverId()))) continue;
                 MountableButtonWidget row = updateDraft(draft);
                 pendingRows.add(settingRow(row, 30));
             }
@@ -1103,18 +1153,82 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     private MountableButtonWidget updateDraft(ResourcePoolModels.Draft draft) {
+        IconButton discard = draftDiscards.computeIfAbsent(draft.id(), ignored -> new IconButton.Builder().size(18, 18)
+                .imagePath("delete.png").hint("Discard Draft").onClick(() -> confirmDiscardDraft(draft.poolId(), draft.id())).build());
+        boolean pendingImport = pendingImport(draft);
+        AnimatedButton resume = draftResumes.computeIfAbsent(draft.id(), ignored -> AnimatedButton.createRetained(0, 0, 116, 18, "Resume Import"));
+        resume.setVisible(pendingImport);
+        resume.setActive(!discardingDrafts.contains(draft.id()) && !deletingServers.contains(draft.serverId()));
+        resume.setAction(() -> remotelyClient.serverImports().resume(this, draft));
+        discard.setVisible(draft.state() == ResourcePoolModels.DraftState.DRAFT && draft.activationRequestId() == null || pendingImport);
+        discard.setHint(pendingImport ? "Delete Import" : "Discard Draft");
+        discard.setOnClick(pendingImport ? () -> confirmDelete(draft.serverId()) : () -> confirmDiscardDraft(draft.poolId(), draft.id()));
+        discard.setActive(!discardingDrafts.contains(draft.id()) && !deletingServers.contains(draft.serverId()));
         MountableButtonWidget row = draftRows.computeIfAbsent(draft.id(), ignored ->
-                new MountableButtonWidget.Builder(draft.metadata().name()).build());
-        String state = draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? "Activation Needs Review"
+                new MountableButtonWidget.Builder(draft.metadata().name()).addWidget(resume).addWidget(discard).build());
+        String state = pendingImport ? "Resume Import" : draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? "Activation Needs Review"
                 : title(draft.state().name());
         row.setName(draft.metadata().name());
-        row.setHiddenText(state);
-        row.setDescription(draftDescription(draft));
+        row.setHiddenText(pendingImport ? "Import Pending" : state);
+        PoolAllocationEditor editor = editors.get(draft.poolId());
+        ResourcePoolModels.Allocation allocation = editor == null ? null : editor.allocation(draft.serverId());
+        row.setDescription(pendingImport && allocation != null ? serverSummary(editor, allocation) + " • Import Pending"
+                : draftDescription(draft));
         row.setHint(draftHint(draft));
         row.setIcon(serverIcons.getOrDefault(draft.serverId(), draftIcon(draft)));
-        row.setOnClick(draft.state() == ResourcePoolModels.DraftState.DRAFT ? () -> showDraftActivation(draft)
+        row.setOnClick(discardingDrafts.contains(draft.id()) || deletingServers.contains(draft.serverId()) ? null : pendingImport ? () -> remotelyClient.serverImports().resume(this, draft)
+                : draft.state() == ResourcePoolModels.DraftState.DRAFT ? () -> showDraftActivation(draft)
                 : draft.state() == ResourcePoolModels.DraftState.UNKNOWN ? () -> showDraftReview(draft) : null);
         return row;
+    }
+
+    private boolean pendingImport(ResourcePoolModels.Draft draft) {
+        return draft != null && draft.metadata().serverImport() != null && draft.state() == ResourcePoolModels.DraftState.ACTIVE
+                && !remotelyClient.serverImports().complete(draft);
+    }
+
+    private boolean visibleDraft(ResourcePoolModels.Draft draft) {
+        return draft.state() != ResourcePoolModels.DraftState.ABANDONED && (draft.state() != ResourcePoolModels.DraftState.ACTIVE
+                || draft.metadata().serverImport() != null && !remotelyClient.serverImports().complete(draft));
+    }
+
+    private void confirmDiscardDraft(UUID poolId, UUID draftId) {
+        ResourcePoolController.PoolView view = poolView(poolId);
+        ResourcePoolModels.Draft draft = view == null ? null : view.drafts().stream().filter(value -> value.id().equals(draftId)).findFirst().orElse(null);
+        if (draft == null || draft.state() != ResourcePoolModels.DraftState.DRAFT || draft.activationRequestId() != null || discardingDrafts.contains(draftId)) {
+            new Notification("Draft Changed", "Refresh Resources And Review The Draft Again", Notification.Type.WARN);
+            return;
+        }
+        String account = controller.snapshot().accountId();
+        List<AnimatedWidget> entries = new ArrayList<>();
+        entries.add(DeletionPopup.entry(draft.metadata().name(), "server.png"));
+        entries.add(DeletionPopup.entry("Remove This Server Draft", "delete.png"));
+        if (draft.metadata().serverImport() != null) entries.add(DeletionPopup.entry("The Source Server And Its Files Are Preserved", "explorer.png"));
+        DeletionPopup.show(this, entries, DeletionPopup.Action.action("Discard Draft", "delete.png", true, popup -> {
+            if (closed || !account.equals(controller.snapshot().accountId()) || !account.equals(accountId()) || discardingDrafts.contains(draftId)) return;
+            popup.hide();
+            discardingDrafts.add(draftId);
+            updateDraft(draft);
+            Notification notice = operationNotice("Discarding Draft", draft.metadata().name());
+            controller.discard(draft).whenComplete((updated, failure) -> host().application().execute(() -> {
+                if (!account.equals(controller.snapshot().accountId()) || !account.equals(accountId())) {
+                    notice.update().loading(false).autoSlideOut(true).commit();
+                    return;
+                }
+                discardingDrafts.remove(draftId);
+                if (failure == null) {
+                    remotelyClient.serverImports().discarded(updated);
+                    notice.update().message("Draft Discarded").description(draft.metadata().name()).type(Notification.Type.SUCCESS)
+                            .loading(false).autoSlideOut(true).commit();
+                } else {
+                    notice.update().message("Discard Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
+                            .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                    ResourcePoolController.PoolView current = poolView(poolId);
+                    if (!closed && current != null) current.drafts().stream().filter(value -> value.id().equals(draftId) && visibleDraft(value))
+                            .findFirst().ifPresent(this::updateDraft);
+                }
+            }));
+        }));
     }
 
     private Identifier draftIcon(ResourcePoolModels.Draft draft) {
@@ -1139,7 +1253,7 @@ public final class ResourcePoolScreen extends ReScreen {
             case DRAFT -> "Review Resources And Activate";
             case ACTIVATING -> "Creating Server • Resources Reserved";
             case UNKNOWN -> "Check Activation Status • Resources Reserved";
-            case ACTIVE -> "Server Created";
+            case ACTIVE -> metadata.serverImport() == null ? "Server Created" : "Review Progress Or Resume Import Into This Server";
             case ABANDONED -> "Activation Stopped • Resources Released";
         };
         return details + " • " + action;
@@ -1421,8 +1535,12 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     private void create(UUID poolId) {
+        if (serverImport != null && remotelyClient.serverImports().submitted(serverImport.source().id())) {
+            new Notification("Import Already Submitted", "Open Server Drafts To Resume The Existing Import", Notification.Type.WARN);
+            return;
+        }
         handoff = true;
-        ScreenManager.getInstance().navigate(this, new ServerConfigurationScreen(this, remotelyClient, controller.begin(poolId), modpack));
+        ScreenManager.getInstance().navigate(this, new ServerConfigurationScreen(this, remotelyClient, controller.begin(poolId), modpack, serverImport));
     }
 
     void applyChanges(UUID poolId) {
@@ -1699,7 +1817,8 @@ public final class ResourcePoolScreen extends ReScreen {
                         return;
                     }
                     popup[0].hide();
-                    Notification notice = operationNotice("Submitting Activation", draft.metadata().name());
+                    Notification notice = draft.metadata().serverImport() == null ? operationNotice("Submitting Activation", draft.metadata().name())
+                            : remotelyClient.serverImports().activating(draft);
                     controller.activate(draft, resources.values())
                             .whenComplete((updated, failure) -> host().application().execute(() -> finishActivation(notice, updated, failure)));
                 }, "Activate Server", PopupWidget.TitleActionRole.PRIMARY)
@@ -1751,6 +1870,8 @@ public final class ResourcePoolScreen extends ReScreen {
         entry.setActive(false);
         DeletionPopup.show(this, List.of(entry,
                 DeletionPopup.entry("All Server Files And Worlds Will Be Deleted", "explorer.png"),
+                DeletionPopup.entry(pendingImport(serverDrafts.get(serverId)) ? "The Original Import Source And Its Files Are Preserved"
+                        : "The Server And Its Resource Allocation Will Be Removed", "server.png"),
                 DeletionPopup.entry("Enter The Server Name To Confirm", "edit.png"), confirmation),
                 DeletionPopup.Action.permanent(popup -> {
                     if (closed || !accountId.equals(controller.snapshot().accountId()) || !accountId.equals(accountId())) return;
@@ -1776,8 +1897,13 @@ public final class ResourcePoolScreen extends ReScreen {
                     target.name = name;
                     target.backendType = "RESTUDIO";
                     Runnable closeDeletedTabs = host().captureDeletedServerTabs(target);
+                    ResourcePoolModels.Draft draft = serverDrafts.get(serverId);
+                    if (pendingImport(draft)) updateDraft(draft);
                     Notification notice = operationNotice("Deleting Server", name);
-                    remotelyClient.getApiClient().deleteServer(serverId, name).whenComplete((ignored, failure) ->
+                    Async.<Void>supply(() -> {
+                        if (pendingImport(draft)) remotelyClient.serverImports().stopForDeletion(draft);
+                        return null;
+                    }).thenCompose(ignored -> remotelyClient.getApiClient().deleteServer(serverId, name)).whenComplete((ignored, failure) ->
                             host().application().execute(() -> {
                                 deletingServers.remove(serverId);
                                 if (!accountId.equals(controller.snapshot().accountId()) || !accountId.equals(accountId())) {
@@ -1786,6 +1912,7 @@ public final class ResourcePoolScreen extends ReScreen {
                                 }
                                 if (failure == null) {
                                     closeDeletedTabs.run();
+                                    if (draft != null) remotelyClient.serverImports().deleted(draft);
                                     notice.update().message("Server Deleted").description(name + " And Its Files Were Removed")
                                             .type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                                 } else {
@@ -1794,15 +1921,17 @@ public final class ResourcePoolScreen extends ReScreen {
                                             .loading(false).autoSlideOut(true).commit();
                                 }
                                 if (closed) return;
+                                if (pendingImport(draft)) updateDraft(draft);
                                 controller.refresh();
                                 loadServerNames(accountId);
                             }));
                 }));
     }
 
-    private static boolean canDelete(ResourcePoolModels.Allocation allocation) {
+    private boolean canDelete(ResourcePoolModels.Allocation allocation) {
         return allocation.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING
-                || allocation.editable() && allocation.state() == ResourcePoolModels.AllocationState.DISABLED;
+                || allocation.editable() && (allocation.state() == ResourcePoolModels.AllocationState.DISABLED
+                || pendingImport(serverDrafts.get(allocation.serverId())) && allocation.state() == ResourcePoolModels.AllocationState.ACTIVE);
     }
 
     private void finishActivation(Notification notice, ResourcePoolModels.Draft draft, Throwable failure) {
@@ -1819,6 +1948,9 @@ public final class ResourcePoolScreen extends ReScreen {
         String detail = draft.state() == ResourcePoolModels.DraftState.UNKNOWN
                 ? draft.reason() == null ? "Reservation Retained" : draft.reason() : draft.metadata().name();
         notice.update().message(message).description(detail).type(type).loading(false).autoSlideOut(true).commit();
+        if (draft.state() == ResourcePoolModels.DraftState.ACTIVE && draft.metadata().serverImport() != null) {
+            remotelyClient.serverImports().resume(this, draft);
+        }
         controller.refresh();
     }
 
@@ -1920,8 +2052,15 @@ public final class ResourcePoolScreen extends ReScreen {
             return;
         }
         closed = true;
+        abandonImport();
         if (purchaseFlow != null) purchaseFlow.close();
         ScreenManager.getInstance().goBack(this, parent);
+    }
+
+    @Override
+    public void onSuspended() {
+        if (!handoff) abandonImport();
+        super.onSuspended();
     }
 
     @Override
@@ -1934,6 +2073,7 @@ public final class ResourcePoolScreen extends ReScreen {
     @Override
     public void removed() {
         closed = true;
+        abandonImport();
         namesLoading = false;
         namesGeneration = -1;
         namesRun++;

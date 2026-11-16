@@ -25,6 +25,7 @@ import restudio.rebase.settings.controllers.ModpackSettingsProvider;
 import restudio.rebase.settings.controllers.VersionSettingsController;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
+import restudio.rebase.resource.ServerImportModels;
 import restudio.rebase.util.ReStudioJavaRuntimeResolver;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.ui.core.Screen;
@@ -88,6 +89,7 @@ public final class ServerConfigurationUiComposition {
             version.preserveExistingSelection();
             if (owner instanceof ServerConfigurationScreen configuration) version.onSelectionEdited(configuration::markSoftwareSelectionEdited);
         }
+        ServerImportModels.Runtime importRuntime = owner instanceof ServerConfigurationScreen creation ? creation.importRuntime() : null;
         if (state.restudioBackend() || state.restudioCreation()) {
             version.bindToRemoteVariables(remoteVariables);
         }
@@ -134,12 +136,14 @@ public final class ServerConfigurationUiComposition {
             if (owner instanceof ServerConfigurationScreen creation && state.resourcePoolCreation()) result.addAll(creation.poolLoadingSettings());
             result.addAll(addressSettings);
             if (state.resourcePoolCreation()) {
-                if (!linkedModpack) version.bindToRemoteVariables(remoteVariables);
+                if (!linkedModpack && importRuntime == null) version.bindToRemoteVariables(remoteVariables);
                 if (poolVersions.isEmpty()) {
-                    poolVersions.addAll(linkedModpack ? List.of(new Setting.Builder("Game Version").build()) : version.getSettings());
+                    poolVersions.addAll(linkedModpack || importRuntime != null ? List.of(new Setting.Builder("Game Version").build()) : version.getSettings());
                     Setting versionSetting = poolVersions.getFirst();
                     if (linkedModpack) versionSetting.addRow("", new MountableButtonWidget.Builder("Minecraft Version")
                             .description("Set By The Linked Modpack").build());
+                    if (importRuntime != null) versionSetting.addRow("", new MountableButtonWidget.Builder("Paper " + importRuntime.version() + " Build " + importRuntime.build())
+                            .description("Reactor Installs The Same Paper Build As The Source Server").build());
                     versionSetting.addRow("", new MountableButtonWidget.Builder("Server Image")
                             .description("Choose The Java Runtime For This Server")
                             .addWidget(profile).build());

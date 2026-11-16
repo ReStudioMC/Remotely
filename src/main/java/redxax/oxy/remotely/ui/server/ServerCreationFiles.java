@@ -9,7 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-final class ServerCreationFiles {
+public final class ServerCreationFiles {
     private ServerCreationFiles() {
     }
 
@@ -25,19 +25,35 @@ final class ServerCreationFiles {
     }
 
     static String serverProperties(String changed, Map<String, String> values) {
+        return serverProperties(changed, values, false);
+    }
+
+    public static Map<String, String> localFiles(ServerConfigurationTarget target, ServerSettingsDataController settings,
+                                                 String playerId, String playerName) {
+        Map<String, String> values = target.properties();
+        Map<String, String> files = new LinkedHashMap<>(settings.changedFileContents());
+        files.put("server.properties", serverProperties(files.get("server.properties"), values, true));
+        String operators = operatorFile(target, playerId, playerName);
+        if (operators != null) files.put("ops.json", operators);
+        if (values.containsKey("eula")) files.putIfAbsent("eula.txt", "eula=" + Boolean.parseBoolean(values.get("eula")) + "\n");
+        return Map.copyOf(files);
+    }
+
+    private static String serverProperties(String changed, Map<String, String> values, boolean local) {
         PropertiesConfigurationAdapter adapter = new PropertiesConfigurationAdapter();
-        String content = adapter.remove(adapter.remove(changed == null ? "" : changed, "server-port"), "op-me");
+        String content = adapter.remove(changed == null ? "" : changed, "op-me");
+        if (!local) content = adapter.remove(content, "server-port");
         for (Map.Entry<String, String> entry : values.entrySet()) {
             String key = Objects.requireNonNull(entry.getKey(), "Server Property Name Is Required");
-            if ("server-port".equals(key) || "op-me".equals(key)) continue;
-            String value = escape(Objects.requireNonNull(entry.getValue(), "Server Property Value Is Required"), false);
-            content = adapter.apply(content, adapter.contains(content, key) ? key : escape(key, true), value);
+            if ("op-me".equals(key) || !local && "server-port".equals(key)) continue;
+            String value = escape(Objects.requireNonNull(entry.getValue(), "Server Property Value Is Required"), false, local);
+            content = adapter.apply(content, adapter.contains(content, key) ? key : escape(key, true, local), value);
         }
         if (!adapter.contains(content, "white-list")) content = adapter.apply(content, "white-list", "false");
         return content;
     }
 
-    private static String escape(String value, boolean key) {
+    private static String escape(String value, boolean key, boolean local) {
         StringBuilder encoded = new StringBuilder(value.length());
         for (int index = 0; index < value.length(); index++) {
             char character = value.charAt(index);
@@ -51,7 +67,10 @@ final class ServerCreationFiles {
                     if (key || index == 0) encoded.append('\\');
                     encoded.append(character);
                 }
-                default -> encoded.append(character);
+                default -> {
+                    if (local && character > 127) encoded.append(String.format("\\u%04x", (int) character));
+                    else encoded.append(character);
+                }
             }
         }
         return encoded.toString();

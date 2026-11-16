@@ -9,6 +9,7 @@ import restudio.rebase.backend.TerminalTransport;
 import restudio.rebase.backend.TerminalCapability;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.ui.core.Screen;
 
 import java.io.IOException;
 import java.util.function.Consumer;
@@ -79,6 +80,10 @@ public interface ServerTerminalPlatform {
     }
 
     record Access(String message, Identifier icon, String action, Runnable request) { }
+
+    record Action(String label, Consumer<Screen> run) { }
+
+    record Operation(String id, String title, String detail, String transfer, int progress, Action resume, Action cancel, boolean blocking) { }
 
     default Access access() { return null; }
 

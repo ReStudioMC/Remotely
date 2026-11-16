@@ -64,6 +64,7 @@ import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -108,6 +109,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private boolean resetAnimForView;
     private boolean initializing;
     private boolean presentationDirty;
+    private boolean importBlocked;
     private Map<String, Integer> pendingViewIndices = Map.of();
     private List<DevelopmentRestoreState> pendingDevelopment = List.of();
     private int pendingActiveTab = -1;
@@ -201,6 +203,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         NONE,
         EULA,
         SERVER_JAR,
+        FORGE_SETUP,
         START_SCRIPT
     }
 
@@ -850,7 +853,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         developmentModeToggle.setHint("Switch Local And Remote");
         header().addLeft(developmentModeToggle);
         startIconButton = new LifecycleButtonWidget(this, this::launchOrStopInstance, "Server")
-                .lifecycleAction(LifecycleButtonWidget.Operation.START, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.START))
+                .lifecycleAction(LifecycleButtonWidget.Operation.START, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.START), state -> !activeImportPending())
                 .lifecycleAction(LifecycleButtonWidget.Operation.STOP, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.STOP))
                 .menuAction("Restart Server", "Restart Server", "reload.png", this::restartAvailable,
                         () -> runLifecycleOperation(LifecycleButtonWidget.Operation.RESTART))
@@ -1296,6 +1299,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         pruneServerViews();
         if (info.getTerminalWidget() != null) {
+            bindImportOperation(info.getTerminalWidget(), knownServerView(ctx));
             info.setInstance(inst);
             bindSessionHost(info);
             if (ctx.views.isEmpty()) {
@@ -1319,6 +1323,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (terminal == null) throw new IllegalStateException("Terminal Attach Is Unavailable");
             terminal.entranceAnimationEnabled = false;
             info.setTerminalWidget(terminal);
+            bindImportOperation(terminal, server);
             if (terminal instanceof ServerTerminal serverTerminal) serverTerminal.bindLease(lease);
             lease.observation().refreshOutput();
             terminal.start();
@@ -2606,6 +2611,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void launchOrStopInstance(TabContext context, TerminalSession info, boolean allowRestart) {
         if (context == null || context.instance == null || info == null || info.isLocalTerminalMode()) return;
         ServerScreenHost.ServerState state = stateOf(context.instance);
+        if (importPending(info) && state != ServerScreenHost.ServerState.RUNNING && state != ServerScreenHost.ServerState.STOPPING) return;
         if (allowRestart && hasShiftDown() && (state == ServerScreenHost.ServerState.RUNNING
                 || CollaborationComposition.isGuest(context.instance) && restartAvailable(null))) {
             restartInstance(context, contextInfos.get(context));
@@ -2665,6 +2671,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     private void runLifecycleOperation(TabContext context, TerminalSession info, LifecycleButtonWidget.Operation operation) {
         if (context == null || context.instance == null || info == null || info.isLocalTerminalMode()) return;
+        if ((operation == LifecycleButtonWidget.Operation.START || operation == LifecycleButtonWidget.Operation.RESTART) && importPending(info)) return;
         if (operation == LifecycleButtonWidget.Operation.RESTART && CollaborationComposition.isGuest(context.instance)) {
             restartInstance(context, info);
             return;
@@ -2693,6 +2700,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private boolean restartAvailable(InstanceState state) {
+        if (activeImportPending()) return false;
         TabContext context = getActiveContext();
         if (context == null || !CollaborationComposition.isGuest(context.instance)) {
             return LifecycleButtonWidget.supports(LifecycleButtonWidget.Operation.RESTART, state);
@@ -2914,9 +2922,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (!visible) return;
         ServerScreenHost.ServerState state = stateOf(context.instance);
         boolean checking = serverHealthChecksInFlight.containsKey(killKey(context.instance));
+        boolean importing = activeImportPending();
         ServerUiCapabilityProvider.Availability availability = screenHost().lifecycleAvailability(context.instance);
-        startIconButton.setBusy(checking ? "Checking Server" : "");
-        startIconButton.setActive(availability.available() && !checking
+        startIconButton.setBusy(importing ? "Import Pending" : checking ? "Checking Server" : "");
+        startIconButton.setActive(availability.available() && !checking && !importing
                 && (state != ServerScreenHost.ServerState.STOPPING || screenHost().killAvailability(context.instance).available()));
         if (state == ServerScreenHost.ServerState.UNKNOWN || state == ServerScreenHost.ServerState.STOPPED
                 || state == ServerScreenHost.ServerState.CRASHED) {
@@ -3046,9 +3055,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private final String healthKey;
         private final PopupWidget popup;
         private ServerHealth status;
-        private final List<HealthCheckControl> checks = new ArrayList<>();
         private final IconButton launchButton;
         private final IconButton launchAnywayButton;
+        private final PopupWidget.PopupRow launchRow;
+        private final PopupWidget.PopupRow launchAnywayRow;
         private ServerHealthRepair repair = ServerHealthRepair.NONE;
         private HealthRepairRequest repairRequest;
 
@@ -3057,36 +3067,17 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             this.info = info;
             this.status = status;
             healthKey = killKey(context.instance);
-            ServerModels.ClientServerView server = screenHost().serverView(context.instance);
 
             PopupWidget.Builder builder = new PopupWidget.Builder("Server Health • " + detailsTarget(context.instance).name())
                     .width(350).setResizable(false).setAntiOutOfBound(true);
             popup = builder.getWidget();
-            if (status.launchAvailability() != ServerHealth.LaunchAvailability.AVAILABLE || status.launchChecks().isEmpty()) {
-                IconButton availability = new IconButton.Builder().size(0, 18).active(false).build();
-                availability.setMessage("Launch Checks • " + availabilityLabel(status.launchAvailability()));
-                builder.addRow(new PopupWidget.PopupRow.Builder("", availability).build());
-            }
-            for (ServerHealth.LaunchCheck check : status.launchChecks()) {
-                ServerHealthRepair target = repairFor(status.gameId(), check.id());
-                String action = healthRepairAction(status.gameId(), check.id());
-                ServerUiCapabilityProvider.Availability availability = target == ServerHealthRepair.NONE
-                        ? ServerUiCapabilityProvider.Availability.missing("Server Repair Is Unavailable")
-                        : screenHost().healthRepairAvailability(server, action);
-                IconButton checkButton = checkButton(status.gameId(), check);
-                SquareButtonWidget fixButton = target == ServerHealthRepair.NONE ? null
-                        : healthFixButton("Fix " + check.label(), () -> repair(target, check, action));
-                checks.add(new HealthCheckControl(check, target, availability, checkButton, fixButton));
-                PopupWidget.PopupRow.Builder row = fixButton == null
-                        ? new PopupWidget.PopupRow.Builder("", checkButton)
-                        : new PopupWidget.PopupRow.Builder("", checkButton, fixButton).gap(1);
-                builder.addRow(row.build());
-            }
             launchButton = new IconButton.Builder().size(0, 18).label("Launch Server").imagePath("start.png")
                     .accentType(ThemeManager.getAccent("nice")).onClick(() -> launch(false)).build();
             launchAnywayButton = new IconButton.Builder().size(0, 18).label("Launch Anyway").imagePath("report.png")
                     .accentType(ThemeManager.getAccent("danger")).onClick(() -> launch(true)).build();
-            builder.addRow(new PopupWidget.PopupRow.Builder("", launchButton, launchAnywayButton).gap(1).build());
+            launchRow = new PopupWidget.PopupRow.Builder("", launchButton).id("launch").build();
+            launchAnywayRow = new PopupWidget.PopupRow.Builder("", launchAnywayButton).id("launch-anyway").build();
+            refresh();
             builder.build();
             popup.onClose = () -> {
                 serverHealthRepairRequests.invalidatePopup(popup);
@@ -3096,7 +3087,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     screenHost().application().execute(ServerDetailsScreen.this::showNextLifecycleHealthPrompt);
                 }
             };
-            refresh();
         }
 
         private void show() {
@@ -3105,39 +3095,102 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         private void refresh() {
-            checks.forEach(this::updateHealthButton);
+            List<PopupWidget.PopupRow> rows = new ArrayList<>();
+            for (ServerHealth.LaunchCheck check : status.launchChecks()) {
+                if (check.state().allowsLaunch()) continue;
+                ServerModels.ClientServerView owner = check.relatedServerId() == null ? null : screenHost().localServer(check.relatedServerId());
+                rows.add(issueRow(check, owner != null));
+                if (owner != null) rows.add(portOwnerRow(owner, check.relatedServerId()));
+            }
+            if (rows.isEmpty() || status.launchAvailability() != ServerHealth.LaunchAvailability.AVAILABLE) {
+                MountableButtonWidget summary = status.healthy()
+                        ? new MountableButtonWidget.Builder("Ready To Launch").iconPath("checkmark.png").description("All Launch Checks Passed").build()
+                        : new MountableButtonWidget.Builder("Launch Checks " + availabilityLabel(status.launchAvailability())).iconPath("report.png").build();
+                rows.addFirst(new PopupWidget.PopupRow.Builder("", summary).id("launch-checks").build());
+            }
             launchButton.setActive(repair == ServerHealthRepair.NONE && status.healthy());
             launchAnywayButton.setActive(repair == ServerHealthRepair.NONE);
+            rows.add(status.healthy() ? launchRow : launchAnywayRow);
+            popup.setRows(rows);
         }
 
-        private SquareButtonWidget healthFixButton(String hint, Runnable action) {
-            return new SquareButtonWidget.Builder().size(18, 18).identifier(Identifier.icon("checkmark.png"))
-                    .hint(hint).accentType(ThemeManager.getAccent("nice")).onClick(action).build();
-        }
-
-        private void updateHealthButton(HealthCheckControl control) {
-            ServerHealth.LaunchCheck check = currentCheck(control.check().id());
-            if (check == null) {
-                control.button().setMessage(control.check().label() + " • Unavailable");
-                control.button().setAccent(ThemeManager.getDefaultAccent());
-                if (control.fixButton() != null) control.fixButton().setActive(false);
-                return;
-            }
-            boolean repairing = healthRepairing(repair, control.repair());
-            boolean available = control.availability() != null && control.availability().available();
-            String label = repairing ? "Repairing..." : switch (check.state()) {
-                case VERIFIED -> "Verified";
-                case FAILED -> "Failed";
-                case NOT_APPLICABLE -> "Not Applicable";
-                case UNAVAILABLE -> "Unavailable";
+        private PopupWidget.PopupRow issueRow(ServerHealth.LaunchCheck check, boolean knownOwner) {
+            ServerHealthRepair target = repairFor(status.gameId(), check.id());
+            String action = repairAction(target);
+            String title = target == ServerHealthRepair.EULA ? "Minecraft EULA"
+                    : target == ServerHealthRepair.START_SCRIPT && check.label().equals("Startup") ? "Startup Script" : check.label();
+            boolean failed = check.state() == ServerHealth.CheckState.FAILED;
+            boolean repairing = healthRepairing(repair, target);
+            String description = issueDescription(check, target, repairing, knownOwner);
+            String icon = switch (target) {
+                case EULA -> "info.png";
+                case SERVER_JAR, FORGE_SETUP -> "java.png";
+                case START_SCRIPT -> "script.png";
+                case NONE -> check.id().equals("network:server-port") ? "reverse.png" : "report.png";
             };
-            control.button().setMessage(check.label() + " • " + label);
-            control.button().setAccent(check.state() == ServerHealth.CheckState.VERIFIED ? ThemeManager.getAccent("nice")
-                    : check.state() == ServerHealth.CheckState.FAILED ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent());
-            if (control.fixButton() == null) return;
-            control.fixButton().setHint(available ? "Fix " + control.check().label() : control.availability().reason());
-            control.fixButton().setActive(check.state() == ServerHealth.CheckState.FAILED
-                    && repair == ServerHealthRepair.NONE && available);
+            MountableButtonWidget.Builder issue = new MountableButtonWidget.Builder(title).iconPath(icon);
+            if (target == ServerHealthRepair.EULA) {
+                issue.addWidget(new IconButton.Builder().label("Read EULA").imagePath("external.png").autoWidthOnTextChange(true)
+                        .onClick(() -> screenHost().openExternal("https://www.minecraft.net/en-us/eula")).build());
+            }
+            if (target != ServerHealthRepair.NONE && failed && !repairing) {
+                ServerUiCapabilityProvider.Availability availability = repairAvailability(action);
+                if (availability.available()) {
+                    String label = switch (target) {
+                        case EULA -> "Accept EULA";
+                        case FORGE_SETUP -> "Set Up Forge";
+                        case START_SCRIPT -> "Fix Startup";
+                        default -> "Repair";
+                    };
+                    IconButton.Builder button = new IconButton.Builder().label(label).autoWidthOnTextChange(true);
+                    if (target == ServerHealthRepair.EULA) button.imagePath("checkmark.png");
+                    issue.addWidget(button
+                            .accentType(ThemeManager.getAccent("nice")).active(repair == ServerHealthRepair.NONE)
+                            .onClick(() -> repair(target, check, action)).build());
+                } else if (!availability.reason().isBlank()) {
+                    description = availability.reason();
+                }
+            }
+            return new PopupWidget.PopupRow.Builder("", issue.description(description).build()).id(check.id()).build();
+        }
+
+        private PopupWidget.PopupRow portOwnerRow(ServerModels.ClientServerView server, String id) {
+            Identifier icon = screenHost().iconProvider().getQuickIconId(screenHost().iconTarget(server));
+            MountableButtonWidget row = new MountableButtonWidget.Builder(server.name)
+                    .icon(icon == null ? Identifier.icon("server.png") : icon)
+                    .description("Running On This Port")
+                    .addWidget(new IconButton.Builder().label("Open Server").imagePath("external.png").autoWidthOnTextChange(true)
+                            .onClick(() -> {
+                                ServerModels.ClientServerView current = screenHost().localServer(id);
+                                if (current == null) return;
+                                hideServerHealthPopup(popup);
+                                addInstanceTab(current);
+                            }).build())
+                    .build();
+            return new PopupWidget.PopupRow.Builder("", row).id("port-owner-" + id).build();
+        }
+
+        private String issueDescription(ServerHealth.LaunchCheck check, ServerHealthRepair target, boolean repairing, boolean knownOwner) {
+            if (repairing) return switch (target) {
+                case EULA -> "Accepting EULA";
+                case FORGE_SETUP -> "Setting Up Forge";
+                default -> "Repairing";
+            };
+            if (check.state() != ServerHealth.CheckState.FAILED) return "Could Not Verify";
+            if (check.id().equals("network:server-port")) {
+                if (knownOwner) return "Stop The Server Below Or Choose Another Port";
+                return "Choose Another Port In Server Settings";
+            }
+            return switch (target) {
+                case EULA -> "Accept To Launch";
+                case FORGE_SETUP -> "Forge Needs To Be Installed";
+                case SERVER_JAR, START_SCRIPT -> "Required To Launch";
+                case NONE -> "Check Failed";
+            };
+        }
+
+        private ServerUiCapabilityProvider.Availability repairAvailability(String action) {
+            return screenHost().healthRepairAvailability(screenHost().serverView(context.instance), action);
         }
 
         private ServerHealth.LaunchCheck currentCheck(String id) {
@@ -3149,14 +3202,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 hideServerHealthPopup(popup);
                 return;
             }
-            HealthCheckControl control = checks.stream().filter(value -> value.check().id().equals(check.id())).findFirst().orElse(null);
             ServerHealth.LaunchCheck current = currentCheck(check.id());
-            if (current == null) return;
-            if (control == null || current.state() != ServerHealth.CheckState.FAILED || repair != ServerHealthRepair.NONE
-                    || !control.availability().available()) {
-                if (current.state() == ServerHealth.CheckState.FAILED && control != null && !control.availability().available()) {
-                    screenHost().application().notify("Repair Unavailable", control.availability().reason(), ReSyncNotificationLevel.WARN);
-                }
+            if (current == null || current.state() != ServerHealth.CheckState.FAILED || repair != ServerHealthRepair.NONE) return;
+            ServerUiCapabilityProvider.Availability availability = repairAvailability(action);
+            if (!availability.available()) {
+                screenHost().application().notify("Repair Unavailable", availability.reason(), ReSyncNotificationLevel.WARN);
                 return;
             }
             ServerScreenHost.AccountIdentity account = screenHost().accountIdentity();
@@ -3225,23 +3275,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             proceedWithServerStart(context, info);
             screenHost().application().execute(ServerDetailsScreen.this::showNextLifecycleHealthPrompt);
         }
-
-        private record HealthCheckControl(ServerHealth.LaunchCheck check, ServerHealthRepair repair,
-                                          ServerUiCapabilityProvider.Availability availability, IconButton button,
-                                          SquareButtonWidget fixButton) {
-        }
-    }
-
-    private IconButton checkButton(String gameId, ServerHealth.LaunchCheck check) {
-        IconButton.Builder builder = new IconButton.Builder().size(0, 18);
-        if (!ServerHealth.MINECRAFT_JAVA.equals(gameId)) return builder.build();
-        return switch (check.id()) {
-            case "minecraft:eula" -> builder.inClickableWhenInactive(true).hint("Open Minecraft EULA")
-                    .imagePath("info.png").onClick(() -> screenHost().openExternal("https://www.minecraft.net/en-us/eula")).build();
-            case "minecraft:server-jar" -> builder.imagePath("java.png").build();
-            case "startup" -> builder.imagePath("script.png").build();
-            default -> builder.build();
-        };
     }
 
     private static ServerHealthRepair repairFor(String gameId, String checkId) {
@@ -3249,6 +3282,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         return switch (checkId) {
             case "minecraft:eula" -> ServerHealthRepair.EULA;
             case "minecraft:server-jar" -> ServerHealthRepair.SERVER_JAR;
+            case "minecraft:forge-installation" -> ServerHealthRepair.FORGE_SETUP;
             case "startup" -> ServerHealthRepair.START_SCRIPT;
             default -> ServerHealthRepair.NONE;
         };
@@ -3267,7 +3301,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         return switch (repair) {
             case EULA -> "eula";
             case SERVER_JAR -> "server-jar";
-            case START_SCRIPT -> "start-script";
+            case FORGE_SETUP, START_SCRIPT -> "start-script";
             case NONE -> "";
         };
     }
@@ -3702,12 +3736,36 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             onViewChanged(context, active);
         }
         refreshTerminalViews(false);
+        boolean importing = activeImportPending();
+        if (importBlocked != importing) {
+            importBlocked = importing;
+            TabContext context = getActiveContext();
+            updateStartButton(context, context == null ? null : contextInfos.get(context));
+        }
         long now = System.currentTimeMillis();
         for (ViewLease lease : new ArrayList<>(viewLeases.values())) if (lease.current()) lease.observation().tick(now);
         if (assistantPanel != null) assistantPanel.tick();
         if (developmentPanel != null) {
             developmentPanel.tick();
         }
+    }
+
+    private void bindImportOperation(TerminalWidget terminal, ServerModels.ClientServerView server) {
+        if (!(terminal instanceof ServerTerminal view) || server == null || !"RESTUDIO".equalsIgnoreCase(screenHost().identity(server).backendType())) return;
+        String id = server.identifier == null || server.identifier.isBlank() ? server.uuid : server.identifier;
+        if (id == null || id.isBlank()) return;
+        ServerImportCoordinator imports = remotelyClient.serverImports();
+        view.setOperationSource(() -> imports.terminalOperation(id), () -> imports.observeServer(id));
+    }
+
+    private boolean activeImportPending() {
+        TabContext context = getActiveContext();
+        TerminalSession info = context == null ? null : contextInfos.get(context);
+        return importPending(info);
+    }
+
+    private static boolean importPending(TerminalSession info) {
+        return info != null && info.getTerminalWidget() instanceof ServerTerminal terminal && terminal.importPending();
     }
 
     private void refreshTerminalViews(boolean retry) {
@@ -3875,7 +3933,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         statusCtx.update(metrics);
                         updateActivityMetrics(ctx, metrics);
                     } else {
-                        reportSharedMetrics(target, failure != null ? "Failed: " + failure.getClass().getSimpleName() + ": " + message(failure)
+                        reportSharedMetrics(target, failure != null ? "Failed: " + message(failure)
                                 : metrics == null ? "Failed: No Result" : "Cleared: Server State " + stateOf(target));
                         clearStatusMetrics(ctx, statusCtx);
                     }
@@ -4471,7 +4529,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 if (requestId != connectionRequestSequence) return;
                 connectionRequestInFlight = false;
                 if (closed || target() != target || !tabContexts.containsValue(this)) return;
-                reportSharedMetrics(target, failure != null ? "Address Failed: " + failure.getClass().getSimpleName() + ": " + message(failure)
+                reportSharedMetrics(target, failure != null ? "Address Failed: " + message(failure)
                         : value == null || value.isBlank() ? "Address Empty" : "Address Received");
                 updateConnectionInfo(failure == null ? value : "Unknown");
             }));

@@ -13,10 +13,13 @@ import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
+import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import redxax.oxy.remotely.ui.settings.controllers.ServerSubdomainSettingsController;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePoolClient;
+import restudio.rebase.resource.ServerImportModels;
+import restudio.rebase.resource.ServerImportSource.SourceSelection;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.ui.widgets.ExternalLinkActions;
 import restudio.rebase.storage.StorageBreakdownController;
@@ -86,6 +89,8 @@ public class ServerConfigurationScreen extends ReScreen {
     private final Consumer<Object> creationCallback;
     private final ResourcePoolController.Creation poolCreation;
     private final HostedModpackSelection modpackSelection;
+    private SourceSelection serverImport;
+    private ServerSettingsDocumentStore importDocuments;
     private String initialTab;
     private String initialSetting;
     private String storageDiskMiB;
@@ -123,6 +128,7 @@ public class ServerConfigurationScreen extends ReScreen {
     private SettingsStamp settingsStamp;
     private SettingsStamp requestedSettingsStamp;
     private SettingsStamp pendingSettingsStamp;
+    private Set<String> pendingSettingsTabs = Set.of();
     private Runnable settingsCleanup = () -> {};
     private boolean settingsHandoff;
     private BooleanSupplier routeCurrent = () -> true;
@@ -136,7 +142,7 @@ public class ServerConfigurationScreen extends ReScreen {
     private PopupWidget updatePopup;
     private PopupWidget checkoutPopup;
     private boolean checkoutDismissed;
-    private Object localCreatedInstance;
+    private Object createdInstance;
 
     private static final Set<String> REINSTALL_TRIGGERING_VARS = Set.of(
         "VERSION", "SOFTWARE", "BUILD"
@@ -186,6 +192,22 @@ public class ServerConfigurationScreen extends ReScreen {
                                      HostedModpackSelection modpackSelection) {
         this(parent, null, null, remotelyClient, true, null, null, null, null,
                 Objects.requireNonNull(poolCreation, "poolCreation"), modpackSelection);
+    }
+
+    public ServerConfigurationScreen(Screen parent, RemotelyClient client, ResourcePoolController.Creation creation,
+                                     HostedModpackSelection modpack, SourceSelection source) {
+        this(parent, client, creation, modpack);
+        serverImport = source;
+        if (source != null) {
+            importDocuments = ServerSettingsDocumentStore.forImport(source);
+            tempInstance.name(source.source().name());
+            source.properties().forEach(tempInstance::property);
+            tempInstance.removeProperty("server-port");
+        }
+    }
+
+    ServerImportModels.Runtime importRuntime() {
+        return serverImport == null ? null : serverImport.source().runtime();
     }
 
     private <T> ServerConfigurationScreen(Screen parent, T instance, Object remoteHostContext, RemotelyClient remotelyClient,
@@ -324,7 +346,7 @@ public class ServerConfigurationScreen extends ReScreen {
             return;
         }
         settingsStamp = currentSettingsStamp();
-        ServerSettingsDataController controller = host.createNewServerSettingsController(tempInstance.raw(), settingsStamp.snapshot());
+        ServerSettingsDataController controller = newPoolSettings(settingsStamp.snapshot());
         startInitialConfigLoad();
         poolOwner = new PoolOwner(host, serverApi(), host.resourcePools(), host.hostedNetworkAccount(),
                 host.authenticationSession(), configurationLoadRevision.get());
@@ -337,11 +359,20 @@ public class ServerConfigurationScreen extends ReScreen {
         poolConfigurationSetting = loading.build();
         setupSettingsUI(extraFiles, controller);
         loadPoolOptions();
-        loadPoolSettings(controller, false);
+        if (!settingsStamp.equals(currentSettingsStamp())) {
+            SettingsStamp selected = currentSettingsStamp();
+            requestedSettingsStamp = selected;
+            loadPoolSettings(newPoolSettings(selected.snapshot()), true);
+        } else loadPoolSettings(controller, false);
     }
 
     ResourcePoolModels.DraftOptions poolOptions() {
         return poolOptions;
+    }
+
+    private ServerSettingsDataController newPoolSettings(ServerSettingsSnapshot snapshot) {
+        return importDocuments == null ? screenHost().createNewServerSettingsController(tempInstance.raw(), snapshot)
+                : screenHost().createNewServerSettingsController(tempInstance.raw(), snapshot, importDocuments);
     }
 
     List<Setting> poolLoadingSettings() {
@@ -396,10 +427,16 @@ public class ServerConfigurationScreen extends ReScreen {
             if (failure != null) {
                 poolSettingsFailure = "Software Settings Could Not Load: " + configurationFailureMessage(failure);
                 if (replace) controller.close();
+            } else if (!stamp.equals(currentSettingsStamp())) {
+                if (replace) controller.close();
+                requestedSettingsStamp = currentSettingsStamp();
+                loadPoolSettings(newPoolSettings(requestedSettingsStamp.snapshot()), true);
+                return;
             } else {
                 if (replace) applyDataDrivenReload(settingsReloadRevision.incrementAndGet(), controller, stamp);
                 poolSettingsReady = settingsController == controller;
-                if (!poolSettingsReady) poolSettingsFailure = "Reset Changed Software Settings Before Retrying Setup";
+                if (!poolSettingsReady) poolSettingsFailure = pendingSettingsController == controller
+                        ? "Finish The Current Edit To Continue Setup" : "Software Settings Changed During Setup. Retry Setup";
                 refreshConfigurationCategories(controller.tabNames());
             }
             updatePoolConfiguration();
@@ -415,8 +452,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 applyPendingDataDrivenReload();
                 poolSettingsReady = settingsController == pending;
                 if (poolSettingsReady) poolSettingsFailure = "";
-            } else loadPoolSettings(poolOwner.host().createNewServerSettingsController(tempInstance.raw(),
-                    ServerSettingsRegistry.getInstance().snapshot(tempInstance.raw())), true);
+            } else loadPoolSettings(newPoolSettings(ServerSettingsRegistry.getInstance().snapshot(tempInstance.raw())), true);
         }
         updatePoolConfiguration();
     }
@@ -461,15 +497,23 @@ public class ServerConfigurationScreen extends ReScreen {
                 remoteVariables.put("SOFTWARE", modpackSelection.software());
                 remoteVariables.put("VERSION", modpackSelection.minecraftVersion());
             }
+            if (serverImport != null) {
+                remoteVariables.put("SOFTWARE", serverImport.software().toUpperCase(Locale.ROOT));
+                remoteVariables.put("VERSION", serverImport.version());
+                ServerImportModels.Runtime runtime = importRuntime();
+                if (runtime != null) {
+                    remoteVariables.put("BUILD", runtime.build());
+                    remoteVariables.put("SERVER_JARFILE", ServerImportModels.INSTALLED_ENTRYPOINT);
+                }
+            }
         }
-        if (poolCreation != null) return;
+        if (!isEditMode) return;
 
         Set<String> propertyCategories = new LinkedHashSet<>(fixedSettingsSuppliers.keySet());
         if (!host.refreshGeneralAfterProperties()) propertyCategories.remove("General");
         observeConfigurationLoad(revision, "Server Properties",
-                host.configurationLoad("Server Properties", host.loadInstanceProperties(tempInstance.raw(), isEditMode && remote), () -> null),
+                host.configurationLoad("Server Properties", host.loadInstanceProperties(tempInstance.raw(), remote), () -> null),
                 propertyCategories);
-        if (!isEditMode) return;
 
         if (providerSettings != null) {
             providerSettings.load();
@@ -649,6 +693,8 @@ public class ServerConfigurationScreen extends ReScreen {
             @Override
             public void tick() {
                 super.tick();
+                if (poolCreation != null && !poolSettingsLoading && pendingSettingsController != null
+                        && pendingSettingsTabs.stream().noneMatch(this::hasActiveEdit)) applyPendingDataDrivenReload();
                 updatePoolConfiguration();
             }
 
@@ -735,7 +781,7 @@ public class ServerConfigurationScreen extends ReScreen {
                         ? "Server Files Are Unavailable" : capability.detail();
             } else {
                 try {
-                    FileSpace space = FileSpace.from(provider);
+                    FileSpace space = provider.fileSpace();
                     root = provider.canonicalPath(root);
                     if (space == null || root == null) unavailable = "This File Source Has No Stable Identity";
                     else sourceId = space + "|" + root.asString();
@@ -811,6 +857,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 if (pendingSettingsController != null) pendingSettingsController.close();
                 pendingSettingsController = null;
                 pendingSettingsStamp = null;
+                pendingSettingsTabs = Set.of();
             }
             return;
         }
@@ -818,7 +865,7 @@ public class ServerConfigurationScreen extends ReScreen {
         if (poolCreation != null) {
             if (!currentPoolCreation(poolOwner) || poolSettingsLoading) return;
             requestedSettingsStamp = stamp;
-            loadPoolSettings(poolOwner.host().createNewServerSettingsController(tempInstance.raw(), stamp.snapshot()), true);
+            loadPoolSettings(newPoolSettings(stamp.snapshot()), true);
             return;
         }
         long revision = settingsReloadRevision.incrementAndGet();
@@ -872,12 +919,14 @@ public class ServerConfigurationScreen extends ReScreen {
             }
             pendingSettingsController = next;
             pendingSettingsStamp = stamp;
+            pendingSettingsTabs = Set.copyOf(affectedTabs);
             return;
         }
 
         ServerSettingsDataController previous = settingsController;
         if (pendingSettingsController != null && pendingSettingsController != next) pendingSettingsController.close();
         pendingSettingsController = null;
+        pendingSettingsTabs = Set.of();
         settingsController = next;
         settingsStamp = stamp;
         requestedSettingsStamp = null;
@@ -909,7 +958,16 @@ public class ServerConfigurationScreen extends ReScreen {
         pendingSettingsController = null;
         SettingsStamp stamp = pendingSettingsStamp;
         pendingSettingsStamp = null;
+        pendingSettingsTabs = Set.of();
         applyDataDrivenReload(settingsReloadRevision.get(), pending, stamp);
+        if (poolCreation != null) {
+            poolSettingsReady = settingsController == pending;
+            if (poolSettingsReady) poolSettingsFailure = "";
+            else if (pendingSettingsController == null && currentPoolCreation(poolOwner)) {
+                requestedSettingsStamp = currentSettingsStamp();
+                loadPoolSettings(newPoolSettings(requestedSettingsStamp.snapshot()), true);
+            }
+        }
     }
 
     private void saveConfiguration() {
@@ -925,11 +983,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 return;
             }
             creationInFlight = true;
-            if (remoteHostContext != null) {
-                createNewRemoteServer();
-            } else {
-                createNewLocalServer();
-            }
+            createNewServer();
         }
         DiscordRpcBridge.refreshTrackedInstances();
         DiscordRpcBridge.reloadSettings();
@@ -1064,7 +1118,8 @@ public class ServerConfigurationScreen extends ReScreen {
             files = initialFiles();
         } catch (IOException failure) {
             creationInFlight = false;
-            Notification.error("Server Creation Failed", configurationFailureMessage(failure), failure);
+            if (serverImport != null) remotelyClient.serverImports().submissionFailed(serverImport, failure);
+            else Notification.error("Server Creation Failed", configurationFailureMessage(failure), failure);
             return;
         }
         ResourcePoolController controller = parent instanceof ResourcePoolScreen resourceScreen
@@ -1072,6 +1127,33 @@ public class ServerConfigurationScreen extends ReScreen {
         if (controller == null) {
             creationInFlight = false;
             new Notification("Server Draft Unavailable", "Resource Pool Session Is Unavailable", Notification.Type.ERROR);
+            return;
+        }
+        if (serverImport != null) {
+            Async<Void> admission;
+            try {
+                admission = remotelyClient.serverImports().submit(poolCreation, serverImport, tempInstance.name(), limits,
+                        new LinkedHashMap<>(remoteVariables), files, configurationUi.subdomain().get());
+            } catch (RuntimeException failure) {
+                creationInFlight = false;
+                remotelyClient.serverImports().submissionFailed(serverImport, failure);
+                return;
+            }
+            admission.whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (!currentPoolCreation(captured)) {
+                    return;
+                }
+                if (failure != null && !remotelyClient.serverImports().submitted(poolCreation)) {
+                    creationInFlight = false;
+                    remotelyClient.serverImports().submissionFailed(serverImport, failure);
+                    updatePoolConfiguration();
+                    return;
+                }
+                if (!screenClosed) {
+                    settingsCleanup.run();
+                    close();
+                }
+            }));
             return;
         }
         Notification notice = new Notification.Builder().message("Creating Server").description(tempInstance.name())
@@ -1149,95 +1231,105 @@ public class ServerConfigurationScreen extends ReScreen {
                 RemotelyClient.INSTANCE.getHost().getGameUUID(), RemotelyClient.INSTANCE.getHost().getGameUserName());
     }
 
-    private void createNewLocalServer() {
+    private void createNewServer() {
         ServerScreenHost host = screenHost();
-        String location = configurationUi == null ? host.defaultInstanceLocation() : configurationUi.localLocation().get();
-        ServerDetailsScreen details = new ServerDetailsScreen(parent, remotelyClient);
+        boolean remote = remoteHostContext != null;
+        String location = remote || configurationUi == null ? host.defaultInstanceLocation() : configurationUi.localLocation().get();
         retainSettingsController();
         settingsCleanup.run();
         closeCreationWindowForDesktop();
-        host.application().setScreen(details);
-        details.addInstanceTab(tempInstance.raw());
+        if (!Config.desktopMode) close();
+        String serverName = tempInstance.name();
+        Notification notification = new Notification.Builder()
+                .message(remote ? "Creating Remote Server" : "Creating Server")
+                .description(serverName + "\nPreparing Installation").type(Notification.Type.INFO)
+                .loading(true).autoSlideOut(false).deduplicate(false).build();
+        BrowserSafeState.BooleanValue installing = new BrowserSafeState.BooleanValue(true);
+        Consumer<ServerScreenHost.InstallationProgress> progress = installationProgress(notification, serverName, installing);
+        Runnable unsubscribe = remote ? host.observeInstallationProgress(tempInstance.raw(), progress) : () -> {};
+        Runnable stopProgress = () -> {
+            if (installing.getAndSet(false)) unsubscribe.run();
+        };
         Async<Object> creation;
         try {
-            creation = localCreatedInstance == null ? Objects.requireNonNull(host.createLocalInstance(tempInstance.raw(), location))
-                    : Async.completed(localCreatedInstance);
+            creation = Objects.requireNonNull(remote ? host.createRemoteInstance(tempInstance.raw(), remoteHostContext)
+                    : settingsController.ready().thenCompose(ignored -> host.createLocalInstance(tempInstance.raw(), location,
+                            ServerCreationFiles.localFiles(tempInstance, settingsController, host.application().getGameUUID(), host.application().getGameUserName()), progress)));
         } catch (RuntimeException error) {
             creation = Async.failed(error);
         }
         creation.thenCompose(newInstance -> {
-            localCreatedInstance = newInstance;
-            ServerConfigurationTarget created = host.configurationTarget(newInstance);
-            tempInstance.properties().forEach(created::property);
+            stopProgress.run();
+            createdInstance = newInstance;
+            if (!remote) return Async.completed(newInstance);
+            ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Saving Server Configuration", -1));
             return host.saveInstanceConfiguration(newInstance, settingsController).thenApply(ignored -> newInstance);
-        }).thenAccept(newInstance -> ScreenManager.getInstance().execute(() -> {
-            handleOpMe(newInstance);
-            host.configurationTarget(newInstance).state("STOPPED");
-            creationInFlight = false;
-            if (creationCallback != null) {
-                creationCallback.accept(newInstance);
+        }).thenCompose(newInstance -> {
+            if (!remote) {
+                ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Opening Server Terminal", -1));
+                return Async.completed(newInstance).thenCompose(host::readyCreatedServer)
+                        .handle((ignored, failure) -> new CreationResult(newInstance, failure));
             }
-        })).exceptionally(ex -> {
-            ScreenManager.getInstance().execute(() -> {
-                creationInFlight = false;
-                String message = configurationFailureMessage(ex);
-                tempInstance.log("Creation Failed: " + message);
-                if (localCreatedInstance != null) {
-                    host.configurationTarget(localCreatedInstance).state("STOPPED");
-                    new Notification.Builder().message("Server Setup Needs Attention").description(message + ". The Server Was Kept. Open Its Settings To Continue.").type(Notification.Type.WARN).cause(ex).build();
-                } else host.failOperation(tempInstance.raw(), host.activeOperationId(tempInstance.raw()), "CRASHED", message);
+            ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Refreshing Remote Server", -1));
+            return host.refreshRemoteInstance(remoteHostContext).handle((ignored, failure) -> {
+                if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder()
+                        .message("Server Details Refresh Failed").description(NotificationDetails.describe(failure))
+                        .type(Notification.Type.WARN).cause(failure).build());
+                return new CreationResult(newInstance, null);
             });
-            return null;
-        }).whenComplete((ignored, failure) -> releaseSettingsController());
+        }).whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
+            try {
+                stopProgress.run();
+                creationInFlight = false;
+                if (failure != null) {
+                    String message = configurationFailureMessage(failure);
+                    tempInstance.log("Creation Failed: " + message);
+                    if (createdInstance == null) {
+                        host.failOperation(tempInstance.raw(), host.activeOperationId(tempInstance.raw()), "CRASHED", message);
+                        notification.update().message("Server Creation Failed").description(message).cause(failure)
+                                .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                    } else {
+                        notification.update().message("Server Setup Needs Attention")
+                                .description(message + ". Open The Saved Server's Settings To Continue.").cause(failure)
+                                .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
+                    }
+                    return;
+                }
+                Object newInstance = result.instance();
+                if (remote) handleOpMe(newInstance);
+                if (result.terminalFailure() == null) {
+                    notification.update().message(remote ? "Remote Server Created" : "Server Created")
+                            .description(host.configurationTarget(newInstance).name()).type(Notification.Type.SUCCESS)
+                            .loading(false).autoSlideOut(true).commit();
+                    remotelyClient.openInstanceInTerminal(parent, newInstance);
+                } else {
+                    notification.update().message("Server Created. Terminal Unavailable")
+                            .description(serverName + "\n" + configurationFailureMessage(result.terminalFailure())).cause(result.terminalFailure())
+                            .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
+                }
+                if (creationCallback != null) creationCallback.accept(newInstance);
+            } finally {
+                releaseSettingsController();
+            }
+        }));
     }
 
-    private void createNewRemoteServer() {
-        ServerDetailsScreen details = new ServerDetailsScreen(parent, remotelyClient);
-        retainSettingsController();
-        settingsCleanup.run();
-        closeCreationWindowForDesktop();
-        screenHost().application().setScreen(details);
-        details.addInstanceTab(tempInstance.raw());
-        Notification notification = new Notification.Builder()
-                .message("Creating Remote Server")
-                .description(tempInstance.name())
-                .type(Notification.Type.INFO)
-                .loading(true)
-                .autoSlideOut(false)
-                .progress(0, 100)
-                .build();
-        Async<Object> creation;
-        try {
-            creation = Objects.requireNonNull(screenHost().createRemoteInstance(tempInstance.raw(), remoteHostContext));
-        } catch (RuntimeException error) {
-            creation = Async.failed(error);
-        }
-        creation
-            .thenCompose(newInstance -> screenHost().saveInstanceConfiguration(newInstance, settingsController).thenApply(ignored -> newInstance))
-            .thenCompose(newInstance -> screenHost().refreshRemoteInstance(remoteHostContext).handle((v, e) -> {
-                if (e != null) {
-                    Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Server Details Refresh Failed").description(NotificationDetails.describe(cause)).type(Notification.Type.WARN).cause(cause).build());
-                }
-                return newInstance;
-            }))
-            .thenAccept(newInstance -> ScreenManager.getInstance().execute(() -> {
-                handleOpMe(newInstance);
-                screenHost().configurationTarget(newInstance).state("STOPPED");
-                if (creationCallback != null) {
-                    creationCallback.accept(newInstance);
-                }
-                notification.update().message("Remote Server Created").description(screenHost().configurationTarget(newInstance).name()).type(Notification.Type.SUCCESS).loading(false).image(null).autoSlideOut(true);
-            })).exceptionally(ex -> {
-                ScreenManager.getInstance().execute(() -> {
-                    creationInFlight = false;
-                    String message = configurationFailureMessage(ex);
-                    tempInstance.log("Remote Creation Failed: " + message);
-                    screenHost().failOperation(tempInstance.raw(), screenHost().activeOperationId(tempInstance.raw()), "CRASHED", message);
-                    notification.update().message("Server Creation Failed").description(message).cause(ex).type(Notification.Type.ERROR).loading(false).image(null).autoSlideOut(true);
-                });
-                return null;
-            }).whenComplete((ignored, failure) -> releaseSettingsController());
+    private record CreationResult(Object instance, Throwable terminalFailure) {}
+
+    private Consumer<ServerScreenHost.InstallationProgress> installationProgress(Notification notification, String serverName,
+                                                                                BrowserSafeState.BooleanValue installing) {
+        BrowserSafeState.ReferenceValue<ServerScreenHost.InstallationProgress> pending = new BrowserSafeState.ReferenceValue<>();
+        return progress -> {
+            if (!installing.get() || pending.getAndSet(progress) != null) return;
+            ScreenManager.getInstance().execute(() -> {
+                ServerScreenHost.InstallationProgress latest = pending.getAndSet(null);
+                if (installing.get() && latest != null) updateCreationProgress(notification, serverName, latest.message(), latest.percent());
+            });
+        };
+    }
+
+    private static void updateCreationProgress(Notification notification, String serverName, String step, int percent) {
+        notification.update().description(serverName + "\n" + step).progress(percent, 100).commit();
     }
 
     private void closeCreationWindowForDesktop() {
@@ -1272,6 +1364,7 @@ public class ServerConfigurationScreen extends ReScreen {
         if (pendingSettingsController != null) {
             pendingSettingsController.close();
             pendingSettingsController = null;
+            pendingSettingsTabs = Set.of();
         }
         if (settingsController != null) {
             settingsController.close();
