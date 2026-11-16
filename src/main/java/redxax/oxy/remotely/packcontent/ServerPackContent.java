@@ -837,7 +837,12 @@ public final class ServerPackContent implements MinecraftRenderScope {
         Throwable cause = failure;
         for (int depth = 0; depth < 8 && cause.getCause() != null && cause.getCause() != cause; depth++) cause = cause.getCause();
         String message = cause.getMessage();
-        return message == null || message.isBlank() ? cause.getClass().getSimpleName() : message;
+        if (message != null && !message.isBlank()) return message;
+        if (cause instanceof SecurityException) return "Pack Asset Access Was Denied";
+        if (cause instanceof IOException) return "Pack Asset Could Not Be Read";
+        if (cause instanceof IllegalArgumentException) return "Pack Asset Is Invalid";
+        if (cause instanceof IllegalStateException) return "Pack Asset Is Unavailable";
+        return "Pack Asset Could Not Load";
     }
 
     private void dispatch(Runnable task) {

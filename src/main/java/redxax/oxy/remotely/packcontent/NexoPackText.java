@@ -28,7 +28,7 @@ final class NexoPackText implements PackSources.Text {
     @Override public String resolve(String value, MinecraftFont font) {
         if (value.contains("%nexo_")) {
             Matcher placeholders = PLACEHOLDER.matcher(value);
-            StringBuilder replaced = new StringBuilder();
+            StringBuffer replaced = new StringBuffer();
             while (placeholders.find()) {
                 String id = placeholders.group(1);
                 String replacement = id.startsWith("shift_") && id.substring(6).matches("[-+]?\\d+") ? "<shift:" + id.substring(6) + ">"
@@ -75,7 +75,7 @@ final class NexoPackText implements PackSources.Text {
         }
         result.append(value, cursor, value.length());
         Matcher shifts = SHIFT.matcher(result);
-        StringBuilder shifted = new StringBuilder();
+        StringBuffer shifted = new StringBuffer();
         while (shifts.find()) {
             if (escaped(result, shifts.start())) continue;
             String replacement = "<font:nexo:shift>" + font.shift("nexo:shift", Integer.parseInt(shifts.group(1))) + "</font>";
