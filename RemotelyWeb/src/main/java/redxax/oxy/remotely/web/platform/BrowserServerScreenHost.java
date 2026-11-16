@@ -392,7 +392,9 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                                 || !account.equals(composition.accountAuthority().get()) || !composition.runtime().isCurrent(authorization)) {
                             throw new SecurityException("The Shared Server Connection Changed");
                         }
-                    }, remotelyClient.getComposition().clock(), scheduler);
+                    }, remotelyClient.getComposition().clock(), scheduler) {
+                @Override protected boolean diagnosticsEnabled() { return "https://dev.restudiomc.net/api".equals(BrowserLaunchSession.apiBaseUrl()); }
+            };
             HostedShare owner = new HostedShare(account, identity, token, execution);
             hostedShares.put(source, owner);
             api.addInstanceChangeListener(hostedShares, hostedInventoryChanged);

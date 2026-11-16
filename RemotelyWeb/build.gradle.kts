@@ -17,6 +17,10 @@ import java.time.ZoneOffset
 private data class BrowserClassConstant(val nameIndex: Int)
 
 private val browserAtomicReference = Regex("java/util/concurrent/atomic/Atomic(?:Boolean|Integer)(?![A-Za-z0-9_$])")
+private val browserFileReference = Regex("java/io/File(?!NotFoundException(?![A-Za-z0-9_$]))")
+
+private fun hasBrowserSymbol(symbols: String, symbol: String): Boolean =
+    if (symbol == "java/io/File") browserFileReference.containsMatchIn(symbols) else symbols.contains(symbol)
 
 private data class BrowserNameAndTypeConstant(val nameIndex: Int, val descriptorIndex: Int)
 
@@ -265,7 +269,7 @@ val verifyBrowserGraph by tasks.registering {
                     classBytes[className] = bytes
                     if (isBrowserGsonShim(className)) return@forEach
                     val symbols = bytes.toString(Charsets.ISO_8859_1).replace(browserAtomicReference, "")
-                    forbiddenSymbols.filter { symbol -> symbols.contains(symbol) }.forEach { symbol -> leaks += "${archive.name}:${entry.name}:$symbol" }
+                    forbiddenSymbols.filter { symbol -> hasBrowserSymbol(symbols, symbol) }.forEach { symbol -> leaks += "${archive.name}:${entry.name}:$symbol" }
                     if (symbols.contains("\u0000\u0010java/lang/Thread")) leaks += "${archive.name}:${entry.name}:java/lang/Thread"
                     if (hasBrowserMethodReference(bytes, "java/lang/Runtime", setOf("exec"))) leaks += "${archive.name}:${entry.name}:java/lang/Runtime.exec"
                     if (hasBrowserMethodReference(bytes, "java/lang/Class", setOf("forName"))) leaks += "${archive.name}:${entry.name}:java/lang/Class.forName"
@@ -309,7 +313,7 @@ val verifyBrowserGraph by tasks.registering {
                 classBytes[className] = bytes
                 if (isBrowserGsonShim(className)) return@forEach
                 val symbols = bytes.toString(Charsets.ISO_8859_1).replace(browserAtomicReference, "")
-                forbiddenSymbols.filter { symbol -> symbols.contains(symbol) }.forEach { symbol ->
+                forbiddenSymbols.filter { symbol -> hasBrowserSymbol(symbols, symbol) }.forEach { symbol ->
                     leaks += "RemotelyWeb:${classFile.relativeTo(classDir).invariantSeparatorsPath}:$symbol"
                 }
                 if (symbols.contains("\u0000\u0010java/lang/Thread")) {

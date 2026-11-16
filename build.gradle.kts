@@ -53,6 +53,7 @@ val releaseRequiredClasses = listOf(
     "restudio/reproxy/connector/ReProxyConnector.class",
     "restudio/reproxy/connector/ReProxyConnector\$Listener.class"
 )
+extra["reStudioReleaseRequiredClasses"] = releaseRequiredClasses
 
 fun requireReleaseClasses(archives: Collection<File>, artifactName: String) {
     val jarFiles = archives.filter { it.isFile && it.extension.equals("jar", ignoreCase = true) }
@@ -82,198 +83,202 @@ data class BrowserJavaSource(val className: String, val packageName: String, val
 
 val browserMainSourceRoot = file("src/main/java")
 val browserNetworkCoreSourceRoot = file("NetworkCore/src/main/java")
-val browserOwnPrefix = "redxax.oxy.remotely"
-val browserSources = linkedMapOf<String, BrowserJavaSource>()
+data class BrowserClosure(val includes: Set<String>, val roots: Set<String>)
 
-fun indexBrowserSources(root: File) {
-    if (!root.isDirectory) return
-    root.walkTopDown().filter { it.isFile && it.extension == "java" }.sortedBy { it.invariantSeparatorsPath }.forEach { source ->
-        val relativePath = source.relativeTo(root).invariantSeparatorsPath
-        if (!relativePath.startsWith("redxax/oxy/remotely/")) return@forEach
-        val className = relativePath.removeSuffix(".java").replace('/', '.')
-        browserSources[className] = BrowserJavaSource(className, className.substringBeforeLast('.', ""), relativePath, source)
+val browserClosure by lazy {
+    val browserOwnPrefix = "redxax.oxy.remotely"
+    val browserSources = linkedMapOf<String, BrowserJavaSource>()
+
+    fun indexBrowserSources(root: File) {
+        if (!root.isDirectory) return
+        root.walkTopDown().filter { it.isFile && it.extension == "java" }.sortedBy { it.invariantSeparatorsPath }.forEach { source ->
+            val relativePath = source.relativeTo(root).invariantSeparatorsPath
+            if (!relativePath.startsWith("redxax/oxy/remotely/")) return@forEach
+            val className = relativePath.removeSuffix(".java").replace('/', '.')
+            browserSources[className] = BrowserJavaSource(className, className.substringBeforeLast('.', ""), relativePath, source)
+        }
     }
-}
 
-indexBrowserSources(browserMainSourceRoot)
-indexBrowserSources(browserNetworkCoreSourceRoot)
+    indexBrowserSources(browserMainSourceRoot)
+    indexBrowserSources(browserNetworkCoreSourceRoot)
 
-val browserSourceAliases = linkedMapOf<String, BrowserJavaSource>()
-val browserTypeDeclaration = Regex("""\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)""")
-browserSources.values.sortedBy { it.className }.forEach { source ->
-    browserSourceAliases[source.className] = source
-    browserTypeDeclaration.findAll(source.file.readText()).forEach { declaration ->
-        browserSourceAliases.putIfAbsent("${source.packageName}.${declaration.groupValues[1]}", source)
+    val browserSourceAliases = linkedMapOf<String, BrowserJavaSource>()
+    val browserTypeDeclaration = Regex("""\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)""")
+    browserSources.values.sortedBy { it.className }.forEach { source ->
+        browserSourceAliases[source.className] = source
+        browserTypeDeclaration.findAll(source.file.readText()).forEach { declaration ->
+            browserSourceAliases.putIfAbsent("${source.packageName}.${declaration.groupValues[1]}", source)
+        }
     }
-}
-val browserAliasesByPackage = browserSourceAliases.entries.groupBy { it.key.substringBeforeLast('.', "") }
+    val browserAliasesByPackage = browserSourceAliases.entries.groupBy { it.key.substringBeforeLast('.', "") }
 
-fun resolveBrowserSource(reference: String): BrowserJavaSource? {
-    var candidate = reference.replace('$', '.')
-    while (candidate.startsWith(browserOwnPrefix)) {
-        browserSourceAliases[candidate]?.let { return it }
-        val separator = candidate.lastIndexOf('.')
-        if (separator < browserOwnPrefix.length) return null
-        candidate = candidate.substring(0, separator)
+    fun resolveBrowserSource(reference: String): BrowserJavaSource? {
+        var candidate = reference.replace('$', '.')
+        while (candidate.startsWith(browserOwnPrefix)) {
+            browserSourceAliases[candidate]?.let { return it }
+            val separator = candidate.lastIndexOf('.')
+            if (separator < browserOwnPrefix.length) return null
+            candidate = candidate.substring(0, separator)
+        }
+        return null
     }
-    return null
-}
 
-fun browserSourceText(raw: String): String {
-    val text = StringBuilder(raw.length)
-    var state = 0
-    var escaped = false
-    var index = 0
-    while (index < raw.length) {
-        val character = raw[index]
-        val next = raw.getOrNull(index + 1)
-        when (state) {
-            0 -> when {
-                character == '/' && next == '/' -> {
-                    text.append("  ")
-                    state = 1
-                    index++
+    fun browserSourceText(raw: String): String {
+        val text = StringBuilder(raw.length)
+        var state = 0
+        var escaped = false
+        var index = 0
+        while (index < raw.length) {
+            val character = raw[index]
+            val next = raw.getOrNull(index + 1)
+            when (state) {
+                0 -> when {
+                    character == '/' && next == '/' -> {
+                        text.append("  ")
+                        state = 1
+                        index++
+                    }
+                    character == '/' && next == '*' -> {
+                        text.append("  ")
+                        state = 2
+                        index++
+                    }
+                    character == '"' -> {
+                        text.append(' ')
+                        state = 3
+                        escaped = false
+                    }
+                    character == '\'' -> {
+                        text.append(' ')
+                        state = 4
+                        escaped = false
+                    }
+                    else -> text.append(character)
                 }
-                character == '/' && next == '*' -> {
-                    text.append("  ")
-                    state = 2
-                    index++
-                }
-                character == '"' -> {
-                    text.append(' ')
-                    state = 3
-                    escaped = false
-                }
-                character == '\'' -> {
-                    text.append(' ')
-                    state = 4
-                    escaped = false
-                }
-                else -> text.append(character)
-            }
-            1 -> {
-                text.append(if (character == '\n' || character == '\r') character else ' ')
-                if (character == '\n' || character == '\r') state = 0
-            }
-            2 -> {
-                if (character == '*' && next == '/') {
-                    text.append("  ")
-                    state = 0
-                    index++
-                } else {
+                1 -> {
                     text.append(if (character == '\n' || character == '\r') character else ' ')
+                    if (character == '\n' || character == '\r') state = 0
+                }
+                2 -> {
+                    if (character == '*' && next == '/') {
+                        text.append("  ")
+                        state = 0
+                        index++
+                    } else {
+                        text.append(if (character == '\n' || character == '\r') character else ' ')
+                    }
+                }
+                else -> {
+                    text.append(if (character == '\n' || character == '\r') character else ' ')
+                    if (escaped) escaped = false
+                    else if (character == '\\') escaped = true
+                    else if (state == 3 && character == '"' || state == 4 && character == '\'') state = 0
                 }
             }
-            else -> {
-                text.append(if (character == '\n' || character == '\r') character else ' ')
-                if (escaped) escaped = false
-                else if (character == '\\') escaped = true
-                else if (state == 3 && character == '"' || state == 4 && character == '\'') state = 0
-            }
+            index++
         }
-        index++
+        return text.toString()
     }
-    return text.toString()
-}
 
-fun browserSourceDependencies(source: BrowserJavaSource, missing: MutableSet<String>): Set<BrowserJavaSource> {
-    val text = browserSourceText(source.file.readText())
-    val simpleNames = Regex("""\b[A-Za-z_$][A-Za-z0-9_$]*\b""").findAll(text).map { it.value }.toHashSet()
-    val dependencies = linkedSetOf<BrowserJavaSource>()
-    val wildcardPackages = linkedSetOf<String>()
-    Regex("""(?m)^\s*import\s+((?:static\s+)?[^;]+);""").findAll(text).forEach { match ->
-        var imported = match.groupValues[1].removePrefix("static ").trim()
-        if (!imported.startsWith(browserOwnPrefix)) return@forEach
-        if (imported.startsWith("redxax.oxy.remotely.libs.")) return@forEach
-        if (imported.endsWith(".*") && !match.groupValues[1].startsWith("static ")) {
-            wildcardPackages += imported.removeSuffix(".*")
-            return@forEach
+    fun browserSourceDependencies(source: BrowserJavaSource, missing: MutableSet<String>): Set<BrowserJavaSource> {
+        val text = browserSourceText(source.file.readText())
+        val simpleNames = Regex("""\b[A-Za-z_$][A-Za-z0-9_$]*\b""").findAll(text).map { it.value }.toHashSet()
+        val dependencies = linkedSetOf<BrowserJavaSource>()
+        val wildcardPackages = linkedSetOf<String>()
+        Regex("""(?m)^\s*import\s+((?:static\s+)?[^;]+);""").findAll(text).forEach { match ->
+            var imported = match.groupValues[1].removePrefix("static ").trim()
+            if (!imported.startsWith(browserOwnPrefix)) return@forEach
+            if (imported.startsWith("redxax.oxy.remotely.libs.")) return@forEach
+            if (imported.endsWith(".*") && !match.groupValues[1].startsWith("static ")) {
+                wildcardPackages += imported.removeSuffix(".*")
+                return@forEach
+            }
+            if (imported.endsWith(".*")) imported = imported.removeSuffix(".*")
+            val resolved = resolveBrowserSource(imported)
+            if (resolved == null) missing += "${source.className} -> $imported"
+            else if (resolved != source) dependencies += resolved
         }
-        if (imported.endsWith(".*")) imported = imported.removeSuffix(".*")
-        val resolved = resolveBrowserSource(imported)
-        if (resolved == null) missing += "${source.className} -> $imported"
-        else if (resolved != source) dependencies += resolved
-    }
-    Regex("""redxax\.oxy\.remotely(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+""").findAll(text).forEach { match ->
-        resolveBrowserSource(match.value)?.takeIf { it != source }?.let(dependencies::add)
-    }
-    browserAliasesByPackage[source.packageName].orEmpty().asSequence()
-        .filter { (name, dependency) -> dependency != source && simpleNames.contains(name.substringAfterLast('.')) }
-        .map { it.value }.forEach(dependencies::add)
-    wildcardPackages.forEach { importedPackage ->
-        browserAliasesByPackage[importedPackage].orEmpty().asSequence()
+        Regex("""redxax\.oxy\.remotely(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+""").findAll(text).forEach { match ->
+            resolveBrowserSource(match.value)?.takeIf { it != source }?.let(dependencies::add)
+        }
+        browserAliasesByPackage[source.packageName].orEmpty().asSequence()
             .filter { (name, dependency) -> dependency != source && simpleNames.contains(name.substringAfterLast('.')) }
             .map { it.value }.forEach(dependencies::add)
+        wildcardPackages.forEach { importedPackage ->
+            browserAliasesByPackage[importedPackage].orEmpty().asSequence()
+                .filter { (name, dependency) -> dependency != source && simpleNames.contains(name.substringAfterLast('.')) }
+                .map { it.value }.forEach(dependencies::add)
+        }
+        return dependencies
     }
-    return dependencies
-}
 
-val browserCanonicalRoots = linkedSetOf(
-    "redxax.oxy.remotely.RemotelyServerApi",
-    "redxax.oxy.remotely.host.ApplicationHost",
-    "redxax.oxy.remotely.host.ApplicationHostRegistry",
-    "redxax.oxy.remotely.data.flow.FlowManager",
-    "redxax.oxy.remotely.network.NetworkRuntimeMonitor",
-    "redxax.oxy.remotely.network.ReSyncNetworkFrameTransport",
-    "redxax.oxy.remotely.flow.ui.FlowEditorScreen",
-    "redxax.oxy.remotely.flow.ui.studio.StudioScreen",
-    "redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceApi",
-    "redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceScreen",
-    "redxax.oxy.remotely.worldgen.WorldGenManager",
-    "redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen",
-    "redxax.oxy.remotely.ui.server.ServerManagerScreen",
-    "redxax.oxy.remotely.ui.server.ServerDetailsScreen",
-    "redxax.oxy.remotely.ui.server.ServerTerminal"
-)
-val browserWebSourceRoot = file("RemotelyWeb/src/main/java")
-if (browserWebSourceRoot.isDirectory) {
-    val ownImport = Regex("""(?m)^\s*import\s+(redxax\.oxy\.remotely\.(?!web\.)[A-Za-z0-9_$.]+)\s*;""")
-    browserWebSourceRoot.walkTopDown().filter { it.isFile && it.extension == "java" }.sortedBy { it.invariantSeparatorsPath }.forEach { source ->
-        ownImport.findAll(source.readText()).map { it.groupValues[1] }.mapNotNull(::resolveBrowserSource).map { it.className }
-            .forEach(browserCanonicalRoots::add)
+    val browserCanonicalRoots = linkedSetOf(
+        "redxax.oxy.remotely.RemotelyServerApi",
+        "redxax.oxy.remotely.host.ApplicationHost",
+        "redxax.oxy.remotely.host.ApplicationHostRegistry",
+        "redxax.oxy.remotely.data.flow.FlowManager",
+        "redxax.oxy.remotely.network.NetworkRuntimeMonitor",
+        "redxax.oxy.remotely.network.ReSyncNetworkFrameTransport",
+        "redxax.oxy.remotely.flow.ui.FlowEditorScreen",
+        "redxax.oxy.remotely.flow.ui.studio.StudioScreen",
+        "redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceApi",
+        "redxax.oxy.remotely.flow.ui.marketplace.ReSyncMarketplaceScreen",
+        "redxax.oxy.remotely.worldgen.WorldGenManager",
+        "redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen",
+        "redxax.oxy.remotely.ui.server.ServerManagerScreen",
+        "redxax.oxy.remotely.ui.server.ServerDetailsScreen",
+        "redxax.oxy.remotely.ui.server.ServerTerminal"
+    )
+    val browserWebSourceRoot = file("RemotelyWeb/src/main/java")
+    if (browserWebSourceRoot.isDirectory) {
+        val ownImport = Regex("""(?m)^\s*import\s+(redxax\.oxy\.remotely\.(?!web\.)[A-Za-z0-9_$.]+)\s*;""")
+        browserWebSourceRoot.walkTopDown().filter { it.isFile && it.extension == "java" }.sortedBy { it.invariantSeparatorsPath }.forEach { source ->
+            ownImport.findAll(source.readText()).map { it.groupValues[1] }.mapNotNull(::resolveBrowserSource).map { it.className }
+                .forEach(browserCanonicalRoots::add)
+        }
     }
-}
 
-val missingBrowserSources = linkedSetOf<String>()
-val browserRequiredSources = linkedSetOf<BrowserJavaSource>()
-val browserSourceQueue = ArrayDeque<BrowserJavaSource>()
-fun isBrowserSource(source: BrowserJavaSource): Boolean =
-    !source.file.name.contains("Desktop") && !source.file.name.startsWith("Jvm") && !source.file.invariantSeparatorsPath.contains("/platform/jvm/")
-browserCanonicalRoots.sorted().forEach { root ->
-    val source = resolveBrowserSource(root)
-    if (source == null) missingBrowserSources += "Required browser root is missing: $root"
-    else if (!isBrowserSource(source)) missingBrowserSources += "Required browser root is a desktop adapter: $root"
-    else if (browserRequiredSources.add(source)) browserSourceQueue.addLast(source)
-}
-while (browserSourceQueue.isNotEmpty()) {
-    val source = browserSourceQueue.removeFirst()
-    browserSourceDependencies(source, missingBrowserSources).sortedBy { it.className }.forEach { dependency ->
-        if (isBrowserSource(dependency) && browserRequiredSources.add(dependency)) browserSourceQueue.addLast(dependency)
+    val missingBrowserSources = linkedSetOf<String>()
+    val browserRequiredSources = linkedSetOf<BrowserJavaSource>()
+    val browserSourceQueue = ArrayDeque<BrowserJavaSource>()
+    fun isBrowserSource(source: BrowserJavaSource): Boolean =
+        !source.file.name.contains("Desktop") && !source.file.name.startsWith("Jvm") && !source.file.invariantSeparatorsPath.contains("/platform/jvm/")
+    browserCanonicalRoots.sorted().forEach { root ->
+        val source = resolveBrowserSource(root)
+        if (source == null) missingBrowserSources += "Required browser root is missing: $root"
+        else if (!isBrowserSource(source)) missingBrowserSources += "Required browser root is a desktop adapter: $root"
+        else if (browserRequiredSources.add(source)) browserSourceQueue.addLast(source)
     }
+    while (browserSourceQueue.isNotEmpty()) {
+        val source = browserSourceQueue.removeFirst()
+        browserSourceDependencies(source, missingBrowserSources).sortedBy { it.className }.forEach { dependency ->
+            if (isBrowserSource(dependency) && browserRequiredSources.add(dependency)) browserSourceQueue.addLast(dependency)
+        }
+    }
+    require(missingBrowserSources.isEmpty()) {
+        "Remotely Browser Source Closure Is Incomplete:\n${missingBrowserSources.sorted().joinToString("\n")}"
+    }
+    val browserExcludedClasses = setOf(
+        "redxax.oxy.remotely.servers.QuickServerSyncManager",
+        "redxax.oxy.remotely.servers.ReProxyAutoStartService",
+        "redxax.oxy.remotely.servers.JvmReProxyConnectorCapability",
+        "redxax.oxy.remotely.servers.ReverseProxyManager",
+        "redxax.oxy.remotely.flow.ui.BoundedAssetLoadQueue",
+        "redxax.oxy.remotely.flow.ui.BoundedImageDecoder",
+        "redxax.oxy.remotely.data.playerdata.PlayerAttributeValue",
+        "redxax.oxy.remotely.data.playerdata.PlayerData",
+        "redxax.oxy.remotely.data.playerdata.PlayerEffect",
+        "redxax.oxy.remotely.data.playerdata.PlayerEnderChest",
+        "redxax.oxy.remotely.data.playerdata.PlayerItem",
+        "redxax.oxy.remotely.data.playerdata.PlayerLocation",
+        "redxax.oxy.remotely.data.playerdata.PlayerStatistic"
+    )
+    BrowserClosure(browserRequiredSources.filterNot { it.className in browserExcludedClasses }.map { it.relativePath }.toSortedSet(), browserCanonicalRoots.toSet())
 }
-require(missingBrowserSources.isEmpty()) {
-    "Remotely Browser Source Closure Is Incomplete:\n${missingBrowserSources.sorted().joinToString("\n")}"
-}
-val browserExcludedClasses = setOf(
-    "redxax.oxy.remotely.servers.QuickServerSyncManager",
-    "redxax.oxy.remotely.servers.ReProxyAutoStartService",
-    "redxax.oxy.remotely.servers.JvmReProxyConnectorCapability",
-    "redxax.oxy.remotely.servers.ReverseProxyManager",
-    "redxax.oxy.remotely.flow.ui.BoundedAssetLoadQueue",
-    "redxax.oxy.remotely.flow.ui.BoundedImageDecoder",
-    "redxax.oxy.remotely.data.playerdata.PlayerAttributeValue",
-    "redxax.oxy.remotely.data.playerdata.PlayerData",
-    "redxax.oxy.remotely.data.playerdata.PlayerEffect",
-    "redxax.oxy.remotely.data.playerdata.PlayerEnderChest",
-    "redxax.oxy.remotely.data.playerdata.PlayerItem",
-    "redxax.oxy.remotely.data.playerdata.PlayerLocation",
-    "redxax.oxy.remotely.data.playerdata.PlayerStatistic"
-)
-val browserSourceIncludes = browserRequiredSources.filterNot { it.className in browserExcludedClasses }.map { it.relativePath }.toSortedSet()
 
 val browser by sourceSets.creating {
     java.srcDirs(browserMainSourceRoot, browserNetworkCoreSourceRoot)
-    java.include(browserSourceIncludes)
+    java.include { it.isDirectory || it.relativePath.pathString in browserClosure.includes }
     resources.srcDir("src/main/resources")
     resources.include("server-settings/**")
 }
@@ -320,7 +325,7 @@ val browserJar by tasks.registering(Jar::class) {
                 classes[entry.name.removeSuffix(".class")] = zip.getInputStream(entry).readBytes()
             }
         }
-        val requiredRoots = browserCanonicalRoots.map { it.replace('.', '/') }.toSortedSet()
+        val requiredRoots = browserClosure.roots.map { it.replace('.', '/') }.toSortedSet()
         val absentRoots = requiredRoots.filterNot(classes::containsKey)
         require(absentRoots.isEmpty()) { "Remotely Browser Artifact Is Missing Required Roots:\n${absentRoots.joinToString("\n")}" }
         val ownReference = Regex("""redxax/oxy/remotely/[A-Za-z0-9_$/]+""")

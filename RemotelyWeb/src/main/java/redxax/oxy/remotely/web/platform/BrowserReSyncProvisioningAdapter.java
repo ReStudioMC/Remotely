@@ -513,14 +513,15 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
                 case PROTOCOL_MISMATCH, RUNTIME_VERSION_MISMATCH, HANDSHAKE_REJECTED ->
                     RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE;
                 case ACCESS_DENIED -> RemotelyServerApi.ReSyncReadinessReason.CREDENTIAL_UNAVAILABLE;
-                case ENDPOINT_UNREACHABLE, NONE -> RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE;
+                case ENDPOINT_UNREACHABLE, DISPLACED, NONE -> RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE;
             };
             if (failureClient.connectionFailure() == ReSyncFlowClient.ConnectionFailure.NONE) {
                 return new ReSyncProvisioningService.StartupProbeResult(
                     ReSyncProvisioningService.StartupStatus.LOADING, false, false,
                     RemotelyServerApi.ReSyncReadinessReason.NONE, "");
             }
-            String reason = readinessMessage(reasonCode);
+            String reason = failureClient.connectionFailure() == ReSyncFlowClient.ConnectionFailure.DISPLACED
+                ? "This Server Is Connected In Another Remotely Window" : readinessMessage(reasonCode);
             setRelayReadiness(fence, serverId, reasonCode);
             return unavailableResult(reason, reasonCode, statusFor(reasonCode), fence);
         });
