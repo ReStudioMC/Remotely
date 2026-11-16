@@ -1,11 +1,11 @@
 package redxax.oxy.remotely.ui.widgets;
 
 import redxax.oxy.remotely.servers.ReProxyManager;
+import restudio.rebase.controller.ControllerOperations;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import restudio.rebase.ui.screens.resources.ResourceEnablePopup;
-import restudio.rebase.ui.screens.resources.ResourceDependencies;
 import restudio.rebase.ui.screens.resources.ResourceUpdatePopup;
 import restudio.rebase.ui.widgets.resources.ResourceWidget;
 import restudio.rescreen.platform.Async;
@@ -19,7 +19,6 @@ import restudio.rescreen.util.Sound;
 import restudio.rescreen.util.Identifier;
 import redxax.oxy.remotely.ResourceTogglePendingException;
 
-import java.util.Locale;
 import java.util.Objects;
 
 import static restudio.rescreen.util.SoundUtils.playSound;
@@ -38,7 +37,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     private boolean cleanedUp;
     private long forwardGeneration;
     private Async<Void> toggleRequest;
-    private ResourceDependencies.Stamp toggleStamp;
+    private ResourceContainerItem.FileIdentity toggleFile;
     private final Runnable refreshCallback;
     private final ReScreen parentScreen;
     private boolean iconAttempted;
@@ -131,6 +130,13 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
         return false;
     }
 
+    private static boolean togglePending(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ResourceTogglePendingException || cause instanceof ControllerOperations.Uncertain) return true;
+        }
+        return false;
+    }
+
     private static String forwardingFailure(Throwable failure) {
         return ReProxyManager.failureMessage(failure);
     }
@@ -159,7 +165,8 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
 
     @Override
     public void setResource(ResourceContainerItem resource) {
-        if (toggleRequest != null && !ResourceDependencies.Stamp.of(resource).equals(toggleStamp)) {
+        if (toggleRequest != null && !toggleRequest.isDone() && !toggleFile.matchesFile(resource)
+                && !this.resource.continuesToggle(toggleFile, resource)) {
             toggleRequest.cancel();
             toggleRequest = null;
         }
@@ -313,40 +320,33 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
                 toggle.setValue(originalState);
                 return;
             }
-            String originalPath = resource.path();
             boolean enabled = !originalState;
             if (owner != null && owner.toggleRequest != null && !owner.toggleRequest.isDone()) {
                 toggle.setValue(originalState);
                 return;
             }
+            ResourceContainerItem.FileIdentity file = ResourceContainerItem.FileIdentity.of(resource);
             Async<Void> request = ResourceEnablePopup.toggle(owner == null ? null : owner.parentScreen, provider, resource, enabled);
             if (owner != null) {
                 owner.toggleRequest = request;
-                owner.toggleStamp = ResourceDependencies.Stamp.of(resource);
+                owner.toggleFile = file;
             }
-            request.thenRun(() -> ScreenManager.getInstance().execute(() -> {
-                if (resource.isEnabled() == enabled) return;
-                boolean disabled = originalPath.toLowerCase(Locale.ROOT).endsWith(".disabled");
-                String path = enabled && disabled ? originalPath.substring(0, originalPath.length() - ".disabled".length())
-                        : !enabled && !disabled ? originalPath + ".disabled" : originalPath;
-                resource.path(path);
-                resource.setEnabled(enabled);
-            })).exceptionally(e -> {
-                ScreenManager.getInstance().execute(() -> {
-                    if (cancelled(e)) {
-                        toggle.setValue(resource.isEnabled());
-                        return;
-                    }
-                    Throwable failure = e.getCause() != null ? e.getCause() : e;
-                    if (failure instanceof ResourceTogglePendingException) {
-                        new Notification("Resource Toggle Still Running", "Refresh To Check Its State", Notification.Type.INFO);
+            toggle.setValue(originalState);
+            toggle.setActive(false);
+            request.whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (failure != null && !cancelled(failure)) {
+                    if (togglePending(failure)) {
+                        new Notification("Resource Toggle Pending", "Refresh To Check Whether The File Changed", Notification.Type.INFO);
                     } else {
                         Notification.error("Resource Toggle Failed", failure);
                     }
-                    toggle.setValue(originalState);
-                });
-                return null;
-            });
+                }
+                if (owner != null) owner.refresh();
+                else {
+                    toggle.setValue(resource.isEnabled());
+                    toggle.setActive(provider.available(ResourceContainerProvider.CAPABILITY_TOGGLE));
+                }
+            }));
         }
 
         @Override

@@ -146,6 +146,7 @@ public class HostedResourceProvider implements ResourceContainerProvider {
         }).toList();
         staleIcons.forEach(entry -> releaseIcon(entry.getKey(), entry.getValue()));
         forwarding.admit(nested);
+        dependencies.prime(nested);
         return nested;
     }
 
@@ -153,14 +154,28 @@ public class HostedResourceProvider implements ResourceContainerProvider {
     public Async<Void> delete(ResourceContainerItem resource, boolean permanent) {
         Object operation = resourceContext.captureOperation();
         if (!resourceContext.isRouteCurrent(operation)) return Async.failed(new Async.Cancellation());
-        ResourceMarketplaceProvider.Card card = card(resource);
-        if (card != null && resourceContext.supports(ResourceMarketplaceProvider.Action.DELETE, card)) {
-            return resourceContext.action(ResourceMarketplaceProvider.Action.DELETE, card, null, null);
-        }
         if (!fileCapability("files.delete").available()) return failed("Resource Removal Is Unavailable");
-        return resourceContext.request(operation, () -> screenHost.screenHost().capabilities(server)
-                        .deleteFiles(server, directory(resource), List.of(resource.getFileName())))
-                .thenRun(resourceContext::invalidateFileCache);
+        if (resource.isModpack()) {
+            ResourceMarketplaceProvider.Card card = card(resource);
+            if (card != null && resourceContext.supports(ResourceMarketplaceProvider.Action.DELETE, card)) {
+                return resourceContext.action(ResourceMarketplaceProvider.Action.DELETE, card, null, null);
+            }
+            return deleteFile(operation, directory(resource), resource.getFileName());
+        }
+        ResourceContainerItem.FileIdentity file = ResourceContainerItem.FileIdentity.of(resource);
+        return resourceContext.canonicalResourceInventory(false).thenCompose(inventory -> {
+            ResourceIndexOrchestrator.ResolvedEntry selected = inventory.entries().stream()
+                    .filter(entry -> file.matches(entry.path(), resourceType(entry.directoryPath()), entry.enabled(), entry.hash()))
+                    .findFirst().orElse(null);
+            if (selected == null) return Async.failed(new IllegalStateException("Resource Changed. Refresh And Try Again."));
+            return deleteFile(operation, directory(file.path()), selected.fileName());
+        });
+    }
+
+    private Async<Void> deleteFile(Object operation, String directory, String filename) {
+        return resourceContext.request(operation, () -> screenHost.screenHost().capabilities(server).deleteFiles(server, directory, List.of(filename)))
+                .thenCompose(ignored -> resourceContext.isRouteCurrent(operation)
+                        ? resourceContext.canonicalResourceInventory(true).thenApply(inventory -> null) : Async.failed(new Async.Cancellation()));
     }
 
     @Override
@@ -175,8 +190,8 @@ public class HostedResourceProvider implements ResourceContainerProvider {
         List<ResourceContainerItem> values = resources == null ? List.of() : resources;
         for (int index = 0; index < values.size(); index++) {
             ResourceContainerItem resource = values.get(index);
-            if (resource != null && resource.availableUpdate != null && resource.getProjectId() != null) {
-                updates.put(resource.getProjectId(), resource.availableUpdate);
+            if (resource != null && resource.availableUpdate != null) {
+                updates.put(ResourceContainerItem.key(resource), resource.availableUpdate);
             }
             if (progress != null) progress.accept(index + 1, values.size());
         }
@@ -197,7 +212,8 @@ public class HostedResourceProvider implements ResourceContainerProvider {
         }
         Async<Void> prepared = backup ? resourceContext.createResourceBackup("Pre-Update backup | " + resource.getName())
                 : Async.completed(null);
-        return prepared.thenCompose(ignored -> resourceContext.action(ResourceMarketplaceProvider.Action.UPDATE, card, null, refreshed));
+        return prepared.thenCompose(ignored -> resourceContext.action(ResourceMarketplaceProvider.Action.UPDATE, card,
+                version == null ? null : ResourceMarketplaceProviderAdapter.version(version), refreshed));
     }
 
     @Override
@@ -222,7 +238,7 @@ public class HostedResourceProvider implements ResourceContainerProvider {
 
     @Override
     public Async<ResourceDependencies.Plan> dependencies(ResourceContainerItem resource, List<ResourceContainerItem> inventory) {
-        return resourceContext.request(resourceContext.captureOperation(), () -> dependencies.plan(resource, inventory));
+        return resourceContext.request(resourceContext.captureOperation(), () -> dependencies.enablePlan(resource, inventory));
     }
 
     @Override
@@ -233,6 +249,16 @@ public class HostedResourceProvider implements ResourceContainerProvider {
     @Override
     public Async<ResourceDependencies.Plan> dependencyChange(ResourceContainerItem resource, OnlineResourceVersion version, List<ResourceContainerItem> inventory) {
         return resourceContext.request(resourceContext.captureOperation(), () -> dependencies.change(resource, version, inventory));
+    }
+
+    @Override
+    public Async<ResourceDependencies.UpdateReview> dependencyUpdates(List<ResourceContainerUpdate> updates, List<ResourceContainerItem> inventory) {
+        return resourceContext.request(resourceContext.captureOperation(), () -> dependencies.reviewUpdates(updates, inventory));
+    }
+
+    @Override
+    public String dependencyName(String provider, String project) {
+        return marketplace.residentProjectTitle(provider, project);
     }
 
     @Override
@@ -525,9 +551,13 @@ public class HostedResourceProvider implements ResourceContainerProvider {
     }
 
     private static String directory(ResourceContainerItem resource) {
-        String path = key(resource).replace('\\', '/');
-        int separator = path.lastIndexOf('/');
-        return separator < 0 ? "/" : path.substring(0, separator);
+        return directory(key(resource));
+    }
+
+    private static String directory(String path) {
+        String normalized = path.replace('\\', '/');
+        int separator = normalized.lastIndexOf('/');
+        return separator < 0 ? "/" : normalized.substring(0, separator);
     }
 
     private static <T> Async<T> failed(String message) {

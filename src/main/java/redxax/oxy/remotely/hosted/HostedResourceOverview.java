@@ -35,6 +35,7 @@ import java.util.function.Supplier;
 
 public class HostedResourceOverview implements ResourceOverviewProvider {
     private final HostedResources context;
+    private final ResourceMarketplaceProviderAdapter marketplace;
     private final AsyncResourceProvider source;
     private final ResourceMarketplaceProvider.Card card;
     private final OnlineResource resource;
@@ -78,7 +79,8 @@ public class HostedResourceOverview implements ResourceOverviewProvider {
         this.context = Objects.requireNonNull(context, "context");
         this.routeOperation = context.captureOperation();
         this.card = Objects.requireNonNull(card, "card");
-        this.source = ((ResourceMarketplaceProviderAdapter) marketplace).source(card.provider());
+        this.marketplace = (ResourceMarketplaceProviderAdapter) marketplace;
+        this.source = this.marketplace.source(card.provider());
         this.type = type == null ? ResourceType.getTypeFromString(card.type()) : type;
         this.resource = resource(card);
         this.actionChanged = actionChanged;
@@ -126,7 +128,7 @@ public class HostedResourceOverview implements ResourceOverviewProvider {
 
     @Override
     public Async<List<OnlineResourceVersion>> versions(List<String> loaders, List<String> gameVersions) {
-        return request(() -> source.getResourceVersionsAsync(card.id(), loaders, gameVersions, type));
+        return request(() -> marketplace.releases(card, loaders, gameVersions, type));
     }
 
     @Override
@@ -307,10 +309,7 @@ public class HostedResourceOverview implements ResourceOverviewProvider {
             if (installed.isEmpty()) return Async.failed(new IllegalStateException("Resource Changed. Refresh And Try Again."));
             return ResourceEnablePopup.removal(screen, provider, installed, true).thenApply(ignored -> selected);
         });
-        Async<OnlineResourceVersion> target = selected == null ? source.getLatestCompatibleVersionAsync(card.id(), context.providerLoaderTokens(type),
-                context.versionId() == null || context.versionId().isBlank() ? List.of() : List.of(context.versionId()), type).thenApply(value -> value.orElseThrow(
-                () -> new IllegalStateException("No Compatible Resource Version Is Available"))) : Async.completed(selected);
-        return target;
+        return selected == null ? context.actionVersion(card, type) : Async.completed(selected);
     }
 
     @Override

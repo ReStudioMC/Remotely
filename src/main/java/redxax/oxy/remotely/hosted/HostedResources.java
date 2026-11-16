@@ -1580,9 +1580,22 @@ public class HostedResources implements ResourceBrowserContext {
     @Override
     public Async<OnlineResourceVersion> actionVersion(ResourceMarketplaceProvider.Card resource, ResourceType type) {
         OperationFence fence = captureFence();
-        return request(fence, () -> marketplace.source(resource.provider()).getLatestCompatibleVersionAsync(resource.id(), providerLoaderTokens(type),
-                versionId() == null || versionId().isBlank() ? List.of() : List.of(versionId()), type)).thenApply(value -> value.orElseThrow(
-                () -> new IllegalStateException("No Compatible Resource Version Is Available")));
+        return request(fence, () -> marketplace.latestRelease(resource, providerLoaderTokens(type),
+                versionId() == null || versionId().isBlank() ? List.of() : List.of(versionId()), type));
+    }
+
+    @Override
+    public OnlineResourceVersion availableUpdate(ResourceMarketplaceProvider.Card resource, ResourceType type) {
+        if (!isResourceCurrent(captureFence())) return null;
+        List<ResourceIndexOrchestrator.ResolvedEntry> installed = canonicalResources(resource).stream()
+                .filter(value -> installedType(value) == type).toList();
+        if (installed.size() != 1) return null;
+        ResourceIndexOrchestrator.ResolvedMetadata metadata = installed.getFirst().metadata();
+        OnlineResourceVersion update = metadata.availableUpdate();
+        if (update == null || update.id == null || update.id.isBlank() || !resource.id().equals(update.projectId)
+                || update.id.equals(metadata.versionId())
+                || !ResourceCompatibilityTokens.matches(update, providerLoaderTokens(type), versionId(), type)) return null;
+        return marketplace.retainRelease(resource, update);
     }
 
     public Async<Void> installDependency(ResourceContainerItem resource, OnlineResourceVersion version) {
