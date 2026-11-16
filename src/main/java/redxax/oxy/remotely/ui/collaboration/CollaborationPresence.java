@@ -58,6 +58,7 @@ public final class CollaborationPresence implements AutoCloseable {
     private record FollowSession(long revision, int generation, Object target, String session) { }
     private Map<String, CollaborationService> observed = Map.of();
     private Map<String, List<Participant>> observedParticipants = Map.of();
+    private Map<Object, Map<String, Member>> reSyncAliases = Map.of();
     private List<Visit> visits = List.of();
     private List<Visit> followers = List.of();
     private List<Member> members = List.of();
@@ -104,7 +105,7 @@ public final class CollaborationPresence implements AutoCloseable {
         String server = resource(target);
         String session = "";
         for (Visit visit : visits) {
-            if (!followed.equals(principal(visit.source, visit.entry.presence.identity()))) continue;
+            if (!followed.equals(principal(visit.source, visit.entry))) continue;
             if (visit.source.target == source) { session = visit.entry.presence.sessionId(); break; }
             if (sameRoom(server, visit.entry.location.serverId())) { session = visit.entry.reSyncSession; break; }
         }
@@ -116,7 +117,7 @@ public final class CollaborationPresence implements AutoCloseable {
         if (closed || !following || presence == null) return false;
         Source source = sources.get(service);
         Entry entry = source == null ? null : source.entries.get(presence.sessionId());
-        return entry != null && entry.presence.identity() != null && followed.equals(principal(source, entry.presence.identity()))
+        return entry != null && entry.presence.identity() != null && followed.equals(principal(source, entry))
                 && visits.stream().anyMatch(visit -> visit.source == source && visit.entry == entry);
     }
 
@@ -171,7 +172,13 @@ public final class CollaborationPresence implements AutoCloseable {
     }
 
     public boolean overridesReSyncCursor(ReSyncFlowClient client, String session) {
+        return overridesReSyncCursor(client, session, null);
+    }
+
+    public boolean overridesReSyncCursor(ReSyncFlowClient client, String session, Screen graph) {
         if (closed || client == null || session == null || session.isBlank()) return false;
+        Presence nativePresence = client.collaboration().navigation().presence(session);
+        if (nativePresence == null || !nativePresence.active()) return false;
         Object target = composition.reSyncTarget(client);
         String resource = target == client ? "" : resource(target);
         long now = System.currentTimeMillis();
@@ -179,8 +186,10 @@ public final class CollaborationPresence implements AutoCloseable {
             if (!source.presentation || source.target instanceof ReSyncFlowClient || !source.available
                 || source.serviceGeneration != source.service.generation()
                 || !(source.server.equals(resource) && !resource.isBlank() || roomTarget(source) == target)) continue;
-            Long expires = source.reSyncMirrors.get(session);
-            if (expires != null && now < expires) return true;
+            CursorMirror mirror = source.reSyncMirrors.get(session);
+            if (mirror != null && now < mirror.expiresAt() && mirror.view().equals(nativePresence.viewId())
+                    && (graph == null || mirror.graph() && graph.collaborationScope().equals(mirror.scope())
+                        && graph.collaborationScopeKey().equals(mirror.scopeKey()))) return true;
         }
         return false;
     }
@@ -259,10 +268,6 @@ public final class CollaborationPresence implements AutoCloseable {
 
     private Object roomTarget(Source source) {
         return source.target instanceof ReSyncFlowClient client ? composition.reSyncTarget(client) : source.target;
-    }
-
-    private boolean mirrored(Source source, Entry entry) {
-        return source.target instanceof ReSyncFlowClient client && overridesReSyncCursor(client, entry.presence.sessionId());
     }
 
     private String serverName(String roomId) {
@@ -410,18 +415,44 @@ public final class CollaborationPresence implements AutoCloseable {
     }
 
     private void project() {
+        if (dirty) {
+            Map<Object, Map<String, Member>> aliases = new IdentityHashMap<>();
+            for (Source source : sources.values()) {
+                Object target = roomTarget(source);
+                if (!source.presentation || !source.available || target == null || source.serviceGeneration != source.service.generation()) continue;
+                for (Entry entry : source.entries.values()) {
+                    Identity identity = entry.presence.identity();
+                    if (identity == null || entry.boundReSyncSession.isBlank() || isSelf(source.service, entry.presence)) continue;
+                    Map<String, Member> sessions = aliases.computeIfAbsent(target, ignored -> new HashMap<>());
+                    Member member = new Member(source.server, source.admitted.issuer(), identity);
+                    if (!sessions.containsKey(entry.boundReSyncSession)) sessions.put(entry.boundReSyncSession, member);
+                    else {
+                        Member previous = sessions.get(entry.boundReSyncSession);
+                        if (previous != null && !previous.principal().equals(member.principal())) sessions.put(entry.boundReSyncSession, null);
+                    }
+                }
+            }
+            reSyncAliases = aliases;
+            for (Source source : sources.values()) if (source.target instanceof ReSyncFlowClient) for (Entry entry : source.entries.values()) {
+                Identity identity = entry.presence.identity();
+                Member alias = alias(source, entry);
+                if (identity != null && alias != null && followed.equals(principal(source, identity))) followed = alias.principal();
+            }
+        }
         Map<String, Visit> current = new TreeMap<>();
         for (Source source : sources.values()) if (source.available) for (Entry entry : source.entries.values()) {
             if (entry.location == null || !entry.presence.active() || isSelf(source.service, entry.presence)) continue;
-            String person = principal(source, entry.presence.identity());
+            String person = principal(source, entry);
             Visit previous = current.get(person);
             if (previous == null || previous.entry.presence.updatedAt() < entry.presence.updatedAt()) current.put(person, new Visit(source, entry));
         }
         for (Visit previous : visits) {
-            Visit next = current.get(principal(previous.source, previous.entry.presence.identity()));
-            if (next != null && next.source == previous.source && previous.source.available && previous.entry.location != null && previous.entry.presence.active()
+            String person = principal(previous.source, previous.entry);
+            Visit next = current.get(person);
+            if (next != null && previous.source.available && previous.entry.location != null && previous.entry.presence.active()
+                    && (next.source == previous.source || sameVisitLocation(previous.entry.location, next.entry.location))
                     && previous.source.entries.get(previous.entry.presence.sessionId()) == previous.entry) {
-                current.put(principal(previous.source, previous.entry.presence.identity()), previous);
+                current.put(person, previous);
             }
         }
         List<Visit> next = List.copyOf(current.values());
@@ -436,8 +467,10 @@ public final class CollaborationPresence implements AutoCloseable {
                         new Member(server, new Identity(participant.userId(), participant.displayName(), participant.avatarUrl(), "collaboration"))));
             });
             for (Source source : sources.values()) if (source.available) for (Entry entry : source.entries.values()) {
-                if (entry.presence.identity() != null && !isSelf(source.service, entry.presence) && !mirrored(source, entry)) people.put(principal(source, entry.presence.identity()),
-                        new Member(source.server, source.admitted.issuer(), entry.presence.identity()));
+                if (entry.presence.identity() == null || isSelf(source.service, entry.presence)) continue;
+                Member member = alias(source, entry);
+                if (member == null) member = new Member(source.server, source.admitted.issuer(), entry.presence.identity());
+                people.put(member.principal(), member);
             }
             members = List.copyOf(people.values());
             followers = visits.stream().filter(visit -> !visit.entry.following.isBlank() && sources.values().stream().anyMatch(source -> source.service.localIdentity() != null
@@ -465,10 +498,15 @@ public final class CollaborationPresence implements AutoCloseable {
         }
     }
 
+    private boolean sameVisitLocation(CollaborationLocation first, CollaborationLocation second) {
+        return first.surface().equals(second.surface()) && first.path().equals(second.path()) && first.view().equals(second.view())
+            && sameRoom(first.serverId(), second.serverId());
+    }
+
     private void bindPages() {
         boolean changed = false;
         for (Visit visit : visits) {
-            boolean related = followers.contains(visit) || following && followed.equals(principal(visit.source, visit.entry.presence.identity()));
+            boolean related = followers.contains(visit) || following && followed.equals(principal(visit.source, visit.entry));
             Page page = related && publicationPage != null && publicationPage.contains(visit) ? publicationPage : null;
             long stamp = page == null ? -1 : page.stamp;
             if (visit.entry.page != page || visit.entry.pageStamp != stamp) {
@@ -486,7 +524,7 @@ public final class CollaborationPresence implements AutoCloseable {
             Entry entry = source.entries.values().stream().filter(value -> value.display.sessionId().equals(presence.sessionId())).findFirst().orElse(null);
             if (entry == null || entry.presence.identity() == null || !entry.presence.identity().subjectId().equals(presence.identity().subjectId())
                     || !entry.presence.identity().source().equals(presence.identity().source())) continue;
-            choose(screen, presence.identity(), principal(source, presence.identity()));
+            choose(screen, presence.identity(), principal(source, entry));
             return;
         }
     }
@@ -520,7 +558,7 @@ public final class CollaborationPresence implements AutoCloseable {
         while (!person.isBlank()) {
             if (!visited.add(person)) return true;
             String current = person;
-            Visit visit = visits.stream().filter(value -> principal(value.source, value.entry.presence.identity()).equals(current)).findFirst().orElse(null);
+            Visit visit = visits.stream().filter(value -> principal(value.source, value.entry).equals(current)).findFirst().orElse(null);
             if (visit == null) return false;
             person = visit.entry.following;
         }
@@ -570,7 +608,7 @@ public final class CollaborationPresence implements AutoCloseable {
 
     private void navigate(Screen screen) {
         if (!following) return;
-        Visit visit = visits.stream().filter(value -> principal(value.source, value.entry.presence.identity()).equals(followed)).findFirst().orElse(null);
+        Visit visit = visits.stream().filter(value -> principal(value.source, value.entry).equals(followed)).findFirst().orElse(null);
         if (visit == null) {
             if (destination != null) {
                 destination = null;
@@ -629,7 +667,7 @@ public final class CollaborationPresence implements AutoCloseable {
     }
 
     private boolean current(Visit visit, CollaborationLocation location, Object target, long expected) {
-        return !closed && following && expected == generation && followed.equals(principal(visit.source, visit.entry.presence.identity()))
+        return !closed && following && expected == generation && followed.equals(principal(visit.source, visit.entry))
                 && sources.get(visit.source.service) == visit.source && visit.source.entries.containsValue(visit.entry)
                 && visit.entry.presence.active() && System.currentTimeMillis() - visit.entry.presence.updatedAt() <= 5000
                 && visit.source.service.channel().available() && location.equals(visit.entry.location)
@@ -675,7 +713,7 @@ public final class CollaborationPresence implements AutoCloseable {
         private final CollaborationRoom<Publication>.Source admitted;
         private final Map<String, Entry> entries = new LinkedHashMap<>();
         private List<Presence> presences = List.of();
-        private Map<String, Long> reSyncMirrors = Map.of();
+        private Map<String, CursorMirror> reSyncMirrors = Map.of();
         private final long serviceGeneration;
         private final boolean direct;
         private final boolean presentation;
@@ -711,7 +749,7 @@ public final class CollaborationPresence implements AutoCloseable {
             if (this.snapshot == snapshot) return;
             this.snapshot = snapshot;
             Map<String, Entry> next = new LinkedHashMap<>();
-            Map<String, Long> mirrors = new HashMap<>();
+            Map<String, CursorMirror> mirrors = new HashMap<>();
             for (CollaborationRoom.Entry<Publication> value : snapshot) {
                 Presence presence = value.presence();
                 Entry entry = entries.get(presence.sessionId());
@@ -720,14 +758,19 @@ public final class CollaborationPresence implements AutoCloseable {
                 CollaborationLocation location = entry.location;
                 String following = entry.following;
                 String reSyncSession = entry.reSyncSession;
+                String binding = entry.boundReSyncSession;
                 String scope = entry.scope;
                 entry.accept(value, server);
                 if (previous == null || !Objects.equals(location, entry.location) || previous.active() != presence.active()
-                        || !Objects.equals(following, entry.following) || !Objects.equals(reSyncSession, entry.reSyncSession) || !Objects.equals(scope, entry.scope) || !Objects.equals(previous.identity(), presence.identity())
+                        || !Objects.equals(following, entry.following) || !Objects.equals(reSyncSession, entry.reSyncSession) || !Objects.equals(binding, entry.boundReSyncSession)
+                        || !Objects.equals(scope, entry.scope) || !Objects.equals(previous.identity(), presence.identity())
                         || previous.color() != presence.color() || previous.customColor() != presence.customColor()) dirty = true;
                 next.put(presence.sessionId(), entry);
-                if (presence.active() && presence.identity() != null && !entry.reSyncSession.isBlank() && !isSelf(service, presence)) {
-                    mirrors.merge(entry.reSyncSession, presence.updatedAt() + 5001, Math::max);
+                if (presence.active() && presence.identity() != null && !entry.reSyncSession.isBlank() && !isSelf(service, presence)
+                        && entry.awareness != null && entry.awareness.has("pointer") && entry.awareness.get("pointer").isJsonObject()) {
+                    CursorMirror mirror = new CursorMirror(presence.viewId(), entry.scope, entry.scopeKey,
+                        CollaborationPointer.graphAnchor(entry.awareness.getAsJsonObject("pointer")), presence.updatedAt() + 5001);
+                    mirrors.merge(entry.reSyncSession, mirror, (first, second) -> first.expiresAt() >= second.expiresAt() ? first : second);
                 }
             }
             if (!entries.keySet().equals(next.keySet())) dirty = true;
@@ -786,7 +829,9 @@ public final class CollaborationPresence implements AutoCloseable {
         private long pageStamp = -1;
         private String following = "";
         private String reSyncSession = "";
+        private String boundReSyncSession = "";
         private String scope;
+        private String scopeKey;
         private boolean locationReady;
 
         private void clearPage() { page = null; pageStamp = -1; }
@@ -794,6 +839,8 @@ public final class CollaborationPresence implements AutoCloseable {
         private void accept(CollaborationRoom.Entry<Publication> value, String server) {
             Presence next = value.presence();
             Identity identity = presence == null ? null : presence.identity();
+            if (identity != null && (next.identity() == null || !identity.subjectId().equals(next.identity().subjectId())
+                    || !identity.source().equals(next.identity().source()) || !presence.clientId().equals(next.clientId()))) boundReSyncSession = "";
             if (!next.active() || identity != null && (next.identity() == null || !identity.subjectId().equals(next.identity().subjectId())
                     || !identity.source().equals(next.identity().source()))) clearPage();
             String previousFollowing = following;
@@ -817,11 +864,14 @@ public final class CollaborationPresence implements AutoCloseable {
             locationReady = true;
             following = "";
             scope = null;
+            scopeKey = null;
             try {
                 if (awareness != null && awareness.has("following") && awareness.get("following").isJsonPrimitive()
                         && awareness.getAsJsonPrimitive("following").isString()) following = awareness.get("following").getAsString();
                 if (awareness != null && awareness.has("scope") && awareness.get("scope").isJsonPrimitive()
                         && awareness.getAsJsonPrimitive("scope").isString()) scope = awareness.get("scope").getAsString();
+                if (awareness != null && awareness.has("scopeKey") && awareness.get("scopeKey").isJsonPrimitive()
+                        && awareness.getAsJsonPrimitive("scopeKey").isString()) scopeKey = awareness.get("scopeKey").getAsString();
                 CollaborationLocation location = CollaborationLocation.from(next, server, awareness);
                 if (!Objects.equals(this.location, location)) {
                     this.location = location;
@@ -829,11 +879,13 @@ public final class CollaborationPresence implements AutoCloseable {
                     if (!Objects.equals(this.wholeScreen, wholeScreen)) { this.wholeScreen = wholeScreen; clearPage(); }
                 }
                 if (!previousFollowing.equals(following)) clearPage();
+                if (next.active() && !reSyncSession.isBlank()) boundReSyncSession = reSyncSession;
             } catch (RuntimeException invalid) { awareness = null; frame = null; location = null; wholeScreen = null; following = ""; scope = null; clearPage(); }
         }
     }
 
     private record Visit(Source source, Entry entry) { }
+    private record CursorMirror(String view, String scope, String scopeKey, boolean graph, long expiresAt) { }
     private record Member(String server, String issuer, Identity identity) {
         private Member(String server, Identity identity) { this(server, "restudio", identity); }
         private String source() {
@@ -844,6 +896,17 @@ public final class CollaborationPresence implements AutoCloseable {
     }
 
     private String principal(Source source, Identity identity) { return principal(source.admitted.issuer(), identity); }
+
+    private Member alias(Source source, Entry entry) {
+        if (!(source.target instanceof ReSyncFlowClient)) return null;
+        Map<String, Member> aliases = reSyncAliases.get(roomTarget(source));
+        return aliases == null ? null : aliases.get(entry.presence.sessionId());
+    }
+
+    private String principal(Source source, Entry entry) {
+        Member alias = alias(source, entry);
+        return alias == null ? principal(source, entry.presence.identity()) : alias.principal();
+    }
 
     private static String principal(String issuer, Identity identity) {
         return (issuer.startsWith("reactor:") && "collaboration".equals(identity.source()) ? "restudio" : issuer) + "|" + identity.subjectId();
@@ -949,7 +1012,7 @@ public final class CollaborationPresence implements AutoCloseable {
                     member.identity.displayName() + " · " + member.source(), avatars.resolve(member.identity))).toList();
             int accent = 0;
             if (following) {
-                Visit selected = visits.stream().filter(visit -> principal(visit.source, visit.entry.presence.identity()).equals(followed)).findFirst().orElse(null);
+                Visit selected = visits.stream().filter(visit -> principal(visit.source, visit.entry).equals(followed)).findFirst().orElse(null);
                 if (selected != null && matches(selected)) accent = CollaborationVisuals.collaboratorColor(selected.entry.presence, avatars.resolve(selected.entry.presence.identity()));
             }
             List<Visit> here = followers.stream().filter(this::matches).toList();
@@ -996,7 +1059,7 @@ public final class CollaborationPresence implements AutoCloseable {
             if (following) menu.addIconItem("Detach", "close.png", CollaborationPresence.this::detach, "Stop Following " + followedName);
             else if (!followed.isBlank()) menu.addIconItem("Reattach", "ReCollab.png", CollaborationPresence.this::reattach, "Follow " + followedName);
             for (Member member : members) {
-                Visit visit = visits.stream().filter(value -> principal(value.source, value.entry.presence.identity()).equals(member.principal())).findFirst().orElse(null);
+                Visit visit = visits.stream().filter(value -> principal(value.source, value.entry).equals(member.principal())).findFirst().orElse(null);
                 String name = member.identity.displayName();
                 String location = member.source() + " · " + serverName(member.server) + " · " + (visit == null ? "Connected" : visit.entry.location.label());
                 if (visit != null && followers.contains(visit)) location += " · Following You";

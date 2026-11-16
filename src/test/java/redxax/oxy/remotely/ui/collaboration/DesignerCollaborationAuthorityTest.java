@@ -6,6 +6,7 @@ import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
+import restudio.rescreen.config.Config;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReModifierState;
@@ -402,6 +403,8 @@ class DesignerCollaborationAuthorityTest {
         ThemeManager.initBrowserDefaults();
         TestScreen sender = new TestScreen();
         TestScreen receiver = new TestScreen();
+        sender.resize(800, 600);
+        receiver.resize(800, 600);
         DropDownWidget<String> source = dropdown();
         DropDownWidget<String> remote = dropdown();
         source.setPosition(40, 20);
@@ -413,6 +416,7 @@ class DesignerCollaborationAuthorityTest {
         CollaborationPresentation.applyWidgetStates(receiver, List.of(
             new CollaborationPresentation.RemoteWidgetState(CollaborationPresentation.widgetStates(sender), 1)));
 
+        settleDropdowns(source, remote);
         JsonObject state = CollaborationPresentation.pointer(sender, 130, 47, null);
         CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(receiver, state);
 
@@ -428,6 +432,8 @@ class DesignerCollaborationAuthorityTest {
         ThemeManager.initBrowserDefaults();
         ExternalContainerScreen sender = new ExternalContainerScreen();
         ExternalContainerScreen receiver = new ExternalContainerScreen();
+        sender.resize(800, 600);
+        receiver.resize(800, 600);
         Container sourcePanel = new Container("source", 10, 20, 200, 35);
         Container remotePanel = new Container("remote", 250, 60, 300, 35);
         DropDownWidget<String> source = dropdown();
@@ -444,6 +450,7 @@ class DesignerCollaborationAuthorityTest {
         CollaborationPresentation.applyWidgetStates(receiver, List.of(
             new CollaborationPresentation.RemoteWidgetState(CollaborationPresentation.widgetStates(sender), 1)));
 
+        settleDropdowns(source, remote);
         JsonObject state = CollaborationPresentation.pointer(sender, 110, 65, null);
         CollaborationPresentation.Pointer pointer = CollaborationPresentation.resolvePointer(receiver, state);
 
@@ -568,6 +575,17 @@ class DesignerCollaborationAuthorityTest {
 
     private static DropDownWidget<String> dropdown() {
         return new DropDownWidget.Builder<>(List.of("One", "Two")).size(180, 18).build();
+    }
+
+    private static void settleDropdowns(DropDownWidget<?> source, DropDownWidget<?> receiver) {
+        boolean animations = Config.animationsEnabled;
+        try {
+            Config.animationsEnabled = false;
+            source.tick();
+            receiver.tick();
+        } finally {
+            Config.animationsEnabled = animations;
+        }
     }
 
     private static TextInputWidget input() {

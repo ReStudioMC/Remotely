@@ -9,7 +9,6 @@ import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
 import restudio.rescreen.platform.Async;
-import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
@@ -30,7 +29,7 @@ import java.util.function.Predicate;
 
 public final class CollaborationReSyncTransport implements ReSyncFrameTransport {
     private static final int CHUNK_BYTES = 32768;
-    private static final long HIDDEN_POLL_MS = 3_000;
+    private static final int RECEIVE_BATCH = 8;
     private final BiFunction<String, JsonObject, Async<JsonObject>> requests;
     private final BooleanSupplier active;
     private final TaskScheduler scheduler;
@@ -105,14 +104,24 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     public static Async<Void> ensure(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
         return target.openReSync(() -> {
             CollaborationReSyncTransport current = target.reSyncTransport();
-            return current != null && current.isOpen() && target.reSyncConnection(flows) != null
+            Async<Void> connection = current != null && current.isOpen() && target.reSyncConnection(flows) != null
                     ? Async.completed(null) : connect(target, flows, scheduler);
-        }).thenCompose(ignored -> flows.awaitFlowClientConnected(target.reSyncServerId(), true)).thenApply(readiness -> {
-            if (readiness != ReSyncFlowClient.ReadinessState.READY || !target.active()) throw new IllegalStateException("The Shared ReSync Connection Is Not Ready");
-            flows.nameStudioServer(target.reSyncServerId(), target.name());
-            CollaborationComposition composition = flows.getClient().collaboration();
-            if (composition != null) composition.bindReSyncTarget(flows.existingFlowClient(target.reSyncServerId()), target.view());
-            return null;
+            return connection.thenCompose(ignored -> {
+                CollaborationReSyncTransport transport = target.reSyncTransport();
+                String server = target.reSyncServerId();
+                if (server.isBlank()) return Async.failed(new IllegalStateException("The Shared ReSync Connection Has Ended"));
+                return flows.awaitFlowClientConnected(server, true).thenApply(readiness -> {
+                    FlowManager.ServerConnectionToken token = flows.networkConnectionToken(server, transport);
+                    if (readiness != ReSyncFlowClient.ReadinessState.READY || !target.active()
+                            || target.reSyncTransport() != transport || token == null || !flows.isCurrentServerConnection(token)) {
+                        throw new IllegalStateException("The Shared ReSync Connection Is Not Ready");
+                    }
+                    flows.nameStudioServer(server, target.name());
+                    CollaborationComposition composition = flows.getClient().collaboration();
+                    if (composition != null) composition.bindReSyncTarget(token.source(), target.view());
+                    return null;
+                });
+            });
         });
     }
 
@@ -461,7 +470,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                     pollActive = false;
                 }
                 publishFrames();
-                schedulePoll(Duration.ofMillis(content ? 1 : Presentation.active() ? 10 : HIDDEN_POLL_MS));
+                schedulePoll(content ? Duration.ZERO : Duration.ofMillis(10));
             } catch (Throwable problem) { fail(problem); }
         });
     }
@@ -492,21 +501,26 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     }
 
     private void publishFrame() {
-        byte[] frame;
-        Predicate<byte[]> handler;
-        synchronized (this) {
-            if (!isOpen() || retainedFrames.isEmpty()) { publishing = false; return; }
-            frame = retainedFrames.peekFirst();
-            handler = frames;
-        }
         try {
-            if (!handler.test(frame.clone())) { scheduler.schedule(this::publishFrame, Duration.ofMillis(10)); return; }
-            synchronized (this) {
-                if (!isOpen() || retainedFrames.peekFirst() != frame) return;
-                retainedFrames.removeFirst();
-                retainedBytes -= frame.length;
+            for (int delivered = 0; delivered < RECEIVE_BATCH; delivered++) {
+                byte[] frame;
+                Predicate<byte[]> handler;
+                synchronized (this) {
+                    if (!isOpen() || retainedFrames.isEmpty()) { publishing = false; return; }
+                    frame = retainedFrames.peekFirst();
+                    handler = frames;
+                }
+                if (!handler.test(frame.clone())) {
+                    scheduler.schedule(this::publishFrame, Duration.ofMillis(10));
+                    return;
+                }
+                synchronized (this) {
+                    if (!isOpen() || retainedFrames.peekFirst() != frame) return;
+                    retainedFrames.removeFirst();
+                    retainedBytes -= frame.length;
+                }
+                schedulePoll(Duration.ZERO);
             }
-            schedulePoll(Duration.ZERO);
             scheduler.execute(this::publishFrame);
         } catch (Throwable failure) { fail(failure); }
     }

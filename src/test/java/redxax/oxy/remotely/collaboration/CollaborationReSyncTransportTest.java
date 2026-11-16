@@ -58,7 +58,7 @@ class CollaborationReSyncTransportTest {
             });
             try {
                 transport.connect();
-                queue.jobs.removeFirst().run();
+                for (int step = 0; !queue.jobs.isEmpty() && step < 5; step++) queue.jobs.removeFirst().run();
                 assertEquals(1, received.size());
                 assertEquals(batch ? List.of("1") : List.of("1", "2"), polls);
                 ready.set(true);

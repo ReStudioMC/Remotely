@@ -26,6 +26,7 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmRemoteFileSystemProvider;
+import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rebase.util.Executors;
 import restudio.rescreen.platform.Async;
@@ -53,6 +54,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 public final class DesktopCollaborationExecution extends CapabilityCollaborationExecution {
+    @Override protected boolean diagnosticsEnabled() { return ReStudio.getInstance().isUseStagingApi(); }
+
     private final ServerBackend backend;
     private final Instance target;
     private final boolean hostedControls;
