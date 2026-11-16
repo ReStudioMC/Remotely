@@ -1,8 +1,6 @@
 package redxax.oxy.remotely.android;
 
 import android.os.Build;
-import redxax.oxy.remotely.RemotelyClient;
-import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.config.GlobalSettingsProviders;
 import redxax.oxy.remotely.config.SettingsScreenFactory;
 import redxax.oxy.remotely.config.SettingsScreenRuntime;
@@ -67,7 +65,7 @@ final class AndroidSettings {
 
     private AndroidSettings() { }
 
-    static SettingsScreen create(ReScreen parent, AndroidConfig config, RemotelyClient client, String initialTab) {
+    static SettingsScreen create(ReScreen parent, AndroidConfig config, String initialTab) {
         SettingsScreen[] active = new SettingsScreen[1];
         Runnable refreshServers = () -> {
             if (active[0] != null) active[0].refreshTab("Servers");
@@ -79,8 +77,6 @@ final class AndroidSettings {
                 PackContentSettingsProvider.unavailable("Pack Content Refresh Is Unavailable On Android"), java(), lsp(config), assets(config),
                 "Android Uses The Integrated File Explorer", BackupSettingsProvider.unavailable(true, LOCAL), presets(), resources(), account(config),
                 new CollaborationSettingsProvider() {}, logs(config), () -> connections(config), new SettingsScreenRuntime() {
-                    @Override public boolean assistantVisible() { return client != null && client.getComposition().assistantVisible() && client.getComposition().agents(client) != null; }
-                    @Override public AgentService agents() { return client == null ? null : client.getComposition().agents(client); }
                     @Override public void afterApply() { config.notificationsChanged(); }
                 });
         active[0] = SettingsScreenFactory.createGlobalSettingsScreen(parent, config, providers, initialTab);
