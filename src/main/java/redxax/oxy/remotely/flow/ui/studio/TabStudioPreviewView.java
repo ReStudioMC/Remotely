@@ -93,11 +93,20 @@ public class TabStudioPreviewView implements ReSyncStudioView, ReSyncCollaborati
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return tabDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && tabDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -154,6 +163,7 @@ public class TabStudioPreviewView implements ReSyncStudioView, ReSyncCollaborati
 
     private void refresh() {
         FlowManager manager = FlowManager.getInstance();
+        if (tab != null) tabDraft.markMutation();
         tab = manager != null ? manager.getTab(serverId, tabId) : null;
     }
 }

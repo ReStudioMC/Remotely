@@ -1009,6 +1009,10 @@ public class WorldGenManager {
             return serializedContent;
         }
 
+        public String contentHash() {
+            return canonicalHash;
+        }
+
         public JsonObject workspaceDocument() {
             return workspaceDocument;
         }
@@ -1289,6 +1293,13 @@ public class WorldGenManager {
             && projectStore.projectRevision(snapshot.serverId(), snapshot.projectId()) == snapshot.revision()
             && state.present() && state.canonicalHash().equals(snapshot.canonicalHash())
             && state.canonicalContent().equals(snapshot.serializedContent());
+    }
+
+    public boolean isCommittedEditorProject(PreparedEditorProjectSave prepared) {
+        WorldGenUiToken source = prepared.sourceToken;
+        WorldGenProjectStore.ProjectState state = projectStore.projectState(source.serverId(), source.projectId());
+        return state.present() && state.authorityRevision() > 0L && prepared.contentHash().equals(state.canonicalHash())
+            && isCurrentWorldGenConnection(captureConnectionToken(source.serverId()), authorityEpoch(source.serverId()));
     }
 
     public ProjectListReadSnapshot snapshotProjectList(String serverId) {

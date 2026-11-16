@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.flow.ui;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 class ResourceDesignersTest {
     private ThemeManager.Snapshot theme;
@@ -26,6 +28,30 @@ class ResourceDesignersTest {
     @AfterEach
     void restoreTheme() {
         ThemeManager.restore(theme);
+    }
+
+    @Test
+    void recipeAndTradeMaterialRoundTripsKeepTheirSavedMeaning() {
+        JsonObject recipe = JsonParser.parseString("""
+            {"type":"shaped","shape":["X X"],"keys":{"X":"STONE"},"output":{"material":"STONE_BRICKS"}}
+            """).getAsJsonObject();
+        JsonObject recipeRestored = JsonParser.parseString("""
+            {"type":"shaped","shape":["A B","   ","   "],"keys":{"A":{"material":"minecraft:stone","amount":1},"B":"STONE"},
+             "output":{"material":"minecraft:stone_bricks","amount":1}}
+            """).getAsJsonObject();
+        assertEquals(RecipeDesignerScreen.recipeContent(recipe), RecipeDesignerScreen.recipeContent(recipeRestored));
+        recipeRestored.getAsJsonObject("keys").getAsJsonObject("A").addProperty("amount", 2);
+        assertNotEquals(RecipeDesignerScreen.recipeContent(recipe), RecipeDesignerScreen.recipeContent(recipeRestored));
+
+        JsonObject trade = JsonParser.parseString("""
+            {"offers":[{"cost":"EMERALD","result":"content:RareBook"}]}
+            """).getAsJsonObject();
+        JsonObject tradeRestored = JsonParser.parseString("""
+            {"offers":[{"cost":"minecraft:emerald","costAmount":1,"result":"content:RareBook"}]}
+            """).getAsJsonObject();
+        assertEquals(TradeDesignerScreen.tradeContent(trade), TradeDesignerScreen.tradeContent(tradeRestored));
+        tradeRestored.getAsJsonArray("offers").get(0).getAsJsonObject().addProperty("result", "content:OtherBook");
+        assertNotEquals(TradeDesignerScreen.tradeContent(trade), TradeDesignerScreen.tradeContent(tradeRestored));
     }
 
     @Test

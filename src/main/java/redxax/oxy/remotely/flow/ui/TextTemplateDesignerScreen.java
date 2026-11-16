@@ -50,8 +50,14 @@ public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScree
 
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
+        settleResourceDraft();
         layoutContentEditor();
         contentEditor.render(context, mouseX, mouseY, delta);
+    }
+
+    @Override
+    protected void onResourceSnapshotRestored() {
+        syncCentralEditor();
     }
 
     @Override

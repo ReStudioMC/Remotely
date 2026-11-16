@@ -80,13 +80,18 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
     private boolean closeCompleted;
     private boolean studioCloseNotified;
     private boolean applyingCollaboration;
-    private final History<JsonObject> history = history(() -> collaborationDocument().deepCopy(), this::restoreCollaborationDocument);
+    private final History<JsonObject> history = documentHistory(this::collaborationDocument, this::restoreCollaborationDocument, this::collaborationEditVersion);
     private final HistoryRebaseCoordinator<JsonObject> historyRebase;
     private volatile long collaborationLifecycle = 1L;
 
     @Override
     public JsonObject collaborationDocument() {
         return ReSyncCollaborationDocuments.from(scoreboard);
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        return history.savedSnapshot();
     }
 
     @Override
@@ -106,11 +111,11 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         }
         long lifecycle = collaborationLifecycle;
         return scoreboardDraft.requestProjection(ReSyncResourceType.SCOREBOARD.typeId(),
-            ReSyncResourceType.SCOREBOARD.extractId(scoreboard), this::collaborationSource,
+            ReSyncResourceType.SCOREBOARD.extractId(scoreboard), () -> copyDocument(scoreboard),
             projection -> completion.accept(collaborationSnapshot(lifecycle, projection)));
     }
 
-    private ScoreboardDefinition collaborationSource() {
+    private static ScoreboardDefinition copyDocument(ScoreboardDefinition scoreboard) {
         ScoreboardDefinition source = new ScoreboardDefinition();
         source.setId(scoreboard.getId());
         source.setEnabled(scoreboard.isEnabled());
@@ -145,11 +150,20 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return scoreboardDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && scoreboardDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -195,6 +209,9 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
     }
 
     private void restoreCollaborationDocument(JsonObject document) {
+        if (history.isRestoring()) {
+            scoreboardDraft.markMutation();
+        }
         ScoreboardDefinition incoming = ReSyncCollaborationDocuments.scoreboard(document);
         ReSyncCollaborationDocuments.copy(scoreboard, incoming);
         buildInspectorPanel();
@@ -232,7 +249,7 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         this.autoResizeContainers = false;
         ensureDefaults();
         this.scoreboardDraft = new VersionedEditorDraft<>(this.scoreboard, FlowSerializer::serializeScoreboard, FlowSerializer::deserializeScoreboard,
-            this::rebindScoreboard, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            this::rebindScoreboard, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), ScoreboardDesignerScreen::copyDocument);
         this.historyRebase = new HistoryRebaseCoordinator<>(history,
             () -> serverId + ":" + (scoreboard != null ? scoreboard.getId() : ""), () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -864,7 +881,8 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, ReSyncResourceType.SCOREBOARD.typeId(), ticket.id()) : null;
-            if (lease == null || !scoreboardDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !scoreboardDraft.acknowledge(ticket, lease::materialize,
+                accepted -> history.acceptSaved(ReSyncCollaborationDocuments.from(accepted), ticket.sequence()))) {
                 scoreboardDraft.discard(ticket);
             }
         }));

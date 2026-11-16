@@ -319,7 +319,7 @@ final class CoreGraphEditorSessionTest {
     void commandMetadataUsesCanonicalGraphMutationLifecycle() {
         GraphDocument baseline = new GraphDocument(new CatalogVersion(1, 0), COMMAND, 4, BINDING, Set.of(),
             List.of(node("main", 12, 24, OpaqueData.of(Map.of("nodeFuture", "keep")))), List.of(), List.of(), List.of(),
-            OpaqueData.of(Map.of("commandLabel", "legacy", "structured", false, "commandPaths", List.of("legacy"),
+            OpaqueData.of(Map.of("commandLabel", "/Legacy", "commandPaths", List.of("legacy"),
                 "graphFuture", Map.of("nested", List.of("keep")))));
         CoreGraphEditorSession session = new CoreGraphEditorSession(baseline);
         ContentHash baselineChecksum = session.checksum();
@@ -349,6 +349,10 @@ final class CoreGraphEditorSessionTest {
         assertEquals(new CommandGraphMetadata("legacy", false, List.of("legacy")), session.commandMetadata());
         assertTrue(session.redo());
         assertEquals(expected.canonicalJson(), session.graphDocument().canonicalJson());
+
+        session.setCommandMetadata(new CommandGraphMetadata("legacy", false, List.of("legacy")), baseline);
+        assertFalse(session.dirty());
+        assertEquals(baselineChecksum, session.checksum());
     }
 
     @Test

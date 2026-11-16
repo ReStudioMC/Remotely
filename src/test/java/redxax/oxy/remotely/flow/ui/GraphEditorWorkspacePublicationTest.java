@@ -15,6 +15,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GraphEditorWorkspacePublicationTest {
@@ -140,6 +141,19 @@ class GraphEditorWorkspacePublicationTest {
     }
 
     @Test
+    void rejoiningARecreatedWorkspaceKeepsEditsThatPredateTheJoin() {
+        JsonObject saved = object("{\"title\":\"Saved\",\"description\":\"Original\"}");
+        JsonObject draft = object("{\"title\":\"Local Draft\",\"description\":\"Original\"}");
+        JsonObject authoritative = object("{\"title\":\"Saved\",\"description\":\"Remote Edit\"}");
+
+        JsonObject merged = GraphEditorScreen.rebaseIncomingDraft(saved, draft, authoritative, true);
+
+        assertEquals(object("{\"title\":\"Local Draft\",\"description\":\"Remote Edit\"}"), merged);
+        assertEquals(draft, GraphEditorScreen.rebaseIncomingDraft(saved, draft, saved, true));
+        assertNull(GraphEditorScreen.rebaseIncomingDraft(null, draft, authoritative, true));
+    }
+
+    @Test
     void authoritativeSnapshotsWaitForAnExactStableLocalProjection() throws IOException {
         String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/flow/ui/GraphEditorScreen.java"));
 
@@ -257,12 +271,12 @@ class GraphEditorWorkspacePublicationTest {
         assertTrue(source.contains("if (current == null || !current.equals(workspacePendingRepublishInFlight)) {\n                workspacePendingRepublishInFlight = null;"));
         assertTrue(source.contains("workspacePendingRepublishInFlight.patches().equals(operation.patches())"));
         assertTrue(source.contains("if (result.replayEcho()) {\n                    workspacePendingRepublishInFlight = null;"));
-        assertTrue(source.contains("if (!connected && workspaceConnectionWasConnected) {\n            invalidateWorkspacePendingRepublishOnDisconnect();"));
+        assertTrue(source.contains("if (!connected && workspaceConnectionWasConnected) {\n            workspaceRebaseDraft = true;\n            invalidateWorkspacePendingRepublishOnDisconnect();"));
         assertTrue(source.contains("workspacePendingRepublishAwaitingSnapshot = true;\n        refreshWorkspacePendingRepublishQueue(true);"));
         assertTrue(source.contains("private void invalidateWorkspacePendingRepublishOnDisconnect()"));
         assertTrue(source.contains("private void invalidateWorkspacePendingRepublishForSnapshot() {\n        invalidateWorkspacePendingRepublish(false);"));
         assertTrue(source.contains("private void invalidateWorkspacePendingRepublishForSnapshot()"));
-        assertTrue(source.contains("if (\"Disconnected\".equals(reason)) {\n            workspaceConnectionWasConnected = false;\n            invalidateWorkspacePendingRepublishOnDisconnect();"));
+        assertTrue(source.contains("if (\"Disconnected\".equals(reason)) {\n            workspaceConnectionWasConnected = false;\n            workspaceRebaseDraft = true;\n            invalidateWorkspacePendingRepublishOnDisconnect();"));
         assertTrue(source.contains("if (workspacePendingRepublishInFlight != null) {\n            invalidateWorkspacePendingRepublishOnDisconnect();\n        }\n        requestWorkspaceSnapshot();"));
         assertTrue(source.contains("new PendingWorkspaceOperation(operationId, operation.baseSequence(),\n            operation.base(), operation.patches(), operation.desired(), operation.retainedBytes())"));
     }

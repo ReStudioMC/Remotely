@@ -382,6 +382,32 @@ public final class CoreGraphEditorSession {
         return mutateGraph(metadata::apply);
     }
 
+    public synchronized CoreGraphEditorSession setCommandMetadata(CommandGraphMetadata metadata, GraphDocument saved) {
+        requireCommand();
+        Objects.requireNonNull(metadata, "Command metadata is required");
+        requireGraphIdentity(graph, saved);
+        CommandGraphMetadata baseline = CommandGraphMetadata.from(saved);
+        return mutateGraph(current -> {
+            Map<String, Object> fields = new LinkedHashMap<>(current.unknown().fields());
+            editCommandField(fields, saved.unknown(), "commandLabel", metadata.commandLabel(), baseline.commandLabel());
+            editCommandField(fields, saved.unknown(), "structured", metadata.structured(), baseline.structured());
+            editCommandField(fields, saved.unknown(), "commandPaths", metadata.commandPaths(), baseline.commandPaths());
+            return new GraphDocument(current.schemaVersion(), current.resource(), current.revision(), current.catalogBinding(),
+                current.requiredCapabilities(), current.nodes(), current.connections(), current.passthroughs(), current.variables(),
+                current.functions(), OpaqueData.of(fields));
+        });
+    }
+
+    private static void editCommandField(Map<String, Object> fields, OpaqueData saved, String field, Object value, Object baseline) {
+        if (!Objects.equals(value, baseline)) {
+            fields.put(field, value);
+        } else if (saved.contains(field)) {
+            fields.put(field, saved.get(field));
+        } else {
+            fields.remove(field);
+        }
+    }
+
     public synchronized JsonValue.JsonObject canonicalPayload() {
         return kind == Kind.GRAPH ? GraphDocumentCodec.INSTANCE.encode(graph) : FunctionSourceDocumentCodec.INSTANCE.encode(source);
     }

@@ -158,7 +158,8 @@ public class ManagedResourceDesignerScreen extends FocusedJsonResourceDesignerSc
                 return;
             }
             FlowManager.ResourceReadLease lease = manager.snapshotResource(serverId, type, id);
-            if (lease == null || !resourceDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !resourceDraft.acknowledge(ticket, lease::materialize,
+                accepted -> resourceHistory().acceptSaved(accepted, ticket.sequence()))) {
                 resourceDraft.discard(ticket);
             }
         }));

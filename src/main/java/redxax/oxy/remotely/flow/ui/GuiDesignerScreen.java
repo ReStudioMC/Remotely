@@ -68,7 +68,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 
-
+import static redxax.oxy.remotely.flow.ui.FocusedJsonResourceDesignerScreen.materialIdentity;
 import static restudio.rescreen.config.Config.desktopMode;
 
 public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, ReSyncCollaborativeView, StudioCloseHandledScreen, StudioResourceRenameAware, CollaborativeSlotView, StudioSaveProvider {
@@ -202,13 +202,20 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private boolean closeCompleted;
     private boolean studioCloseNotified;
     private Runnable studioCloseHandler;
-    private final History<GuiSnapshot> history = history(this::createSnapshot, this::restoreSnapshot);
+    private final History<GuiSnapshot> history = documentHistory(this::createSnapshot, this::restoreSnapshot,
+        this::collaborationEditVersion, (current, saved) -> current.document().equals(saved.document()));
     private final HistoryRebaseCoordinator<GuiSnapshot> historyRebase;
     private volatile long collaborationLifecycle = 1L;
 
     @Override
     public JsonObject collaborationDocument() {
         return ReSyncCollaborationDocuments.from(gui);
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        GuiSnapshot saved = history.savedSnapshot();
+        return saved != null ? saved.document() : null;
     }
 
     @Override
@@ -228,21 +235,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
         long lifecycle = collaborationLifecycle;
         return guiDraft.requestProjection(ReSyncResourceType.GUI.typeId(), ReSyncResourceType.GUI.extractId(gui),
-            this::collaborationSource, projection -> completion.accept(collaborationSnapshot(lifecycle, projection)));
-    }
-
-    private GuiDefinition collaborationSource() {
-        GuiDefinition source = new GuiDefinition(gui.getId(), gui.getTitle(), gui.getRows());
-        source.setEnabled(gui.isEnabled());
-        source.setExtendToPlayerInventory(gui.isExtendToPlayerInventory());
-        List<GuiElement> elements = new ArrayList<>();
-        if (gui.getElements() != null) {
-            for (GuiElement element : gui.getElements()) {
-                elements.add(element != null ? element.copy() : null);
-            }
-        }
-        source.setElements(elements);
-        return source;
+            () -> gui.copy(), projection -> completion.accept(collaborationSnapshot(lifecycle, projection)));
     }
 
     private CollaborationDocumentSnapshot collaborationSnapshot(long lifecycle,
@@ -273,11 +266,20 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return guiDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && guiDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -325,44 +327,14 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         if (patches == null || patches.isEmpty()) {
             return;
         }
-        String guiId = gui.getId();
-        boolean guiEnabled = gui.isEnabled();
         historyRebase.request(patches, copiedPatches -> snapshot -> {
-            GuiDefinition historic = new GuiDefinition(guiId, snapshot.title, snapshot.rows);
-            historic.setEnabled(guiEnabled);
-            historic.setRows(snapshot.rows);
-            historic.setExtendToPlayerInventory(snapshot.extendToPlayerInventory);
-            historic.setElements(snapshot.elements);
-            JsonObject document = gson.fromJson(gson.toJson(ReSyncCollaborationDocuments.from(historic)), JsonObject.class);
-            if (document == null) {
-                document = new JsonObject();
-            }
+            JsonObject document = snapshot.document().deepCopy();
             FlowWorkspaceDocument.apply(document, copiedPatches);
-            GuiDefinition rebased = ReSyncCollaborationDocuments.gui(document);
-            JsonObject serialized = gson.fromJson(gson.toJson(ReSyncCollaborationDocuments.from(rebased)), JsonObject.class);
-            GuiDefinition stable = ReSyncCollaborationDocuments.gui(serialized);
-            return new GuiSnapshot(stable.getTitle(), stable.getRows(), stable.isExtendToPlayerInventory(),
-                stable.getElements(), snapshot.selectedIndex,
-                snapshot.placementTemplate != null ? snapshot.placementTemplate.copy() : null);
+            return new GuiSnapshot(document, snapshot.selectedIndex(), snapshot.placementTemplate());
         });
     }
 
-    private static class GuiSnapshot {
-        private final String title;
-        private final int rows;
-        private final boolean extendToPlayerInventory;
-        private final List<GuiElement> elements;
-        private final int selectedIndex;
-        private final Visual placementTemplate;
-
-        private GuiSnapshot(String title, int rows, boolean extendToPlayerInventory, List<GuiElement> elements, int selectedIndex, Visual placementTemplate) {
-            this.title = title;
-            this.rows = rows;
-            this.extendToPlayerInventory = extendToPlayerInventory;
-            this.elements = elements;
-            this.selectedIndex = selectedIndex;
-            this.placementTemplate = placementTemplate;
-        }
+    private record GuiSnapshot(JsonObject document, int selectedIndex, Visual placementTemplate) {
     }
 
     @Override
@@ -387,7 +359,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         OPEN_SCREENS.add(this);
         ensureGuiDefaults();
         this.guiDraft = new VersionedEditorDraft<>(this.gui, FlowSerializer::serializeGui, FlowSerializer::deserializeGui,
-            this::rebindGui, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            this::rebindGui, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), GuiDefinition::copy);
         this.historyRebase = new HistoryRebaseCoordinator<>(history,
             () -> serverId + ":" + gui.getId(), () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -971,7 +943,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             return;
         }
 
-        Visual visual = ensureVisual(selectedElement);
+        GuiElement inspectedElement = selectedElement;
+        Visual visual = ensureVisual(inspectedElement);
         if (!preserveInspectorActionMode) {
             inspectorActionMode = resolveActionMode(selectedElement);
         }
@@ -993,7 +966,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .forcePlaceholder(false)
             .size(rowWidth, ReSyncStudioPanelState.FIELD_HEIGHT)
             .onChange(text -> {
-                updateVisualName(visual, text);
+                updateVisualName(inspectedElement, text);
                 applySlotState();
             })
             .build();
@@ -1580,12 +1553,12 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             return;
         }
         Visual visual = ensureVisual(selectedElement);
-        if ((material == null && visual.getMaterial() == null)
-            || (material != null && material.equals(visual.getMaterial()))) {
+        if (sameMaterial(material, visual.getMaterial())) {
             return;
         }
         captureSnapshot();
-        visual.setMaterial(material);
+        String saved = storedText(optionalObject(savedElement(selectedElement), "visual"), "material");
+        visual.setMaterial(sameMaterial(material, saved) ? saved : material);
         placementTemplate = visual.copy();
         applySlotState();
         refreshMaterialSelector();
@@ -1649,13 +1622,14 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         if (selectedElement == null) {
             return;
         }
-        String next = command != null && !command.isBlank() ? command.trim() : null;
+        String next = commandValue(command);
         String current = selectedElement.getCommand();
-        if ((current == null && next == null) || (current != null && current.equals(next))) {
+        if (Objects.equals(commandValue(current), next)) {
             return;
         }
         captureSnapshot();
-        selectedElement.setCommand(next);
+        String saved = storedText(savedElement(selectedElement), "command");
+        selectedElement.setCommand(Objects.equals(commandValue(saved), next) ? saved : next);
         if (next != null) {
             inspectorActionMode = GuiActionMode.COMMAND;
             selectedElement.setFlowId(null);
@@ -2098,6 +2072,10 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             }
         }
         if (resizingElement != null) {
+            if (resizingElement.getSlots().size() == slots.size() && resizingElement.getSlots().containsAll(slots)) {
+                applySlotState();
+                return;
+            }
             captureSnapshot();
             resizingElement.setSlots(new ArrayList<>(slots));
             rebuildGrid();
@@ -2300,7 +2278,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, ReSyncResourceType.GUI.typeId(), ticket.id()) : null;
-            if (lease == null || !guiDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !guiDraft.acknowledge(ticket, lease::materialize,
+                accepted -> history.acceptSaved(new GuiSnapshot(ReSyncCollaborationDocuments.from(accepted), -1, null), ticket.sequence()))) {
                 guiDraft.discard(ticket);
             }
         }));
@@ -2334,17 +2313,56 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             return;
         }
         captureSnapshot();
-        gui.setTitle(title);
+        gui.setTitle(next.isEmpty() ? blankRepresentation(storedText(collaborationBaseline(), "title")) : next);
     }
 
-    private void updateVisualName(Visual visual, String name) {
+    private void updateVisualName(GuiElement element, String name) {
+        Visual visual = ensureVisual(element);
         String current = visual.getName() != null ? visual.getName() : "";
         String next = name != null ? name : "";
         if (current.equals(next)) {
             return;
         }
         captureSnapshot();
-        visual.setName(name);
+        String saved = storedText(optionalObject(savedElement(element), "visual"), "name");
+        visual.setName(next.isEmpty() ? blankRepresentation(saved) : next);
+    }
+
+    private JsonObject savedElement(GuiElement element) {
+        JsonObject saved = collaborationBaseline();
+        JsonElement elements = saved != null ? saved.get("elements") : null;
+        if (elements == null || !elements.isJsonArray()) {
+            return null;
+        }
+        List<Integer> slots = element.getSlots();
+        for (JsonElement candidate : elements.getAsJsonArray()) {
+            if (!candidate.isJsonObject()) continue;
+            JsonObject item = candidate.getAsJsonObject();
+            JsonArray savedSlots = item.getAsJsonArray("slots");
+            if (savedSlots != null && savedSlots.size() == slots.size()
+                && savedSlots.asList().stream().allMatch(slot -> slots.contains(slot.getAsInt()))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    private static String storedText(JsonObject object, String key) {
+        JsonElement value = object != null ? object.get(key) : null;
+        return value != null && value.isJsonPrimitive() ? value.getAsString() : null;
+    }
+
+    private static String blankRepresentation(String saved) {
+        return saved == null ? null : "";
+    }
+
+    private static boolean sameMaterial(String first, String second) {
+        return Objects.equals(first, second)
+            || first != null && second != null && materialIdentity(first).equals(materialIdentity(second));
+    }
+
+    private static String commandValue(String value) {
+        return value != null && !value.isBlank() ? value.trim() : null;
     }
 
     private void updateModelData(Visual visual, String text) {
@@ -2388,26 +2406,9 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private GuiSnapshot createSnapshot() {
-        List<GuiElement> copiedElements = new ArrayList<>();
-        if (gui.getElements() != null) {
-            for (GuiElement element : gui.getElements()) {
-                if (element != null) {
-                    copiedElements.add(element.copy());
-                }
-            }
-        }
-        int selectedIndex = -1;
-        if (selectedElement != null && gui.getElements() != null) {
-            selectedIndex = gui.getElements().indexOf(selectedElement);
-        }
-        return new GuiSnapshot(
-            gui.getTitle(),
-            gui.getRows(),
-            gui.isExtendToPlayerInventory(),
-            copiedElements,
-            selectedIndex,
-            placementTemplate != null ? placementTemplate.copy() : null
-        );
+        int selectedIndex = selectedElement != null && gui.getElements() != null
+            ? gui.getElements().indexOf(selectedElement) : -1;
+        return new GuiSnapshot(collaborationDocument(), selectedIndex, placementTemplate != null ? placementTemplate.copy() : null);
     }
 
     private void captureSnapshot() {
@@ -2416,21 +2417,21 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void restoreSnapshot(GuiSnapshot snapshot) {
+        if (history.isRestoring()) {
+            guiDraft.markMutation();
+        }
         renderItems.clear();
-        gui.setTitle(snapshot.title);
-        gui.setRows(snapshot.rows);
-        gui.setExtendToPlayerInventory(snapshot.extendToPlayerInventory);
-        List<GuiElement> restoredElements = new ArrayList<>();
-        for (GuiElement element : snapshot.elements) {
-            restoredElements.add(element.copy());
+        GuiDefinition restored = ReSyncCollaborationDocuments.gui(snapshot.document());
+        gui.setTitle(restored.getTitle());
+        gui.setRows(restored.getRows());
+        gui.setExtendToPlayerInventory(restored.isExtendToPlayerInventory());
+        List<GuiElement> elements = restored.getElements();
+        gui.setElements(elements);
+        int selectedIndex = snapshot.selectedIndex();
+        selectedElement = selectedIndex >= 0 && selectedIndex < elements.size() ? elements.get(selectedIndex) : null;
+        if (snapshot.placementTemplate() != null) {
+            placementTemplate = snapshot.placementTemplate().copy();
         }
-        gui.setElements(restoredElements);
-        if (snapshot.selectedIndex >= 0 && snapshot.selectedIndex < restoredElements.size()) {
-            selectedElement = restoredElements.get(snapshot.selectedIndex);
-        } else {
-            selectedElement = null;
-        }
-        placementTemplate = snapshot.placementTemplate != null ? snapshot.placementTemplate.copy() : new Visual("PAPER", "Item");
         if (guiTitleInput != null) {
             guiTitleInput.setText(gui.getTitle() != null ? gui.getTitle() : "");
         }

@@ -79,13 +79,18 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private boolean closeCompleted;
     private boolean studioCloseNotified;
     private boolean applyingCollaboration;
-    private final History<JsonObject> history = history(() -> collaborationDocument().deepCopy(), this::restoreCollaborationDocument);
+    private final History<JsonObject> history = documentHistory(this::collaborationDocument, this::restoreCollaborationDocument, this::collaborationEditVersion);
     private final HistoryRebaseCoordinator<JsonObject> historyRebase;
     private volatile long collaborationLifecycle = 1L;
 
     @Override
     public JsonObject collaborationDocument() {
         return ReSyncCollaborationDocuments.from(tab);
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        return history.savedSnapshot();
     }
 
     @Override
@@ -105,10 +110,10 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
         long lifecycle = collaborationLifecycle;
         return tabDraft.requestProjection(ReSyncResourceType.TAB.typeId(), ReSyncResourceType.TAB.extractId(tab),
-            this::collaborationSource, projection -> completion.accept(collaborationSnapshot(lifecycle, projection)));
+            () -> copyDocument(tab), projection -> completion.accept(collaborationSnapshot(lifecycle, projection)));
     }
 
-    private TabDefinition collaborationSource() {
+    private static TabDefinition copyDocument(TabDefinition tab) {
         TabDefinition source = new TabDefinition();
         source.setId(tab.getId());
         source.setEnabled(tab.isEnabled());
@@ -142,11 +147,20 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return tabDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && tabDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -192,6 +206,9 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void restoreCollaborationDocument(JsonObject document) {
+        if (history.isRestoring()) {
+            tabDraft.markMutation();
+        }
         TabDefinition incoming = ReSyncCollaborationDocuments.tab(document);
         ReSyncCollaborationDocuments.copy(tab, incoming);
         buildInspectorPanel();
@@ -229,7 +246,7 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         this.autoResizeContainers = false;
         ensureDefaults();
         this.tabDraft = new VersionedEditorDraft<>(this.tab, FlowSerializer::serializeTab, FlowSerializer::deserializeTab,
-            this::rebindTab, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            this::rebindTab, this::failSnapshot, () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), TabDesignerScreen::copyDocument);
         this.historyRebase = new HistoryRebaseCoordinator<>(history,
             () -> serverId + ":" + (tab != null ? tab.getId() : ""), () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -855,7 +872,8 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, ReSyncResourceType.TAB.typeId(), ticket.id()) : null;
-            if (lease == null || !tabDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !tabDraft.acknowledge(ticket, lease::materialize,
+                accepted -> history.acceptSaved(ReSyncCollaborationDocuments.from(accepted), ticket.sequence()))) {
                 tabDraft.discard(ticket);
             }
         }));

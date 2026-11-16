@@ -4,6 +4,7 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncResourceCreator;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import redxax.oxy.remotely.data.flow.AutomationDefinitionDraft;
@@ -663,15 +664,22 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             ? GSON.fromJson(document.getAsJsonObject("components"), Map.class) : Map.of();
         String material = "item".equals(AutomationDefinitionDraft.text(type, document, "scopeKind"))
             ? AutomationDefinitionDraft.text(type, document, "scopeValue") : "";
+        VersionedEditorDraft<JsonObject> editor = draft;
         componentEditor.open(new ItemComponentEditorPanel.Model(name(document, currentId()), material, scope,
-            components, false, snapshot -> {
-                document.add("scope", snapshot.scope());
-                document.add("components", GSON.toJsonTree(snapshot.components()).getAsJsonObject());
-                rawValues.put("scopeKind", AutomationDefinitionDraft.text(type, document, "scopeKind"));
-                rawValues.put("scopeValue", AutomationDefinitionDraft.text(type, document, "scopeValue"));
-                draft.markMutation();
-                updateActionState();
-            }, ignored -> {}, this::rebuildForm));
+            components, false, snapshot -> updateComponentBuilderDraft(editor, snapshot), ignored -> {}, this::rebuildForm));
+    }
+
+    private void updateComponentBuilderDraft(VersionedEditorDraft<JsonObject> editor, ItemComponentEditorPanel.Snapshot snapshot) {
+        if (editor != draft || editor.defer(() -> updateComponentBuilderDraft(editor, snapshot))) return;
+        JsonObject scope = snapshot.scope();
+        JsonElement components = GSON.toJsonTree(snapshot.components());
+        if (Objects.equals(document.get("scope"), scope) && Objects.equals(document.get("components"), components)) return;
+        document.add("scope", scope);
+        document.add("components", components);
+        rawValues.put("scopeKind", AutomationDefinitionDraft.text(type, document, "scopeKind"));
+        rawValues.put("scopeValue", AutomationDefinitionDraft.text(type, document, "scopeValue"));
+        editor.markMutation();
+        updateActionState();
     }
 
     private String componentBuilderComponentSummary() {
@@ -970,6 +978,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
 
     private JsonObject materializeRawDocument() {
         JsonObject candidate = document.deepCopy();
+        if (AutomationDefinitionDraft.COMPONENT_BUILDER.equals(type) && !candidate.has("components")) {
+            candidate.add("components", new JsonObject());
+        }
         if (creating) {
             candidate.addProperty("id", currentId());
         }
@@ -2115,7 +2126,24 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     }
 
     private boolean dirty() {
-        return document != null && (baselineDocument == null || !document.equals(baselineDocument));
+        return draftChanged(type, document, baselineDocument, rawValues, baselineValues);
+    }
+
+    private static boolean draftChanged(String type, JsonObject document, JsonObject baseline,
+                                        Map<String, String> values, Map<String, String> savedValues) {
+        if (document == null) return false;
+        if (baseline == null) return true;
+        if (!values.equals(savedValues) && (values.size() != savedValues.size() || values.entrySet().stream()
+            .anyMatch(entry -> !entry.getValue().trim().equals(savedValues.getOrDefault(entry.getKey(), "").trim())))) {
+            return true;
+        }
+        return AutomationDefinitionDraft.COMPONENT_BUILDER.equals(type)
+            && !Objects.equals(componentEntries(document), componentEntries(baseline));
+    }
+
+    private static JsonElement componentEntries(JsonObject document) {
+        JsonElement entries = document.get("components");
+        return entries instanceof JsonObject components && components.isEmpty() ? null : entries;
     }
 
     private String currentId() {
@@ -2506,7 +2534,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         }
 
         private boolean dirty() {
-            return !rawValues.equals(baselineValues);
+            return draftChanged(type, document, baselineDocument, rawValues, baselineValues);
         }
     }
 

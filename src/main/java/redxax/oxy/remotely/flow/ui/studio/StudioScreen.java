@@ -2323,6 +2323,12 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (fullEditor) {
             collapseStudioContentBrowser();
         }
+        StudioDocument existing = findStudioDocument(ReSyncProjectMetadata.resourceKey(type, id));
+        if (existing != null && (!fullEditor || isStudioDocumentDirty(existing)
+            || existing.view() instanceof ScreenBackedStudioView mounted && mounted.fullEditor())) {
+            selectStudioDocument(existing.key());
+            return;
+        }
         if (ReSyncResourceDragPayload.GUI.equals(type)) {
             if (!openStudioResourceSnapshot(type, id, manager.getGuiName(studioServerId(), id), fullEditor, fullEditor)) {
                 manager.openGuiDesigner(studioServerId(), null, id, this, fullEditor);
@@ -2786,7 +2792,7 @@ public class StudioScreen extends StudioInfiniteScreen {
                         "revision", document.coreSession().revision(), "replaceRequested", replaceExisting);
                     return;
                 }
-                if (replaceExisting) {
+                if (replaceExisting && !isStudioDocumentDirty(document)) {
                     if (document.view() != null) {
                         document.view().closed();
                     }
@@ -3655,7 +3661,9 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (activeStudioDocument.coreSession() != null) {
             applyCoreCommandInteraction(draft);
         } else if (activeStudioDocument.graph() != null) {
-            applyStudioCollaborationInteraction(() -> applyCommandContext(activeStudioDocument.graph(), draft));
+            if (!normalizeCommandLabel(draft.command).isBlank()) {
+                applyCommandDraft(activeStudioDocument.graph(), draft);
+            }
         } else {
             return;
         }
@@ -3667,10 +3675,8 @@ public class StudioScreen extends StudioInfiniteScreen {
     protected void applyCoreCommandInteraction(CommandBindingContext context) {
     }
 
-    protected void applyStudioCollaborationInteraction(Runnable mutation) {
-        if (mutation != null) {
-            mutation.run();
-        }
+    protected void applyCommandDraft(FlowGraph target, CommandBindingContext draft) {
+        applyCommandContext(target, draft);
     }
 
     protected List<String> collectCommandPathDraft() {
@@ -3960,6 +3966,10 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected void selectStudioDocument(String key) {
+        if (deferStudioDocumentSelection(key)) {
+            retainVisibleStudioDocument();
+            return;
+        }
         StudioDocument document = findStudioDocument(key);
         if (document == null) {
             clearActiveStudioDocument();
@@ -4130,8 +4140,16 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     public void openStudioHome() {
         if (!studioMode) return;
+        if (deferStudioDocumentSelection("")) {
+            retainVisibleStudioDocument();
+            return;
+        }
         clearActiveStudioDocument();
         if (studioTabsManager != null) studioTabsManager.clearActiveTab();
+    }
+
+    protected boolean deferStudioDocumentSelection(String key) {
+        return false;
     }
 
     protected void beforeClearActiveStudioDocument() {

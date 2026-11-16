@@ -120,6 +120,11 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     @Override
+    public JsonObject collaborationBaseline() {
+        return screen instanceof ReSyncCollaborativeView collaborative ? collaborative.collaborationBaseline() : null;
+    }
+
+    @Override
     public boolean requestCollaborationDocument(Consumer<CollaborationDocumentSnapshot> completion) {
         if (completion == null || !(screen instanceof ReSyncCollaborativeView collaborative)) {
             return ReSyncCollaborativeView.super.requestCollaborationDocument(completion);
@@ -130,11 +135,17 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         if (screen instanceof ReSyncCollaborativeView collaborative) {
-            return collaborative.applyCollaborationDocument(document, patches,
+            return collaborative.applyCollaborationDocument(document, patches, expectedEditVersion,
                 result -> completion.accept(result.ownedBy(this)));
         }
         ReSyncCollaborativeView.completeApply(completion, new CollaborationDocumentApplyResult(this,

@@ -37,6 +37,7 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
         "minecraft:lava", "minecraft:in_fire", "minecraft:on_fire", "minecraft:fall", "minecraft:drown", "minecraft:explosion", "minecraft:mob_attack",
         "minecraft:player_attack", "minecraft:arrow", "minecraft:trident", "minecraft:magic", "minecraft:wither", "minecraft:generic"
     );
+    private static final String FIRST_LOOT_ENTRY_PATH = "pools.0.entries.";
     private static final int LOOT_SLOT_SIZE = 20;
     private static final int LOOT_SLOT_GAP = 2;
     private static final int LOOT_GRID_PADDING = 8;
@@ -65,7 +66,7 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
         super(owner, ReSyncResourceDragPayload.LOOT_TABLE, resourceId, resource, serverId, parent);
         ensureTriggerObject();
         if (VAULT_OPEN_EVENT.equalsIgnoreCase(triggerEvent())) {
-            ensureVaultTriggerDefaults();
+            applyVaultTriggerDefaults(this.resource.getAsJsonObject("trigger"));
         }
         ensureRecipeItemCatalogLoaded();
     }
@@ -73,6 +74,39 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
     @Override
     protected boolean hasResourceHistory() {
         return true;
+    }
+
+    @Override
+    protected boolean sameResourceContent(JsonObject current, JsonObject saved) {
+        return current.equals(saved) || lootContent(current).equals(lootContent(saved));
+    }
+
+    private JsonObject lootContent(JsonObject source) {
+        JsonObject loot = source.deepCopy();
+        if (loot.get("trigger") instanceof JsonObject trigger) {
+            if ("false".equalsIgnoreCase(jsonText(trigger, "overrideDrops"))) trigger.remove("overrideDrops");
+            for (String field : List.of("target", "tool", "entity")) {
+                if (jsonText(trigger, field).isBlank()) trigger.remove(field);
+            }
+        }
+        if (loot.get("pools") instanceof JsonArray pools) {
+            for (JsonElement element : pools) {
+                if (!(element instanceof JsonObject pool)) continue;
+                omitDefaultOne(pool, "rolls");
+                if (!(pool.get("entries") instanceof JsonArray entries)) continue;
+                if (entries.isEmpty()) pool.remove("entries");
+                for (JsonElement value : entries) {
+                    if (value instanceof JsonObject entry) {
+                        normalizeMaterial(entry, "item");
+                        omitDefaultOne(entry, "weight");
+                    }
+                }
+            }
+            if (pools.isEmpty() || pools.size() == 1 && pools.get(0) instanceof JsonObject pool && pool.isEmpty()) {
+                loot.remove("pools");
+            }
+        }
+        return loot;
     }
 
     @Override
@@ -201,11 +235,6 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
     @Override
     protected boolean toggleField(String field) {
         return super.toggleField(field) || "trigger.overrideDrops".equals(field);
-    }
-
-    @Override
-    protected boolean defaultToggleValue(String field) {
-        return "trigger.overrideDrops".equals(field) || super.defaultToggleValue(field);
     }
 
     @Override
@@ -499,11 +528,12 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
             return false;
         }
         slotCollaboration.markLocalInteraction();
-        selectedLootEntryIndex = slot.entryIndex();
-        ensureLootEntry(slot.entryIndex());
-        lootHighlightNonce++;
+        if (slot.entryIndex() < lootEntryCount()) {
+            selectedLootEntryIndex = slot.entryIndex();
+            lootHighlightNonce++;
+            reloadFields();
+        }
         showRecipeMaterialSelector(lootEntryField(slot.entryIndex(), "item"), mouseX, mouseY);
-        reloadFields();
         return true;
     }
 
@@ -584,26 +614,41 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
         return firstLootEntries().size();
     }
 
-    protected void ensureLootEntry(int index) {
-        if (index < 0) {
+    @Override
+    protected void applyRecipeItemSelection(String field, String value) {
+        if (!field.startsWith(FIRST_LOOT_ENTRY_PATH) || !field.endsWith(".item")) {
+            super.applyRecipeItemSelection(field, value);
+            return;
+        }
+        int index = Integer.parseInt(field.substring(FIRST_LOOT_ENTRY_PATH.length(), field.length() - ".item".length()));
+        if (index < lootEntryCount()) {
+            if (value != null && materialIdentity(value).equals(materialIdentity(jsonPathText(field)))) return;
+            super.applyRecipeItemSelection(field, value);
+            return;
+        }
+        if (!isRealOption(value) || value.isBlank() || "none".equalsIgnoreCase(value)
+            || deferResourceMutation(() -> applyRecipeItemSelection(field, value))) {
             return;
         }
         captureResourceSnapshot();
         JsonArray entries = firstLootEntryArray(true);
-        while (entries.size() <= index) {
-            JsonObject entry = new JsonObject();
-            entry.addProperty("item", "minecraft:stone");
-            entry.addProperty("minAmount", 1);
-            entry.addProperty("maxAmount", 1);
-            entry.addProperty("weight", 1);
-            entry.addProperty("chance", 100);
-            entries.add(entry);
-        }
+        if (entries == null) return;
+        JsonObject entry = new JsonObject();
+        entry.addProperty("item", value);
+        entry.addProperty("minAmount", 1);
+        entry.addProperty("maxAmount", 1);
+        entry.addProperty("weight", 1);
+        entry.addProperty("chance", 100);
+        selectedLootEntryIndex = entries.size();
+        entries.add(entry);
+        lootHighlightNonce++;
+        reloadFields();
     }
 
     protected void deleteLootEntry(int index) {
         JsonArray entries = firstLootEntryArray(false);
-        if (entries == null || index < 0 || index >= entries.size()) {
+        if (entries == null || index < 0 || index >= entries.size()
+            || deferResourceMutation(() -> deleteLootEntry(index))) {
             return;
         }
         captureResourceSnapshot();
@@ -708,18 +753,25 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
     }
 
     protected void ensureVaultTriggerDefaults() {
-        String target = jsonPathText("trigger.target");
-        if (VAULT_TARGET_OPTIONS.stream().noneMatch(option -> option.equalsIgnoreCase(target))) {
-            putJsonPathText("trigger.target", VAULT_TARGET_OPTIONS.getFirst());
+        if (!deferResourceMutation(this::ensureVaultTriggerDefaults)) {
+            applyVaultTriggerDefaults(ensureJsonPathObject("trigger"));
         }
-        String key = jsonPathText("trigger.tool");
+    }
+
+    private void applyVaultTriggerDefaults(JsonObject trigger) {
+        String target = jsonText(trigger, "target");
+        if (VAULT_TARGET_OPTIONS.stream().noneMatch(option -> option.equalsIgnoreCase(target))) {
+            trigger.addProperty("target", VAULT_TARGET_OPTIONS.getFirst());
+        }
+        String key = jsonText(trigger, "tool");
         if (key.isBlank() || "none".equalsIgnoreCase(key) || isDamageTypeToolValue(key)) {
-            if ("normal".equalsIgnoreCase(jsonPathText("trigger.target"))) {
-                putJsonPathText("trigger.tool", NORMAL_VAULT_KEY);
-            } else if ("ominous".equalsIgnoreCase(jsonPathText("trigger.target"))) {
-                putJsonPathText("trigger.tool", OMINOUS_VAULT_KEY);
+            String selected = jsonText(trigger, "target");
+            if ("normal".equalsIgnoreCase(selected)) {
+                trigger.addProperty("tool", NORMAL_VAULT_KEY);
+            } else if ("ominous".equalsIgnoreCase(selected)) {
+                trigger.addProperty("tool", OMINOUS_VAULT_KEY);
             } else {
-                putJsonPathText("trigger.tool", "");
+                trigger.remove("tool");
             }
         }
     }
@@ -795,7 +847,7 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
     }
 
     protected String lootEntryField(int index, String field) {
-        return "pools.0.entries." + index + "." + field;
+        return FIRST_LOOT_ENTRY_PATH + index + "." + field;
     }
 
     protected List<String> lootTableFields() {

@@ -65,14 +65,14 @@ class StudioScreenIntegrationStaticTest {
     void coreCommandSettingsUseCanonicalMetadataBeforeLegacyDependencies() throws IOException {
         String source = Files.readString(SOURCE);
         String build = section(source, "protected void buildCommandResourcePanel()", "protected void buildScoreboardResourcePanel");
-        String apply = section(source, "private void applyCommandInteraction", "protected void applyStudioCollaborationInteraction");
+        String apply = section(source, "private void applyCommandInteraction", "protected List<String> collectCommandPathDraft");
 
         assertTrue(build.contains("CoreGraphEditorSession coreSession = activeStudioDocument.coreSession()"));
         assertTrue(build.contains("commandContext(coreSession.commandMetadata())"));
         assertTrue(build.indexOf("coreSession.commandMetadata()") < build.indexOf("FlowManager manager"));
         assertTrue(apply.contains("activeStudioDocument.coreSession() != null"));
         assertTrue(apply.contains("applyCoreCommandInteraction(draft)"));
-        assertTrue(apply.indexOf("applyCoreCommandInteraction(draft)") < apply.indexOf("applyStudioCollaborationInteraction"));
+        assertTrue(apply.indexOf("applyCoreCommandInteraction(draft)") < apply.indexOf("applyCommandDraft(activeStudioDocument.graph(), draft)"));
         assertFalse(apply.substring(0, apply.indexOf("activeStudioDocument.coreSession() != null"))
             .contains("activeStudioDocument.graph()"));
     }

@@ -116,6 +116,8 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private final Map<String, CodeEditorWidget> resourceCodeFieldInputs = new LinkedHashMap<>();
     private final Map<String, ToggleWidget> resourceToggleFieldInputs = new LinkedHashMap<>();
     private final Map<String, DropDownWidget<String>> resourceDropdownFieldInputs = new LinkedHashMap<>();
+    private boolean syncingResourceDropdown;
+    private final Set<String> pendingBindingFields = new HashSet<>();
     private final Map<String, AnimatedWidget> resourceSelectorButtons = new LinkedHashMap<>();
     private final Map<String, ItemSelection> resourceItemSelections = new LinkedHashMap<>();
     private final Map<String, AnimatedWidget> resourcePanelRows = new LinkedHashMap<>();
@@ -139,8 +141,9 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private boolean resourceRebindPending;
     private volatile long resourceLifecycle = 1L;
     private boolean resourceDisposed;
-    protected final StudioScreen.History<String> resourceEditHistory = history(this::resourceSnapshot, this::restoreResourceSnapshot);
-    private final HistoryRebaseCoordinator<String> resourceHistoryRebase;
+    protected final StudioScreen.History<JsonObject> resourceEditHistory = documentHistory(
+        () -> resource.deepCopy(), this::restoreResourceSnapshot, this::collaborationEditVersion, this::sameResourceContent);
+    private final HistoryRebaseCoordinator<JsonObject> resourceHistoryRebase;
 
     protected record ResourcePanelSection(String title, List<String> fields) {
     }
@@ -157,7 +160,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         this.host = owner != null ? owner : parent instanceof StudioScreen screen ? screen : null;
         this.resourceDraft = new VersionedEditorDraft<>(this.resource, JsonObject::toString,
             payload -> gson.fromJson(payload, JsonObject.class), this::rebindResource, this::failSnapshot,
-            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), JsonObject::deepCopy);
         this.resourceHistoryRebase = new HistoryRebaseCoordinator<>(resourceEditHistory,
             () -> type + ":" + serverId + ":" + id, this::resourceLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -168,9 +171,38 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         return false;
     }
 
+    protected boolean sameResourceContent(JsonObject current, JsonObject saved) {
+        return current.equals(saved);
+    }
+
+    protected static String materialIdentity(String value) {
+        String normalized = value.strip().toLowerCase(Locale.ROOT);
+        String bare = normalized.startsWith("minecraft:") ? normalized.substring("minecraft:".length()) : normalized;
+        return bare.matches("[a-z0-9_]+") ? "minecraft:" + bare : value;
+    }
+
+    protected static void normalizeMaterial(JsonObject item, String key) {
+        JsonElement material = item.get(key);
+        if (material != null && material.isJsonPrimitive() && material.getAsJsonPrimitive().isString()) {
+            item.addProperty(key, materialIdentity(material.getAsString()));
+        }
+    }
+
+    protected static void omitDefaultOne(JsonObject item, String key) {
+        JsonElement amount = item.get(key);
+        if (amount != null && amount.isJsonPrimitive() && "1".equals(amount.getAsString())) {
+            item.remove(key);
+        }
+    }
+
     @Override
     public JsonObject collaborationDocument() {
         return resource.deepCopy();
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        return resourceEditHistory.savedSnapshot();
     }
 
     @Override
@@ -217,11 +249,20 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = resourceLifecycle;
         return resourceDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && resourceDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -262,16 +303,13 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     @Override
     public void rebaseCollaborationHistory(List<WorkspacePatch<JsonElement>> patches) {
-        if (!hasResourceHistory() || patches == null || patches.isEmpty()) {
+        if (patches == null || patches.isEmpty()) {
             return;
         }
         resourceHistoryRebase.request(patches, copiedPatches -> snapshot -> {
-            JsonObject historic = gson.fromJson(gson.toJson(snapshot), JsonObject.class);
-            if (historic == null) {
-                historic = new JsonObject();
-            }
+            JsonObject historic = snapshot.deepCopy();
             FlowWorkspaceDocument.apply(historic, copiedPatches);
-            return gson.toJson(gson.fromJson(gson.toJson(historic), JsonObject.class));
+            return historic;
         });
     }
 
@@ -281,9 +319,8 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             rebaseCollaborationHistory(patches);
             return;
         }
-        if (!hasResourceHistory() || patches == null || patches.isEmpty()) return;
-        resourceHistoryRebase.request(patches, ignored -> snapshot -> gson.toJson(rebaseHologramHistory(
-            gson.fromJson(snapshot, JsonObject.class), before, after, "")));
+        if (patches == null || patches.isEmpty()) return;
+        resourceHistoryRebase.request(patches, ignored -> snapshot -> rebaseHologramHistory(snapshot, before, after, "").getAsJsonObject());
     }
 
     private static JsonElement rebaseHologramHistory(JsonElement historic, JsonElement before, JsonElement after, String field) {
@@ -429,7 +466,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         id = newId;
     }
 
-    public StudioScreen.History<String> resourceHistory() {
+    public StudioScreen.History<JsonObject> resourceHistory() {
         return resourceEditHistory;
     }
 
@@ -438,10 +475,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     protected boolean usesMessageLog() {
         return false;
-    }
-
-    private String resourceSnapshot() {
-        return gson.toJson(resource);
     }
 
     protected void captureResourceSnapshot() {
@@ -469,15 +502,17 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         if (resourceDraft.defer(mutation)) {
             return true;
         }
+        if (resourceEditHistory.savedSnapshot() == null && !resourceEditHistoryBatch) {
+            resourceEditHistory.clear();
+        }
         resourceDraft.markMutation();
         return false;
     }
 
-    private void restoreResourceSnapshot(String snapshot) {
-        if (deferResourceMutation(() -> restoreResourceSnapshot(snapshot))) {
+    private void restoreResourceSnapshot(JsonObject restored) {
+        if (deferResourceMutation(() -> restoreResourceSnapshot(restored))) {
             return;
         }
-        JsonObject restored = gson.fromJson(snapshot, JsonObject.class);
         List<String> keys = resource.entrySet().stream().map(Map.Entry::getKey).toList();
         for (String key : keys) {
             resource.remove(key);
@@ -487,6 +522,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 resource.add(entry.getKey(), entry.getValue().deepCopy());
             }
         }
+        pendingBindingFields.clear();
         onResourceSnapshotRestored();
         reloadFields();
     }
@@ -561,6 +597,13 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
+        settleResourceDraft();
+        int text = ThemeManager.getColor(ThemeColor.text);
+        int muted = ThemeManager.getColor(ThemeColor.textDark);
+        renderPreviewCanvas(context, mouseX, mouseY, text, muted);
+    }
+
+    protected final void settleResourceDraft() {
         resourceHistoryRebase.drain();
         resourceDraft.drain();
         if (resourceRebindPending && resourceDraft.isSettled()) {
@@ -571,9 +614,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 refreshBindingWidgets();
             }
         }
-        int text = ThemeManager.getColor(ThemeColor.text);
-        int muted = ThemeManager.getColor(ThemeColor.textDark);
-        renderPreviewCanvas(context, mouseX, mouseY, text, muted);
     }
 
     private void renderPreviewCanvas(IDrawContext context, int mouseX, int mouseY, int text, int muted) {
@@ -672,7 +712,8 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, type, ticket.id()) : null;
-            if (lease == null || !resourceDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !resourceDraft.acknowledge(ticket, lease::materialize,
+                accepted -> resourceEditHistory.acceptSaved(accepted, ticket.sequence()))) {
                 resourceDraft.discard(ticket);
             }
         }));
@@ -933,7 +974,12 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             List<String> options = selectorOptions(entry.getKey());
             String value = resolveSelectedOption(options, jsonPathText(entry.getKey()));
             if (dropdown != null && !Objects.equals(dropdown.getSelectedItem(), value)) {
-                dropdown.setSelectedItem(value);
+                syncingResourceDropdown = true;
+                try {
+                    dropdown.setSelectedItem(value);
+                } finally {
+                    syncingResourceDropdown = false;
+                }
             }
         }
         for (Map.Entry<String, AnimatedWidget> entry : resourceSelectorButtons.entrySet()) {
@@ -1082,6 +1128,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .selectedItem(selected)
             .size(rowWidth, ReSyncStudioPanelState.FIELD_HEIGHT)
             .onSelectionChanged(value -> {
+                if (syncingResourceDropdown) return;
                 putJsonText(field, value);
                 onDropdownSelectionChanged(field, value);
                 if (rebuildOnSelection(field)) {
@@ -1112,26 +1159,18 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         CompactBindingWidget widget = new CompactBindingWidget.Builder(
             hostScreen(),
             List.of("None", "Function"),
-            () -> jsonPathHas(field) ? "Function" : "None",
-            mode -> {
-                if ("Function".equals(mode)) {
-                    ensureFunctionCall(field);
-                } else {
-                    removeJsonPath(field);
-                }
-                refreshResourcePanelFields();
-            },
-            () -> jsonPathHas(field) ? functionOptions() : List.of("none"),
+            () -> functionBindingSelected(field) ? "Function" : "None",
+            mode -> selectBinding(field, "Function".equals(mode), true),
+            () -> functionBindingSelected(field) ? functionOptions() : List.of("none"),
             () -> jsonPathTextRaw(field + ".functionId"),
             value -> {
-                ensureFunctionCall(field);
-                putFunctionIdPathText(field + ".functionId", value);
+                putJsonText(field + ".functionId", value);
                 refreshResourcePanelFields();
             },
             () -> compactFunctionBindingInputs(field, runtimeFunctionShape(field)),
             () -> openFunctionBinding(field)
         )
-            .createAction("Create New", () -> jsonPathHas(field), () -> createFunctionBindingTarget(field, runtimeFunctionShape(field)))
+            .createAction("Create New", () -> functionBindingSelected(field), () -> createFunctionBindingTarget(field, runtimeFunctionShape(field)))
             .animationKey("json." + type + "." + field)
             .size(rowWidth, 18)
             .entranceAnimation(false)
@@ -1208,15 +1247,8 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         CompactBindingWidget widget = new CompactBindingWidget.Builder(
             hostScreen(),
             List.of("None", "Flow"),
-            () -> hasConfiguredJsonText(field) ? "Flow" : "None",
-            mode -> {
-                if ("Flow".equals(mode)) {
-                    ensureJsonPathText(field, "");
-                } else {
-                    putJsonText(field, "");
-                }
-                refreshResourcePanelFields();
-            },
+            () -> flowBindingSelected(field) ? "Flow" : "None",
+            mode -> selectBinding(field, "Flow".equals(mode), false),
             this::flowOptions,
             () -> jsonPathTextRaw(field),
             value -> {
@@ -1233,7 +1265,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 }
             }
         )
-            .createAction("Create New", () -> hasConfiguredJsonText(field), () -> createFlowBindingTarget(field))
+            .createAction("Create New", () -> flowBindingSelected(field), () -> createFlowBindingTarget(field))
             .animationKey("json." + type + "." + field)
             .size(rowWidth, 18)
             .entranceAnimation(false)
@@ -1241,6 +1273,29 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         resourceBindingWidgets.add(widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
+    }
+
+    private boolean functionBindingSelected(String field) {
+        return pendingBindingFields.contains(field) || jsonPathHas(field);
+    }
+
+    private boolean flowBindingSelected(String field) {
+        return pendingBindingFields.contains(field) || hasConfiguredJsonText(field);
+    }
+
+    private void selectBinding(String field, boolean selected, boolean function) {
+        if (resourceDraft.defer(() -> selectBinding(field, selected, function))) return;
+        if (selected) {
+            pendingBindingFields.add(field);
+        } else {
+            pendingBindingFields.remove(field);
+            if (function ? jsonPathHas(field) : hasConfiguredJsonText(field)) {
+                if (deferResourceMutation(() -> selectBinding(field, false, function))) return;
+                captureResourceSnapshot();
+                removeJsonPath(field);
+            }
+        }
+        refreshResourcePanelFields();
     }
 
     protected void refreshBindingWidgets() {
@@ -2485,6 +2540,11 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             putFunctionIdPathText(field, value);
             return;
         }
+        JsonElement saved = jsonPathElement(resourceEditHistory.savedSnapshot(), field);
+        if (saved != null && saved.isJsonPrimitive() && saved.getAsString().equals(value)) {
+            putJsonPathElement(field, saved);
+            return;
+        }
         if (field.contains(".")) {
             putJsonPathText(field, value);
             return;
@@ -2875,29 +2935,45 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         if (deferResourceMutation(() -> putRecipeSlotText(index, value))) {
             return;
         }
-        if (index < 0) {
+        if (index < 0 || index > 8) {
             return;
         }
-        JsonArray shape = resource.has("shape") && resource.get("shape").isJsonArray() ? resource.getAsJsonArray("shape") : new JsonArray();
-        resource.add("shape", shape);
-        while (shape.size() < 3) {
-            shape.add("   ");
-        }
-        JsonObject keys = jsonObject("keys");
-        resource.add("keys", keys);
-        String symbol = recipeSlotSymbol(index);
         String material = value == null ? "" : value.trim();
-        char shapeSymbol = material.isBlank() || "none".equalsIgnoreCase(material) ? ' ' : symbol.charAt(0);
-        for (int row = 0; row < 3; row++) {
-            String existing = row < shape.size() && !shape.get(row).isJsonNull() ? shape.get(row).getAsString() : "";
-            shape.set(row, new JsonPrimitive(paddedShapeRow(existing, row, index, shapeSymbol)));
+        boolean erase = material.isBlank() || "none".equalsIgnoreCase(material);
+        String previous = recipeSlotSymbol(index);
+        if (!erase || !previous.isBlank()) {
+            writeRecipeSlot(index, erase ? null : replaceRecipeMaterial(jsonObject("keys").get(previous), material));
         }
-        if (material.isBlank() || "none".equalsIgnoreCase(material)) {
-            keys.remove(symbol);
+        if (erase) {
             removeRecipeIngredientIndex(index);
-            return;
         }
-        keys.add(symbol, recipeItemObject(material));
+    }
+
+    protected void writeRecipeSlot(int index, JsonElement item) {
+        JsonArray shape = resource.get("shape") instanceof JsonArray rows ? rows : new JsonArray();
+        JsonObject keys = jsonObject("keys");
+        String previous = recipeSlotSymbol(index);
+        String symbol = item == null ? " " : writableRecipeSlotSymbol(shape, keys, previous);
+        int row = index / 3;
+        int column = index % 3;
+        int width = Math.max(recipeShapeWidth(shape), column + 1);
+        while (shape.size() <= row) {
+            shape.add(" ".repeat(width));
+        }
+        for (int y = 0; y < shape.size(); y++) {
+            String existing = shape.get(y).isJsonPrimitive() ? shape.get(y).getAsString() : "";
+            StringBuilder line = new StringBuilder(existing);
+            line.append(" ".repeat(Math.max(0, width - line.length())));
+            if (y == row) line.setCharAt(column, symbol.charAt(0));
+            shape.set(y, new JsonPrimitive(line.toString()));
+        }
+        if (!previous.equals(symbol) && recipeSymbolUses(shape, previous) == 0) {
+            keys.remove(previous);
+        }
+        if (item != null) keys.add(symbol, item);
+        else restoreRecipeShapeExtent(shape);
+        resource.add("shape", shape);
+        resource.add("keys", keys);
     }
 
     protected void removeRecipeIngredientIndex(int index) {
@@ -2936,20 +3012,75 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         return false;
     }
 
-    protected String paddedShapeRow(String existing, int row, int index, char shapeSymbol) {
-        StringBuilder builder = new StringBuilder(existing == null ? "" : existing);
-        while (builder.length() < 3) {
-            builder.append(' ');
-        }
+    protected String recipeSlotSymbol(int index) {
+        JsonElement shape = resource.get("shape");
+        int row = index / 3;
         int column = index % 3;
-        if (row == index / 3) {
-            builder.setCharAt(column, shapeSymbol);
+        if (shape != null && shape.isJsonArray() && row < shape.getAsJsonArray().size()) {
+            JsonElement line = shape.getAsJsonArray().get(row);
+            if (line.isJsonPrimitive() && line.getAsString().length() > column) {
+                return String.valueOf(line.getAsString().charAt(column));
+            }
         }
-        return builder.substring(0, 3);
+        return " ";
     }
 
-    protected String recipeSlotSymbol(int index) {
-        return String.valueOf((char) ('A' + Math.clamp(index, 0, 8)));
+    private String writableRecipeSlotSymbol(JsonArray shape, JsonObject keys, String previous) {
+        if (!previous.isBlank() && recipeSymbolUses(shape, previous) == 1) {
+            return previous;
+        }
+        for (char key : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".toCharArray()) {
+            String symbol = String.valueOf(key);
+            if (!keys.has(symbol) && recipeSymbolUses(shape, symbol) == 0) {
+                return symbol;
+            }
+        }
+        throw new IllegalStateException("Recipe Has No Available Shape Keys");
+    }
+
+    private int recipeSymbolUses(JsonArray shape, String symbol) {
+        int uses = 0;
+        for (JsonElement row : shape) {
+            if (row.isJsonPrimitive()) {
+                String line = row.getAsString();
+                for (int column = 0; column < line.length(); column++) {
+                    if (line.charAt(column) == symbol.charAt(0)) uses++;
+                }
+            }
+        }
+        return uses;
+    }
+
+    private static int recipeShapeWidth(JsonArray shape) {
+        int width = 0;
+        for (JsonElement row : shape) {
+            if (row.isJsonPrimitive()) width = Math.max(width, row.getAsString().length());
+        }
+        return width;
+    }
+
+    private void restoreRecipeShapeExtent(JsonArray shape) {
+        JsonObject saved = resourceEditHistory.savedSnapshot();
+        if (saved == null || !Objects.equals(saved.get("type"), resource.get("type"))) return;
+        JsonArray baseline = saved.get("shape") instanceof JsonArray rows ? rows : new JsonArray();
+        while (shape.size() > baseline.size() && shape.get(shape.size() - 1).getAsString().isBlank()) {
+            shape.remove(shape.size() - 1);
+        }
+        int width = recipeShapeWidth(baseline);
+        for (JsonElement row : shape) {
+            width = Math.max(width, row.getAsString().stripTrailing().length());
+        }
+        for (int row = 0; row < shape.size(); row++) {
+            String line = shape.get(row).getAsString();
+            if (line.length() > width) shape.set(row, new JsonPrimitive(line.substring(0, width)));
+        }
+    }
+
+    private JsonObject replaceRecipeMaterial(JsonElement existing, String material) {
+        if (!(existing instanceof JsonObject object)) return recipeItemObject(material);
+        JsonObject item = object.deepCopy();
+        applyRecipeItemValue(item, material);
+        return item;
     }
 
     protected void putRecipeIngredientText(int index, String value) {
@@ -2971,7 +3102,12 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
                 resource.remove("ingredient");
             }
         } else {
-            JsonObject ingredient = recipeItemObject(material);
+            JsonElement previous = ingredients.get(index);
+            if (index == 0 && (isCookingRecipe(normalizedRecipeType()) || "stonecutting".equals(normalizedRecipeType()))
+                && resource.has("ingredient")) {
+                previous = resource.get("ingredient");
+            }
+            JsonObject ingredient = replaceRecipeMaterial(previous, material);
             ingredients.set(index, ingredient);
             if (index == 0 && (isCookingRecipe(normalizedRecipeType()) || "stonecutting".equals(normalizedRecipeType()))) {
                 resource.add("ingredient", ingredient);
@@ -3070,11 +3206,15 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected JsonElement jsonPathElement(String field) {
+        return jsonPathElement(resource, field);
+    }
+
+    private JsonElement jsonPathElement(JsonObject root, String field) {
         if (field == null || field.isBlank()) {
             return null;
         }
         String[] parts = field.split("\\.");
-        JsonElement current = resource;
+        JsonElement current = root;
         for (int i = 0; i < parts.length; i++) {
             if (current == null || current.isJsonNull()) {
                 return null;

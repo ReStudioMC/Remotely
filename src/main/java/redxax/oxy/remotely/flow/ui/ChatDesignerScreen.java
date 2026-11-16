@@ -92,6 +92,7 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
         ensureWorkspace();
+        settleResourceDraft();
         updateWorkspaceBounds();
         updateWorkspaceLayout();
         if (editorPane.isVisible()) {

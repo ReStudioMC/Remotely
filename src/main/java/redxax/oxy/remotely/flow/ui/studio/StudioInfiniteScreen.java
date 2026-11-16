@@ -18,8 +18,11 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 public class StudioInfiniteScreen extends InfiniteScreen {
@@ -34,6 +37,43 @@ public class StudioInfiniteScreen extends InfiniteScreen {
         StudioScreen.History<T> history = new StudioScreen.History<>(snapshotSupplier, restoreConsumer, limit);
         histories.add(history);
         return history;
+    }
+
+    protected <T> StudioScreen.History<T> documentHistory(Supplier<T> snapshot, Consumer<T> restore, LongSupplier contentVersion) {
+        return documentHistory(snapshot, restore, contentVersion, Objects::equals);
+    }
+
+    protected <T> StudioScreen.History<T> documentHistory(Supplier<T> snapshot, Consumer<T> restore,
+                                                          LongSupplier contentVersion, BiPredicate<T, T> equality) {
+        StudioScreen.History<T> history = new DocumentHistory<>(snapshot, restore, contentVersion, equality);
+        histories.add(history);
+        return history;
+    }
+
+    private static final class DocumentHistory<T> extends StudioScreen.History<T> {
+        private final LongSupplier contentVersion;
+        private final BiPredicate<T, T> equality;
+        private long comparedGeneration;
+        private long comparedVersion;
+        private boolean dirty;
+
+        private DocumentHistory(Supplier<T> snapshot, Consumer<T> restore, LongSupplier contentVersion, BiPredicate<T, T> equality) {
+            super(snapshot, restore, DEFAULT_HISTORY_LIMIT);
+            this.contentVersion = contentVersion;
+            this.equality = equality;
+        }
+
+        @Override
+        public boolean isDirty() {
+            long generation = generation();
+            long version = contentVersion.getAsLong();
+            if (generation != comparedGeneration || version != comparedVersion) {
+                dirty = isDirty(equality);
+                comparedGeneration = generation;
+                comparedVersion = version;
+            }
+            return dirty;
+        }
     }
 
     protected StudioPanel studioPanel(String id) {

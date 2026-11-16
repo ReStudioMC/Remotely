@@ -2,12 +2,19 @@ package redxax.oxy.remotely.flow.ui;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import redxax.oxy.remotely.util.DesktopTaskIdentities;
+import redxax.oxy.remotely.util.TaskIdentities;
+import restudio.rescreen.platform.Async;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,6 +26,54 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VersionedEditorDraftTest {
+    private TaskIdentities.Access previousIdentity;
+    private Async.Snapshot previousAsync;
+    private ExecutorService worker;
+
+    @BeforeEach
+    void installWorker() {
+        previousIdentity = TaskIdentities.access;
+        previousAsync = Async.snapshot();
+        DesktopTaskIdentities.install();
+        worker = Executors.newCachedThreadPool();
+        Async.installExecutor(worker::execute, ignored -> Thread.currentThread().interrupt());
+    }
+
+    @AfterEach
+    void restoreWorker() {
+        worker.shutdownNow();
+        Async.restore(previousAsync);
+        TaskIdentities.install(previousIdentity);
+    }
+
+    @Test
+    void savingAnOwnedCopyKeepsLiveEditsMadeDuringSerialization() throws Exception {
+        MutableDraft initial = new MutableDraft("submitted");
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<String> submitted = new AtomicReference<>();
+        AtomicInteger rebinds = new AtomicInteger();
+        try (VersionedEditorDraft<MutableDraft> draft = new VersionedEditorDraft<>(initial, value -> {
+            started.countDown();
+            await(release);
+            return value.value;
+        }, MutableDraft::new, (previous, replacement) -> rebinds.incrementAndGet(), failure -> {}, () -> {},
+            value -> new MutableDraft(value.value))) {
+            assertTrue(draft.capture("gui", "menu", snapshot -> submitted.set(snapshot.serialize(value -> value))));
+            try {
+                assertTrue(started.await(2L, TimeUnit.SECONDS));
+                initial.value = "later edit";
+                draft.markMutation();
+            } finally {
+                release.countDown();
+            }
+            drainUntil(draft, () -> !draft.isFrozen());
+            assertEquals("submitted", submitted.get());
+            assertEquals("later edit", draft.value().value);
+            assertEquals(0, rebinds.get());
+        }
+    }
+
     @Test
     void saveCheckpointsKeepClickTimePayloadAndReplayLaterEditsInOrder() throws Exception {
         MutableDraft initial = new MutableDraft("first");

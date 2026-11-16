@@ -89,8 +89,8 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     private final boolean forceSuperScreen;
     private final boolean animateTopHeader;
     private final ReSyncStudioPanelState panelState = new ReSyncStudioPanelState().padding(6);
-    private final History<String> history = history(() -> gson.toJson(dialog), this::restore);
-    private final HistoryRebaseCoordinator<String> historyRebase;
+    private final History<JsonObject> history = documentHistory(() -> dialog.deepCopy(), this::restore, this::collaborationEditVersion);
+    private final HistoryRebaseCoordinator<JsonObject> historyRebase;
     private volatile long collaborationLifecycle = 1L;
 
     @Override
@@ -129,6 +129,11 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     @Override
     public JsonObject collaborationDocument() {
         return dialog.deepCopy();
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        return history.savedSnapshot();
     }
 
     @Override
@@ -175,11 +180,20 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return dialogDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && dialogDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -198,7 +212,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             return;
         }
         dialogDraft.markMutation();
-        restore(gson.toJson(document));
+        restore(document);
     }
 
     @Override
@@ -207,12 +221,9 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             return;
         }
         historyRebase.request(patches, copiedPatches -> snapshot -> {
-            JsonObject historic = gson.fromJson(gson.toJson(snapshot), JsonObject.class);
-            if (historic == null) {
-                historic = new JsonObject();
-            }
+            JsonObject historic = snapshot.deepCopy();
             FlowWorkspaceDocument.apply(historic, copiedPatches);
-            return gson.toJson(gson.fromJson(gson.toJson(historic), JsonObject.class));
+            return historic;
         });
     }
 
@@ -257,7 +268,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         ensureDefaults();
         dialogDraft = new VersionedEditorDraft<>(this.dialog, JsonObject::toString,
             payload -> JsonParser.parseString(payload).getAsJsonObject(), this::rebindDialog, this::failSnapshot,
-            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), JsonObject::deepCopy);
         historyRebase = new HistoryRebaseCoordinator<>(history,
             () -> serverId + ":" + ReSyncResourceType.DIALOG.extractId(dialog), () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -737,7 +748,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             addTextRow(container, "Step", textOr(input, "step", "1"), value -> updateString(input, "step", value), rowWidth);
         } else if ("minecraft:single_option".equals(typeName)) {
             TextAreaWidget options = new TextAreaWidget.Builder()
-                .text(joinStringArray(array(input, "options")))
+                .text(joinStringArray(optionalArray(input, "options")))
                 .placeholder("Options")
                 .size(rowWidth, 58)
                 .onChange(value -> updateStringArray(input, "options", value))
@@ -1204,7 +1215,8 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, ReSyncResourceType.DIALOG.typeId(), ticket.id()) : null;
-            if (lease == null || !dialogDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !dialogDraft.acknowledge(ticket, lease::materialize,
+                accepted -> history.acceptSaved(accepted, ticket.sequence()))) {
                 dialogDraft.discard(ticket);
             }
         }));
@@ -1217,8 +1229,10 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         }
     }
 
-    private void restore(String json) {
-        JsonObject restored = JsonParser.parseString(json).getAsJsonObject();
+    private void restore(JsonObject restored) {
+        if (history.isRestoring()) {
+            dialogDraft.markMutation();
+        }
         dialog.keySet().clear();
         for (Map.Entry<String, JsonElement> entry : restored.entrySet()) {
             dialog.add(entry.getKey(), entry.getValue().deepCopy());
@@ -1755,7 +1769,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private String actionMode(JsonObject action) {
-        JsonObject resync = resync(action);
+        JsonObject resync = optionalObject(action, "resync");
         String mode = text(resync, "actionMode");
         return ACTION_MODES.contains(mode) ? mode : "None";
     }
@@ -1796,7 +1810,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private String actionTarget(JsonObject action) {
-        JsonObject resync = resync(action);
+        JsonObject resync = optionalObject(action, "resync");
         return switch (actionMode(action)) {
             case "Run Flow" -> text(resync, "flowId");
             case "Run Function" -> text(optionalObject(resync, "action"), "functionId");
@@ -1822,12 +1836,12 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private List<CompactBindingWidget.BindingInput> actionBindingInputs(JsonObject action) {
-        JsonObject resync = resync(action);
+        JsonObject resync = optionalObject(action, "resync");
         if ("Run Command".equals(actionMode(action))) {
             return List.of(new CompactBindingWidget.BindingInput(
                 "commands",
                 "Commands",
-                joinStringArray(array(resync, "commands")),
+                joinStringArray(optionalArray(resync, "commands")),
                 FlowDataType.STRING.getColor(),
                 null,
                 value -> updateStringArray(resync, "commands", value),
@@ -1877,16 +1891,16 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     private void openActionTarget(JsonObject action) {
         String mode = actionMode(action);
         if ("Run Flow".equals(mode)) {
-            openGraphResource(text(resync(action), "flowId"), ReSyncResourceType.FLOW);
+            openGraphResource(text(optionalObject(action, "resync"), "flowId"), ReSyncResourceType.FLOW);
         } else if ("Run Function".equals(mode)) {
-            openGraphResource(text(optionalObject(resync(action), "action"), "functionId"), ReSyncResourceType.FUNCTION);
+            openGraphResource(text(optionalObject(optionalObject(action, "resync"), "action"), "functionId"), ReSyncResourceType.FUNCTION);
         } else if ("Open Dialog".equals(mode)) {
-            openDialog(text(resync(action), "dialogId"));
+            openDialog(text(optionalObject(action, "resync"), "dialogId"));
         }
     }
 
     private String predicateMode(JsonObject action) {
-        JsonObject resync = resync(action);
+        JsonObject resync = optionalObject(action, "resync");
         String mode = text(resync, "predicateMode");
         return PREDICATE_MODES.contains(mode) ? mode : "None";
     }
@@ -1914,7 +1928,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private String predicateTarget(JsonObject action) {
-        JsonObject resync = resync(action);
+        JsonObject resync = optionalObject(action, "resync");
         return "Function".equals(predicateMode(action)) ? text(optionalObject(resync, "predicate"), "functionId") : "";
     }
 
@@ -1928,7 +1942,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private JsonObject predicateCall(JsonObject action) {
-        return optionalObject(resync(action), "predicate");
+        return optionalObject(optionalObject(action, "resync"), "predicate");
     }
 
     private void createPredicateTarget(JsonObject action) {
@@ -1943,7 +1957,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
 
     private void openPredicateTarget(JsonObject action) {
         if ("Function".equals(predicateMode(action))) {
-            openGraphResource(text(optionalObject(resync(action), "predicate"), "functionId"), ReSyncResourceType.FUNCTION);
+            openGraphResource(text(optionalObject(optionalObject(action, "resync"), "predicate"), "functionId"), ReSyncResourceType.FUNCTION);
         }
     }
 
@@ -2222,7 +2236,12 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private String firstArrayValue(JsonObject object, String key) {
-        JsonArray array = array(object, key);
-        return array.isEmpty() ? "" : array.get(0).getAsString();
+        JsonArray array = optionalArray(object, key);
+        return array == null || array.isEmpty() ? "" : array.get(0).getAsString();
+    }
+
+    private JsonArray optionalArray(JsonObject object, String key) {
+        JsonElement value = object != null ? object.get(key) : null;
+        return value != null && value.isJsonArray() ? value.getAsJsonArray() : null;
     }
 }

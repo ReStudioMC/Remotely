@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReSyncCollaborativeView {
@@ -64,6 +65,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     private ItemSelectorWidget activePlayerSelector;
     private WorldGenNavigationPanel navigationPanel;
     private SettingsWidgets settingsWidgets;
+    private boolean syncingSettingsWidgets;
     private final Deque<DeferredInteraction> deferredInteractions = new ArrayDeque<>();
     private final List<DeferredCollaboration> deferredCollaborations = new ArrayList<>();
     private long deferredCollaborationBytes;
@@ -72,8 +74,11 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     private long activeViewPreparation;
     private long preparationSequence;
     private long activePreparation;
-    private long baselineMutationVersion;
-    private long submittedMutationVersion = -1L;
+    private JsonObject savedDocument;
+    private String savedContentHash = "";
+    private String currentContentHash = "";
+    private long currentContentVersion;
+    private WorldGenManager.PreparedEditorProjectSave submittedProject;
     private boolean replayingInteractions;
     private long replayMutationVersion = -1L;
     private boolean saveAfterPreparation;
@@ -88,6 +93,18 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     private long viewPreparationRetryAt;
     private long projectRequestSequence;
     private long pendingProjectRequestSequence;
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        acceptCommittedProject();
+        return savedDocument;
+    }
+
+    @Override
+    public boolean hasUnsavedChanges() {
+        acceptCommittedProject();
+        return currentContentVersion != workspaceMutationVersion() || !savedContentHash.equals(currentContentHash);
+    }
 
     @Override
     public JsonObject collaborationDocument() {
@@ -534,10 +551,9 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         pendingInitialProject = null;
         project = prepared.project();
         activeStage = WorldGenStage.TERRAIN;
-        baselineMutationVersion = workspaceMutationVersion();
-        submittedMutationVersion = -1L;
-        preparedProject = prepared;
         adoptPreparedGraph(prepared.activeGraph(), true);
+        acceptSavedProject(prepared);
+        trackProjectContent(prepared);
         syncSettingsWidgets(project.getSettings());
         refreshStatus();
     }
@@ -558,10 +574,10 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         project = prepared.project();
         activeStage = WorldGenStage.TERRAIN;
         adoptPreparedGraph(prepared.activeGraph(), true);
-        baselineMutationVersion = workspaceMutationVersion();
-        submittedMutationVersion = -1L;
-        preparedProject = null;
-        markWorkspaceMutation();
+        savedDocument = null;
+        savedContentHash = "";
+        submittedProject = null;
+        trackProjectContent(prepared);
         refreshStatus();
     }
 
@@ -579,10 +595,9 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         advanceEditorGeneration();
         project = prepared.project();
         activeStage = WorldGenStage.TERRAIN;
-        baselineMutationVersion = workspaceMutationVersion();
-        submittedMutationVersion = -1L;
-        preparedProject = null;
         adoptPreparedGraph(prepared.activeGraph(), true);
+        acceptSavedProject(prepared);
+        trackProjectContent(prepared);
         syncSettingsWidgets(project.getSettings());
         refreshStatus();
         return true;
@@ -602,10 +617,8 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         }
         advanceEditorGeneration();
         project = prepared.project();
-        baselineMutationVersion = workspaceMutationVersion();
-        submittedMutationVersion = -1L;
-        preparedProject = null;
         adoptPreparedGraph(prepared.activeGraph(), true);
+        trackProjectContent(prepared);
         onWorkspaceGraphApplied(prepared.workspaceDocument(), patches == null ? List.of() : patches);
         syncSettingsWidgets(project.getSettings());
         refreshStatus();
@@ -725,6 +738,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     }
 
     void switchStage(WorldGenStage stage) {
+        completeQueuedWorkspaceMutation();
         if (deferInteraction("stage", () -> switchStage(stage)) != InteractionAdmission.EXECUTE) {
             return;
         }
@@ -743,10 +757,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             project = prepared.project();
             activeStage = stage;
             adoptPreparedGraph(prepared.activeGraph(), true);
-            baselineMutationVersion = workspaceMutationVersion();
-            submittedMutationVersion = -1L;
-            preparedProject = null;
-            markWorkspaceMutation();
+            trackProjectContent(prepared);
             refreshStatus();
         })) {
             preparationUnavailable();
@@ -782,6 +793,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         if (!canMutateWorldGen()) {
             return;
         }
+        completeQueuedWorkspaceMutation();
         if (preparationPending()) {
             saveAfterPreparation = true;
             return;
@@ -829,6 +841,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
                 notifyPreparationDelay();
             } else {
                 preparedProject = result.prepared();
+                trackProjectContent(preparedProject);
                 preparationBusyNotified = false;
                 if (saveAfterPreparation) {
                     saveAfterPreparation = false;
@@ -913,7 +926,8 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         }
         pendingSaveProject = null;
         if (settlement.submitted()) {
-            submittedMutationVersion = prepared.mutationVersion();
+            submittedProject = prepared;
+            acceptCommittedProject();
             preparationBusyNotified = false;
             if (saveAfterPreparation) {
                 saveAfterPreparation = false;
@@ -1200,7 +1214,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             .size(220, 18)
             .selectedItem(WorldGenTargetVersion.AUTOMATIC.equals(settings.getTargetVersion()) ? automaticVersion : settings.getTargetVersion())
             .maxVisibleItems(10)
-            .onSelectionChanged(value -> updateSettings(() -> settings.setTargetVersion(value.startsWith("Automatic") ? WorldGenTargetVersion.AUTOMATIC : value)))
+            .onSelectionChanged(value -> updateSettings(current -> current.setTargetVersion(value.startsWith("Automatic") ? WorldGenTargetVersion.AUTOMATIC : value)))
             .build();
         WorldGenGenerationMode generationMode = WorldGenGenerationMode.resolve(settings.getGenerationMode());
         AnimatedButton generation = new AnimatedButton.Builder().label(generationMode.displayName()).size(220, 18).active(false).build();
@@ -1211,32 +1225,34 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
                 case "large_biomes" -> "Large Biomes";
                 default -> "Survival";
             })
-            .onSelectionChanged(value -> updateSettings(() -> settings.setTerrainTemplate(switch (safeText(value)) {
+            .onSelectionChanged(value -> updateSettings(current -> current.setTerrainTemplate(switch (safeText(value)) {
                 case "Amplified" -> "amplified";
                 case "Large Biomes" -> "large_biomes";
                 default -> "overworld";
             })))
             .build();
-        TextInputWidget minimumY = settingsInput(settings.getMinY(), value -> settings.setMinY((int) parseLong(value, settings.getMinY())));
-        TextInputWidget maximumY = settingsInput(settings.getMaxY(), value -> settings.setMaxY((int) parseLong(value, settings.getMaxY())));
-        TextInputWidget seaLevel = settingsInput(settings.getSeaLevel(), value -> settings.setSeaLevel((int) parseLong(value, settings.getSeaLevel())));
+        TextInputWidget minimumY = settingsInput(settings.getMinY(), (current, value) -> current.setMinY((int) parseLong(value, current.getMinY())));
+        TextInputWidget maximumY = settingsInput(settings.getMaxY(), (current, value) -> current.setMaxY((int) parseLong(value, current.getMaxY())));
+        TextInputWidget seaLevel = settingsInput(settings.getSeaLevel(), (current, value) -> current.setSeaLevel((int) parseLong(value, current.getSeaLevel())));
         DropDownWidget<String> structureSafety = new DropDownWidget.Builder<>(List.of("Enabled", "Disabled"))
             .size(220, 18)
             .selectedItem(settings.isVanillaStructureTerrainSafety() ? "Enabled" : "Disabled")
-            .onSelectionChanged(value -> updateSettings(() -> settings.setVanillaStructureTerrainSafety("Enabled".equals(value))))
+            .onSelectionChanged(value -> updateSettings(current -> current.setVanillaStructureTerrainSafety("Enabled".equals(value))))
             .build();
-        TextInputWidget structureRadius = settingsInput(settings.getVanillaStructureSampleRadius(), value -> settings.setVanillaStructureSampleRadius((int) parseLong(value, settings.getVanillaStructureSampleRadius())));
-        TextInputWidget structureHeightDelta = settingsInput(settings.getVanillaStructureMaxHeightDelta(), value -> settings.setVanillaStructureMaxHeightDelta((int) parseLong(value, settings.getVanillaStructureMaxHeightDelta())));
+        TextInputWidget structureRadius = settingsInput(settings.getVanillaStructureSampleRadius(),
+            (current, value) -> current.setVanillaStructureSampleRadius((int) parseLong(value, current.getVanillaStructureSampleRadius())));
+        TextInputWidget structureHeightDelta = settingsInput(settings.getVanillaStructureMaxHeightDelta(),
+            (current, value) -> current.setVanillaStructureMaxHeightDelta((int) parseLong(value, current.getVanillaStructureMaxHeightDelta())));
         List<String> vanillaPolicies = List.of("Keep Vanilla", "Replace Vanilla");
         DropDownWidget<String> vanillaFeatures = new DropDownWidget.Builder<>(vanillaPolicies).size(220, 18)
             .selectedItem(settings.isVanillaFeaturesEnabled() ? "Keep Vanilla" : "Replace Vanilla")
-            .onSelectionChanged(value -> updateSettings(() -> settings.setVanillaFeaturesEnabled("Keep Vanilla".equals(value)))).build();
+            .onSelectionChanged(value -> updateSettings(current -> current.setVanillaFeaturesEnabled("Keep Vanilla".equals(value)))).build();
         DropDownWidget<String> vanillaStructures = new DropDownWidget.Builder<>(vanillaPolicies).size(220, 18)
             .selectedItem(settings.isVanillaStructuresEnabled() ? "Keep Vanilla" : "Replace Vanilla")
-            .onSelectionChanged(value -> updateSettings(() -> settings.setVanillaStructuresEnabled("Keep Vanilla".equals(value)))).build();
+            .onSelectionChanged(value -> updateSettings(current -> current.setVanillaStructuresEnabled("Keep Vanilla".equals(value)))).build();
         DropDownWidget<String> vanillaSpawns = new DropDownWidget.Builder<>(vanillaPolicies).size(220, 18)
             .selectedItem(settings.isVanillaSpawnsEnabled() ? "Keep Vanilla" : "Replace Vanilla")
-            .onSelectionChanged(value -> updateSettings(() -> settings.setVanillaSpawnsEnabled("Keep Vanilla".equals(value)))).build();
+            .onSelectionChanged(value -> updateSettings(current -> current.setVanillaSpawnsEnabled("Keep Vanilla".equals(value)))).build();
         ReSyncStudioPanelState.identify(targetVersion, "worldgen-setting:target-version");
         ReSyncStudioPanelState.identify(terrainPreset, "worldgen-setting:terrain-preset");
         ReSyncStudioPanelState.identify(minimumY, "worldgen-setting:minimum-y");
@@ -1269,28 +1285,8 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             if (!canMutateWorldGen()) {
                 return;
             }
-            String selectedVersion = safeText(targetVersion.getSelectedItem());
-            settings.setTargetVersion(selectedVersion.startsWith("Automatic") ? WorldGenTargetVersion.AUTOMATIC : selectedVersion);
-            if (generationMode == WorldGenGenerationMode.VANILLA) {
-                settings.setTerrainTemplate(switch (safeText(terrainPreset.getSelectedItem())) {
-                    case "Amplified" -> "amplified";
-                    case "Large Biomes" -> "large_biomes";
-                    default -> "overworld";
-                });
-            }
-            settings.setMinY((int) parseLong(minimumY.getText(), settings.getMinY()));
-            settings.setMaxY((int) parseLong(maximumY.getText(), settings.getMaxY()));
-            settings.setSeaLevel((int) parseLong(seaLevel.getText(), settings.getSeaLevel()));
-            settings.setVanillaFeaturesEnabled("Keep Vanilla".equals(vanillaFeatures.getSelectedItem()));
-            settings.setVanillaStructuresEnabled("Keep Vanilla".equals(vanillaStructures.getSelectedItem()));
-            settings.setVanillaSpawnsEnabled("Keep Vanilla".equals(vanillaSpawns.getSelectedItem()));
-            settings.setVanillaStructureTerrainSafety("Enabled".equals(structureSafety.getSelectedItem()));
-            settings.setVanillaStructureSampleRadius((int) parseLong(structureRadius.getText(), settings.getVanillaStructureSampleRadius()));
-            settings.setVanillaStructureMaxHeightDelta((int) parseLong(structureHeightDelta.getText(), settings.getVanillaStructureMaxHeightDelta()));
-            manager.invalidateProjectContent(project);
-            queueWorkspaceMutation();
-            saveAfterPreparation = true;
             refreshNodeRegistry();
+            saveGraph();
             if (popupRef[0] != null) {
                 popupRef[0].hide();
             }
@@ -1300,24 +1296,27 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         popupRef[0].show();
     }
 
-    private TextInputWidget settingsInput(int value, Consumer<String> onChange) {
+    private TextInputWidget settingsInput(int value, BiConsumer<WorldGenProjectSettings, String> onChange) {
         TextInputWidget input = new TextInputWidget.Builder()
             .placeholder("Value")
             .size(220, 18)
-            .onChange(next -> updateSettings(() -> onChange.accept(next)))
+            .onChange(next -> updateSettings(current -> onChange.accept(current, next)))
             .build();
         input.setText(String.valueOf(value));
         return input;
     }
 
-    private void updateSettings(Runnable mutation) {
+    private void updateSettings(Consumer<WorldGenProjectSettings> mutation) {
+        if (syncingSettingsWidgets) {
+            return;
+        }
         if (deferInteraction(() -> updateSettings(mutation)) != InteractionAdmission.EXECUTE) {
             return;
         }
         if (mutation == null || !canMutateWorldGen()) {
             return;
         }
-        mutation.run();
+        mutation.accept(project.getSettings());
         manager.invalidateProjectContent(project);
         queueWorkspaceMutation();
         refreshStatus();
@@ -1328,21 +1327,26 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         if (widgets == null) {
             return;
         }
-        widgets.targetVersion().setSelectedItem(WorldGenTargetVersion.AUTOMATIC.equals(settings.getTargetVersion()) ? widgets.automaticVersion() : settings.getTargetVersion());
-        widgets.terrainPreset().setSelectedItem(switch (safeText(settings.getTerrainTemplate())) {
-            case "amplified" -> "Amplified";
-            case "large_biomes" -> "Large Biomes";
-            default -> "Survival";
-        });
-        widgets.minimumY().setText(String.valueOf(settings.getMinY()));
-        widgets.maximumY().setText(String.valueOf(settings.getMaxY()));
-        widgets.seaLevel().setText(String.valueOf(settings.getSeaLevel()));
-        widgets.vanillaFeatures().setSelectedItem(settings.isVanillaFeaturesEnabled() ? "Keep Vanilla" : "Replace Vanilla");
-        widgets.vanillaStructures().setSelectedItem(settings.isVanillaStructuresEnabled() ? "Keep Vanilla" : "Replace Vanilla");
-        widgets.vanillaSpawns().setSelectedItem(settings.isVanillaSpawnsEnabled() ? "Keep Vanilla" : "Replace Vanilla");
-        widgets.structureSafety().setSelectedItem(settings.isVanillaStructureTerrainSafety() ? "Enabled" : "Disabled");
-        widgets.structureRadius().setText(String.valueOf(settings.getVanillaStructureSampleRadius()));
-        widgets.structureHeightDelta().setText(String.valueOf(settings.getVanillaStructureMaxHeightDelta()));
+        syncingSettingsWidgets = true;
+        try {
+            widgets.targetVersion().setSelectedItem(WorldGenTargetVersion.AUTOMATIC.equals(settings.getTargetVersion()) ? widgets.automaticVersion() : settings.getTargetVersion());
+            widgets.terrainPreset().setSelectedItem(switch (safeText(settings.getTerrainTemplate())) {
+                case "amplified" -> "Amplified";
+                case "large_biomes" -> "Large Biomes";
+                default -> "Survival";
+            });
+            widgets.minimumY().setText(String.valueOf(settings.getMinY()));
+            widgets.maximumY().setText(String.valueOf(settings.getMaxY()));
+            widgets.seaLevel().setText(String.valueOf(settings.getSeaLevel()));
+            widgets.vanillaFeatures().setSelectedItem(settings.isVanillaFeaturesEnabled() ? "Keep Vanilla" : "Replace Vanilla");
+            widgets.vanillaStructures().setSelectedItem(settings.isVanillaStructuresEnabled() ? "Keep Vanilla" : "Replace Vanilla");
+            widgets.vanillaSpawns().setSelectedItem(settings.isVanillaSpawnsEnabled() ? "Keep Vanilla" : "Replace Vanilla");
+            widgets.structureSafety().setSelectedItem(settings.isVanillaStructureTerrainSafety() ? "Enabled" : "Disabled");
+            widgets.structureRadius().setText(String.valueOf(settings.getVanillaStructureSampleRadius()));
+            widgets.structureHeightDelta().setText(String.valueOf(settings.getVanillaStructureMaxHeightDelta()));
+        } finally {
+            syncingSettingsWidgets = false;
+        }
     }
 
     private record SettingsWidgets(DropDownWidget<String> targetVersion, DropDownWidget<String> terrainPreset, TextInputWidget minimumY,
@@ -1595,6 +1599,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     }
 
     public void loadProject(WorldGenProject project) {
+        completeQueuedWorkspaceMutation();
         if (deferInteraction("project", () -> loadProject(project)) != InteractionAdmission.EXECUTE) {
             return;
         }
@@ -1610,15 +1615,12 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         if (this.project != null && !sameProjectId(this.project, project) && !explicitlyRequested) {
             return;
         }
-        long currentMutationVersion = workspaceMutationVersion();
-        long protectedMutationVersion = Math.max(baselineMutationVersion, submittedMutationVersion);
-        if (this.project != null && sameProjectId(this.project, project)
-            && currentMutationVersion > protectedMutationVersion) {
+        if (sameProjectId(this.project, project) && hasUnsavedChanges()) {
             refreshStatus();
             return;
         }
-        if (this.project != null && sameProjectId(this.project, project)
-            && currentMutationVersion <= baselineMutationVersion && manager.knownSameProjectContent(this.project, project)) {
+        WorldGenManager.ProjectReadSnapshot authority = manager.snapshotProject(actualServerId, incomingProjectId);
+        if (sameProjectId(this.project, project) && authority != null && savedContentHash.equals(authority.canonicalHash())) {
             if (explicitlyRequested) {
                 pendingProjectRequest = null;
                 pendingProjectRequestSequence = 0L;
@@ -1626,23 +1628,11 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             refreshStatus();
             return;
         }
-        if (this.project != null && sameProjectId(this.project, project)
-            && submittedMutationVersion >= 0L && currentMutationVersion == submittedMutationVersion
-            && preparedProject != null && manager.knownSameProjectContent(project, preparedProject.project())) {
-            advanceEditorGeneration();
-            this.project = project;
-            if (explicitlyRequested) {
-                pendingProjectRequest = null;
-                pendingProjectRequestSequence = 0L;
-            }
-            baselineMutationVersion = currentMutationVersion;
-            submittedMutationVersion = -1L;
-            refreshStatus();
-            return;
-        }
-        long expectedMutationVersion = currentMutationVersion;
+        long expectedMutationVersion = workspaceMutationVersion();
         if (!beginEditorProjectPreparation(project, WorldGenStage.TERRAIN, expectedMutationVersion, prepared -> {
-            if (requestedSequence != 0L && requestedSequence != pendingProjectRequestSequence) {
+            if (requestedSequence != 0L && requestedSequence != pendingProjectRequestSequence
+                || authority != null && (!manager.isCurrentProjectSnapshot(authority)
+                    || !authority.canonicalHash().equals(prepared.contentHash()))) {
                 return;
             }
             if (applyLoadedProject(prepared, incomingProjectId)) {
@@ -1736,9 +1726,13 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             }
             advanceEditorGeneration();
             project = result.prepared().project();
-            preparedProject = result.prepared();
             activeStage = WorldGenStage.TERRAIN;
+            savedDocument = null;
+            savedContentHash = "";
+            submittedProject = null;
+            preparedProject = result.prepared();
             adoptPreparedGraph(result.prepared().activeGraph(), true);
+            trackProjectContent(result.prepared());
             admitPreparedProject(preparedProject);
         })) {
             preparationUnavailable();
@@ -1751,14 +1745,29 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
 
     private void advanceEditorGeneration() {
         editorGeneration++;
-        baselineMutationVersion = workspaceMutationVersion();
-        submittedMutationVersion = -1L;
         preparedProject = null;
         pendingSaveProject = null;
         saveAfterPreparation = false;
         previewAfterPreparation = false;
         duplicateAfterPreparation = "";
         preparationBusyNotified = false;
+    }
+
+    private void trackProjectContent(WorldGenManager.PreparedEditorProjectSave prepared) {
+        currentContentHash = prepared.contentHash();
+        currentContentVersion = workspaceMutationVersion();
+    }
+
+    private void acceptSavedProject(WorldGenManager.PreparedEditorProjectSave prepared) {
+        savedDocument = prepared.workspaceDocument();
+        savedContentHash = prepared.contentHash();
+        submittedProject = null;
+    }
+
+    private void acceptCommittedProject() {
+        if (submittedProject != null && manager.isCommittedEditorProject(submittedProject)) {
+            acceptSavedProject(submittedProject);
+        }
     }
 
     private void requestProject(String projectId) {

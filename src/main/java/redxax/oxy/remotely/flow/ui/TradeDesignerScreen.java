@@ -38,6 +38,35 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     }
 
     @Override
+    protected boolean sameResourceContent(JsonObject current, JsonObject saved) {
+        return current.equals(saved) || tradeContent(current).equals(tradeContent(saved));
+    }
+
+    static JsonObject tradeContent(JsonObject source) {
+        JsonObject trade = source.deepCopy();
+        omitDefaultOne(trade, "level");
+        if (trade.get("offers") instanceof JsonArray offers) {
+            if (offers.isEmpty()) trade.remove("offers");
+            for (JsonElement entry : offers) {
+                if (entry instanceof JsonObject offer) {
+                    for (String field : List.of("cost", "cost2", "result")) {
+                        normalizeMaterial(offer, field);
+                        omitDefaultOne(offer, field + "Amount");
+                    }
+                }
+            }
+        }
+        return trade;
+    }
+
+    @Override
+    protected void putJsonText(String field, String value) {
+        if (value != null && !value.isBlank() && customRecipeItemSelectorField(field)
+            && materialIdentity(value).equals(materialIdentity(jsonPathText(field)))) return;
+        super.putJsonText(field, value);
+    }
+
+    @Override
     protected boolean remountPanelOnFieldReload() {
         return true;
     }

@@ -96,11 +96,13 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     private SquareButtonWidget actionsButton;
     private ItemSelectorWidget activePlayerSelector;
     private WorldDetailForm detailForm;
-    private final History<JsonObject> worldHistory = history(this::worldDocumentSnapshot, this::restoreWorldDocument);
+    private final History<JsonObject> worldHistory = documentHistory(this::worldDocumentSnapshot, this::restoreWorldDocument,
+        this::collaborationEditVersion, (current, saved) -> editableWorldDocument(current).equals(editableWorldDocument(saved)));
     private final HistoryRebaseCoordinator<JsonObject> historyRebase;
     private volatile long collaborationLifecycle = 1L;
     private boolean worldHistoryReady;
     private boolean applyingWorldDocument;
+    private boolean applyingCollaborationDocument;
     private boolean initialized;
     private WorldRegistryEntry encodedWorld;
     private long encodedWorldUpdatedAt;
@@ -115,11 +117,16 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public JsonObject collaborationDocument() {
+        WorldRegistryEntry world = liveWorld();
+        return world != null ? worldDocument(world) : null;
+    }
+
+    private WorldRegistryEntry liveWorld() {
         FlowManager manager = worldManager();
-        WorldRegistryEntry world = manager != null ? manager.getWorld(serverId, worldName) : null;
-        if (world == null) {
-            return null;
-        }
+        return manager != null ? manager.getWorld(serverId, worldName) : null;
+    }
+
+    private JsonObject worldDocument(WorldRegistryEntry world) {
         JsonObject document = encodedWorldDocument(world);
         if (detailForm == null) {
             return document;
@@ -184,6 +191,11 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     @Override
+    public JsonObject collaborationBaseline() {
+        return worldHistory.savedSnapshot();
+    }
+
+    @Override
     public boolean requestCollaborationDocument(Consumer<CollaborationDocumentSnapshot> completion) {
         if (completion == null) {
             return false;
@@ -217,17 +229,26 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         JsonObject semanticDocument = document != null ? document.deepCopy() : null;
         return worldDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && worldDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (semanticDocument == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
-            if (worldManager() == null) {
-                throw new IllegalStateException("World Manager Is Required");
+            if (liveWorld() == null) {
+                throw new IllegalStateException("World Is Unavailable");
             }
             applyCollaborationDocument(semanticDocument, List.of());
         }, result ->
@@ -242,16 +263,18 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             return;
         }
         FlowManager manager = worldManager();
-        if (manager == null || semanticDocument == null) {
+        if (manager == null || semanticDocument == null || manager.getWorld(serverId, worldName) == null) {
             return;
         }
         worldDraft.markMutation();
         applyingWorldDocument = true;
+        applyingCollaborationDocument = true;
         try {
             manager.applyCollaborativeWorld(serverId, decodeWorldDocument(semanticDocument));
             invalidateEncodedWorld();
             refreshDetails();
         } finally {
+            applyingCollaborationDocument = false;
             applyingWorldDocument = false;
         }
     }
@@ -270,13 +293,15 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public boolean hasUnsavedChanges() {
-        return worldHistoryReady && (detailForm != null && detailForm.hasInvalidNumbers()
-            || worldHistory.isDirty((current, saved) -> editableWorldDocument(current).equals(editableWorldDocument(saved))));
+        return worldHistoryReady && detailForm != null && (detailForm.hasInvalidNumbers() || worldHistory.isDirty());
     }
 
     private JsonObject worldDocumentSnapshot() {
         JsonObject document = collaborationDocument();
-        return document != null ? document.deepCopy() : new JsonObject();
+        if (document != null) {
+            return document;
+        }
+        return detailForm != null && detailForm.lastWorld != null ? worldDocument(detailForm.lastWorld) : new JsonObject();
     }
 
     static JsonObject encodeWorldDocument(WorldRegistryEntry world) {
@@ -350,6 +375,11 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             return;
         }
         worldDraft.markMutation();
+        if (detailForm != null && manager.getWorld(serverId, worldName) == null) {
+            closeInputs(detailPane);
+            detailForm.update(decodeWorldDocument(semanticSnapshot), true);
+            return;
+        }
         JsonObject current = collaborationDocument();
         JsonObject restored = current != null ? current.deepCopy() : semanticSnapshot.deepCopy();
         FlowWorkspaceDocument.apply(restored, FlowWorkspaceDocument.diff(
@@ -634,9 +664,14 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         FlowManager manager = worldManager();
         WorldRegistryEntry world = manager != null ? manager.getWorld(serverId, worldName) : null;
         if (world == null) {
+            if (hasUnsavedChanges()) {
+                return;
+            }
             clearDetailWidgets();
             addWorldWidget(emptyDetailButton());
             detailForm = null;
+            worldHistoryReady = false;
+            worldHistory.invalidate();
             showWorld();
             return;
         }
@@ -859,6 +894,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     }
 
     private class WorldDetailForm {
+        private WorldRegistryEntry lastWorld;
         private final String worldName;
         private final TextInputWidget alias;
         private final DropdownField difficulty;
@@ -966,6 +1002,7 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         }
 
         private void update(WorldRegistryEntry world, boolean replaceDraft) {
+            lastWorld = world;
             WorldProfileSettings profile = world.getProfileSettings();
             if (!replaceDraft) {
                 difficulty.refreshOptions(DIFFICULTY_OPTIONS, difficulty.value());
@@ -1000,21 +1037,21 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             respawnWorld.refreshOptions(worldNameOptions(), profile.getRespawnWorld());
             inventoryGroup.refreshOptions(inventoryGroupOptions(), inventoryGroupDropdownValue(profile.getInventoryGroupId()));
             customSpawn.setValue(profile.isCustomSpawnEnabled());
-            updateInput(spawnX, formatDecimal(profile.getSpawnX()));
-            updateInput(spawnY, formatDecimal(profile.getSpawnY()));
-            updateInput(spawnZ, formatDecimal(profile.getSpawnZ()));
-            updateInput(spawnYaw, formatDecimal(profile.getSpawnYaw()));
-            updateInput(spawnPitch, formatDecimal(profile.getSpawnPitch()));
+            updateNumber(spawnX, formatDecimal(profile.getSpawnX()), parseNullableDouble(spawnX.getText()));
+            updateNumber(spawnY, formatDecimal(profile.getSpawnY()), parseNullableDouble(spawnY.getText()));
+            updateNumber(spawnZ, formatDecimal(profile.getSpawnZ()), parseNullableDouble(spawnZ.getText()));
+            updateNumber(spawnYaw, formatDecimal(profile.getSpawnYaw()), parseNullableFloat(spawnYaw.getText()));
+            updateNumber(spawnPitch, formatDecimal(profile.getSpawnPitch()), parseNullableFloat(spawnPitch.getText()));
             netherWorld.refreshOptions(linkedWorldOptions(), profile.getLinkedNetherWorld());
             endWorld.refreshOptions(linkedWorldOptions(), profile.getLinkedEndWorld());
             overworld.refreshOptions(linkedWorldOptions(), profile.getLinkedOverworld());
-            updateInput(netherScale, formatDecimal(profile.getNetherScale()));
-            updateInput(endScale, formatDecimal(profile.getEndScale()));
+            updateNumber(netherScale, formatDecimal(profile.getNetherScale()), parseNullableDouble(netherScale.getText()));
+            updateNumber(endScale, formatDecimal(profile.getEndScale()), parseNullableDouble(endScale.getText()));
             autoNether.setValue(profile.isAutoLinkNetherPortal());
             autoEnd.setValue(profile.isAutoLinkEndPortal());
             isolated.setValue(world.isIsolatedPlayerState());
             timeLock.setValue(world.isTimeLockEnabled());
-            updateInput(lockedTime, String.valueOf(world.getLockedTime()));
+            updateNumber(lockedTime, String.valueOf(world.getLockedTime()), parseNullableLong(lockedTime.getText()));
             weatherLock.setValue(world.isWeatherLockEnabled());
             storm.setValue(world.isLockedStorm());
             thundering.setValue(world.isLockedThundering());
@@ -1051,6 +1088,12 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         private void updateInput(TextInputWidget input, String value) {
             if (input != null && !input.isFocused() && !Objects.equals(input.getText(), safeText(value))) {
                 input.setText(safeText(value));
+            }
+        }
+
+        private void updateNumber(TextInputWidget input, String value, Number current) {
+            if (!applyingCollaborationDocument || current != null) {
+                updateInput(input, value);
             }
         }
 

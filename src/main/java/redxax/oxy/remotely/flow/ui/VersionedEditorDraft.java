@@ -14,7 +14,6 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -119,20 +118,20 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
     private record RebindContext(TypedKey key, long version, Object request, Stage stage) {
     }
 
-    private record Prepared<T>(T replacement, Failure failure, PendingAck retry, PendingAck rebaseAttempt,
-                               RebindContext context, boolean rebind) {
+    private record Prepared<T>(T replacement, T authoritative, Failure failure, PendingAck<T> retry,
+                               PendingAck<T> rebaseAttempt, RebindContext context, boolean rebind, long readEditVersion) {
     }
 
     private record Checkpoint(TypedKey key, long version, long editVersion, String payload) {
     }
 
-    private record PendingAck(Object request, Supplier<String> authoritative, int attempts) {
-        private PendingAck nextAttempt() {
-            return new PendingAck(request, authoritative, attempts + 1);
+    private record PendingAck<T>(Object request, Supplier<String> authoritative, Consumer<T> accepted, int attempts) {
+        private PendingAck<T> nextAttempt() {
+            return new PendingAck<>(request, authoritative, accepted, attempts + 1);
         }
 
-        private PendingAck reset() {
-            return new PendingAck(request, authoritative, 0);
+        private PendingAck<T> reset() {
+            return new PendingAck<>(request, authoritative, accepted, 0);
         }
     }
 
@@ -247,6 +246,7 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
 
     private final Function<T, String> serializer;
     private final Function<String, T> deserializer;
+    private final Function<T, T> copier;
     private final BiConsumer<T, T> rebinder;
     private final Consumer<Failure> failureHandler;
     private final Runnable overflowHandler;
@@ -258,7 +258,7 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
     private final BrowserSafeState.LongValue savedSnapshotVersion = new BrowserSafeState.LongValue();
     private SnapshotJob<T> inFlight;
     private BrowserSafeState.BooleanValue rebaseCancelled;
-    private PendingAck pendingAck;
+    private PendingAck<T> pendingAck;
     private boolean rebaseBlocked;
     private T value;
     private Object renderThread;
@@ -271,9 +271,16 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
 
     public VersionedEditorDraft(T value, Function<T, String> serializer, Function<String, T> deserializer,
                                 BiConsumer<T, T> rebinder, Consumer<Failure> failureHandler, Runnable overflowHandler) {
+        this(value, serializer, deserializer, rebinder, failureHandler, overflowHandler, null);
+    }
+
+    public VersionedEditorDraft(T value, Function<T, String> serializer, Function<String, T> deserializer,
+                                BiConsumer<T, T> rebinder, Consumer<Failure> failureHandler, Runnable overflowHandler,
+                                Function<T, T> copier) {
         this.value = Objects.requireNonNull(value);
         this.serializer = Objects.requireNonNull(serializer);
         this.deserializer = Objects.requireNonNull(deserializer);
+        this.copier = copier;
         this.rebinder = Objects.requireNonNull(rebinder);
         this.failureHandler = Objects.requireNonNull(failureHandler);
         this.overflowHandler = Objects.requireNonNull(overflowHandler);
@@ -393,7 +400,7 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
         if (rebaseBlocked || pendingAck != null) {
             notifyOverflow();
             if (rebaseBlocked && pendingAck != null) {
-                PendingAck retry = pendingAck.reset();
+                PendingAck<T> retry = pendingAck.reset();
                 pendingAck = null;
                 rebaseBlocked = false;
                 beginRebase(retry);
@@ -409,11 +416,11 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
         TypedKey key = new TypedKey(type, id);
         long version = latestSnapshotVersion.incrementAndGet();
         long capturedEditVersion = editVersion;
-        T previous = value;
-        SnapshotJob<T> job = new SnapshotJob<>(previous, key, version, capturedEditVersion, request, saver);
-        inFlight = job;
-        frozen = true;
         try {
+            T captured = copier != null ? copier.apply(value) : value;
+            SnapshotJob<T> job = new SnapshotJob<>(captured, key, version, capturedEditVersion, request, saver, null, copier == null);
+            inFlight = job;
+            frozen = true;
             SNAPSHOTS.execute(() -> prepare(job));
         } catch (RuntimeException | Error exception) {
             inFlight = null;
@@ -487,6 +494,10 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
     }
 
     public boolean acknowledge(Object request, Supplier<String> authoritative) {
+        return acknowledge(request, authoritative, null);
+    }
+
+    public boolean acknowledge(Object request, Supplier<String> authoritative, Consumer<T> accepted) {
         assertRenderThread();
         if (closed || request == null || authoritative == null) {
             if (request != null) {
@@ -495,36 +506,38 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
             return false;
         }
         if (backpressured) {
-            PendingAck previous = pendingAck;
+            PendingAck<T> previous = pendingAck;
             if (previous != null && previous.request() != request) {
                 checkpoints.remove(previous.request());
             }
-            pendingAck = new PendingAck(request, authoritative, 0);
+            pendingAck = new PendingAck<>(request, authoritative, accepted, 0);
             return true;
         }
         if (frozen || (!replaying && !deferred.isEmpty())) {
-            return enqueue(() -> acknowledge(request, authoritative));
+            return enqueue(() -> acknowledge(request, authoritative, accepted));
         }
-        return beginRebase(new PendingAck(request, authoritative, 0));
+        return beginRebase(new PendingAck<>(request, authoritative, accepted, 0));
     }
 
-    private boolean beginRebase(PendingAck ack) {
+    private boolean beginRebase(PendingAck<T> ack) {
         Checkpoint checkpoint = checkpoints.get(ack.request());
         if (checkpoint == null) {
             return false;
         }
         T previous = value;
+        long readEditVersion = copier != null ? editVersion : -1L;
         BrowserSafeState.BooleanValue cancelled = new BrowserSafeState.BooleanValue();
         rebaseCancelled = cancelled;
         frozen = true;
-        PendingAck attempt = ack.nextAttempt();
+        PendingAck<T> attempt = ack.nextAttempt();
         try {
-            SNAPSHOTS.execute(() -> prepareRebase(previous, checkpoint, attempt, cancelled));
+            T captured = copier != null ? copier.apply(value) : value;
+            SNAPSHOTS.execute(() -> prepareRebase(captured, checkpoint, attempt, cancelled, readEditVersion));
         } catch (RuntimeException | Error exception) {
-            prepared.compareAndSet(null, new Prepared<>(previous,
+            prepared.compareAndSet(null, new Prepared<>(previous, null,
                 new Failure(checkpoint.key(), checkpoint.version(), ack.request(), Stage.REBASE,
                     asRuntimeException(exception)), attempt, attempt,
-                new RebindContext(checkpoint.key(), checkpoint.version(), ack.request(), Stage.REBASE), true));
+                new RebindContext(checkpoint.key(), checkpoint.version(), ack.request(), Stage.REBASE), true, readEditVersion));
         }
         return true;
     }
@@ -548,12 +561,24 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
         if (result != null) {
             T previous = value;
             Failure failure = result.failure();
-            if (result.rebind() && failure == null) {
+            boolean changedDuringRebase = result.readEditVersion() >= 0L && result.readEditVersion() != editVersion;
+            if (changedDuringRebase && failure == null) {
+                pendingAck = result.rebaseAttempt().reset();
+            } else if (result.rebind() && failure == null) {
                 RuntimeException rebindFailure = applyRebind(previous, result.replacement());
                 if (rebindFailure == null) {
                     value = result.replacement();
                     if (result.rebaseAttempt() != null) {
                         checkpoints.remove(result.rebaseAttempt().request());
+                        if (result.rebaseAttempt().accepted() != null) {
+                            try {
+                                result.rebaseAttempt().accepted().accept(result.authoritative());
+                            } catch (RuntimeException | Error exception) {
+                                RebindContext context = result.context();
+                                reportFailure(new Failure(context.key(), context.version(), context.request(), context.stage(),
+                                    asRuntimeException(exception)));
+                            }
+                        }
                     }
                 } else {
                     value = previous;
@@ -571,13 +596,13 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
             } else if (failure == null) {
                 rebaseBlocked = false;
             }
-            if (result.rebaseAttempt() != null && failure == null) {
+            if (result.rebaseAttempt() != null && failure == null && !changedDuringRebase) {
                 pendingAck = null;
                 rebaseBlocked = false;
             }
             inFlight = null;
             rebaseCancelled = null;
-            if (result.rebind() && failure != null
+            if (failure != null && (result.rebind() || result.context().request() != null)
                 && (failure.stage() != Stage.REBASE || rebaseBlocked)) {
                 reportFailure(failure);
             }
@@ -628,7 +653,7 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
     private void finishReplay() {
         backpressured = false;
         overflowed = false;
-        PendingAck ack = pendingAck;
+        PendingAck<T> ack = pendingAck;
         if (ack != null && !rebaseBlocked) {
             pendingAck = null;
             beginRebase(ack);
@@ -845,7 +870,9 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
             if (job.projection != null) {
                 job.projection.complete(new ProjectionSnapshot(job.key, job.version, job.editVersion, payload, null));
             } else {
-                replacement = Objects.requireNonNull(deserializer.apply(payload));
+                if (job.rebind) {
+                    replacement = Objects.requireNonNull(deserializer.apply(payload));
+                }
                 if (job.request != null) {
                     checkpoints.put(job.request, new Checkpoint(job.key, job.version, job.editVersion, payload));
                 }
@@ -862,16 +889,18 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
             }
         }
         if (!closed) {
-            prepared.compareAndSet(null, new Prepared<>(replacement, failure, null, null,
-                new RebindContext(job.key, job.version, job.request, Stage.SAVE), job.rebind));
+            prepared.compareAndSet(null, new Prepared<>(replacement, null, failure, null, null,
+                new RebindContext(job.key, job.version, job.request, Stage.SAVE), job.rebind, -1L));
             if (closed) {
                 prepared.set(null);
             }
         }
     }
 
-    private void prepareRebase(T previous, Checkpoint checkpoint, PendingAck attempt, BrowserSafeState.BooleanValue cancelled) {
+    private void prepareRebase(T previous, Checkpoint checkpoint, PendingAck<T> attempt, BrowserSafeState.BooleanValue cancelled,
+                               long readEditVersion) {
         T replacement = previous;
+        T authoritative = null;
         Failure failure = null;
         try {
             if (cancelled.get()) {
@@ -883,13 +912,16 @@ public final class VersionedEditorDraft<T> implements AutoCloseable {
                 throw new IllegalStateException("Editor Busy, Try Again");
             }
             replacement = Objects.requireNonNull(deserializer.apply(merge(checkpoint.payload(), current, authoritativePayload)));
+            if (attempt.accepted() != null) {
+                authoritative = Objects.requireNonNull(deserializer.apply(authoritativePayload));
+            }
         } catch (RuntimeException | Error exception) {
             failure = new Failure(checkpoint.key(), checkpoint.version(), attempt.request(), Stage.REBASE,
                 asRuntimeException(exception));
         }
         if (!closed) {
-            prepared.compareAndSet(null, new Prepared<>(replacement, failure, failure != null ? attempt : null, attempt,
-                new RebindContext(checkpoint.key(), checkpoint.version(), attempt.request(), Stage.REBASE), true));
+            prepared.compareAndSet(null, new Prepared<>(replacement, authoritative, failure, failure != null ? attempt : null, attempt,
+                new RebindContext(checkpoint.key(), checkpoint.version(), attempt.request(), Stage.REBASE), true, readEditVersion));
             if (closed) {
                 prepared.set(null);
             }

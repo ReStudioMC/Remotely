@@ -30,9 +30,9 @@ class GraphEditorCoreIntegrationTest {
         assertTrue(source.contains("current.setConnections(remaining)"));
         assertTrue(source.contains("current.removeConnection(connectionId)"));
         assertTrue(source.contains("protected void applyCoreCommandInteraction(CommandBindingContext context)"));
-        assertTrue(source.contains("commitCoreGlobalMutation(\"Command Settings\", current ->"));
+        assertTrue(source.contains("commitCoreMutation(\"Command Settings\", current ->"));
         assertTrue(source.contains("current.commandMetadata().equals(next)"));
-        assertTrue(source.contains("current.setCommandMetadata(next)"));
+        assertTrue(source.contains("current.setCommandMetadata(next, session.baselineGraphDocument())"));
         assertTrue(normalized.contains(
             "DesignerSaveNotifications.startResumableExact(serverId, type, resourceId, resourceId, UUID.randomUUID(), UUID.randomUUID())"));
         assertTrue(source.contains("coreGraphSaveHandler.apply(session, ticket)"));

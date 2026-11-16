@@ -100,6 +100,10 @@ public interface ReSyncCollaborativeView {
         return -1L;
     }
 
+    default JsonObject collaborationBaseline() {
+        return null;
+    }
+
     default boolean requestCollaborationDocument(Consumer<CollaborationDocumentSnapshot> completion) {
         if (completion == null) {
             return false;
@@ -135,6 +139,17 @@ public interface ReSyncCollaborativeView {
                 afterEditVersion, false, failure));
             return false;
         }
+    }
+
+    default boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                               long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
+        long editVersion = collaborationEditVersion();
+        if (expectedEditVersion >= 0L && expectedEditVersion != editVersion) {
+            completeApply(completion, new CollaborationDocumentApplyResult(this, collaborationLifecycle(),
+                editVersion, editVersion, false, new IllegalStateException("Collaboration Edit Changed")));
+            return false;
+        }
+        return applyCollaborationDocument(document, patches, completion);
     }
 
     static void completeApply(Consumer<CollaborationDocumentApplyResult> completion,

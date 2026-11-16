@@ -96,11 +96,20 @@ public class GuiStudioPreviewView implements ReSyncStudioView, ReSyncCollaborati
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return guiDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && guiDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -165,6 +174,7 @@ public class GuiStudioPreviewView implements ReSyncStudioView, ReSyncCollaborati
 
     private void refresh() {
         FlowManager manager = FlowManager.getInstance();
+        if (gui != null) guiDraft.markMutation();
         gui = manager != null ? manager.getGui(serverId, guiId) : null;
     }
 }

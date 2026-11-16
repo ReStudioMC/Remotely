@@ -93,11 +93,20 @@ public class ScoreboardStudioPreviewView implements ReSyncStudioView, ReSyncColl
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return scoreboardDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && scoreboardDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -157,6 +166,7 @@ public class ScoreboardStudioPreviewView implements ReSyncStudioView, ReSyncColl
 
     private void refresh() {
         FlowManager manager = FlowManager.getInstance();
+        if (scoreboard != null) scoreboardDraft.markMutation();
         scoreboard = manager != null ? manager.getScoreboard(serverId, scoreboardId) : null;
     }
 }

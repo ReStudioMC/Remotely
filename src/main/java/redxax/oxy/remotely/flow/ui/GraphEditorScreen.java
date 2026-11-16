@@ -50,12 +50,14 @@ import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.oxy.remotely.flow.data.CustomContentGraphAdapter;
 import redxax.oxy.remotely.flow.data.FlowConnection;
 import redxax.oxy.remotely.flow.data.FlowGraph;
+import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.data.FlowNode;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.data.FlowTypeRef;
 import redxax.oxy.remotely.flow.data.FlowSerializer;
 import redxax.oxy.remotely.flow.data.FlowWorkspaceDocument;
 import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
+import redxax.oxy.remotely.flow.data.TriggerBinding;
 import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
@@ -519,7 +521,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private String workspaceResourceId = "";
     private JsonObject workspaceDocument;
     private JsonObject workspaceScanDocument;
-    private JsonObject workspaceJoinDocument;
+    private boolean workspaceRebaseDraft;
     private ReSyncWorkspaceClient.Snapshot deferredWorkspaceSnapshot;
     private long deferredWorkspaceSnapshotSequence = -1L;
     private final Map<String, PendingWorkspaceOperation> workspacePendingOperations = new LinkedHashMap<>();
@@ -550,6 +552,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private long workspaceMutationVersion;
     private long workspacePublishedMutationVersion = -1L;
     private boolean workspaceMutationPending;
+    private String pendingStudioSelection;
     private boolean workspacePublicationInFlight;
     private long workspacePublicationBackpressureVersion = -1L;
     private boolean workspacePublicationSettlementBackpressure;
@@ -1528,9 +1531,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    protected record StableWorkspaceDocument(long generation, long mutationVersion, JsonObject document) {
+    protected record StableWorkspaceDocument(long generation, long mutationVersion, JsonObject document,
+                                             ReSyncCollaborativeView collaborationOwner, long collaborationLifecycle,
+                                             long collaborationEditVersion) {
+        protected StableWorkspaceDocument(long generation, long mutationVersion, JsonObject document) {
+            this(generation, mutationVersion, document, null, 0L, -1L);
+        }
+
         protected StableWorkspaceDocument {
             document = Objects.requireNonNull(document, "Workspace document is required");
+        }
+
+        private boolean collaborationCurrent(ReSyncCollaborativeView view) {
+            return collaborationOwner == view && (view == null || collaborationLifecycle == view.collaborationLifecycle()
+                && collaborationEditVersion == view.collaborationEditVersion());
         }
     }
 
@@ -1804,9 +1818,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                                                       boolean own, boolean replayEcho, boolean collaborative,
                                                       boolean conflictActive, boolean pendingRepublishActive,
                                                       long generation, long baseSequence,
-                                                      WorkspaceFence fence, JsonObject currentDocument,
+                                                      WorkspaceFence fence, StableWorkspaceDocument current,
                                                       JsonObject workspaceDocument, JsonObject workspaceScanDocument,
-                                                      JsonObject workspaceJoinDocument,
+                                                      boolean rebaseDraft, JsonObject draftBaseline, boolean draftDirty,
                                                       Map<String, PendingWorkspaceOperation> pendingOperations,
                                                       PendingWorkspaceOperation pendingRepublishInFlight,
                                                       JsonObject conflictAuthoritative,
@@ -1815,7 +1829,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private WorkspaceInboundPreparationRequest {
             kind = Objects.requireNonNull(kind, "Workspace inbound preparation kind is required");
             fence = Objects.requireNonNull(fence, "Workspace inbound preparation fence is required");
-            currentDocument = Objects.requireNonNull(currentDocument, "Workspace current document is required");
+            current = Objects.requireNonNull(current, "Workspace current document is required");
             pendingOperations = immutableWorkspacePendingOperations(pendingOperations);
             if (kind == WorkspaceInboundPreparationKind.SNAPSHOT) {
                 snapshot = Objects.requireNonNull(snapshot, "Workspace snapshot is required");
@@ -1837,6 +1851,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private long sequence() {
             return kind == WorkspaceInboundPreparationKind.SNAPSHOT ? snapshot.sequence() : operation.sequence();
         }
+
+        private JsonObject currentDocument() {
+            return current.document();
+        }
     }
 
     private record WorkspaceInboundPreparationResult(WorkspaceInboundPreparationRequest request,
@@ -1846,7 +1864,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                                                      List<WorkspacePatch<JsonElement>> historyPatches,
                                                      List<WorkspacePatch<JsonElement>> adapterPatches,
                                                      StudioScreen.History.PreparedRebase<GraphSnapshot> preparedHistory,
-                                                     boolean clearJoin, boolean own, boolean replayEcho,
+                                                     boolean own, boolean replayEcho,
                                                      boolean pendingReplayActive, boolean conflict,
                                                      boolean sameConflictAuthoritative,
                                                      JsonObject conflictBase, JsonObject conflictDraft,
@@ -6622,14 +6640,91 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected void applyCoreCommandInteraction(CommandBindingContext context) {
-        commitCoreGlobalMutation("Command Settings", current -> {
-            var next = commandMetadata(context);
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        if (session == null || normalizeCommandLabel(context.command).isBlank()) {
+            return;
+        }
+        var next = commandMetadata(context);
+        commitCoreMutation("Command Settings", current -> {
             if (current.commandMetadata().equals(next)) {
                 return false;
             }
-            current.setCommandMetadata(next);
+            current.setCommandMetadata(next, session.baselineGraphDocument());
             return true;
-        });
+        }, CoreMutationAccess.GLOBAL, "command-settings", CoreHistoryTransition.NONE, "");
+    }
+
+    @Override
+    protected void applyCommandDraft(FlowGraph target, CommandBindingContext draft) {
+        StudioDocument document = activeStudioDocument;
+        if (document == null || document.graph() != target || target.getNodes() == null
+            || !catalogAuthorityAllowsWorkspacePublication() || deferWorkspaceMutation(() -> applyCommandDraft(target, draft))) {
+            return;
+        }
+        StudioScreen.History<GraphSnapshot> history = graphHistory(document);
+        GraphSnapshot saved = history.savedSnapshot();
+        JsonObject savedNodes = saved != null ? saved.document.getAsJsonObject("nodes") : null;
+        for (Map.Entry<String, FlowNode> entry : target.getNodes().entrySet()) {
+            FlowNode node = entry.getValue();
+            if (node == null || !isCommandStartNode(node.getType())) {
+                continue;
+            }
+            Map<String, Object> original = node.getInputValues();
+            Map<String, Object> values = new LinkedHashMap<>(original != null ? original : Map.of());
+            JsonObject savedNode = savedNodes != null ? savedNodes.getAsJsonObject(entry.getKey()) : null;
+            JsonElement savedInputs = savedNode != null ? savedNode.get("inputValues") : FlowJson.value(original);
+            Map<String, Object> baseline = new LinkedHashMap<>();
+            if (savedInputs != null && savedInputs.isJsonObject()) {
+                savedInputs.getAsJsonObject().entrySet().forEach(field -> baseline.put(field.getKey(), FlowJson.value(field.getValue())));
+            }
+            String savedLabel = normalizeCommandLabel(Objects.toString(baseline.get("command"), ""));
+            List<String> savedPaths = commandDraftPaths(baseline.get("subcommands"));
+            boolean savedStructured = Boolean.parseBoolean(Objects.toString(baseline.get("structured"), "false"));
+            if (savedLabel.isBlank()) {
+                FlowManager manager = FlowManager.getInstance();
+                TriggerBinding binding = manager != null ? manager.getCommandBinding(serverId, document.id()) : null;
+                CommandBindingContext fallback = parseCommandContext(binding != null ? binding.getContext() : document.id());
+                savedLabel = fallback.command;
+                savedPaths = collectCommandPaths(fallback.subcommands);
+                savedStructured = Boolean.TRUE.equals(fallback.structured);
+            }
+            setCommandDraftField(values, baseline, "command", normalizeCommandLabel(draft.command), savedLabel);
+            setCommandDraftField(values, baseline, "subcommands", collectCommandPaths(draft.subcommands), savedPaths);
+            setCommandDraftField(values, baseline, "structured", Boolean.TRUE.equals(draft.structured), savedStructured);
+            Map<String, Object> next = values.isEmpty() && (savedInputs == null || savedInputs.isJsonNull()) ? null : values;
+            if (Objects.equals(original, next)) {
+                return;
+            }
+            if (!applyingWorkspace) {
+                history.capture();
+            }
+            node.setInputValues(next);
+            markWorkspaceMutation();
+            refreshWorkspaceConflictDraft();
+            FlowManager manager = FlowManager.getInstance();
+            ReSyncFlowClient client = manager != null && studioMode && manager.isFlowClientConnected(serverId)
+                ? manager.existingFlowClient(serverId) : null;
+            if (client != null) {
+                publishWorkspaceDocumentChanges(client);
+            }
+            return;
+        }
+    }
+
+    private List<String> commandDraftPaths(Object value) {
+        return value instanceof List<?> paths
+            ? collectCommandPaths(paths.stream().map(path -> Objects.toString(path, "")).toList()) : List.of();
+    }
+
+    private static void setCommandDraftField(Map<String, Object> values, Map<String, Object> baseline,
+                                             String field, Object value, Object saved) {
+        if (!Objects.equals(value, saved)) {
+            values.put(field, value);
+        } else if (baseline.containsKey(field)) {
+            values.put(field, baseline.get(field));
+        } else {
+            values.remove(field);
+        }
     }
 
     private GraphNode coreNode(CoreGraphEditorSession session, String nodeId) {
@@ -9747,6 +9842,26 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     @Override
+    protected boolean deferStudioDocumentSelection(String key) {
+        if (activeStudioDocument == null || Objects.equals(key, activeStudioDocument.key())
+            || !hasDeferredWorkspaceInputs() && !workspaceMutationPending) {
+            pendingStudioSelection = null;
+            return false;
+        }
+        pendingStudioSelection = key;
+        FrameSchedule.request();
+        return true;
+    }
+
+    private void completePendingStudioSelection() {
+        String key = pendingStudioSelection;
+        if (key == null || hasDeferredWorkspaceInputs() || workspaceMutationPending) return;
+        pendingStudioSelection = null;
+        if (key.isEmpty()) super.openStudioHome();
+        else if (findStudioDocument(key) != null) super.selectStudioDocument(key);
+    }
+
+    @Override
     protected void openStudioGraphDocument(String type, String id, String title, FlowGraph targetGraph) {
         submitStudioGraphOpen(type, id, title, targetGraph, null);
         requestInitialViewportFit();
@@ -11974,18 +12089,19 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         GraphEditorScreen updateOwner = workspaceDocumentOwner();
-        boolean workspaceTargetCurrent = activeStudioDocument != null && workspaceType.equals(activeStudioDocument.type())
-            && workspaceResourceId.equals(activeStudioDocument.id());
-        if ((workspaceTargetCurrent || hasDeferredWorkspaceInputs() || deferredWorkspaceSnapshot != null)
+        refreshCollaborativeWorkspaceCapture();
+        if ((activeWorkspaceTarget(workspaceType, workspaceResourceId) || hasDeferredWorkspaceInputs())
             && !workspaceSnapshotPending() && (updateOwner == null || !updateOwner.workspaceSnapshotPending())
             && !workspacePublicationInFlight) {
             drainWorkspaceUpdates();
         }
+        completePendingStudioSelection();
         FlowManager manager = FlowManager.getInstance();
         ReSyncFlowClient client = manager != null && studioMode ? manager.existingFlowClient(serverId) : null;
         boolean connected = client != null && manager.isFlowClientConnected(serverId);
         boolean workspaceReady = connected && client.isCatalogReady();
         if (!connected && workspaceConnectionWasConnected) {
+            workspaceRebaseDraft = true;
             invalidateWorkspacePendingRepublishOnDisconnect();
         }
         workspaceConnectionWasConnected = connected;
@@ -12000,6 +12116,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
         }
         if (!workspaceType.equals(nextType) || !workspaceResourceId.equals(nextResourceId)) {
+            if (activeWorkspaceTarget(workspaceType, workspaceResourceId)
+                && (hasDeferredWorkspaceInputs() || workspaceMutationPending)) return;
             leaveWorkspace(client);
             clearWorkspaceState();
             workspaceType = nextType;
@@ -12008,12 +12126,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (workspaceJoinPending && workspaceReady && !workspaceType.isBlank()) {
             GraphEditorScreen owner = workspaceDocumentOwner();
-            StableWorkspaceDocument snapshot = owner != null ? owner.stableWorkspaceDocument() : null;
-            if (owner != null && (snapshot == null || snapshot.generation() != owner.workspacePublicationGeneration
-                || snapshot.mutationVersion() != owner.workspaceMutationVersion)) {
+            StableWorkspaceDocument snapshot = currentWorkspaceProjection();
+            if (owner != null && snapshot == null) {
                 requestStableWorkspaceCapture(owner);
             } else if (snapshot != null) {
-                workspaceJoinDocument = snapshot.document();
                 workspaceJoinPending = false;
                 joinedWorkspaceListener = workspaceListener(workspacePublicationGeneration, workspaceType, workspaceResourceId);
                 client.joinWorkspace(workspaceType, workspaceResourceId, joinedWorkspaceListener);
@@ -12038,8 +12154,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (owner == null || owner.activeCoreGraphSession() != null) {
             return;
         }
-        StableWorkspaceDocument snapshot = owner.stableWorkspaceDocument();
-        if (snapshot != null && snapshot.generation() == owner.workspacePublicationGeneration
+        StableWorkspaceDocument snapshot = currentWorkspaceProjection();
+        if (snapshot != null
             && workspacePublicationDue(snapshot.mutationVersion(), workspacePublishedMutationVersion,
             now, lastWorkspaceScanAt)) {
             lastWorkspaceScanAt = now;
@@ -12069,7 +12185,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         if (!isCollaborativeSnapshotCurrent(result.collaborativeSnapshot())
-            || result.failed() || !publishStableWorkspaceDocument(result.fence(), result.document())) {
+            || result.failed() || !publishStableWorkspaceDocument(result.fence(), result.document(), result.collaborativeSnapshot())) {
             if (workspaceFrozenGraphRequest == null && workspaceGraphSaveRequest == null) {
                 scheduleWorkspaceSnapshotRetry(result.fence());
             }
@@ -12165,11 +12281,57 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (request != result.request()) {
             return;
         }
-        workspaceInboundPreparationRequest = null;
         if (!isWorkspaceInboundFenceCurrent(request) || result.failed()) {
+            workspaceInboundPreparationRequest = null;
             requestWorkspaceSnapshot();
             return;
         }
+        if (request.collaborative() && result.changed() && !result.conflict()) {
+            applyCollaborativeWorkspaceInbound(result);
+            return;
+        }
+        workspaceInboundPreparationRequest = null;
+        commitWorkspaceInbound(result);
+    }
+
+    private void applyCollaborativeWorkspaceInbound(WorkspaceInboundPreparationResult result) {
+        WorkspaceInboundPreparationRequest request = result.request();
+        StableWorkspaceDocument captured = request.current();
+        ReSyncCollaborativeView view = captured.collaborationOwner();
+        if (view == null) {
+            workspaceInboundPreparationRequest = null;
+            requestWorkspaceSnapshot();
+            return;
+        }
+        try {
+            boolean admitted = view.applyCollaborationDocument(result.mergedDocument(), result.adapterPatches(),
+                captured.collaborationEditVersion(), applied -> {
+                    if (workspaceInboundPreparationRequest != request) return;
+                    workspaceInboundPreparationRequest = null;
+                    if (!isWorkspaceInboundTargetCurrent(request)) return;
+                    if (applied == null || applied.owner() != view || !applied.successful()
+                        || applied.lifecycle() != view.collaborationLifecycle()
+                        || applied.beforeEditVersion() != captured.collaborationEditVersion()
+                        || applied.afterEditVersion() != view.collaborationEditVersion()) {
+                        requestWorkspaceSnapshot();
+                        return;
+                    }
+                    retainStableWorkspaceDocument(result.mergedDocument());
+                    commitWorkspaceInbound(result);
+                    refreshStudioResourcePanel();
+                });
+            if (!admitted && workspaceInboundPreparationRequest == request) {
+                workspaceInboundPreparationRequest = null;
+                requestWorkspaceSnapshot();
+            }
+        } catch (RuntimeException | Error exception) {
+            if (workspaceInboundPreparationRequest == request) workspaceInboundPreparationRequest = null;
+            requestWorkspaceSnapshot();
+        }
+    }
+
+    private void commitWorkspaceInbound(WorkspaceInboundPreparationResult result) {
+        WorkspaceInboundPreparationRequest request = result.request();
         try {
             if (result.conflict()) {
                 applyWorkspaceInboundConflict(result);
@@ -12191,8 +12353,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             workspaceDocument = result.authoritative();
             workspaceScanDocument = result.scanDocument();
-            workspaceJoinDocument = result.clearJoin() ? null : workspaceJoinDocument;
-            if (request.kind() == WorkspaceInboundPreparationKind.SNAPSHOT && request.workspaceDocument() == null) {
+            if (request.kind() == WorkspaceInboundPreparationKind.SNAPSHOT && request.rebaseDraft()) {
+                workspaceRebaseDraft = false;
+                workspacePublishedMutationVersion = -1L;
                 clearWorkspacePendingOperations();
                 workspacePendingRepublish = false;
                 workspacePendingRepublishAwaitingSnapshot = false;
@@ -12213,12 +12376,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 workspacePendingRepublishAwaitingSnapshot = false;
             }
             workspaceSequence = request.sequence();
-            if (!result.changed()) {
-                return;
-            }
-            if (request.collaborative()) {
-                applyWorkspaceDocument(result.mergedDocument(), result.adapterPatches(), false);
-            } else if (!applyPreparedWorkspaceGraph(result.mergedDocument(), result.adapterPatches(), result.preparedGraph())) {
+            if (!result.changed()) return;
+            if (!request.collaborative()
+                && !applyPreparedWorkspaceGraph(result.mergedDocument(), result.adapterPatches(), result.preparedGraph())) {
                 requestWorkspaceSnapshot();
             }
         } catch (RuntimeException | Error exception) {
@@ -12227,16 +12387,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private boolean isWorkspaceInboundFenceCurrent(WorkspaceInboundPreparationRequest request) {
-        if (request == null || lifecycleClosed || request.generation() != workspacePublicationGeneration
-            || !request.type().equals(workspaceType) || !request.resourceId().equals(workspaceResourceId)
-            || request.baseSequence() != workspaceSequence || !isWorkspaceFenceCurrent(request.fence())) {
-            return false;
-        }
-        if (workspaceDocument != request.workspaceDocument() || workspaceScanDocument != request.workspaceScanDocument()
-            || workspaceJoinDocument != request.workspaceJoinDocument()) {
-            return false;
-        }
-        return currentWorkspaceDocument() == request.currentDocument();
+        if (!isWorkspaceInboundTargetCurrent(request) || currentWorkspaceProjection() != request.current()) return false;
+        ReSyncCollaborativeView view = request.current().collaborationOwner();
+        return !request.rebaseDraft() || view == null || view.collaborationBaseline() == request.draftBaseline();
+    }
+
+    private boolean isWorkspaceInboundTargetCurrent(WorkspaceInboundPreparationRequest request) {
+        return request != null && !lifecycleClosed && request.generation() == workspacePublicationGeneration
+            && request.type().equals(workspaceType) && request.resourceId().equals(workspaceResourceId)
+            && activeWorkspaceTarget(request.type(), request.resourceId()) && request.baseSequence() == workspaceSequence
+            && isWorkspaceFenceCurrent(request.fence()) && workspaceDocument == request.workspaceDocument()
+            && workspaceScanDocument == request.workspaceScanDocument();
     }
 
     private void applyWorkspaceInboundConflict(WorkspaceInboundPreparationResult result) {
@@ -12255,7 +12416,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             authoritative, result.request().sequence(), result.conflictPath());
         workspaceDocument = authoritative;
         workspaceScanDocument = authoritative;
-        workspaceJoinDocument = null;
+        workspaceRebaseDraft = false;
         clearWorkspacePendingOperations();
         workspacePendingRepublish = false;
         workspacePendingRepublishAwaitingSnapshot = false;
@@ -12275,7 +12436,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 ? prepareWorkspaceSnapshot(request) : prepareWorkspaceOperation(request);
         } catch (RuntimeException | Error exception) {
             result = new WorkspaceInboundPreparationResult(request, null, null, null, Map.of(), List.of(), List.of(), null,
-                false, request.own(), request.replayEcho(), false, false, false, null, null, "", null, false, true);
+                request.own(), request.replayEcho(), false, false, false, null, null, "", null, false, true);
         }
         if (request.generation() == workspacePublicationGeneration && workspaceInboundPreparationRequest == request) {
             workspaceInboundPreparationResult.compareAndSet(null, result);
@@ -12289,24 +12450,25 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             JsonObject conflictBase = request.workspaceDocument() != null
                 ? request.workspaceDocument().deepCopy() : authoritative.deepCopy();
             return new WorkspaceInboundPreparationResult(request, authoritative, authoritative, authoritative, Map.of(),
-                List.of(), List.of(), null, true, request.own(), request.replayEcho(), false, true,
+                List.of(), List.of(), null, request.own(), request.replayEcho(), false, true,
                 request.conflictAuthoritative() != null && request.conflictAuthoritative().equals(authoritative), conflictBase, current, "", null,
                 false, false);
         }
-        if (request.workspaceDocument() == null) {
-            JsonObject merged = authoritative.deepCopy();
-            List<WorkspacePatch<JsonElement>> historyPatches = List.of();
-            if (request.workspaceJoinDocument() != null) {
-                historyPatches = diffWorkspaceDocuments(request.workspaceJoinDocument(), authoritative);
-                merged = FlowWorkspaceDocument.rebase(request.workspaceJoinDocument(), current, authoritative);
+        if (request.rebaseDraft()) {
+            JsonObject baseline = request.draftBaseline();
+            JsonObject merged;
+            try {
+                merged = rebaseIncomingDraft(baseline, current, authoritative, request.draftDirty());
+            } catch (FlowWorkspaceDocument.RebaseConflictException conflict) {
+                return workspaceDraftConflict(request, authoritative, baseline, current, conflict.path());
             }
+            if (merged == null) return workspaceDraftConflict(request, authoritative, authoritative, current, "");
             List<WorkspacePatch<JsonElement>> adapterPatches = diffWorkspaceDocuments(current, merged);
-            if (request.collaborative()) historyPatches = adapterPatches;
             FlowGraph preparedGraph = prepareWorkspaceGraph(request, merged, current);
             StudioScreen.History.PreparedRebase<GraphSnapshot> preparedHistory = prepareWorkspaceHistoryRebase(request,
-                historyPatches);
+                adapterPatches);
             return new WorkspaceInboundPreparationResult(request, authoritative, authoritative.deepCopy(), merged,
-                Map.of(), historyPatches, adapterPatches, preparedHistory, true, request.own(), request.replayEcho(), false, false, false, null, null,
+                Map.of(), adapterPatches, adapterPatches, preparedHistory, request.own(), request.replayEcho(), false, false, false, null, null,
                 "", preparedGraph, !current.equals(merged), false);
         }
         JsonObject workspaceDocument = request.workspaceDocument().deepCopy();
@@ -12322,8 +12484,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         List<WorkspacePatch<JsonElement>> historyPatches = request.collaborative() ? diffWorkspaceDocuments(current, merged) : remote;
         StudioScreen.History.PreparedRebase<GraphSnapshot> preparedHistory = prepareWorkspaceHistoryRebase(request, historyPatches);
         return new WorkspaceInboundPreparationResult(request, authoritative, pending.document().deepCopy(), merged,
-            pending.operations(), historyPatches, remote, preparedHistory, true, request.own(), request.replayEcho(),
+            pending.operations(), historyPatches, remote, preparedHistory, request.own(), request.replayEcho(),
             request.pendingRepublishActive(), false, false, null, null, "", preparedGraph, !current.equals(merged), false);
+    }
+
+    static JsonObject rebaseIncomingDraft(JsonObject baseline, JsonObject draft, JsonObject authoritative, boolean dirty) {
+        if (baseline != null) return FlowWorkspaceDocument.rebase(baseline, draft, authoritative);
+        return !dirty || editableGraphDocumentsEqual(draft, authoritative) ? authoritative : null;
+    }
+
+    private WorkspaceInboundPreparationResult workspaceDraftConflict(WorkspaceInboundPreparationRequest request,
+                                                                      JsonObject authoritative, JsonObject baseline,
+                                                                      JsonObject draft, String path) {
+        return new WorkspaceInboundPreparationResult(request, authoritative, authoritative, authoritative, Map.of(),
+            List.of(), List.of(), null, false, false, false, true, false, baseline, draft, path, null, false, false);
     }
 
     private WorkspaceInboundPreparationResult prepareWorkspaceOperation(WorkspaceInboundPreparationRequest request) {
@@ -12347,7 +12521,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         StudioScreen.History.PreparedRebase<GraphSnapshot> preparedHistory = prepareWorkspaceHistoryRebase(request,
             request.own() ? List.of() : patches);
         return new WorkspaceInboundPreparationResult(request, authoritative, pending.document().deepCopy(), merged,
-            pending.operations(), request.own() ? List.of() : patches, patches, preparedHistory, true, request.own(), request.replayEcho(),
+            pending.operations(), request.own() ? List.of() : patches, patches, preparedHistory, request.own(), request.replayEcho(),
             request.pendingRepublishActive(), false, false, null, null, "", preparedGraph, !current.equals(merged), false);
     }
 
@@ -12668,7 +12842,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         GraphEditorScreen owner = workspaceDocumentOwner();
         StableWorkspaceDocument stable = owner != null ? owner.stableWorkspaceDocument() : null;
         if (owner == null || stable == null || stable.generation() != owner.workspacePublicationGeneration
-            || stable.mutationVersion() != owner.workspaceMutationVersion()) {
+            || stable.mutationVersion() != owner.workspaceMutationVersion()
+            || !stable.collaborationCurrent(workspaceCollaborativeView())) {
             if (owner != null) {
                 requestStableWorkspaceCapture(owner);
             }
@@ -12791,6 +12966,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return workspaceCollaborativeView() != null ? this : activeWorkspaceEditor();
     }
 
+    private boolean activeWorkspaceTarget(String type, String id) {
+        return activeStudioDocument != null && type.equals(activeStudioDocument.type()) && id.equals(activeStudioDocument.id());
+    }
+
     private String workspaceDocumentKey() {
         if (activeStudioDocument != null) {
             return activeStudioDocument.key();
@@ -12870,8 +13049,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private void retainStableWorkspaceDocument(JsonObject document) {
         GraphEditorScreen owner = workspaceDocumentOwner();
         if (owner != null && document != null) {
-            StableWorkspaceDocument stable = new StableWorkspaceDocument(owner.workspacePublicationGeneration,
-                owner.workspaceMutationVersion, document);
+            ReSyncCollaborativeView view = workspaceCollaborativeView();
+            StableWorkspaceDocument stable = view == null
+                ? new StableWorkspaceDocument(owner.workspacePublicationGeneration, owner.workspaceMutationVersion, document)
+                : new StableWorkspaceDocument(owner.workspacePublicationGeneration, owner.workspaceMutationVersion,
+                    document, view, view.collaborationLifecycle(), view.collaborationEditVersion());
             owner.stableWorkspaceDocument = stable;
             if (owner.graph != null) {
                 owner.stableWorkspaceDocuments.put(owner.graph, stable);
@@ -12879,7 +13061,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    private JsonObject currentWorkspaceDocument() {
+    private StableWorkspaceDocument currentWorkspaceProjection() {
         GraphEditorScreen editor = activeWorkspaceEditor();
         if (editor == null || editor.activeCoreGraphSession() != null) {
             return null;
@@ -12888,15 +13070,27 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             GraphEditorScreen owner = workspaceDocumentOwner();
             StableWorkspaceDocument snapshot = owner != null ? owner.stableWorkspaceDocument() : null;
             if (snapshot != null && snapshot.generation() == owner.workspacePublicationGeneration
-                && snapshot.mutationVersion() == owner.workspaceMutationVersion) {
-                return snapshot.document();
-            }
-            if (owner != null && owner.workspaceSnapshotPending()) {
-                return null;
+                && snapshot.mutationVersion() == owner.workspaceMutationVersion
+                && snapshot.collaborationCurrent(workspaceCollaborativeView())) {
+                return snapshot;
             }
             return null;
         } catch (RuntimeException exception) {
             return null;
+        }
+    }
+
+    private JsonObject currentWorkspaceDocument() {
+        StableWorkspaceDocument snapshot = currentWorkspaceProjection();
+        return snapshot != null ? snapshot.document() : null;
+    }
+
+    private void refreshCollaborativeWorkspaceCapture() {
+        ReSyncCollaborativeView view = workspaceCollaborativeView();
+        StableWorkspaceDocument snapshot = stableWorkspaceDocument;
+        if (view != null && snapshot != null && snapshot.generation() == workspacePublicationGeneration
+            && snapshot.mutationVersion() == workspaceMutationVersion && !snapshot.collaborationCurrent(view)) {
+            markWorkspaceMutation();
         }
     }
 
@@ -12912,38 +13106,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return FlowWorkspaceDocument.diffEditableWorkspace(before, after);
     }
 
-    @Override
-    protected void applyStudioCollaborationInteraction(Runnable mutation) {
-        if (isActiveCoreStudioDocument()) {
-            coreOperationUnavailable("Collaboration");
-            return;
-        }
-        if (mutation == null || !catalogAuthorityAllowsWorkspacePublication()) {
-            return;
-        }
-        if (deferWorkspaceMutation(() -> applyStudioCollaborationInteraction(mutation))) {
-            return;
-        }
-        if (!applyingWorkspace) {
-            graphHistory().capture();
-        }
-        mutation.run();
-        markWorkspaceMutation();
-        refreshWorkspaceConflictDraft();
-        FlowManager manager = FlowManager.getInstance();
-        ReSyncFlowClient client = manager != null && studioMode && manager.isFlowClientConnected(serverId) ? manager.existingFlowClient(serverId) : null;
-        if (client != null) {
-            publishWorkspaceDocumentChanges(client);
-        }
-    }
-
     private void publishWorkspaceDocumentChanges(ReSyncFlowClient client) {
         if (isActiveCoreStudioDocument()) {
             return;
         }
         refreshWorkspaceConflictDraft();
         GraphEditorScreen owner = workspaceDocumentOwner();
-        StableWorkspaceDocument snapshot = owner != null ? owner.stableWorkspaceDocument() : null;
+        StableWorkspaceDocument snapshot = currentWorkspaceProjection();
         if (!workspacePendingOperations.isEmpty() && owner != null && snapshot != null
             && snapshot.generation() == owner.workspacePublicationGeneration
             && snapshot.mutationVersion() != workspacePublishedMutationVersion) {
@@ -13576,11 +13745,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return true;
     }
 
-    private boolean publishStableWorkspaceDocument(WorkspaceFence fence, JsonObject document) {
+    private boolean publishStableWorkspaceDocument(WorkspaceFence fence, JsonObject document,
+                                                    ReSyncCollaborativeView.CollaborationDocumentSnapshot collaboration) {
         if (document == null || !workspaceCaptureFenceCurrent(fence) || applyingWorkspace) {
             return false;
         }
-        StableWorkspaceDocument stable = new StableWorkspaceDocument(fence.generation(), fence.mutationVersion(), document);
+        StableWorkspaceDocument stable = collaboration == null
+            ? new StableWorkspaceDocument(fence.generation(), fence.mutationVersion(), document)
+            : new StableWorkspaceDocument(fence.generation(), fence.mutationVersion(), document,
+                collaboration.owner(), collaboration.lifecycle(), collaboration.editVersion());
         stableWorkspaceDocument = stable;
         if (graph != null) {
             stableWorkspaceDocuments.put(graph, stable);
@@ -14328,6 +14501,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (!isWorkspaceLifecycleActive() || snapshot == null || !workspaceType.equals(snapshot.type())
             || !workspaceResourceId.equals(snapshot.resourceId())
+            || !activeWorkspaceTarget(snapshot.type(), snapshot.resourceId())
             || snapshot.document() == null) {
             return;
         }
@@ -14344,7 +14518,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (workspaceInboundPreparationRequest != null) {
             return false;
         }
-        JsonObject current = currentWorkspaceDocument();
+        StableWorkspaceDocument current = currentWorkspaceProjection();
         if (current == null) {
             deferWorkspaceSnapshot(snapshot);
             return true;
@@ -14352,12 +14526,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         long generation = workspacePublicationGeneration;
         long mutationVersion = workspaceMutationVersion;
         WorkspaceFence fence = workspaceFence(generation, mutationVersion);
-        boolean collaborative;
-        try {
-            collaborative = workspaceCollaborativeView() != null;
-        } catch (RuntimeException exception) {
-            return false;
-        }
+        ReSyncCollaborativeView view = current.collaborationOwner();
+        boolean collaborative = view != null;
         StudioScreen.History<GraphSnapshot> history = null;
         StudioScreen.History.RebaseState<GraphSnapshot> historyState = null;
         if (!collaborative) {
@@ -14369,10 +14539,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         WorkspaceInboundPreparationRequest request;
         try {
+            boolean rebaseDraft = workspaceDocument == null || workspaceRebaseDraft;
+            JsonObject baseline = null;
+            if (rebaseDraft) {
+                GraphSnapshot saved = history != null ? history.savedSnapshot() : null;
+                baseline = collaborative ? view.collaborationBaseline() : saved != null ? saved.document : null;
+            }
             request = new WorkspaceInboundPreparationRequest(
                 WorkspaceInboundPreparationKind.SNAPSHOT, snapshot, null, false, false, collaborative,
                 workspaceConflict != null, workspacePendingRepublishActive(), generation, workspaceSequence, fence, current, workspaceDocument,
-                workspaceScanDocument, workspaceJoinDocument, workspacePendingOperations,
+                workspaceScanDocument, rebaseDraft, baseline, rebaseDraft && baseline == null && isStudioDocumentDirty(activeStudioDocument),
+                workspacePendingOperations,
                 workspacePendingRepublishInFlight, workspaceConflict != null ? workspaceConflict.authoritative() : null,
                 history, historyState);
         } catch (RuntimeException exception) {
@@ -14544,6 +14721,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void applyWorkspaceOperation(ReSyncWorkspaceClient.Operation operation, boolean own) {
+        if (operation == null || !activeWorkspaceTarget(operation.type(), operation.resourceId())) return;
         if (workspaceGraphMutationBlocked()) {
             boolean requestedOwn = own;
             offerWorkspaceUpdate(WorkspaceUpdateKind.OPERATION, () -> applyWorkspaceOperation(operation, requestedOwn));
@@ -14552,7 +14730,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (isActiveCoreStudioDocument()) {
             return;
         }
-        if (!isWorkspaceLifecycleActive() || workspaceConflict != null || operation == null
+        if (!isWorkspaceLifecycleActive() || workspaceConflict != null
             || !workspaceType.equals(operation.type()) || !workspaceResourceId.equals(operation.resourceId())
             || workspaceDocument == null || workspaceScanDocument == null) {
             return;
@@ -14572,7 +14750,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (workspaceInboundPreparationRequest != null) {
             return false;
         }
-        JsonObject current = currentWorkspaceDocument();
+        StableWorkspaceDocument current = currentWorkspaceProjection();
         if (current == null) {
             clearWorkspaceUpdates();
             return false;
@@ -14580,12 +14758,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         long generation = workspacePublicationGeneration;
         long mutationVersion = workspaceMutationVersion;
         WorkspaceFence fence = workspaceFence(generation, mutationVersion);
-        boolean collaborative;
-        try {
-            collaborative = workspaceCollaborativeView() != null;
-        } catch (RuntimeException exception) {
-            return false;
-        }
+        boolean collaborative = current.collaborationOwner() != null;
         StudioScreen.History<GraphSnapshot> history = null;
         StudioScreen.History.RebaseState<GraphSnapshot> historyState = null;
         if (!collaborative) {
@@ -14600,7 +14773,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             request = new WorkspaceInboundPreparationRequest(
                 WorkspaceInboundPreparationKind.OPERATION, null, operation, own, replayEcho, collaborative,
                 false, workspacePendingRepublishActive(), generation, workspaceSequence, fence, current, workspaceDocument, workspaceScanDocument,
-                workspaceJoinDocument, workspacePendingOperations, workspacePendingRepublishInFlight,
+                false, null, false, workspacePendingOperations, workspacePendingRepublishInFlight,
                 workspaceConflict != null ? workspaceConflict.authoritative() : null, history, historyState);
         } catch (RuntimeException exception) {
             return false;
@@ -14807,7 +14980,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceConflict = null;
         workspaceDocument = authoritative.deepCopy();
         workspaceScanDocument = authoritative.deepCopy();
-        workspaceJoinDocument = null;
+        workspaceRebaseDraft = false;
         clearWorkspacePendingOperations();
         workspacePendingRepublish = false;
         workspacePendingRepublishAwaitingSnapshot = false;
@@ -14845,7 +15018,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             draft != null ? draft : authoritative, authoritative, sequence, path);
         workspaceDocument = authoritative.deepCopy();
         workspaceScanDocument = authoritative.deepCopy();
-        workspaceJoinDocument = null;
+        workspaceRebaseDraft = false;
         clearWorkspacePendingOperations();
         workspacePendingRepublish = false;
         workspacePendingRepublishAwaitingSnapshot = false;
@@ -14925,19 +15098,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void handleWorkspaceResync(String reason) {
-        if (!isWorkspaceLifecycleActive() || workspaceConflict != null) {
+        if (!isWorkspaceLifecycleActive() || !activeWorkspaceTarget(workspaceType, workspaceResourceId) || workspaceConflict != null) {
             return;
         }
         workspaceAwareness.clear();
         if ("Disconnected".equals(reason)) {
             workspaceConnectionWasConnected = false;
+            workspaceRebaseDraft = true;
             invalidateWorkspacePendingRepublishOnDisconnect();
             return;
         }
         if ("Resource Unavailable".equals(reason) || "Invalid Workspace".equals(reason)) {
             workspaceDocument = null;
             workspaceScanDocument = null;
-            workspaceJoinDocument = null;
+            workspaceRebaseDraft = false;
             clearWorkspacePendingOperations();
             workspacePendingRepublish = false;
             workspacePendingRepublishAwaitingSnapshot = false;
@@ -14947,6 +15121,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             workspaceResyncPending = false;
             return;
         }
+        if ("Resource Updated".equals(reason)) workspaceRebaseDraft = true;
         if (workspacePendingRepublishInFlight != null) {
             invalidateWorkspacePendingRepublishOnDisconnect();
         }
@@ -15015,7 +15190,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceResourceId = "";
         workspaceDocument = null;
         workspaceScanDocument = null;
-        workspaceJoinDocument = null;
+        workspaceRebaseDraft = false;
         deferredWorkspaceSnapshot = null;
         deferredWorkspaceSnapshotSequence = -1L;
         lastWorkspaceSnapshotCaptureAt = 0L;

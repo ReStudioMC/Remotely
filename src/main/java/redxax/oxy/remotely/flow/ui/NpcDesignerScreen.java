@@ -310,7 +310,10 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
                 }
                 int next = Math.clamp(1 + (int) Math.round(widget.getValue() * 63.0), 1, 64);
                 widget.label = "Range " + next;
-                putJsonText("followRange", String.valueOf(next));
+                JsonObject saved = resourceEditHistory.savedSnapshot();
+                boolean defaultRange = next == 12 && !(saved == null ? resource : saved).has("followRange");
+                String value = defaultRange ? "" : String.valueOf(next);
+                if (!value.equals(jsonPathText("followRange"))) putJsonText("followRange", value);
             })
             .build();
         ref[0] = slider;

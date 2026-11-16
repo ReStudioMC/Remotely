@@ -7,6 +7,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
 import redxax.oxy.remotely.data.flow.FlowManager;
@@ -114,8 +115,8 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private final boolean forceSuperScreen;
     private final boolean animateTopHeader;
     private final ReSyncStudioPanelState panelState = new ReSyncStudioPanelState();
-    private final History<String> history = history(() -> gson.toJson(tree), this::restore);
-    private final HistoryRebaseCoordinator<String> historyRebase;
+    private final History<JsonObject> history = documentHistory(() -> tree.deepCopy(), this::restore, this::collaborationEditVersion);
+    private final HistoryRebaseCoordinator<JsonObject> historyRebase;
     private volatile long collaborationLifecycle = 1L;
 
     @Override
@@ -206,8 +207,18 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     @Override
     public JsonObject collaborationDocument() {
-        commitInspectorEdits(inspectorEditNodeId);
+        commitNodeId(inspectorEditNodeId);
         return tree.deepCopy();
+    }
+
+    @Override
+    public JsonObject collaborationBaseline() {
+        return history.savedSnapshot();
+    }
+
+    @Override
+    public boolean hasUnsavedChanges() {
+        return pendingNodeId(inspectorEditNodeId) != null || super.hasUnsavedChanges();
     }
 
     @Override
@@ -255,11 +266,20 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     @Override
     public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
                                               Consumer<CollaborationDocumentApplyResult> completion) {
+        return applyCollaborationDocument(document, patches, -1L, completion);
+    }
+
+    @Override
+    public boolean applyCollaborationDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches,
+                                              long expectedEditVersion, Consumer<CollaborationDocumentApplyResult> completion) {
         if (completion == null) {
             return false;
         }
         long lifecycle = collaborationLifecycle;
         return treeDraft.runMutation(() -> {
+            if (expectedEditVersion >= 0L && treeDraft.editVersion() != expectedEditVersion) {
+                throw new IllegalStateException("Collaboration Edit Changed");
+            }
             if (document == null) {
                 throw new IllegalArgumentException("Collaboration Document Is Required");
             }
@@ -278,7 +298,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             return;
         }
         treeDraft.markMutation();
-        restore(gson.toJson(document));
+        restore(document);
     }
 
     @Override
@@ -287,12 +307,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             return;
         }
         historyRebase.request(patches, copiedPatches -> snapshot -> {
-            JsonObject historic = gson.fromJson(gson.toJson(snapshot), JsonObject.class);
-            if (historic == null) {
-                historic = new JsonObject();
-            }
+            JsonObject historic = snapshot.deepCopy();
             FlowWorkspaceDocument.apply(historic, copiedPatches);
-            return gson.toJson(gson.fromJson(gson.toJson(historic), JsonObject.class));
+            return historic;
         });
     }
 
@@ -361,7 +378,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         OPEN_SCREENS.add(this);
         treeDraft = new VersionedEditorDraft<>(this.tree, JsonObject::toString,
             payload -> JsonParser.parseString(payload).getAsJsonObject(), this::rebindTree, this::failSnapshot,
-            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
+            () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN), JsonObject::deepCopy);
         historyRebase = new HistoryRebaseCoordinator<>(history,
             () -> serverId + ":" + ReSyncResourceType.ADVANCEMENT_TREE.extractId(tree), () -> collaborationLifecycle,
             () -> new Notification("Editor Busy", "Try Again", Notification.Type.WARN));
@@ -858,7 +875,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
         closeCompleted = true;
         collaborationLifecycle++;
-        commitInspectorEdits(inspectorEditNodeId);
         historyRebase.close();
         treeDraft.close();
         OPEN_SCREENS.remove(this);
@@ -925,7 +941,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
         String previousNode = lastInspectorNode;
         if (previousNode != null && !previousNode.isBlank() && !previousNode.equals(selectedNode)) {
-            commitInspectorEdits(previousNode);
+            commitNodeId(previousNode);
         }
         inspectorEditNodeId = selectedNode;
         Container container = inspector.container();
@@ -951,47 +967,37 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         container.setTargetScrollOffset(scrollOffset);
     }
 
-    private void commitInspectorEdits(String nodeId) {
-        if (nodeId == null || nodeId.isBlank() || !nodes().has(nodeId)) {
+    private String pendingNodeId(String nodeId) {
+        if (nodeIdInput == null || nodeId == null || "root".equals(nodeId)
+            || nodeId.equals(nodeIdInput.getText()) || nodeById(nodeId) == null) {
+            return null;
+        }
+        String nextId = sanitizeNodeId(nodeIdInput.getText());
+        return nextId.isBlank() || nodeId.equals(nextId) || nodes().has(nextId) ? null : nextId;
+    }
+
+    private void commitNodeId(String nodeId) {
+        String nextId = pendingNodeId(nodeId);
+        if (nextId == null || treeDraft.defer(() -> renameNodeId(nodeId, nextId))) {
             return;
         }
-        String committedNodeId = nodeId;
-        if (nodeIdInput != null && !"root".equals(nodeId)) {
-            committedNodeId = renameNodeId(nodeId, nodeIdInput.getText());
-        }
-        JsonObject node = nodes().getAsJsonObject(committedNodeId);
-        JsonObject display = object(node, "display");
-        if (titleInput != null) {
-            update(display, "title", titleInput.getText());
-        }
-        if (descriptionInput != null) {
-            update(display, "description", descriptionInput.getText());
-        }
-        if ("root".equals(committedNodeId) && treeNameInput != null) {
-            tree.addProperty("displayName", treeNameInput.getText());
-        }
+        renameNodeId(nodeId, nextId);
     }
 
     private void buildInspectorWidgets(Container container, int rowWidth) {
         JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-        treeNameInput = panelState.input("Asset Name", text(tree, "displayName"), value -> {
-            if (syncingInspector) {
-                return;
-            }
-            snapshot();
-            tree.addProperty("displayName", value != null ? value : "");
-        });
+        treeNameInput = panelState.input("Asset Name", text(tree, "displayName"), this::updateTreeName);
         treeNameInput.setWidth(rowWidth - 8);
         treeNameRow = panelState.row("Asset Name", treeNameInput, rowWidth, advancementPanelDescription("Asset Name"));
         addInspectorWidget(container, treeNameRow);
         rootMetaPanelWidgets.add(treeNameRow);
 
         if (root != null) {
-            JsonObject rootDisplay = object(root, "display");
-            backgroundButton = searchableButton(this::backgroundOptions, () -> backgroundMaterial(object(root, "display")), BLOCK_CATALOG, rowWidth - 8, value -> {
+            backgroundButton = searchableButton(this::backgroundOptions, () -> backgroundMaterial(optionalObject(nodeById("root"), "display")), BLOCK_CATALOG, rowWidth - 8, value -> {
                 JsonObject rootNode = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
                 if (rootNode != null && isRealOption(value)) {
-                    update(object(rootNode, "display"), "background", materialToBackgroundTexture(value));
+                    updateNodeProperty("root", true, "background", new JsonPrimitive(materialToBackgroundTexture(value)),
+                        new JsonPrimitive(normalizeBackgroundValue("")));
                 }
             });
             backgroundRow = panelState.row("Background", backgroundButton, rowWidth, advancementPanelDescription("Background"));
@@ -999,22 +1005,14 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             rootMetaPanelWidgets.add(backgroundRow);
         }
 
-        enabledToggle = toggleWidget(true, value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject node = nodeById(inspectorEditNodeId);
-            if (node != null) {
-                snapshot();
-                update(node, "enabled", value);
-            }
-        });
+        enabledToggle = toggleWidget(true, value -> updateNodeProperty(inspectorEditNodeId, false, "enabled",
+            new JsonPrimitive(value), new JsonPrimitive(true)));
         enabledRow = panelState.row("Enabled", enabledToggle, rowWidth, advancementPanelDescription("Enabled"));
         addInspectorWidget(container, enabledRow);
 
         nodeIdInput = panelState.input("Node ID", selectedNode, value -> {
             if (!syncingInspector) {
-                snapshot();
+                treeDraft.markMutation();
             }
         });
         nodeIdInput.setWidth(rowWidth - 8);
@@ -1022,113 +1020,47 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         addInspectorWidget(container, nodeIdRow);
         logicPanelWidgets.add(nodeIdRow);
 
-        parentDropdown = structuralDropdown(parentChoices(), "root", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject node = nodeById(inspectorEditNodeId);
-            if (node != null) {
-                snapshot();
-                update(node, "parent", value);
-            }
-        }, rowWidth - 8, false);
+        parentDropdown = structuralDropdown(parentChoices(), "root", value ->
+            updateNodeProperty(inspectorEditNodeId, false, "parent", new JsonPrimitive(value), new JsonPrimitive("root")), rowWidth - 8, false);
         parentRow = panelState.row("Parent", parentDropdown, rowWidth, advancementPanelDescription("Parent"));
         addInspectorWidget(container, parentRow);
         logicPanelWidgets.add(parentRow);
 
-        titleInput = panelState.input("Title", "", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "title", value);
-            }
-        });
+        titleInput = panelState.input("Title", "", value ->
+            updateNodeProperty(inspectorEditNodeId, true, "title", new JsonPrimitive(value), new JsonPrimitive("")));
         titleInput.setWidth(rowWidth - 8);
         titleRow = panelState.row("Title", titleInput, rowWidth, advancementPanelDescription("Title"));
         addInspectorWidget(container, titleRow);
 
-        descriptionInput = panelState.input("Description", "", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "description", value);
-            }
-        });
+        descriptionInput = panelState.input("Description", "", value ->
+            updateNodeProperty(inspectorEditNodeId, true, "description", new JsonPrimitive(value), new JsonPrimitive("")));
         descriptionInput.setWidth(rowWidth - 8);
         descriptionRow = panelState.row("Description", descriptionInput, rowWidth, advancementPanelDescription("Description"));
         addInspectorWidget(container, descriptionRow);
 
-        iconButton = searchableRecipeItemButton(() -> {
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            return display != null ? text(display, "icon") : "minecraft:stone";
-        }, rowWidth - 8, value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null && isRealOption(value)) {
-                snapshot();
-                update(display, "icon", value);
-            }
-        });
+        iconButton = searchableRecipeItemButton(() -> text(optionalObject(nodeById(inspectorEditNodeId), "display"), "icon"),
+            rowWidth - 8, value -> updateNodeProperty(inspectorEditNodeId, true, "icon",
+                new JsonPrimitive(value), new JsonPrimitive("minecraft:stone")));
         iconRow = panelState.row("Icon", iconButton, rowWidth, advancementPanelDescription("Icon"));
         addInspectorWidget(container, iconRow);
 
-        frameDropdown = structuralDropdown(List.of("task", "goal", "challenge"), "task", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "frame", value);
-            }
-        }, rowWidth - 8, false);
+        frameDropdown = structuralDropdown(List.of("task", "goal", "challenge"), "task", value ->
+            updateNodeProperty(inspectorEditNodeId, true, "frame", new JsonPrimitive(value), new JsonPrimitive("task")), rowWidth - 8, false);
         frameRow = panelState.row("Frame", frameDropdown, rowWidth, advancementPanelDescription("Frame"));
         addInspectorWidget(container, frameRow);
 
-        showToastToggle = toggleWidget(true, value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "showToast", value);
-            }
-        });
+        showToastToggle = toggleWidget(true, value -> updateNodeProperty(inspectorEditNodeId, true, "showToast",
+            new JsonPrimitive(value), new JsonPrimitive(true)));
         showToastRow = panelState.row("Show Toast", showToastToggle, rowWidth, advancementPanelDescription("Show Toast"));
         addInspectorWidget(container, showToastRow);
 
-        announceChatToggle = toggleWidget(false, value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "announceToChat", value);
-            }
-        });
+        announceChatToggle = toggleWidget(false, value -> updateNodeProperty(inspectorEditNodeId, true, "announceToChat",
+            new JsonPrimitive(value), new JsonPrimitive(false)));
         announceChatRow = panelState.row("Announce Chat", announceChatToggle, rowWidth, advancementPanelDescription("Announce Chat"));
         addInspectorWidget(container, announceChatRow);
 
-        hiddenToggle = toggleWidget(false, value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject display = displayForNode(inspectorEditNodeId);
-            if (display != null) {
-                snapshot();
-                update(display, "hidden", value);
-            }
-        });
+        hiddenToggle = toggleWidget(false, value -> updateNodeProperty(inspectorEditNodeId, true, "hidden",
+            new JsonPrimitive(value), new JsonPrimitive(false)));
         hiddenRow = panelState.row("Hidden", hiddenToggle, rowWidth, advancementPanelDescription("Hidden"));
         addInspectorWidget(container, hiddenRow);
 
@@ -1176,7 +1108,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (node == null) {
             return;
         }
-        JsonObject display = object(node, "display");
+        JsonObject display = optionalObject(node, "display");
         if (enabledToggle != null) {
             enabledToggle.setValue(bool(node, "enabled", true));
         }
@@ -1214,7 +1146,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
         JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
         if (backgroundButton != null && root != null) {
-            JsonObject rootDisplay = object(root, "display");
+            JsonObject rootDisplay = optionalObject(root, "display");
             backgroundButton.setMessage(resolveSelectedOption(normalizedOptions(backgroundOptions(), backgroundMaterial(rootDisplay)), backgroundMaterial(rootDisplay)));
         }
         if (!"root".equals(selectedNode)) {
@@ -1666,7 +1598,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (node == null) {
             return "None";
         }
-        JsonObject criterion = firstCriterion(node);
+        JsonObject criterion = readFirstCriterion(node);
         if (optionalObject(criterion, "predicate") != null) {
             return "Function";
         }
@@ -2175,12 +2107,11 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private String renameNodeId(String currentId, String requestedId) {
         String nextId = sanitizeNodeId(requestedId);
-        if (nextId.isBlank() || "root".equals(currentId) || currentId.equals(nextId) || nodes().has(nextId)) {
-            if (nodeIdInput != null && !currentId.equals(nodeIdInput.getText())) {
-                nodeIdInput.setText(currentId);
-            }
+        if (nextId.isBlank() || "root".equals(currentId) || currentId.equals(nextId)
+            || !nodes().has(currentId) || nodes().has(nextId)) {
             return currentId;
         }
+        snapshot();
         JsonObject source = nodes();
         JsonObject reordered = new JsonObject();
         JsonElement renamedNode = source.get(currentId);
@@ -2205,7 +2136,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (lastInspectorNode.equals(currentId)) {
             lastInspectorNode = nextId;
         }
-        if (nodeIdInput != null && !nextId.equals(nodeIdInput.getText())) {
+        if (nodeIdInput != null && inspectorEditNodeId.equals(nextId) && !nextId.equals(nodeIdInput.getText())) {
             nodeIdInput.setText(nextId);
         }
         refreshJson();
@@ -2268,17 +2199,8 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         return result.toString();
     }
 
-    private JsonObject displayForNode(String nodeId) {
-        JsonObject node = nodeById(nodeId);
-        return node != null ? object(node, "display") : null;
-    }
-
     private JsonObject currentNode() {
         return nodeById(selectedNode);
-    }
-
-    private JsonObject currentDisplay() {
-        return displayForNode(selectedNode);
     }
 
     private IconButton searchableRecipeItemButton(Supplier<String> selectedSupplier, int width, Consumer<String> onChange) {
@@ -2300,7 +2222,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     button.setMessage(recipeItemButtonLabel(value));
                     button.setMinecraftItem(ItemIconPreview.project(serverId, value).toRenderItem());
                     iconButtonValue = value;
-                    snapshot();
                     onChange.accept(value);
                 }
             }, button.getX(), button.getY() + button.getHeight());
@@ -2336,7 +2257,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             Consumer<String> selection = value -> {
                 if (isRealOption(value)) {
                     button.setMessage(catalogLabel(catalogSource, value));
-                    snapshot();
                     onChange.accept(value);
                 }
             };
@@ -2654,7 +2574,10 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private void save() {
-        commitInspectorEdits(inspectorEditNodeId);
+        if (treeDraft.defer(this::save)) {
+            return;
+        }
+        commitNodeId(inspectorEditNodeId);
         ensureTreeIdentity();
         FlowManager manager = FlowManager.getInstance();
         String id = text(tree, "id");
@@ -2681,6 +2604,8 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private void rebindTree(JsonObject previous, JsonObject replacement) {
         JsonObject currentTree = tree;
+        String currentInspectorNode = inspectorEditNodeId;
+        String currentNodeIdText = pendingNodeIdText();
         String currentLastInspectorNode = lastInspectorNode;
         String currentLastDynamicStructure = lastDynamicStructure;
         try {
@@ -2688,6 +2613,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             lastInspectorNode = "";
             lastDynamicStructure = "";
             applyInspectorSelection();
+            restorePendingNodeIdText(currentInspectorNode, currentNodeIdText);
         } catch (RuntimeException | Error exception) {
             tree = currentTree;
             lastInspectorNode = currentLastInspectorNode;
@@ -2718,7 +2644,8 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             FlowManager manager = FlowManager.getInstance();
             FlowManager.ResourceReadLease lease = manager != null
                 ? manager.snapshotResource(serverId, ReSyncResourceType.ADVANCEMENT_TREE.typeId(), ticket.id()) : null;
-            if (lease == null || !treeDraft.acknowledge(ticket, lease::materialize)) {
+            if (lease == null || !treeDraft.acknowledge(ticket, lease::materialize,
+                accepted -> history.acceptSaved(accepted, ticket.sequence()))) {
                 treeDraft.discard(ticket);
             }
         }));
@@ -2824,20 +2751,39 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         history.capture();
     }
 
-    private void restore(String json) {
-        commitInspectorEdits(inspectorEditNodeId);
-        JsonObject restored = JsonParser.parseString(json).getAsJsonObject();
+    private void restore(JsonObject restored) {
+        boolean restoringHistory = history.isRestoring();
+        String currentInspectorNode = inspectorEditNodeId;
+        String currentNodeIdText = restoringHistory ? null : pendingNodeIdText();
+        if (restoringHistory) {
+            treeDraft.markMutation();
+        }
         tree.keySet().clear();
         for (Map.Entry<String, JsonElement> entry : restored.entrySet()) {
-            tree.add(entry.getKey(), entry.getValue());
+            tree.add(entry.getKey(), entry.getValue().deepCopy());
         }
         if (!nodes().has(selectedNode)) {
-            selectedNode = nodes().has("root") ? "root" : nodes().keySet().iterator().next();
+            selectedNode = nodes().has("root") || nodes().isEmpty() ? "root" : nodes().keySet().iterator().next();
         }
         lastInspectorNode = "";
         lastDynamicStructure = "";
         refreshJson();
         applyInspectorSelection();
+        restorePendingNodeIdText(currentInspectorNode, currentNodeIdText);
+    }
+
+    private String pendingNodeIdText() {
+        if (nodeIdInput == null || inspectorEditNodeId == null || "root".equals(inspectorEditNodeId)) {
+            return null;
+        }
+        String text = nodeIdInput.getText();
+        return inspectorEditNodeId.equals(text) ? null : text;
+    }
+
+    private void restorePendingNodeIdText(String nodeId, String text) {
+        if (text != null && nodeId.equals(inspectorEditNodeId) && nodeById(nodeId) != null) {
+            nodeIdInput.setText(text);
+        }
     }
 
     private void refreshJson() {
@@ -2991,12 +2937,43 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         return CompactBindingSupport.selectedFunction(serverId, functionId, shape);
     }
 
-    private void update(JsonObject object, String key, String value) {
-        object.addProperty(key, value != null ? value : "");
+    private void updateTreeName(String value) {
+        if (syncingInspector || value.equals(text(tree, "displayName")) || treeDraft.defer(() -> updateTreeName(value))) {
+            return;
+        }
+        snapshot();
+        JsonObject saved = history.savedSnapshot();
+        if (value.isEmpty() && saved != null && !saved.has("displayName")) {
+            tree.remove("displayName");
+        } else {
+            tree.addProperty("displayName", value);
+        }
     }
 
-    private void update(JsonObject object, String key, boolean value) {
-        object.addProperty(key, value);
+    private void updateNodeProperty(String nodeId, boolean displayField, String key, JsonElement value, JsonElement implicit) {
+        if (syncingInspector || treeDraft.defer(() -> updateNodeProperty(nodeId, displayField, key, value, implicit))) {
+            return;
+        }
+        JsonObject node = nodeById(nodeId);
+        if (node == null) {
+            return;
+        }
+        JsonObject target = displayField ? optionalObject(node, "display") : node;
+        JsonElement current = target != null ? target.get(key) : null;
+        if (Objects.equals(current != null ? current : implicit, value)) {
+            return;
+        }
+        snapshot();
+        JsonObject savedNode = optionalObject(optionalObject(history.savedSnapshot(), "nodes"), nodeId);
+        JsonObject savedTarget = displayField ? optionalObject(savedNode, "display") : savedNode;
+        if (value.equals(implicit) && (savedTarget == null || !savedTarget.has(key))) {
+            target.remove(key);
+            if (displayField && savedTarget == null && target.isEmpty()) {
+                node.remove("display");
+            }
+        } else {
+            (displayField ? object(node, "display") : node).add(key, value);
+        }
     }
 
     private boolean isRealOption(String value) {
@@ -3020,8 +2997,12 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private String firstCriterionKey(JsonObject node) {
-        JsonObject criteria = object(node, "criteria");
-        return criteria.keySet().stream().findFirst().orElse("requirement");
+        JsonObject criteria = optionalObject(node, "criteria");
+        return criteria == null || criteria.isEmpty() ? "requirement" : criteria.keySet().iterator().next();
+    }
+
+    private JsonObject readFirstCriterion(JsonObject node) {
+        return optionalObject(optionalObject(node, "criteria"), firstCriterionKey(node));
     }
 
     private String firstCriterionTrigger(JsonObject node) {
@@ -3030,7 +3011,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private String firstCriterionValue(JsonObject node, String key) {
-        return text(firstCriterion(node), key);
+        return text(readFirstCriterion(node), key);
     }
 
     private JsonObject firstCriterion(JsonObject node) {
@@ -3085,7 +3066,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private String firstCriterionPredicateFunction(JsonObject node) {
-        return text(optionalObject(firstCriterion(node), "predicate"), "functionId");
+        return text(optionalObject(readFirstCriterion(node), "predicate"), "functionId");
     }
 
     private void updateFirstCriterionPredicateFunction(JsonObject node, String value) {
@@ -3099,11 +3080,11 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private JsonObject currentCriterionPredicateCall() {
         JsonObject node = currentNode();
-        return node != null ? optionalObject(firstCriterion(node), "predicate") : null;
+        return node != null ? optionalObject(readFirstCriterion(node), "predicate") : null;
     }
 
     private String firstConditionValue(JsonObject node) {
-        JsonObject criterion = firstCriterion(node);
+        JsonObject criterion = readFirstCriterion(node);
         String conditionKey = conditionKey(text(criterion, "trigger"));
         JsonObject conditions = optionalObject(criterion, "conditions");
         if (conditions == null || conditionKey.isBlank() || !conditions.has(conditionKey) || conditions.get(conditionKey).isJsonNull()) {
@@ -3482,7 +3463,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private MinecraftRenderItem icon(JsonObject node) {
-        String iconRef = text(object(node, "display"), "icon");
+        String iconRef = text(optionalObject(node, "display"), "icon");
         ItemIconPreview.Preview preview = ItemIconPreview.resolve(serverId, iconRef);
         return preview.toRenderItem(title("", node));
     }
@@ -4099,7 +4080,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private TooltipLayout tooltipLayout(AdvancementLayout layout, String id, JsonObject node, int contentX, int contentY, double viewPanX, double viewPanY) {
         int nodeX = nodeX(layout, id, contentX, viewPanX);
         int nodeY = nodeY(layout, id, contentY, viewPanY);
-        JsonObject display = object(node, "display");
+        JsonObject display = optionalObject(node, "display");
         String title = title(id, node);
         String description = text(display, "description");
         List<String> titleLines = wrapText(title, TITLE_TEXT_MAX_WIDTH, Integer.MAX_VALUE);
@@ -4146,7 +4127,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
         int descriptionTextY = layout.descriptionTextY();
         for (String line : layout.descriptionLines()) {
-            context.drawText(line, layout.boxX() + DESCRIPTION_TEXT_X, descriptionTextY, descriptionColor(text(object(layout.node(), "display"), "frame")), true);
+            context.drawText(line, layout.boxX() + DESCRIPTION_TEXT_X, descriptionTextY, descriptionColor(text(optionalObject(layout.node(), "display"), "frame")), true);
             descriptionTextY += TEXT_LINE_HEIGHT;
         }
     }
@@ -4187,7 +4168,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private String frameSprite(JsonObject node, boolean selected) {
-        JsonObject display = object(node, "display");
+        JsonObject display = optionalObject(node, "display");
         String frame = text(display, "frame").toLowerCase(Locale.ROOT);
         if (!List.of("task", "challenge", "goal").contains(frame)) {
             frame = "task";
@@ -4305,7 +4286,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private String windowTitle() {
         JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-        String title = root != null ? text(object(root, "display"), "title") : "";
+        String title = root != null ? text(optionalObject(root, "display"), "title") : "";
         if (title.isBlank()) {
             title = text(tree, "id");
         }
@@ -4314,9 +4295,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
 
     private String rootBackground() {
         JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-        String background = root != null ? backgroundPath(object(root, "display")) : "";
+        String background = root != null ? backgroundPath(optionalObject(root, "display")) : "";
         if (background.isBlank()) {
-            background = text(object(tree, "display"), "background");
+            background = text(optionalObject(tree, "display"), "background");
         }
         if (background.isBlank()) {
             background = text(tree, "background");
@@ -4402,12 +4383,12 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private boolean hidden(JsonObject node) {
-        JsonObject display = object(node, "display");
-        return display.has("hidden") && display.get("hidden").getAsBoolean();
+        JsonObject display = optionalObject(node, "display");
+        return bool(display, "hidden", false);
     }
 
     private String title(String id, JsonObject node) {
-        JsonObject display = object(node, "display");
+        JsonObject display = optionalObject(node, "display");
         String title = text(display, "title");
         return title.isBlank() ? id : title;
     }

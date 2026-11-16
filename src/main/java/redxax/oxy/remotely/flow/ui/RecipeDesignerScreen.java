@@ -2,6 +2,7 @@ package redxax.oxy.remotely.flow.ui;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import restudio.resync.resource.RecipeSchema;
@@ -68,6 +69,100 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
     @Override
     protected boolean hasResourceHistory() {
         return true;
+    }
+
+    @Override
+    protected boolean sameResourceContent(JsonObject current, JsonObject saved) {
+        return current.equals(saved) || recipeContent(current).equals(recipeContent(saved));
+    }
+
+    static JsonObject recipeContent(JsonObject source) {
+        JsonObject recipe = source.deepCopy();
+        JsonElement type = recipe.get("type");
+        if (type != null && (!type.isJsonPrimitive() || !type.getAsJsonPrimitive().isString())) return recipe;
+        String kind = recipeType(type == null ? "" : type.getAsString());
+        if (RecipeSchema.kind(kind) == RecipeSchema.Kind.UNKNOWN) return recipe;
+        recipe.addProperty("type", kind);
+        for (String field : List.of("output", "template", "base", "addition")) {
+            if (recipe.get(field) instanceof JsonObject item) {
+                normalizeMaterial(item, "material");
+                omitDefaultOne(item, "amount");
+                if (item.isEmpty()) recipe.remove(field);
+            }
+        }
+        if ("shaped".equals(kind)) {
+            JsonArray slots = shapedContent(recipe.get("shape"), recipe.get("keys"));
+            if (slots != null) {
+                recipe.remove("keys");
+                recipe.remove("shape");
+                if (!slots.isEmpty()) recipe.add("shape", slots);
+            }
+        } else if (RecipeSchema.kind(kind) == RecipeSchema.Kind.LIST) {
+            if (recipe.get("ingredients") instanceof JsonArray items) {
+                for (int index = 0; index < items.size(); index++) {
+                    items.set(index, ingredientContent(items.get(index)));
+                }
+                trimEmptySlots(items);
+                if (items.isEmpty()) recipe.remove("ingredients");
+            }
+            if (!"shapeless".equals(kind) && recipe.has("ingredient")) {
+                JsonElement ingredient = ingredientContent(recipe.get("ingredient"));
+                recipe.add("ingredient", ingredient);
+                if (recipe.get("ingredients") instanceof JsonArray items && items.size() == 1 && ingredient.equals(items.get(0))) {
+                    recipe.remove("ingredients");
+                }
+            } else if (!"shapeless".equals(kind) && recipe.get("ingredients") instanceof JsonArray items && items.size() == 1) {
+                recipe.add("ingredient", items.get(0));
+                recipe.remove("ingredients");
+            }
+        }
+        return recipe;
+    }
+
+    private static JsonArray shapedContent(JsonElement shape, JsonElement keys) {
+        if (shape != null && !shape.isJsonArray() || keys != null && !keys.isJsonObject()) return null;
+        JsonArray rows = shape == null ? new JsonArray() : shape.getAsJsonArray();
+        JsonObject items = keys == null ? new JsonObject() : keys.getAsJsonObject();
+        if (rows.size() > 3) return null;
+        JsonArray slots = new JsonArray();
+        for (JsonElement row : rows) {
+            if (!row.isJsonPrimitive() || !row.getAsJsonPrimitive().isString() || row.getAsString().length() > 3) return null;
+            String line = row.getAsString();
+            for (int column = 0; column < 3; column++) {
+                char symbol = column < line.length() ? line.charAt(column) : ' ';
+                JsonElement item = symbol == ' ' ? JsonNull.INSTANCE : items.get(String.valueOf(symbol));
+                if (item == null) return null;
+                slots.add(ingredientContent(item));
+            }
+        }
+        trimEmptySlots(slots);
+        return slots;
+    }
+
+    private static JsonElement ingredientContent(JsonElement item) {
+        if (emptyRecipeIngredient(item)) return JsonNull.INSTANCE;
+        if (item instanceof JsonObject object) {
+            normalizeMaterial(object, "material");
+            omitDefaultOne(object, "amount");
+        } else if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()) {
+            String material = materialIdentity(item.getAsString());
+            if (material.startsWith("minecraft:")) {
+                JsonObject object = new JsonObject();
+                object.addProperty("material", material);
+                return object;
+            }
+        } else if (item instanceof JsonArray choices) {
+            for (int index = 0; index < choices.size(); index++) {
+                choices.set(index, ingredientContent(choices.get(index)));
+            }
+        }
+        return item;
+    }
+
+    private static void trimEmptySlots(JsonArray items) {
+        while (!items.isEmpty() && items.get(items.size() - 1).isJsonNull()) {
+            items.remove(items.size() - 1);
+        }
     }
 
     @Override
@@ -171,11 +266,24 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
     }
 
     @Override
+    protected void putJsonText(String field, String value) {
+        if ("type".equals(field) && normalizedRecipeType().equals(recipeType(value))) return;
+        if (customRecipeItemSelectorField(field) && value != null && !value.isBlank()
+            && materialIdentity(value).equals(materialIdentity(jsonPathText(field)))) return;
+        super.putJsonText(field, value);
+    }
+
+    @Override
+    protected String jsonPathText(String field) {
+        return "type".equals(field) ? normalizedRecipeType() : super.jsonPathText(field);
+    }
+
+    @Override
     protected boolean handleSpecialJsonTextWrite(String field, String value) {
         if (!"type".equals(field)) {
             return false;
         }
-        String nextType = value != null ? value.trim().toLowerCase(Locale.ROOT) : "";
+        String nextType = recipeType(value);
         resource.addProperty("type", nextType);
         normalizeRecipeSchema(nextType);
         return true;
@@ -240,49 +348,7 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
             hostScreen(),
             recipeBindingModes(flowField, commandField),
             () -> recipeBindingMode(field, flowField, functionBase, commandField),
-            mode -> {
-                if ("None".equals(mode)) {
-                    recipeBindingDraftModes.remove(field);
-                } else {
-                    recipeBindingDraftModes.put(field, mode);
-                }
-                if ("None".equals(mode)) {
-                    if (!flowField.isBlank()) {
-                        putJsonText(flowField, "");
-                    }
-                    if (!commandField.isBlank()) {
-                        putJsonArrayLines(commandField, "");
-                    }
-                    putJsonText(functionBase + ".functionId", "");
-                } else if ("Run Flow".equals(mode)) {
-                    putJsonText(functionBase + ".functionId", "");
-                    if (!commandField.isBlank()) {
-                        putJsonArrayLines(commandField, "");
-                    }
-                    if (!flowField.isBlank() && !jsonPathHas(flowField)) {
-                        ensureJsonPathText(flowField, "");
-                    }
-                } else if ("Run Function".equals(mode) || "Function".equals(mode)) {
-                    if (!flowField.isBlank()) {
-                        putJsonText(flowField, "");
-                    }
-                    if (!commandField.isBlank()) {
-                        putJsonArrayLines(commandField, "");
-                    }
-                    if (!jsonPathHas(functionBase + ".functionId")) {
-                        ensureFunctionCall(functionBase);
-                    }
-                } else if ("Run Command".equals(mode)) {
-                    if (!flowField.isBlank()) {
-                        putJsonText(flowField, "");
-                    }
-                    putJsonText(functionBase + ".functionId", "");
-                    if (!commandField.isBlank() && !resource.has(commandField)) {
-                        resource.add(commandField, new JsonArray());
-                    }
-                }
-                refreshResourcePanelFields();
-            },
+            mode -> selectRecipeBindingMode(field, flowField, functionBase, commandField, mode),
             () -> "Run Function".equals(recipeBindingMode(field, flowField, functionBase, commandField)) || "Function".equals(recipeBindingMode(field, flowField, functionBase, commandField)) ? functionOptions() : "Run Flow".equals(recipeBindingMode(field, flowField, functionBase, commandField)) ? flowOptions() : List.of("none"),
             () -> {
                 String mode = recipeBindingMode(field, flowField, functionBase, commandField);
@@ -308,6 +374,29 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         registerResourceBindingWidget(widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
+    }
+
+    private void selectRecipeBindingMode(String field, String flowField, String functionBase, String commandField, String mode) {
+        if (Objects.equals(mode, recipeBindingMode(field, flowField, functionBase, commandField))) return;
+        if (deferResourceMutation(() -> selectRecipeBindingMode(field, flowField, functionBase, commandField, mode))) return;
+        if ("None".equals(mode)) recipeBindingDraftModes.remove(field);
+        else recipeBindingDraftModes.put(field, mode);
+        String functionField = functionBase + ".functionId";
+        boolean clearFlow = !"Run Flow".equals(mode) && !flowField.isBlank() && hasConfiguredJsonText(flowField);
+        boolean clearFunction = !"Run Function".equals(mode) && !"Function".equals(mode) && hasConfiguredJsonText(functionField);
+        boolean clearCommands = !"Run Command".equals(mode) && !commandField.isBlank() && hasConfiguredJsonArray(commandField);
+        if (clearFlow || clearFunction || clearCommands) {
+            captureResourceSnapshot();
+            resourceEditHistoryBatch = true;
+            try {
+                if (clearFlow) putJsonText(flowField, "");
+                if (clearFunction) putJsonText(functionField, "");
+                if (clearCommands) putJsonArrayLines(commandField, "");
+            } finally {
+                resourceEditHistoryBatch = false;
+            }
+        }
+        refreshResourcePanelFields();
     }
 
     protected String recipeBindingFlowField(String field) {
@@ -819,7 +908,11 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
     }
 
     protected String normalizedRecipeType() {
-        String value = jsonText("type").trim().toLowerCase(Locale.ROOT);
+        return recipeType(jsonText("type"));
+    }
+
+    private static String recipeType(String text) {
+        String value = text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
         if (value.startsWith("minecraft:")) {
             value = value.substring("minecraft:".length());
         }
@@ -992,7 +1085,7 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         return ingredients;
     }
 
-    protected boolean emptyRecipeIngredient(JsonElement ingredient) {
+    private static boolean emptyRecipeIngredient(JsonElement ingredient) {
         if (ingredient == null || ingredient.isJsonNull()) {
             return true;
         }
@@ -1061,10 +1154,9 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         String symbol = recipeSlotSymbol(index);
         JsonElement ingredient = keys.get(symbol);
         if (ingredient != null) {
-            JsonObject object = recipeIngredientObject(ingredient);
+            JsonObject object = recipeIngredientObject(ingredient).deepCopy();
             object.addProperty("amount", amount);
-            keys.add(symbol, object);
-            resource.add("keys", keys);
+            writeRecipeSlot(index, object);
             return;
         }
         putRecipeIngredientAmount(index, amount);
@@ -1079,10 +1171,12 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         while (ingredients.size() <= index) {
             ingredients.add("");
         }
-        JsonObject object = recipeIngredientObject(ingredients.get(index));
+        boolean singleIngredient = index == 0 && (isCookingRecipe(normalizedRecipeType()) || "stonecutting".equals(normalizedRecipeType()));
+        JsonElement previous = singleIngredient && resource.has("ingredient") ? resource.get("ingredient") : ingredients.get(index);
+        JsonObject object = recipeIngredientObject(previous).deepCopy();
         object.addProperty("amount", amount);
         ingredients.set(index, object);
-        if (index == 0 && (isCookingRecipe(normalizedRecipeType()) || "stonecutting".equals(normalizedRecipeType()))) {
+        if (singleIngredient) {
             resource.add("ingredient", object);
         }
     }
