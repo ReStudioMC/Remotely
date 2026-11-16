@@ -111,32 +111,28 @@ public final class PlayerActionMenu {
 
     public static void custom(Screen parent, UnifiedPlayer player, PlayerManagerController controller, PlayerAction action) {
         if (action == null || action.command == null || !controller.canExecutePlayerAction("command")) return;
+        String template = action.command;
         Map<String, TextInputWidget> variables = new LinkedHashMap<>();
-        Matcher matcher = VARIABLES.matcher(action.command);
+        Matcher matcher = VARIABLES.matcher(template);
         while (matcher.find()) {
             String name = matcher.group(1);
             if (!name.equals("name") && !name.equals("uuid")) variables.computeIfAbsent(name, key -> new TextInputWidget.Builder().placeholder(key).maxLength(512).size(240, 18).build());
         }
+        if (variables.isEmpty()) {
+            performCommand(player, controller, resolveCommand(template, player, variables), null, null);
+            return;
+        }
         PopupWidget[] form = new PopupWidget[1];
-        MountableButtonWidget target = new MountableButtonWidget.Builder(action.name).description(action.command).iconPath(action.icon).build();
+        MountableButtonWidget target = new MountableButtonWidget.Builder(action.name).description(template).iconPath(action.icon).build();
         target.setHeight(30);
         IconButton[] submit = new IconButton[1];
         Runnable execute = () -> {
             if (submit[0] == null || !submit[0].active) return;
-            StringBuilder command = new StringBuilder();
-            Matcher tokens = VARIABLES.matcher(action.command);
-            int cursor = 0;
-            while (tokens.find()) {
-                command.append(action.command, cursor, tokens.start());
-                String token = tokens.group(1);
-                command.append(token.equals("name") ? PlayerDetails.name(player) : token.equals("uuid") ? player.getUuid().toString() : variables.get(token).getText());
-                cursor = tokens.end();
-            }
-            command.append(action.command, cursor, action.command.length());
+            String command = resolveCommand(template, player, variables);
             submit[0].setActive(false);
             variables.values().forEach(field -> field.setActive(false));
             target.setDescription("Waiting For Confirmation");
-            performCommand(player, controller, command.toString(), form[0], target);
+            performCommand(player, controller, command, form[0], target);
         };
         submit[0] = new IconButton.Builder().imagePath("start.png").hint("Run Commands").size(18, 18).onClick(execute).build();
         List<TextInputWidget> fields = new ArrayList<>(variables.values());
@@ -152,15 +148,31 @@ public final class PlayerActionMenu {
         form[0].show();
     }
 
+    private static String resolveCommand(String template, UnifiedPlayer player, Map<String, TextInputWidget> variables) {
+        StringBuilder command = new StringBuilder();
+        Matcher tokens = VARIABLES.matcher(template);
+        int cursor = 0;
+        while (tokens.find()) {
+            command.append(template, cursor, tokens.start());
+            String token = tokens.group(1);
+            command.append(token.equals("name") ? PlayerDetails.name(player) : token.equals("uuid") ? player.getUuid().toString() : variables.get(token).getText());
+            cursor = tokens.end();
+        }
+        return command.append(template, cursor, template.length()).toString();
+    }
+
     private static void performCommand(UnifiedPlayer player, PlayerManagerController controller, String command, PopupWidget form, MountableButtonWidget target) {
         controller.submitPlayerCommands(player, command)
                 .whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (failure == null && result != null && result.success()) { form.hide(); new Notification("Commands", "Commands Sent For " + PlayerDetails.name(player), Notification.Type.SUCCESS); }
-                    else if (failure == null && result != null && (result.outcome() == PlayerActionResult.Outcome.SUBMITTED || result.outcome() == PlayerActionResult.Outcome.UNKNOWN)) {
-                        form.hide();
-                        target.setDescription(result.outcome() == PlayerActionResult.Outcome.SUBMITTED ? "Sent. Awaiting Confirmation" : "Outcome Unknown");
+                    if (failure == null && result != null && result.success()) {
+                        if (form != null) form.hide();
+                        new Notification("Commands", "Commands Sent For " + PlayerDetails.name(player), Notification.Type.SUCCESS);
+                    } else if (failure == null && result != null && (result.outcome() == PlayerActionResult.Outcome.SUBMITTED || result.outcome() == PlayerActionResult.Outcome.UNKNOWN)) {
+                        if (form != null) form.hide();
+                        String status = result.outcome() == PlayerActionResult.Outcome.SUBMITTED ? "Sent. Awaiting Confirmation" : "Outcome Unknown";
+                        new Notification("Commands", status + " · " + PlayerDetails.name(player), Notification.Type.INFO);
                     } else {
-                        target.setDescription("Command Not Confirmed. Refresh Before Trying Again");
+                        if (target != null) target.setDescription("Command Not Confirmed. Refresh Before Trying Again");
                         Notification.error("Command Not Confirmed", failure != null ? "Refresh Before Trying Again" : result == null ? "No Result Received" : result.reason(), failure);
                     }
                 }));
