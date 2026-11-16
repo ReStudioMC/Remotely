@@ -86,6 +86,9 @@ final class ServerDevelopmentPanel {
     private GitChangesTreeWidget gitChangesTree;
     private boolean gitPreparing;
     private GitStatus gitStatus;
+    private CommitDiffKey commitDiffKey;
+    private Async<GitUnifiedDiffDocument> commitDiff;
+    private long commitDiffGeneration;
 
     ServerDevelopmentPanel(ServerDevelopmentHost host, ServerUiCapabilityProvider capabilities) {
         this.host = host;
@@ -247,6 +250,7 @@ final class ServerDevelopmentPanel {
     void dispose() {
         disposed = true;
         requestNonce++;
+        clearCommitDiff();
         host.screen().removeSidePanel(panel);
     }
 
@@ -365,10 +369,12 @@ final class ServerDevelopmentPanel {
 
     private void hidePanel() {
         requestedVisible = false;
+        clearCommitDiff();
         panel.collapse(false);
     }
 
     private void hideTemporarily() {
+        clearCommitDiff();
         panel.hide();
     }
 
@@ -418,6 +424,7 @@ final class ServerDevelopmentPanel {
     }
 
     private void initializeGitWorkspace() {
+        clearCommitDiff();
         if (workspace == null || developmentServer == null || workspace.workspacePath == null || workspace.workspacePath.isBlank()) return;
         RemotePath root = RemotePath.of(workspace.workspacePath);
         if (Objects.equals(gitRoot, root) && gitChangesTree != null) return;
@@ -855,15 +862,41 @@ final class ServerDevelopmentPanel {
     }
 
     private void openGitCommitDiff(GitChangesTreeWidget.RepositoryChanges repository, GitCommit commit, String file) {
-        repository.api().diff(commit.hash(), file).whenComplete((text, error) -> ScreenManager.getInstance().execute(() -> {
+        if (disposed || source == null || workspace == null || repository.api() != gitJobs || !Objects.equals(repository.root(), gitRoot)) return;
+        Object target = source;
+        CommitDiffKey key = new CommitDiffKey(host.developmentInstanceId(target), workspace.id, repository.api(), repository.root(), commit.hash(), file);
+        if (!key.equals(commitDiffKey)) {
+            clearCommitDiff();
+            commitDiffKey = key;
+            try {
+                commitDiff = repository.api().diff(key.commit(), key.file())
+                        .thenCompose(text -> Async.supplyAsync(() -> GitUnifiedDiffDocument.parse(text)));
+            } catch (Throwable failure) {
+                commitDiff = Async.failed(failure);
+            }
+        }
+        long generation = ++commitDiffGeneration;
+        commitDiff.whenComplete((document, error) -> ScreenManager.getInstance().execute(() -> {
+            if (disposed || generation != commitDiffGeneration || !key.equals(commitDiffKey) || !sameInstance(source, target)
+                    || !Objects.equals(host.developmentInstanceId(source), key.source())
+                    || workspace == null || !Objects.equals(workspace.id, key.workspace()) || gitJobs != key.repository() || !Objects.equals(gitRoot, key.root())) return;
             if (error != null) {
+                clearCommitDiff();
                 Notification.error("Commit Diff Failed", message(error), error);
                 return;
             }
-            RemotePath path = RemotePath.of(file);
-            String fileName = path.fileName().isBlank() ? file : path.fileName();
-            showDiffEditor(commit.shortHash() + " · " + fileName, path, GitUnifiedDiffDocument.parse(text), null);
+            RemotePath path = RemotePath.of(key.file());
+            String fileName = path.fileName().isBlank() ? key.file() : path.fileName();
+            showDiffEditor(commit.shortHash() + " · " + fileName, path, document, null);
         }));
+    }
+
+    private void clearCommitDiff() {
+        commitDiffGeneration++;
+        Async<GitUnifiedDiffDocument> previous = commitDiff;
+        commitDiff = null;
+        commitDiffKey = null;
+        if (previous != null) previous.cancel();
     }
 
     private void showGitStashes() {
@@ -1371,6 +1404,9 @@ final class ServerDevelopmentPanel {
         while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
         String message = cause.getMessage();
         return message == null || message.isBlank() ? "Request Failed" : message;
+    }
+
+    private record CommitDiffKey(String source, String workspace, GitJobProvider repository, RemotePath root, String commit, String file) {
     }
 
     private record GitLoad(GitStatus status, Throwable error) {
