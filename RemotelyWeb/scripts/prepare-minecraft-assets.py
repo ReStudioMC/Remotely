@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 
-ASSET_PATH = re.compile(r"assets/[a-z0-9_.-]+/(?:textures/[a-z0-9_./-]+\.png(?:\.mcmeta)?|(?:items|models|blockstates|equipment)/[a-z0-9_./-]+\.json|lang/en_us\.json)")
+ASSET_PATH = re.compile(r"assets/[a-z0-9_.-]+/(?:textures/[a-z0-9_./-]+\.png(?:\.mcmeta)?|(?:items|models|blockstates|equipment|font)/[a-z0-9_./-]+\.json|font/[a-z0-9_./-]+\.zip|lang/en_us\.json)")
 
 
 def read_assets(archives):
@@ -25,6 +25,9 @@ def read_assets(archives):
                 if entry.file_size < (2 if name.endswith((".json", ".mcmeta")) else 24) or entry.file_size > 8 * 1024 * 1024:
                     raise ValueError(f"Invalid Texture Size: {entry.filename}")
                 data = source.read(entry)
+                if name.endswith(".zip"):
+                    assets[name[7:]] = (data, 0, 0)
+                    continue
                 if name.endswith("/lang/en_us.json"):
                     language = json.loads(data)
                     if not isinstance(language, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in language.items()):
