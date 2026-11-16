@@ -12,6 +12,7 @@ import com.google.gson.JsonParser;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
+import redxax.oxy.remotely.data.flow.ReSyncResourceRevisionReconciler;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
 import redxax.oxy.remotely.flow.data.FlowConnection;
 import redxax.oxy.remotely.flow.data.FlowDataType;
@@ -3537,6 +3538,20 @@ public class WorldGenManager {
                 studioScreen == null ? "no_studio_screen" : "workspace_refreshed", ids == null ? 0 : ids.size(),
                 ids == null ? 0 : ids.size(), uiTarget, startedAt);
         });
+    }
+
+    public synchronized void handleResourceDeletion(FlowManager.ServerConnectionToken connection, String projectId) {
+        if (connection == null || connection.source() == null) return;
+        String serverId = connection.serverId();
+        ReSyncResourceRevisionReconciler reconciler = connection.source().resourceRevisionReconciler();
+        ReSyncResourceRevisionReconciler.Stamp stamp = reconciler.stamp(serverId, "worldgen", projectId);
+        if (stamp == null || !stamp.deleted() || stamp.authorityEpoch() != reconciler.authorityEpoch(serverId)
+            || stamp.revision() < projectStore.projectRevision(serverId, projectId)
+            || !isCurrentWorldGenConnection(connection, stamp.authorityEpoch())) return;
+        projectStore.removeProject(serverId, projectId, stamp.revision());
+        publishProjects(serverId);
+        settlePendingAfterRefresh(serverId, projectId);
+        requestProjectList(serverId);
     }
 
     public synchronized void handleProjectMutationAck(String serverId, String projectId, long revision, String requestId,
