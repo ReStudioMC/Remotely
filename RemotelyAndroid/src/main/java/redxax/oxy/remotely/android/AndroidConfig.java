@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 
 public final class AndroidConfig extends ConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
     public record NotificationOptions(boolean keepAlive, boolean liveUpdates, boolean playerEvents, boolean playerCount,
@@ -37,11 +38,10 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
 
     public synchronized NotificationOptions notificationOptions() {
         if (notifications == null) {
-            synchronized (properties) {
-                notifications = new NotificationOptions(notificationFlag("keepAlive", true), notificationFlag("liveUpdates", true),
-                        notificationFlag("playerEvents", true), notificationFlag("playerCount", true), notificationFlag("serverState", true),
-                        notificationFlag("resourceUsage", true), notificationFlag("lockScreenDetails", false));
-            }
+            Properties current = snapshotProperties();
+            notifications = new NotificationOptions(notificationFlag(current, "keepAlive", true), notificationFlag(current, "liveUpdates", true),
+                    notificationFlag(current, "playerEvents", true), notificationFlag(current, "playerCount", true), notificationFlag(current, "serverState", true),
+                    notificationFlag(current, "resourceUsage", true), notificationFlag(current, "lockScreenDetails", false));
         }
         return notifications;
     }
@@ -59,8 +59,8 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
         if (listener != null) listener.run();
     }
 
-    private boolean notificationFlag(String name, boolean fallback) {
-        return Boolean.parseBoolean(get("android.notifications." + name, String.valueOf(fallback)));
+    private boolean notificationFlag(Properties current, String name, boolean fallback) {
+        return Boolean.parseBoolean(current.getProperty("android.notifications." + name, String.valueOf(fallback)));
     }
 
     @Override

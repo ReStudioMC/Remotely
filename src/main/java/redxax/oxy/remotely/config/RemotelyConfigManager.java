@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 
 import static restudio.rescreen.config.Config.consoleScrollSpeed;
 
@@ -80,7 +81,7 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         if (getInstancesDir().equals(DesktopRemotelyPaths.legacyAppDir())) {
             setInstancesDir(DesktopRemotelyPaths.instancesDir());
         }
-        properties.remove("remotely.background");
+        remove("remotely.background");
         migrateReSyncKeybind();
     }
 
@@ -106,37 +107,37 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         consoleScrollSpeed = getConsoleScrollSpeed();
     }
 
-    public boolean getWallpaper() { return Boolean.parseBoolean(properties.getProperty("remotely.wallpaper", "false")); }
-    public void setWallpaper(boolean value) { properties.setProperty("remotely.wallpaper", String.valueOf(value)); save(); apply(); }
+    public boolean getWallpaper() { return Boolean.parseBoolean(get("remotely.wallpaper", "false")); }
+    public void setWallpaper(boolean value) { set("remotely.wallpaper", String.valueOf(value)); save(); apply(); }
 
-    public boolean getCustomReverseProxy() { return Boolean.parseBoolean(properties.getProperty("remotely.customReverseProxy", "false")); }
-    public void setCustomReverseProxy(boolean value) { properties.setProperty("remotely.customReverseProxy", String.valueOf(value)); save(); apply(); }
+    public boolean getCustomReverseProxy() { return Boolean.parseBoolean(get("remotely.customReverseProxy", "false")); }
+    public void setCustomReverseProxy(boolean value) { set("remotely.customReverseProxy", String.valueOf(value)); save(); apply(); }
 
-    public String getProxyHost() { return properties.getProperty("remotely.proxyHost", "RedxAx.net"); }
-    public void setProxyHost(String value) { properties.setProperty("remotely.proxyHost", value); save(); apply(); }
+    public String getProxyHost() { return get("remotely.proxyHost", "RedxAx.net"); }
+    public void setProxyHost(String value) { set("remotely.proxyHost", Objects.requireNonNull(value)); save(); apply(); }
 
-    public String getProxyUser() { return properties.getProperty("remotely.proxyUser", "tunnel"); }
-    public void setProxyUser(String value) { properties.setProperty("remotely.proxyUser", value); save(); apply(); }
+    public String getProxyUser() { return get("remotely.proxyUser", "tunnel"); }
+    public void setProxyUser(String value) { set("remotely.proxyUser", Objects.requireNonNull(value)); save(); apply(); }
 
-    public boolean isDev() { return Boolean.parseBoolean(properties.getProperty("remotely.isDev", "false")); }
-    public void setDev(boolean value) { properties.setProperty("remotely.isDev", String.valueOf(value)); save(); apply(); }
+    public boolean isDev() { return Boolean.parseBoolean(get("remotely.isDev", "false")); }
+    public void setDev(boolean value) { set("remotely.isDev", String.valueOf(value)); save(); apply(); }
 
-    public boolean getEnableDebugTools() { return Boolean.parseBoolean(properties.getProperty("remotely.enableDebugTools", "false")); }
-    public void setEnableDebugTools(boolean value) { properties.setProperty("remotely.enableDebugTools", String.valueOf(value)); save(); apply(); }
+    public boolean getEnableDebugTools() { return Boolean.parseBoolean(get("remotely.enableDebugTools", "false")); }
+    public void setEnableDebugTools(boolean value) { set("remotely.enableDebugTools", String.valueOf(value)); save(); apply(); }
 
-    public boolean getCollaborationColorOverrideEnabled() { return Boolean.parseBoolean(properties.getProperty("remotely.collaborationColorOverride", "false")); }
-    public void setCollaborationColorOverrideEnabled(boolean value) { properties.setProperty("remotely.collaborationColorOverride", String.valueOf(value)); save(); }
+    public boolean getCollaborationColorOverrideEnabled() { return Boolean.parseBoolean(get("remotely.collaborationColorOverride", "false")); }
+    public void setCollaborationColorOverrideEnabled(boolean value) { set("remotely.collaborationColorOverride", String.valueOf(value)); save(); }
 
     public int getCollaborationColor() {
         try {
-            return 0xFF000000 | Integer.parseUnsignedInt(properties.getProperty("remotely.collaborationColor", "4E8CFF"), 16) & 0x00FFFFFF;
+            return 0xFF000000 | Integer.parseUnsignedInt(get("remotely.collaborationColor", "4E8CFF"), 16) & 0x00FFFFFF;
         } catch (NumberFormatException ignored) {
             return 0xFF4E8CFF;
         }
     }
 
     public void setCollaborationColor(int value) {
-        properties.setProperty("remotely.collaborationColor", String.format("%06X", value & 0x00FFFFFF));
+        set("remotely.collaborationColor", String.format("%06X", value & 0x00FFFFFF));
         save();
     }
 
@@ -144,64 +145,63 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         return getCollaborationColorOverrideEnabled() ? getCollaborationColor() : null;
     }
 
-    public String getMainMenuStyle() { return properties.getProperty("remotely.mainMenuStyle", "Minimal"); }
-    public void setMainMenuStyle(String value) { properties.setProperty("remotely.mainMenuStyle", value); save(); apply(); }
+    public String getMainMenuStyle() { return get("remotely.mainMenuStyle", "Minimal"); }
+    public void setMainMenuStyle(String value) { set("remotely.mainMenuStyle", Objects.requireNonNull(value)); save(); apply(); }
 
-    public boolean getRedesignMainMenu() { return Boolean.parseBoolean(properties.getProperty("remotely.redesignMainMenu", "false")); }
-    public void setRedesignMainMenu(boolean value) { properties.setProperty("remotely.redesignMainMenu", String.valueOf(value)); save(); apply(); }
+    public boolean getRedesignMainMenu() { return Boolean.parseBoolean(get("remotely.redesignMainMenu", "false")); }
+    public void setRedesignMainMenu(boolean value) { set("remotely.redesignMainMenu", String.valueOf(value)); save(); apply(); }
 
-    public boolean getScanServers() { return Boolean.parseBoolean(properties.getProperty("remotely.scanServers", "true")); }
-    public void setScanServers(boolean value) { properties.setProperty("remotely.scanServers", String.valueOf(value)); save(); apply(); }
+    public boolean getScanServers() { return Boolean.parseBoolean(get("remotely.scanServers", "true")); }
+    public void setScanServers(boolean value) { set("remotely.scanServers", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerPrecreate() { return Boolean.parseBoolean(properties.getProperty("remotely.quickServer.precreate", "false")); }
-    public void setQuickServerPrecreate(boolean value) { properties.setProperty("remotely.quickServer.precreate", String.valueOf(value)); save(); apply(); }
+    public boolean getQuickServerPrecreate() { return Boolean.parseBoolean(get("remotely.quickServer.precreate", "false")); }
+    public void setQuickServerPrecreate(boolean value) { set("remotely.quickServer.precreate", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerKeepRunning() { return Boolean.parseBoolean(properties.getProperty("remotely.quickServer.keepRunning", "false")); }
-    public void setQuickServerKeepRunning(boolean value) { properties.setProperty("remotely.quickServer.keepRunning", String.valueOf(value)); save(); apply(); }
+    public boolean getQuickServerKeepRunning() { return Boolean.parseBoolean(get("remotely.quickServer.keepRunning", "false")); }
+    public void setQuickServerKeepRunning(boolean value) { set("remotely.quickServer.keepRunning", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerAutoRestart() { return Boolean.parseBoolean(properties.getProperty("remotely.quickServer.autoRestart", "false")); }
-    public void setQuickServerAutoRestart(boolean value) { properties.setProperty("remotely.quickServer.autoRestart", String.valueOf(value)); save(); apply(); }
+    public boolean getQuickServerAutoRestart() { return Boolean.parseBoolean(get("remotely.quickServer.autoRestart", "false")); }
+    public void setQuickServerAutoRestart(boolean value) { set("remotely.quickServer.autoRestart", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerMirrorMods() { return Boolean.parseBoolean(properties.getProperty("remotely.quickServer.mirrorMods", "true")); }
-    public void setQuickServerMirrorMods(boolean value) { properties.setProperty("remotely.quickServer.mirrorMods", String.valueOf(value)); save(); apply(); }
+    public boolean getQuickServerMirrorMods() { return Boolean.parseBoolean(get("remotely.quickServer.mirrorMods", "true")); }
+    public void setQuickServerMirrorMods(boolean value) { set("remotely.quickServer.mirrorMods", String.valueOf(value)); save(); apply(); }
 
-    public boolean getObfuscate() { return Boolean.parseBoolean(properties.getProperty("remotely.showIp", "true")); }
-    public void setObfuscate(boolean value) { properties.setProperty("remotely.showIp", String.valueOf(value)); save(); apply(); }
+    public boolean getObfuscate() { return Boolean.parseBoolean(get("remotely.showIp", "true")); }
+    public void setObfuscate(boolean value) { set("remotely.showIp", String.valueOf(value)); save(); apply(); }
 
-    public int getReSyncKeyCode() { return Integer.parseInt(properties.getProperty("remotely.resyncKeyCode", "71")); }
-    public void setReSyncKeyCode(int value) { properties.setProperty("remotely.resyncKeyCode", String.valueOf(value)); save(); apply(); }
+    public int getReSyncKeyCode() { return Integer.parseInt(get("remotely.resyncKeyCode", "71")); }
+    public void setReSyncKeyCode(int value) { set("remotely.resyncKeyCode", String.valueOf(value)); save(); apply(); }
 
-    public int getReSyncKeyModifiers() { return Integer.parseInt(properties.getProperty("remotely.resyncKeyModifiers", "4")); }
-    public void setReSyncKeyModifiers(int value) { properties.setProperty("remotely.resyncKeyModifiers", String.valueOf(value)); save(); apply(); }
+    public int getReSyncKeyModifiers() { return Integer.parseInt(get("remotely.resyncKeyModifiers", "4")); }
+    public void setReSyncKeyModifiers(int value) { set("remotely.resyncKeyModifiers", String.valueOf(value)); save(); apply(); }
 
     private void migrateReSyncKeybind() {
-        String keyCode = properties.getProperty("remotely.resyncKeyCode", "71");
-        String modifiers = properties.getProperty("remotely.resyncKeyModifiers", "4");
-        if (!"82".equals(keyCode)) {
-            return;
-        }
-        if (!"4".equals(modifiers) && !"6".equals(modifiers)) {
-            return;
-        }
-        properties.setProperty("remotely.resyncKeyCode", "71");
-        properties.setProperty("remotely.resyncKeyModifiers", "4");
-        save();
+        boolean[] changed = {false};
+        updateProperties(() -> {
+            String keyCode = get("remotely.resyncKeyCode", "71");
+            String modifiers = get("remotely.resyncKeyModifiers", "4");
+            if (!"82".equals(keyCode) || !"4".equals(modifiers) && !"6".equals(modifiers)) return;
+            set("remotely.resyncKeyCode", "71");
+            set("remotely.resyncKeyModifiers", "4");
+            changed[0] = true;
+        });
+        if (changed[0]) save();
     }
 
-    public float getConsoleScrollSpeed() { return Float.parseFloat(properties.getProperty("ui.consoleScrollSpeed", "7.0")); }
-    public void setConsoleScrollSpeed(float speed) { properties.setProperty("ui.consoleScrollSpeed", String.valueOf(speed)); save(); apply(); }
+    public float getConsoleScrollSpeed() { return Float.parseFloat(get("ui.consoleScrollSpeed", "7.0")); }
+    public void setConsoleScrollSpeed(float speed) { set("ui.consoleScrollSpeed", String.valueOf(speed)); save(); apply(); }
 
-    public GlyphPreviewMode getGlyphPreviewMode() { return GlyphPreviewMode.fromConfig(properties.getProperty("remotely.glyphPreviews", "Inline + Hover")); }
-    public void setGlyphPreviewMode(GlyphPreviewMode mode) { properties.setProperty("remotely.glyphPreviews", (mode != null ? mode : GlyphPreviewMode.INLINE_HOVER).displayName()); save(); apply(); }
+    public GlyphPreviewMode getGlyphPreviewMode() { return GlyphPreviewMode.fromConfig(get("remotely.glyphPreviews", "Inline + Hover")); }
+    public void setGlyphPreviewMode(GlyphPreviewMode mode) { set("remotely.glyphPreviews", (mode != null ? mode : GlyphPreviewMode.INLINE_HOVER).displayName()); save(); apply(); }
 
     public List<String> getInstanceOrder(String context) {
-        String val = properties.getProperty("remotely.order." + context, "");
+        String val = get("remotely.order." + context, "");
         if (val.isEmpty()) return new ArrayList<>();
         return new ArrayList<>(Arrays.asList(val.split(",")));
     }
 
     public void setInstanceOrder(String context, List<String> order) {
-        properties.setProperty("remotely.order." + context, String.join(",", order));
+        set("remotely.order." + context, String.join(",", order));
         save();
     }
 
@@ -216,33 +216,41 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
                 .filter(group -> group != null)
                 .map(group -> new DesktopGroup(group.id(), group.name(), group.members()))
                 .toList();
-        this.groups.save(context, desktopGroups);
+        updateProperties(() -> this.groups.save(context, desktopGroups));
         save();
     }
 
     public List<String> getHiddenRestudioServers() {
-        String val = properties.getProperty("remotely.hidden.restudio", "");
+        String val = get("remotely.hidden.restudio", "");
         if (val.isEmpty()) return new ArrayList<>();
         return new ArrayList<>(Arrays.asList(val.split(",")));
     }
 
     public void setHiddenRestudioServers(List<String> serverIds) {
-        properties.setProperty("remotely.hidden.restudio", String.join(",", serverIds));
+        set("remotely.hidden.restudio", String.join(",", serverIds));
         save();
     }
 
     public void hideRestudioServer(String serverId) {
-        List<String> hidden = getHiddenRestudioServers();
-        if (!hidden.contains(serverId)) {
-            hidden.add(serverId);
-            setHiddenRestudioServers(hidden);
-        }
+        boolean[] changed = {false};
+        updateProperties(() -> {
+            List<String> hidden = getHiddenRestudioServers();
+            if (!hidden.contains(serverId)) {
+                hidden.add(serverId);
+                set("remotely.hidden.restudio", String.join(",", hidden));
+                changed[0] = true;
+            }
+        });
+        if (changed[0]) save();
     }
 
     public void unhideRestudioServer(String serverId) {
-        List<String> hidden = getHiddenRestudioServers();
-        hidden.remove(serverId);
-        setHiddenRestudioServers(hidden);
+        updateProperties(() -> {
+            List<String> hidden = getHiddenRestudioServers();
+            hidden.remove(serverId);
+            set("remotely.hidden.restudio", String.join(",", hidden));
+        });
+        save();
     }
 
     public List<String> getRecentFlowNodes() {
@@ -260,20 +268,22 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         if (nodeIds == null || nodeIds.isEmpty()) {
             return;
         }
-        List<String> recent = getRecentFlowNodes();
-        for (String nodeId : nodeIds) {
-            if (nodeId == null || nodeId.isBlank()) {
-                continue;
+        updateProperties(() -> {
+            List<String> recent = getRecentFlowNodes();
+            for (String nodeId : nodeIds) {
+                if (nodeId == null || nodeId.isBlank()) {
+                    continue;
+                }
+                recent.removeIf(nodeId::equalsIgnoreCase);
+                recent.addFirst(nodeId);
             }
-            recent.removeIf(nodeId::equalsIgnoreCase);
-            recent.addFirst(nodeId);
-        }
-        properties.setProperty("remotely.flow.nodeRecents", String.join(",", normalizedFlowNodeIds(recent, 24)));
+            set("remotely.flow.nodeRecents", String.join(",", normalizedFlowNodeIds(recent, 24)));
+        });
         save();
     }
 
     private List<String> flowNodeIds(String key, int maximum) {
-        String value = properties.getProperty(key, "");
+        String value = get(key, "");
         return normalizedFlowNodeIds(value.isBlank() ? List.of() : Arrays.asList(value.split(",")), maximum);
     }
 
