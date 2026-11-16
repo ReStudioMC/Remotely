@@ -51,6 +51,7 @@ import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerOwner;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rescreen.platform.Clock;
@@ -90,6 +91,7 @@ import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.servers.ReProxyTarget;
 import redxax.oxy.remotely.servers.reproxy.PluginForwarding;
 import redxax.oxy.remotely.packcontent.RemotelyPackContentIntegration;
+import redxax.oxy.remotely.ui.settings.controllers.ReProxyAddresses;
 import redxax.oxy.remotely.ui.settings.controllers.ReProxyServerSettingsController;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rescreen.ui.settings.SettingsScreen;
@@ -1341,10 +1343,27 @@ public final class DesktopServerHost implements ServerScreenHost {
         CollaborationGuestTarget shared = guest(value);
         if (shared != null) return shared.connectionInfo();
         Instance instance = instance(value);
+        if (controllerProxy(value)) {
+            Async<String> address = Async.pending();
+            application().execute(() -> {
+                try {
+                    ControllerProxySettings controller = controllerProxyUi(value);
+                    address.complete(controller == null ? "" : controller.forwardedAddress());
+                } catch (RuntimeException failure) {
+                    address.fail(failure);
+                }
+            });
+            return address.exceptionally(failure -> "").thenCompose(forwarded -> forwarded.isBlank()
+                    ? directConnectionInfo(instance) : Async.completed(forwarded));
+        }
         if (instance == null) return Async.completed("");
         String forwarded = ReProxyManager.getForwardedAddress(reProxyTarget(value));
         if (forwarded != null && !forwarded.isBlank()) return Async.completed(forwarded);
-        if (instance.getBackend() == null) return Async.completed("");
+        return directConnectionInfo(instance);
+    }
+
+    private Async<String> directConnectionInfo(Instance instance) {
+        if (instance == null || instance.getBackend() == null) return Async.completed("");
         ServerInfoFeature feature = instance.getBackend().getFeature(ServerInfoFeature.class).orElse(null);
         if (feature == null) return Async.completed("");
         return JvmAsyncBridge.fromFuture(feature.getConnectionInfo()).thenApply(info -> info == null ? "" : info.getDisplayString());
@@ -1484,8 +1503,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         return controllerProxy(value) || reProxyTarget(value) != null;
     }
 
+    @Override public boolean managedReProxy(Object value) {
+        return controllerProxy(value);
+    }
+
     private boolean controllerProxy(Object value) {
-        if (guest(value) != null) return controllerProxyUi(value) != null;
+        if (guest(value) != null) return ServerScreenHost.super.managedReProxy(value);
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
         if (instance == null || instance.getBackend() == null) return false;
@@ -1649,10 +1672,30 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public ControllerProxySettings.Status reProxyStatus(Object value) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) return controller.status();
+        ReProxyManager.Status status = ReProxyManager.serverStatus(reProxyTarget(value));
+        boolean forwarded = status != null && status.ready();
+        return new ControllerProxySettings.Status(status != null && status.enabled(), forwarded, forwarded ? status.address() : "");
+    }
+
+    @Override
+    public AutoCloseable observeReProxy(Object value, Runnable changed) {
+        ControllerProxySettings controller = controllerProxyUi(value);
+        if (controller != null) return controller.observe(changed);
+        ReProxyTarget target = reProxyTarget(value);
+        return target == null ? () -> { } : ReProxyManager.watchServer(target, ignored -> changed.run());
+    }
+
+    @Override
     public void refreshReProxy(Object value, Runnable onComplete) {
         ControllerProxySettings controller = controllerProxyUi(value);
         if (controller != null) { controller.refresh().whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
-        if (reProxyTarget(value) == null) return;
+        if (reProxyTarget(value) == null) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         ReProxyManager.serverSummary().whenComplete((summary, error) -> application().execute(() -> {
             if (onComplete != null) onComplete.run();
         }));
@@ -1661,7 +1704,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void startReProxy(Object value, Runnable onComplete) {
         ControllerProxySettings controller = controllerProxyUi(value);
-        if (controller != null) { controller.change(true).whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
+        if (controller != null) { changeControllerProxy(value, controller, true, onComplete); return; }
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) {
             try { unavailable(Action.NETWORK_LIFECYCLE); }
@@ -1678,7 +1721,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void stopReProxy(Object value, Runnable onComplete) {
         ControllerProxySettings controller = controllerProxyUi(value);
-        if (controller != null) { controller.change(false).whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
+        if (controller != null) { changeControllerProxy(value, controller, false, onComplete); return; }
         ReProxyTarget target = reProxyTarget(value);
         if (target == null) {
             try { unavailable(Action.NETWORK_LIFECYCLE); }
@@ -1687,6 +1730,16 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         ReProxyManager.stopServer(target).whenComplete((ignored, error) -> application().execute(() -> {
             if (error != null) application().notify("ReProxy Disconnect Failed", ReProxyManager.failureMessage(error), ReSyncNotificationLevel.ERROR, error);
+            if (onComplete != null) onComplete.run();
+        }));
+    }
+
+    private void changeControllerProxy(Object value, ControllerProxySettings controller, boolean enabled, Runnable onComplete) {
+        boolean shared = guest(value) != null;
+        controller.change(enabled).whenComplete((ignored, failure) -> application().execute(() -> {
+            if (failure != null && !shared && !(failure instanceof Async.Cancellation)) {
+                application().notify(enabled ? "ReProxy Connection Failed" : "ReProxy Disconnect Failed", ReProxyManager.failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
+            }
             if (onComplete != null) onComplete.run();
         }));
     }
@@ -2109,7 +2162,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private ConfigurationUi appendProxySettings(Screen owner, ConfigurationState state, ConfigurationUi ui, Runnable cleanup) {
         ControllerProxySettings controlled = state.editMode() ? controllerProxyUi(state.original()) : null;
         if (controlled != null) {
-            controlled.owner(() -> owner);
+            controlled.owner(() -> owner instanceof ServerConfigurationScreen configuration ? configuration.settingsOwner() : owner);
             Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
             settings.put("ReProxy", controlled::settings);
             return new ConfigurationUi(settings, () -> { controlled.pause(); cleanup.run(); }, ui.title(), ui.planName(), ui.subdomain(),
@@ -2119,6 +2172,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (target == null) return cleanup == ui.cleanup() ? ui : new ConfigurationUi(ui.settings(), cleanup, ui.title(), ui.planName(), ui.subdomain(), ui.customPlan(),
                 ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
         ReProxyServerSettingsController proxy = new ReProxyServerSettingsController(this, state.original(), target);
+        proxy.owner(() -> owner instanceof ServerConfigurationScreen configuration ? configuration.settingsOwner() : owner);
         Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
         settings.put("ReProxy", proxy::getSettings);
         return new ConfigurationUi(settings, () -> { proxy.cleanup(); cleanup.run(); }, ui.title(), ui.planName(), ui.subdomain(),
@@ -4412,7 +4466,22 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (target == null) return;
         ReProxyServerSettingsController controller = new ReProxyServerSettingsController(this, value, target);
         SettingsScreen settings = SettingsScreen.createCached(current, target.name(), Map.of("ReProxy", controller::getSettings), () -> {}, controller::cleanup, "ReProxy");
+        controller.owner(() -> settings);
         ScreenManager.getInstance().navigate(current, settings);
+    }
+
+    @Override
+    public ReProxyAddresses reProxyAddresses(Object value) {
+        ControllerProxySettings managed = controllerProxyUi(value);
+        if (managed != null) return managed.addresses();
+        ReProxyTarget target = reProxyTarget(value);
+        return target == null ? null : ReProxyServerSettingsController.addresses(this, value, target);
+    }
+
+    public ControllerProxySettings managedProxyFor(Connection connection) {
+        if (connection == null || connection.binding() == null || !"LOCAL".equals(connection.binding().kind())
+                || connection.binding().instanceId() == null) return null;
+        return controllerProxyUi(Rebase.get().getInstanceManager().getInstanceById(connection.binding().instanceId()));
     }
 
     private ControllerProxySettings controllerProxyUi(Object value) {
@@ -4434,11 +4503,11 @@ public final class DesktopServerHost implements ServerScreenHost {
                     && selected.getBackend().getFeature(ControllerUiAccess.class).orElse(null) == access;
             ControllerProxyClient proxy = new ControllerProxyClient(access.transport(), () -> new ControllerProxyClient.Lease(access.binding(), access.revision("proxy")));
             ControllerProxySettings ui = new ControllerProxySettings(selected.getName(), proxy, access.operations(), access::binding, () -> access.ready("proxy"), active,
-                    action -> active.getAsBoolean() && access.owner("proxy") == ControllerOwner.SERVICE);
+                    action -> active.getAsBoolean() && access.owner("proxy") == ControllerOwner.SERVICE, ControllerClients.events(access.client()));
             ControllerProxySetup[] setup = new ControllerProxySetup[1];
             ReProxyTarget target = new ReProxyTarget(selected.getInstanceId(), selected.getName(), pluginGamePort(selected),
                     new Binding("", "LOCAL", access.binding().instanceId(), "", "", "", ""));
-            DesktopReProxySettingsCapability capability = new DesktopReProxySettingsCapability(target, active, connection -> {
+            DesktopReProxySettingsCapability capability = new DesktopReProxySettingsCapability(target, active, (connection, startApproved) -> {
                 try {
                     if (setup[0] == null) {
                         CollaborationComposition composition = collaboration();
@@ -4449,7 +4518,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                         });
                         setup[0] = new ControllerProxySetup(selected.getName(), access, proxy, controllerApproval(selected, access, composition, cloud), active);
                     }
-                    return setup[0].attach(connection).thenCompose(ignored -> ui.refresh());
+                    return setup[0].attach(connection, startApproved).thenCompose(ignored -> ui.refresh());
                 } catch (RuntimeException failure) { return Async.failed(failure); }
             }, connection -> (setup[0] == null ? Async.<Void>completed(null) : setup[0].settle()).thenCompose(ignored -> ui.detach(connection.id())));
             ui.editor(new ReProxySettingsController(capability, target));

@@ -3,6 +3,7 @@ package redxax.oxy.remotely.config;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
+import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.settings.controllers.CollaborationSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.DesktopPackContentSettingsProvider;
@@ -77,7 +78,7 @@ public final class DesktopSettingsScreenFactory {
                 new DesktopServerClientSettingsProvider(config),
                 storage,
                 true,
-                new DesktopReProxySettingsCapability(),
+                new DesktopReProxySettingsCapability(connection -> serverHost instanceof DesktopServerHost desktop ? desktop.managedProxyFor(connection) : null),
                 null,
                 SettingsActionCapability.supported("settings.discord-rpc"),
                 new DesktopPackContentSettingsProvider(),

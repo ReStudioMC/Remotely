@@ -128,6 +128,7 @@ public final class SettingsScreenFactory {
                 if (!active[0]) {
                     active[0] = true;
                     resources.activate();
+                    reProxy.owner(() -> this);
                     reProxy.activate();
                     runtime.opened();
                     runtime.displayed(this);

@@ -11,7 +11,6 @@ import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.reproxy.ReProxyModels.Endpoint;
 import restudio.rebase.reproxy.ReProxyModels.Ticket;
 import restudio.rebase.reproxy.ReProxyWireCodec;
-import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
@@ -291,11 +290,6 @@ public final class BrowserReProxyAccess implements AutoCloseable {
         public void connectionChanged(Connection connection) { ReProxyManager.connectionChanged(connection); }
         public void connectionDeleted(String id) { ReProxyManager.connectionDeleted(id); }
         public void copyAddress(String address) { ScreenManager.getInstance().clipboardHandler().setClipboard(address); }
-        public Async<ServerModels.ReProxySummary> summary() { return legacy(); }
-        public Async<ServerModels.ReProxyDomain> createDomain(String label) { return legacy(); }
-        public Async<Void> deleteDomain(String id) { return legacy(); }
-        public Async<Void> stopTunnel(String id) { return legacy(); }
-        private <T> Async<T> legacy() { return Async.failed(new UnsupportedOperationException("Use Saved ReProxy Connections")); }
     }
 
     private static String encode(String value) { return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20"); }

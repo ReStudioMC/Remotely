@@ -8,6 +8,7 @@ import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.developer.search.BackupStartSearch;
 
 import redxax.oxy.remotely.servers.ReProxyTarget;
+import redxax.oxy.remotely.ui.settings.controllers.ReProxyAddresses;
 import restudio.rebase.reproxy.ReProxyModels.AddressSpec;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.reproxy.ReProxyModels.Suffix;
@@ -20,6 +21,7 @@ import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
+import redxax.oxy.remotely.ui.settings.controllers.ControllerProxySettings;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.NetworkCreationMember;
@@ -210,6 +212,10 @@ public interface ServerScreenHost {
     }
 
     default void openServerReProxySettings(Screen current, Object target) {
+    }
+
+    default ReProxyAddresses reProxyAddresses(Object target) {
+        return null;
     }
 
     default boolean localPortOpen(Object target) {
@@ -798,7 +804,30 @@ public interface ServerScreenHost {
     }
 
     default boolean isReProxyForwarded(Object target) {
-        return false;
+        ControllerProxySettings proxy = guestReProxy(target);
+        return proxy != null && proxy.forwarded();
+    }
+
+    default ControllerProxySettings.Status reProxyStatus(Object target) {
+        ControllerProxySettings proxy = guestReProxy(target);
+        if (proxy != null) return proxy.status();
+        boolean forwarded = isReProxyForwarded(target);
+        return new ControllerProxySettings.Status(forwarded, forwarded, reProxyAddress(target));
+    }
+
+    default AutoCloseable observeReProxy(Object target, Runnable changed) {
+        ControllerProxySettings proxy = guestReProxy(target);
+        return proxy == null ? () -> { } : proxy.observe(changed);
+    }
+
+    default boolean managedReProxy(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        return guest != null && guest.controllerAvailable() && guest.capabilities().action("proxy.status").available();
+    }
+
+    private ControllerProxySettings guestReProxy(Object target) {
+        CollaborationGuestTarget guest = collaborationGuest(target);
+        return guest != null && guest.controllerAvailable() && guest.capabilities().action("proxy.status").available() ? guest.proxySettings() : null;
     }
 
     default ReProxyTarget reProxyTarget(Object target) {
@@ -824,7 +853,7 @@ public interface ServerScreenHost {
     }
 
     default boolean supportsReProxy(Object target) {
-        return reProxyTarget(target) != null;
+        return managedReProxy(target) || reProxyTarget(target) != null;
     }
 
     default String authenticationSession() {
@@ -853,14 +882,27 @@ public interface ServerScreenHost {
     }
 
     default void refreshReProxy(Object target, Runnable onComplete) {
+        ControllerProxySettings proxy = guestReProxy(target);
+        if (proxy != null) proxy.refresh().whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); }));
+        else if (onComplete != null) onComplete.run();
     }
 
     default void startReProxy(Object target, Runnable onComplete) {
-        unavailable(Action.NETWORK_LIFECYCLE);
+        changeGuestReProxy(target, true, onComplete);
     }
 
     default void stopReProxy(Object target, Runnable onComplete) {
-        unavailable(Action.NETWORK_LIFECYCLE);
+        changeGuestReProxy(target, false, onComplete);
+    }
+
+    private void changeGuestReProxy(Object target, boolean enabled, Runnable onComplete) {
+        ControllerProxySettings proxy = guestReProxy(target);
+        if (proxy == null) {
+            try { unavailable(Action.NETWORK_LIFECYCLE); }
+            finally { if (onComplete != null) onComplete.run(); }
+            return;
+        }
+        proxy.change(enabled).whenComplete((ignored, failure) -> application().execute(() -> { if (onComplete != null) onComplete.run(); }));
     }
 
     default Async<Void> startServer(RemotelyServerApi api, Object target) {

@@ -4,7 +4,6 @@ import restudio.rebase.reproxy.ReProxyClient;
 import restudio.rebase.reproxy.ReProxyModels.Binding;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.reproxy.ReProxyModels.Endpoint;
-import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
 
 import java.util.List;
@@ -28,14 +27,6 @@ public interface ReProxySettingsCapability {
     boolean authenticated();
 
     Availability availability();
-
-    Async<ServerModels.ReProxySummary> summary();
-
-    Async<ServerModels.ReProxyDomain> createDomain(String subdomain);
-
-    Async<Void> deleteDomain(String domainId);
-
-    Async<Void> stopTunnel(String tunnelId);
 
     void copyAddress(String address);
 
@@ -76,6 +67,10 @@ public interface ReProxySettingsCapability {
                 ? attachConnection(connection) : Async.completed(null);
     }
 
+    default Async<Void> reconcileConnection(Connection connection, boolean startApproved) {
+        return reconcileConnection(connection);
+    }
+
     default Async<Void> detachConnection(Connection connection) {
         return Async.completed(null);
     }
@@ -108,31 +103,7 @@ public interface ReProxySettingsCapability {
             }
 
             @Override
-            public Async<ServerModels.ReProxySummary> summary() {
-                return failed(message);
-            }
-
-            @Override
-            public Async<ServerModels.ReProxyDomain> createDomain(String subdomain) {
-                return failed(message);
-            }
-
-            @Override
-            public Async<Void> deleteDomain(String domainId) {
-                return failed(message);
-            }
-
-            @Override
-            public Async<Void> stopTunnel(String tunnelId) {
-                return failed(message);
-            }
-
-            @Override
             public void copyAddress(String address) {
-            }
-
-            private <T> Async<T> failed(String reason) {
-                return Async.failed(new UnsupportedOperationException(reason));
             }
         };
     }

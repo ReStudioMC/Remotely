@@ -9,30 +9,37 @@ import restudio.rebase.reproxy.ReProxyClient;
 import restudio.rebase.reproxy.ReProxyModels.Binding;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.restudio.ReStudio;
-import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.util.FileUtils;
 
 import java.util.List;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 public final class DesktopReProxySettingsCapability implements ReProxySettingsCapability {
     private final ReProxyTarget target;
     private final BooleanSupplier active;
-    private final Function<Connection, Async<Void>> attach;
+    private final BiFunction<Connection, Boolean, Async<Void>> attach;
     private final Function<Connection, Async<Void>> detach;
+    private final Function<Connection, ControllerProxySettings> managed;
 
-    public DesktopReProxySettingsCapability() {
-        this(null, () -> true, ReProxyManager::attachConnection, ignored -> Async.completed(null));
+    public DesktopReProxySettingsCapability(Function<Connection, ControllerProxySettings> managed) {
+        this(null, () -> true, (connection, approved) -> ReProxyManager.attachConnection(connection), ignored -> Async.completed(null), managed);
     }
 
-    public DesktopReProxySettingsCapability(ReProxyTarget target, BooleanSupplier active, Function<Connection, Async<Void>> attach,
+    public DesktopReProxySettingsCapability(ReProxyTarget target, BooleanSupplier active, BiFunction<Connection, Boolean, Async<Void>> attach,
                                             Function<Connection, Async<Void>> detach) {
+        this(target, active, attach, detach, ignored -> null);
+    }
+
+    private DesktopReProxySettingsCapability(ReProxyTarget target, BooleanSupplier active, BiFunction<Connection, Boolean, Async<Void>> attach,
+                                             Function<Connection, Async<Void>> detach, Function<Connection, ControllerProxySettings> managed) {
         this.target = target;
         this.active = active;
         this.attach = attach;
         this.detach = detach;
+        this.managed = managed;
     }
 
     @Override
@@ -48,6 +55,7 @@ public final class DesktopReProxySettingsCapability implements ReProxySettingsCa
     public Async<Void> selectConnection(Connection connection) {
         if (connection == null || connection.binding() == null) return Async.failed(new IllegalArgumentException("Choose A Saved Connection"));
         if (target != null) return attachConnection(connection);
+        if (managed.apply(connection) != null) return Async.completed(null);
         if (!"LOCAL".equals(connection.binding().kind())) {
             ReProxyManager.selectServerConnection(connection.binding().serverId(), connection.id());
             return Async.completed(null);
@@ -65,13 +73,15 @@ public final class DesktopReProxySettingsCapability implements ReProxySettingsCa
 
     @Override
     public String accountId() {
-        return ReStudio.getInstance().getUserId();
+        ReStudio studio = ReStudio.getInstance();
+        return studio.getEnvironment().name() + ":" + studio.getUserId();
     }
 
     @Override
     public Availability connectionAvailability(Connection connection) {
         if (target != null) return active.getAsBoolean() && target.matches(connection.binding()) ? Availability.supported()
                 : Availability.unavailable("Choose This Server's Connection");
+        if (managed.apply(connection) != null) return Availability.supported();
         var available = ReProxyManager.availability(connection);
         return new Availability(available.available(), available.reason());
     }
@@ -79,25 +89,36 @@ public final class DesktopReProxySettingsCapability implements ReProxySettingsCa
     @Override
     public Async<Void> attachConnection(Connection connection) {
         if (target != null && !connectionAvailability(connection).available()) return Async.failed(new SecurityException(connectionAvailability(connection).reason()));
-        return attach.apply(connection);
+        return attach.apply(connection, false);
     }
 
     @Override
     public Async<Void> reconcileConnection(Connection connection) {
-        if (target == null) return ReProxySettingsCapability.super.reconcileConnection(connection);
+        return reconcileConnection(connection, false);
+    }
+
+    @Override
+    public Async<Void> reconcileConnection(Connection connection, boolean startApproved) {
+        if (target == null) {
+            ControllerProxySettings controller = managed.apply(connection);
+            return controller != null ? controller.reconcile(connection, startApproved) : ReProxySettingsCapability.super.reconcileConnection(connection);
+        }
+        if (!connectionAvailability(connection).available()) return Async.failed(new SecurityException(connectionAvailability(connection).reason()));
         return "ENABLED".equals(connection.desiredState()) && connection.endpoints().stream().anyMatch(endpoint -> endpoint.enabled())
-                ? attachConnection(connection) : detachConnection(connection);
+                ? attach.apply(connection, startApproved) : detachConnection(connection);
     }
 
     @Override
     public Async<Void> detachConnection(Connection connection) {
+        ControllerProxySettings controller = managed.apply(connection);
+        if (controller != null) return controller.detach(connection.id());
         if (target != null && !connectionAvailability(connection).available()) return Async.failed(new SecurityException(connectionAvailability(connection).reason()));
         return detach.apply(connection);
     }
 
     @Override
     public void connectionChanged(Connection connection) {
-        if (target == null) ReProxyManager.connectionChanged(connection);
+        if (target == null && managed.apply(connection) == null) ReProxyManager.connectionChanged(connection);
     }
 
     @Override
@@ -113,26 +134,6 @@ public final class DesktopReProxySettingsCapability implements ReProxySettingsCa
     @Override
     public Availability availability() {
         return Availability.supported();
-    }
-
-    @Override
-    public Async<ServerModels.ReProxySummary> summary() {
-        return ReStudio.getInstance().getApi().async().getReProxySummary();
-    }
-
-    @Override
-    public Async<ServerModels.ReProxyDomain> createDomain(String subdomain) {
-        return ReStudio.getInstance().getApi().async().createReProxyDomain(subdomain);
-    }
-
-    @Override
-    public Async<Void> deleteDomain(String domainId) {
-        return ReStudio.getInstance().getApi().async().deleteReProxyDomain(domainId);
-    }
-
-    @Override
-    public Async<Void> stopTunnel(String tunnelId) {
-        return ReStudio.getInstance().getApi().async().stopReProxyTunnel(tunnelId);
     }
 
     @Override

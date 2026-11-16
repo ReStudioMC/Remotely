@@ -727,15 +727,12 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public void refreshReProxy(Object target, Runnable onComplete) {
         CollaborationGuestTarget guest = collaborationGuest(target);
         if (guest != null && guest.controllerAvailable()) { guest.proxySettings().refresh().whenComplete((ignored, failure) -> execute(() -> { if (onComplete != null) onComplete.run(); })); return; }
-        if (!supportsReProxy(target)) return;
-        HostContext context = captureContext();
-        if (!isCurrent(context)) return;
-        if (ReProxyManager.accountSummary() != null) {
+        if (!supportsReProxy(target) || !isCurrent(captureContext()) || ReProxyManager.accountSummary() != null) {
             if (onComplete != null) onComplete.run();
             return;
         }
         ReProxyManager.refreshSummary().whenComplete((summary, failure) -> execute(() -> {
-            if (isCurrent(context) && onComplete != null) onComplete.run();
+            if (onComplete != null) onComplete.run();
         }));
     }
 

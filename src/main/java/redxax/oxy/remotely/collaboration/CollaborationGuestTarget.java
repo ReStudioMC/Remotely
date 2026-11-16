@@ -75,7 +75,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 public final class CollaborationGuestTarget implements ServerDetailsTarget, AutoCloseable {
@@ -200,15 +199,21 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     }
 
     public Async<String> connectionInfo() {
-        return controller.ready().thenCompose(ignored -> {
-            Async<String> address = capabilities.action("proxy.status").available()
-                    ? proxy.status(UUID.randomUUID().toString()).thenApply(value -> value.endpoints().stream()
-                        .filter(endpoint -> endpoint.enabled() && endpoint.displayAddress() != null && !endpoint.displayAddress().isBlank())
-                        .map(endpoint -> endpoint.displayAddress()).findFirst().orElse("")) : Async.completed("");
-            return address.exceptionally(failure -> "").thenCompose(value -> value.isBlank()
-                    ? controllerTransport.read("server-execution", "information", new JsonObject(), ServerConnectionInfo.class).thenApply(CollaborationGuestTarget::guestAddress)
-                    : Async.completed(value));
+        Async<String> address = Async.pending();
+        ScreenManager.getInstance().execute(() -> {
+            try {
+                if (!active() || !capabilities.action("proxy.status").available()) address.complete("");
+                else {
+                    ControllerProxySettings settings = proxySettings();
+                    settings.refresh().whenComplete((ignored, failure) -> address.complete(settings.forwardedAddress()));
+                }
+            } catch (RuntimeException unavailable) {
+                address.complete("");
+            }
         });
+        return address.thenCompose(value -> value.isBlank() ? controller.ready().thenCompose(ignored ->
+                controllerTransport.read("server-execution", "information", new JsonObject(), ServerConnectionInfo.class).thenApply(CollaborationGuestTarget::guestAddress))
+                : Async.completed(value));
     }
 
     private static String guestAddress(ServerConnectionInfo info) {
@@ -297,7 +302,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     public synchronized ControllerProxySettings proxySettings() {
         if (closed) throw new SecurityException("Shared Server Has Closed");
         if (proxyUi == null) proxyUi = new ControllerProxySettings(view.name, proxy, operations(), controller::binding,
-                () -> controller.ready().thenApply(ignored -> null), this::active, action -> capabilities.action(action).available());
+                () -> controller.ready().thenApply(ignored -> null), this::active, action -> capabilities.action(action).available(), null);
         return proxyUi;
     }
     public synchronized BackupSettingsProvider backupProvider() {

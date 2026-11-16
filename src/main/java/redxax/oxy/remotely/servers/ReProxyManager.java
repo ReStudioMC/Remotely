@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import redxax.oxy.remotely.util.BrowserWork;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.servers.ReProxyConnectorCapability.Server;
+import redxax.oxy.remotely.servers.reproxy.ReProxyPublicAddress;
 import restudio.rebase.reproxy.ReProxyClient;
 import restudio.rebase.reproxy.ReProxyModels.Address;
 import restudio.rebase.reproxy.ReProxyModels.AddressCheck;
@@ -109,6 +110,7 @@ public final class ReProxyManager {
             endpoints = List.copyOf(endpoints);
         }
         public boolean ready() { return "ONLINE".equals(phase); }
+        public boolean enabled() { return !"UNAVAILABLE".equals(phase); }
     }
 
     public record CreationIntent(int schemaVersion, String account, String instanceId, String requestId, String name,
@@ -463,10 +465,19 @@ public final class ReProxyManager {
     }
 
     private static void notifyWatch(ServerWatch watch) {
+        notifyWatch(watch, null);
+    }
+
+    private static void notifyWatch(ServerWatch watch, Map<String, Status> previousStatuses) {
         if (watch.closed || watch.generation != accountGeneration) return;
         Connection connection;
         try { connection = serverConnection(watch.target); }
         catch (IllegalStateException error) { connection = null; }
+        if (previousStatuses != null) {
+            String key = "LOCAL".equals(watch.target.binding().kind()) ? "instance:" + watch.target.id()
+                    : connection == null ? "" : connectionKey(connection);
+            if (Objects.equals(previousStatuses.get(key), statuses.get(key))) return;
+        }
         try { watch.listener.accept(connection); }
         catch (RuntimeException ignored) { }
     }
@@ -694,7 +705,9 @@ public final class ReProxyManager {
         checkServerJob(job);
         checkServerReceipt(job, receipt, null);
         checkPreparedConnection(expected, receipt.connection());
-        admitReceipt(receipt, activate);
+        boolean stop = !activate && requireSuccess;
+        if (!stop || receipt.pending()) admitReceipt(receipt, activate);
+        Connection observed = stop ? knownConnections.get(receipt.resourceId()) : null;
         Entry owner = byConnection(receipt.resourceId());
         boolean shared = owner != null && owner.poll != null && receipt.id().equals(owner.pollId) && !owner.poll.result().isDone();
         job.ownsPoll = !shared;
@@ -705,12 +718,22 @@ public final class ReProxyManager {
             if (!receipt.id().equals(operation.id())) throw new IllegalStateException("The Server Change Identity Changed");
             Async<Operation> result = !requireSuccess || operation.succeeded() ? Async.completed(operation)
                     : Async.failed(new IllegalStateException(operation.error() == null ? "Could Not Complete This Change" : operation.error().message()));
-            if (operation.connection() == null) return result;
-            return serverJobRequest(job, job.api.connection(operation.connection().id())).thenCompose(connection -> {
+            Connection committed = operation.connection();
+            if (committed == null && (!stop || !operation.succeeded())) return result;
+            boolean reusable = stop && operation.succeeded() && stopped(committed)
+                    && committed.revision() != null && !committed.revision().isBlank()
+                    && Objects.equals(observed, knownConnections.get(receipt.resourceId()));
+            Async<Connection> current = reusable ? Async.completed(committed) : serverJobRequest(job, job.api.connection(receipt.resourceId()));
+            return current.thenCompose(connection -> {
                 checkServerConnection(job, connection, receipt.resourceId());
                 checkPreparedConnection(expected, connection);
                 admitServer(job.target, connection);
+                if (stop && stopped(connection)) {
+                    closeStoppedConnection(connection);
+                    return result;
+                }
                 settleEntry(connection);
+                if (stop && operation.succeeded()) return Async.failed(new IllegalStateException("ReProxy Is Still Enabled For This Server"));
                 if (!activate || !"ENABLED".equals(connection.desiredState()) || legacyAttachment(job.target, connection)) return result;
                 return serverJobRequest(job, attachConnection(connection)).thenCompose(ignored -> result);
             });
@@ -1082,9 +1105,10 @@ public final class ReProxyManager {
     private static Async<Void> stopServer(ServerJob<?> job, String connectionId) {
         return serverReady(job, connectionId, false).thenCompose(connection -> {
             checkServerJob(job);
-            Entry entry = byConnection(connection.id());
-            if (entry != null) cancel(entry, "Connection Stopped");
-            if ("STOPPED".equals(connection.desiredState())) return Async.completed(null);
+            if (stopped(connection)) {
+                closeStoppedConnection(connection);
+                return Async.completed(null);
+            }
             return serverJobRequest(job, job.api.stop(connection.id(), connection.revision(), operationKey())).thenCompose(receipt -> {
                 if (!connection.id().equals(receipt.resourceId())) throw new IllegalStateException("The Server Change Belongs To Another Connection");
                 return settleServerJob(job, receipt, true, false);
@@ -1092,20 +1116,31 @@ public final class ReProxyManager {
         });
     }
 
+    private static boolean stopped(Connection connection) {
+        return connection != null && "STOPPED".equals(connection.desiredState())
+                && (connection.pendingOperationId() == null || connection.pendingOperationId().isBlank());
+    }
+
+    private static void closeStoppedConnection(Connection connection) {
+        Entry entry = byConnection(connection.id());
+        if (entry != null) cancel(entry, "Connection Stopped");
+    }
+
     public static boolean isForwarded(ReProxyTarget target) {
-        try {
-            Connection connection = serverConnection(target);
-            return connection != null && isForwarded(connection.id());
-        } catch (IllegalStateException error) { return false; }
+        Status status = serverStatus(target);
+        return status != null && status.ready();
     }
 
     public static String getForwardedAddress(ReProxyTarget target) {
+        Status status = serverStatus(target);
+        return status != null && status.ready() ? status.address() : "";
+    }
+
+    public static Status serverStatus(ReProxyTarget target) {
         try {
             Connection connection = serverConnection(target);
-            if (connection == null || !isForwarded(connection.id())) return "";
-            Status status = connectionStatuses.get(connection.id());
-            return status == null ? "" : status.address();
-        } catch (IllegalStateException error) { return ""; }
+            return connection == null ? null : connectionStatuses.get(connection.id());
+        } catch (IllegalStateException error) { return null; }
     }
 
     public static Async<Summary> refreshSummary() {
@@ -2156,10 +2191,7 @@ public final class ReProxyManager {
         for (Entry entry : entries.values()) {
             Connection connection = entry.connection;
             List<Endpoint> endpoints = connection == null ? List.of() : connection.endpoints();
-            String address = endpoints.stream().filter(endpoint -> endpoint.enabled() && "JAVA_HOSTNAME".equals(endpoint.routingMode()))
-                    .map(Endpoint::displayAddress).filter(value -> value != null && !value.isBlank()).findFirst()
-                    .orElseGet(() -> endpoints.stream().filter(Endpoint::enabled).map(Endpoint::displayAddress).filter(value -> value != null && !value.isBlank()).findFirst()
-                            .orElse(connection == null || connection.address() == null ? "" : connection.address().publicHost()));
+            String address = ReProxyPublicAddress.connection(connection);
             Status status = new Status(entry.instance == null ? entry.binding == null ? "" : Objects.toString(entry.binding.instanceId(), "") : entry.instance.id(), connection == null ? "" : connection.id(), entry.binding == null ? "" : entry.binding.id(), entry.phase, entry.reason, endpoints, address, entry.localPort);
             next.put(entry.key, status);
             if (connection != null) {
@@ -2167,9 +2199,15 @@ public final class ReProxyManager {
                 owners.put(connection.id(), entry);
             }
         }
+        Map<String, Status> previousStatuses = statuses;
         connectionEntries = Map.copyOf(owners);
         connectionStatuses = Map.copyOf(byConnection);
         statuses = Map.copyOf(next);
+        if (!serverWatches.isEmpty() && !previousStatuses.equals(statuses)) {
+            for (List<ServerWatch> watches : serverWatches.values()) {
+                for (ServerWatch watch : watches) notifyWatch(watch, previousStatuses);
+            }
+        }
     }
 
     private static <T> void forward(Async<T> source, Async<T> target) {

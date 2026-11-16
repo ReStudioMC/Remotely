@@ -5,6 +5,7 @@ import restudio.rebase.collaboration.ServerCollaborationModels.Registration;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.jvm.ControllerDeviceAccess;
 import restudio.rebase.controller.jvm.ControllerDeviceClient;
@@ -19,6 +20,7 @@ import restudio.rebase.util.ssh.SshControllerConnection;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +28,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -107,8 +110,6 @@ final class ControllerApproval {
         });
     }
 
-    CompletableFuture<Server> host(String name) { return prepare(name).thenApply(Hosting::server); }
-
     synchronized CompletableFuture<Hosting> prepare(String name) {
         if (!active.getAsBoolean()) return CompletableFuture.failedFuture(new IllegalStateException("The Original Server Approval View Closed"));
         ControllerBinding expected = binding();
@@ -149,7 +150,7 @@ final class ControllerApproval {
                     return link(expected, registered, grant);
                 });
                 CompletableFuture<ControllerDeviceFeature.Snapshot> opened = status.kind() == ControllerDeviceAccess.StatusKind.RECOVERY
-                        ? recover(expected, account, name, approval) : device.open();
+                        ? recover(expected, account, "Preparing Sharing For " + name, approval) : device.open();
                 return opened.thenCompose(snapshot -> {
                     requirePreparation(result);
                     require(expected, account);
@@ -201,23 +202,101 @@ final class ControllerApproval {
         return new Hosting(expected, committed, server);
     }
 
-    CompletableFuture<ControllerProxy.Grant> proxy(String name, Connection selected) {
-        return host(name).thenCompose(server -> {
-            ControllerBinding expected = binding();
-            ControllerAssociation registered = expected.association();
-            if (selected == null || selected.binding() == null || !"LOCAL".equals(selected.binding().kind())
-                    || !expected.instanceId().equals(selected.binding().instanceId()) || !"READY".equals(selected.binding().readiness())) {
-                return CompletableFuture.failedFuture(new SecurityException("Choose This Server's ReProxy Connection"));
+    CompletableFuture<ControllerProxy.Grant> proxy(ControllerBinding expected, String name, Connection selected, boolean startApproved) {
+        if (!active.getAsBoolean()) return CompletableFuture.failedFuture(new IllegalStateException("The Original Server Approval View Closed"));
+        String account = owner.get();
+        if (account == null || account.isBlank()) return CompletableFuture.failedFuture(new IllegalStateException("Sign In To Start ReProxy"));
+        ControllerAssociation original = expected.association();
+        if (original.kind() != ControllerAssociation.ResourceKind.SERVER
+                || !original.sourceId().equals(ControllerProducts.instanceSource("remotely", original.source(), expected.instanceId()).id())
+                || selected == null || selected.binding() == null || !"LOCAL".equals(selected.binding().kind())
+                || !expected.instanceId().equals(selected.binding().instanceId()) || !"READY".equals(selected.binding().readiness())
+                || !"ENABLED".equals(selected.desiredState())) {
+            return CompletableFuture.failedFuture(new SecurityException("Choose This Server's ReProxy Connection"));
+        }
+        require(expected, account);
+        ControllerDeviceFeature.ScopeApproval scope = new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), "REPROXY_CONNECT", selected.id(), selected.binding().id());
+        Function<Consent, CompletableFuture<Boolean>> approval = proposal -> {
+            require(expected, account);
+            return consent.apply(proposal).thenApply(accepted -> {
+                require(expected, account);
+                return accepted;
+            });
+        };
+        Function<String, CompletableFuture<Boolean>> approveProxy = expiry -> approval.apply(proposal("Approve ReProxy",
+                "Allow This Controller To Connect This Server Through ReProxy.", name, "ReProxy Through " + selected.name(), expiry));
+        CompletableFuture<ControllerDeviceFeature.Status> deviceStatus = device.status();
+        return JvmAsyncBridge.toFuture(cloud.register(new Registration(original.sourceId(), original.source().name(), name))).thenCompose(server -> {
+            require(expected, account);
+            if (!account.equals(server.ownerId()) || !original.sourceId().equals(server.sourceId()) || !original.source().name().equals(server.kind())) {
+                throw new SecurityException("The Registered Server Association Changed");
             }
-            ControllerDeviceFeature.ScopeApproval scope = new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), "REPROXY_CONNECT", selected.id(), selected.binding().id());
-            return pairing.grant(device, registered, scope, expires(), plan -> consent.apply(proposal("Approve ReProxy",
-                    "Allow This Controller To Connect This Server Through ReProxy.", name, "ReProxy Through " + selected.name(), plan.expiresAt())))
-                    .thenApply(granted -> {
-                        require(expected, registered.ownerId());
-                        return new ControllerProxy.Grant(granted.grant().id(), granted.grant().revision(), granted.device().deviceId().toString(),
-                                granted.device().revision(), registered.resourceId());
+            ControllerAssociation registered = new ControllerAssociation(ControllerAssociation.State.LINKED, original.source(), original.kind(), server.id(), original.sourceId(), account);
+            return deviceStatus.thenCompose(status -> {
+                require(expected, account);
+                return switch (status.kind()) {
+                    case UNPAIRED -> pairDevice(expected, registered, List.of(scope), plan -> {
+                        require(expected, account);
+                        if (!account.equals(plan.ownerId()) || !registered.resourceId().equals(plan.resourceId())
+                                || !List.of(scope).equals(plan.scopes()) || plan.replacementPeerId() != null) {
+                            throw new SecurityException("The Requested ReProxy Enrollment Changed");
+                        }
+                        return startApproved ? CompletableFuture.completedFuture(true) : approveProxy.apply(plan.expiresAt());
+                    }).thenApply(snapshot -> {
+                        requireOwner(snapshot, account);
+                        ControllerDeviceFeature.Grant grant = snapshot.grants().stream().filter(value -> value.id().equals(scope.grantId()) && matchesProxy(value, registered, scope))
+                                .findFirst().orElseThrow(() -> new SecurityException("The Approved ReProxy Grant Is Missing"));
+                        return new ControllerOwnerPairing.Granted(snapshot.device(), grant);
                     });
+                    case RECOVERY -> recover(expected, account, "Connecting " + name + " Through ReProxy", approval, (prior, plan) -> startApproved
+                            && account.equals(plan.ownerId()) && registered.resourceId().equals(prior.resourceId()) && registered.resourceId().equals(plan.resourceId())
+                            && prior.peerId().equals(plan.replacementPeerId()) && prior.fingerprint().equals(plan.fingerprint())
+                            && exactProxyScope(prior.scopes(), scope) && exactProxyScope(plan.scopes(), scope))
+                            .thenCompose(snapshot -> proxyGrant(expected, registered, scope, snapshot, startApproved, approveProxy));
+                    case READY -> proxyGrant(expected, registered, scope, status.snapshot(), startApproved, approveProxy);
+                };
+            }).thenApply(granted -> {
+                require(expected, account);
+                if (!account.equals(granted.device().ownerId().toString()) || !matchesProxy(granted.grant(), registered, scope)) {
+                    throw new SecurityException("The Approved ReProxy Grant Changed");
+                }
+                return new ControllerProxy.Grant(granted.grant().id(), granted.grant().revision(), granted.device().deviceId().toString(),
+                        granted.device().revision(), registered.resourceId(), device.environment().name());
+            });
         });
+    }
+
+    private CompletableFuture<ControllerOwnerPairing.Granted> proxyGrant(ControllerBinding expected, ControllerAssociation registered,
+            ControllerDeviceFeature.ScopeApproval scope, ControllerDeviceFeature.Snapshot snapshot, boolean startApproved,
+            Function<String, CompletableFuture<Boolean>> approveProxy) {
+        require(expected, registered.ownerId());
+        requireOwner(snapshot, registered.ownerId());
+        var existing = snapshot.grants().stream().filter(grant -> matchesProxy(grant, registered, scope))
+                .max(Comparator.comparing((ControllerDeviceFeature.Grant grant) -> Instant.parse(grant.expiresAt())).thenComparing(ControllerDeviceFeature.Grant::id));
+        var current = existing.isEmpty() ? CompletableFuture.completedFuture(false) : pairing.currentProxyGrant(snapshot.device(), existing.get());
+        return current.thenCompose(valid -> {
+            require(expected, registered.ownerId());
+            if (valid) return CompletableFuture.completedFuture(new ControllerOwnerPairing.Granted(snapshot.device(), existing.orElseThrow()));
+            return pairing.grant(device, registered, scope, expires(), plan -> {
+                require(expected, registered.ownerId());
+                if (!snapshot.device().deviceId().toString().equals(plan.deviceId()) || !snapshot.device().revision().equals(plan.deviceRevision())
+                        || !registered.resourceId().equals(plan.resourceId()) || !scope.grantId().equals(plan.id()) || !scope.scope().equals(plan.scope())
+                        || !scope.connectionId().equals(plan.connectionId()) || !scope.bindingId().equals(plan.bindingId())) {
+                    throw new SecurityException("The Requested ReProxy Grant Changed");
+                }
+                return startApproved ? CompletableFuture.completedFuture(true) : approveProxy.apply(plan.expiresAt());
+            });
+        });
+    }
+
+    private static boolean exactProxyScope(List<ControllerDeviceFeature.ScopeApproval> scopes, ControllerDeviceFeature.ScopeApproval expected) {
+        return scopes.size() == 1 && expected.scope().equals(scopes.getFirst().scope())
+                && expected.connectionId().equals(scopes.getFirst().connectionId()) && expected.bindingId().equals(scopes.getFirst().bindingId());
+    }
+
+    private static boolean matchesProxy(ControllerDeviceFeature.Grant grant, ControllerAssociation registered, ControllerDeviceFeature.ScopeApproval scope) {
+        return registered.resourceId().equals(grant.resourceId()) && scope.scope().equals(grant.scope()) && scope.connectionId().equals(grant.connectionId())
+                && scope.bindingId().equals(grant.bindingId()) && Instant.parse(grant.expiresAt()).isAfter(Instant.now());
     }
 
     private CompletableFuture<Boolean> existing(ControllerBinding expected, ControllerAssociation registered, ControllerDeviceFeature.Snapshot snapshot) {
@@ -256,8 +335,13 @@ final class ControllerApproval {
                 .thenCompose(granted -> { requirePreparation(result); return link(expected, registered, granted); });
     }
 
-    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String name,
+    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String action,
                                                                        Function<Consent, CompletableFuture<Boolean>> approval) {
+        return recover(expected, account, action, approval, (prior, plan) -> false);
+    }
+
+    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String action,
+            Function<Consent, CompletableFuture<Boolean>> approval, BiPredicate<ControllerDeviceFeature.Approval, ControllerOwnerPairing.Plan> startApproved) {
         return device.pairingStatus().thenCompose(pending -> {
             require(expected, account);
             ControllerDeviceFeature.Approval prior = pending.approval();
@@ -271,9 +355,13 @@ final class ControllerApproval {
                         ControllerAssociation.ResourceKind.SERVER, server.id(), server.sourceId(), account);
                 List<ControllerDeviceFeature.ScopeApproval> scopes = prior.scopes().stream().map(scope ->
                         new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), scope.scope(), scope.connectionId(), scope.bindingId())).toList();
-                return pairDevice(expected, original, scopes, plan -> approval.apply(proposal("Recover Controller Approval",
-                        "Recover The Unfinished Approval For This Server Before Preparing Sharing For " + name + ". The Original Controller And Approved Access Must Match.",
-                        server.name(), access(scopes), plan.expiresAt())));
+                return pairDevice(expected, original, scopes, plan -> {
+                    require(expected, account);
+                    if (startApproved.test(prior, plan)) return CompletableFuture.completedFuture(true);
+                    return approval.apply(proposal("Recover Controller Approval",
+                            "Recover The Unfinished Approval For This Server Before " + action + ". The Original Controller And Approved Access Must Match.",
+                            server.name(), access(scopes), plan.expiresAt()));
+                });
             });
         });
     }
@@ -312,6 +400,12 @@ final class ControllerApproval {
         if (!active.getAsBoolean() || !expected.equals(binding()) || !Objects.equals(account, owner.get()) || peer != null && !peer.current()) throw new SecurityException("The Controller Or Signed In Owner Changed");
     }
 
+    void requireCurrent(ControllerBinding expected) {
+        String account = owner.get();
+        if (account == null || account.isBlank()) throw new SecurityException("Sign In To Start ReProxy");
+        require(expected, account);
+    }
+
     private Consent proposal(String title, String description, String server, String access, String expires) {
         return new Consent(title, description, server, access, Instant.parse(expires),
                 device.environment() == ReStudioEnvironment.DEVELOPMENT ? "ReStudio Dev" : "ReStudio");
@@ -320,7 +414,8 @@ final class ControllerApproval {
     ReStudioEnvironment environment() { return device.environment(); }
 
     private static String access(List<ControllerDeviceFeature.ScopeApproval> scopes) {
-        return String.join(", ", scopes.stream().map(scope -> scope.scope().equals("HOST_COLLABORATION") ? "Host Collaboration" : "Connect Through ReProxy").toList());
+        return String.join(", ", scopes.stream().map(scope -> scope.scope().equals("HOST_COLLABORATION")
+                ? "Host Collaboration" : "Connect Through ReProxy (" + scope.connectionId() + ")").toList());
     }
 
     private static Instant expires() { return Instant.now().plusSeconds(7776000).truncatedTo(ChronoUnit.MILLIS); }
