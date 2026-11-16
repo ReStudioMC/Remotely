@@ -149,6 +149,10 @@ public final class DesktopReSyncProvisioningService {
                         return new StartupProbeResult(StartupStatus.SECURE_CONNECTION_REPAIR, false, false,
                             RemotelyServerApi.ReSyncReadinessReason.CREDENTIAL_UNAVAILABLE, "ReSync Access Denied. Review The Server Credentials");
                     }
+                    if (failure == ReSyncFlowClient.ConnectionFailure.TLS_VALIDATION_FAILED) {
+                        return new StartupProbeResult(StartupStatus.SECURE_CONNECTION_REPAIR, false, false,
+                            RemotelyServerApi.ReSyncReadinessReason.INVALID_ENDPOINT, "ReSync TLS Validation Failed. Check The Server's Secure Endpoint");
+                    }
                     if (failure == ReSyncFlowClient.ConnectionFailure.ENDPOINT_UNREACHABLE
                         || failure == ReSyncFlowClient.ConnectionFailure.HANDSHAKE_REJECTED) {
                         return new StartupProbeResult(StartupStatus.LOADING, false, false,

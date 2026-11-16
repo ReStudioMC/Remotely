@@ -514,6 +514,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
                     RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE;
                 case ACCESS_DENIED -> RemotelyServerApi.ReSyncReadinessReason.CREDENTIAL_UNAVAILABLE;
                 case ENDPOINT_UNREACHABLE, DISPLACED, NONE -> RemotelyServerApi.ReSyncReadinessReason.UPSTREAM_UNREACHABLE;
+                case TLS_VALIDATION_FAILED -> RemotelyServerApi.ReSyncReadinessReason.INVALID_ENDPOINT;
             };
             if (failureClient.connectionFailure() == ReSyncFlowClient.ConnectionFailure.NONE) {
                 return new ReSyncProvisioningService.StartupProbeResult(

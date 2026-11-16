@@ -496,6 +496,7 @@ public class ReSyncFlowClient {
     public enum ConnectionFailure {
         NONE,
         ENDPOINT_UNREACHABLE,
+        TLS_VALIDATION_FAILED,
         HANDSHAKE_REJECTED,
         PROTOCOL_MISMATCH,
         RUNTIME_VERSION_MISMATCH,
@@ -511,6 +512,7 @@ public class ReSyncFlowClient {
     private final ReSyncFrameCodec frameCodec = new ReSyncFrameCodec();
     private static final int PROTOCOL_VERSION = ReSyncProtocolContract.PROTOCOL_VERSION;
     private static final String CLIENT_VERSION = "2.1.0";
+    private static final String HOSTED_TLS_FAILURE = "ReSync TLS Validation Failed. Check The Server's Secure Endpoint";
     private static final FlowContract FLOW_CONTRACT = ReSyncProtocolContract.FLOW_CONTRACT;
     private static final short FLOW_CHANNEL_ID = ReSyncProtocolContract.CHANNEL_FLOW_ID;
     private static final short PLAYER_TRACKING_CHANNEL_ID = ReSyncProtocolContract.CHANNEL_PLAYER_TRACKING_ID;
@@ -3099,7 +3101,7 @@ public class ReSyncFlowClient {
                 return Async.completed(null);
             }
             logger().operation("Connect").with("endpoint", directWsUrl).info("Using direct ReSync endpoint");
-            initWebSocketConnection(normalizeWsUrl(directWsUrl), generation);
+            initWebSocketConnection(normalizeWsUrl(directWsUrl), null, generation);
             return Async.completed(null);
         }
         if (apiClient != null) {
@@ -3107,46 +3109,34 @@ public class ReSyncFlowClient {
                 if (!isActiveGeneration(generation)) {
                     return Async.completed(null);
                 }
-                if (config != null && config.port > 0) {
-                    return apiClient.getServers().thenCompose(servers -> {
-                        if (!isActiveGeneration(generation)) {
-                            return Async.completed(null);
-                        }
-                        String serverUrl = servers != null ? servers.stream()
-                            .filter(s -> serverId.equals(s.identifier))
-                            .findFirst()
-                            .map(s -> {
-                                String ip = (s.ipAlias != null && !s.ipAlias.isEmpty()) ? s.ipAlias : s.ip;
-                                return ip + ":" + config.port;
-                            })
-                            .orElse(null) : null;
-                        if (serverUrl == null) {
-                            abandonConnectionGeneration(generation);
-                            notifyError("ReSyncServerNotFound");
-                            return Async.completed(null);
-                        }
-                        return apiClient.getReSyncApiKey(serverId).thenAccept(key -> {
-                            if (!isActiveGeneration(generation)) {
-                                return;
-                            }
-                            this.apiKey = key;
-                            if (this.apiKey != null && !this.apiKey.isEmpty()) {
-                                String wsUrl = normalizeWsUrl(serverUrl);
-                                initWebSocketConnection(wsUrl, generation);
-                            } else {
-                                abandonConnectionGeneration(generation);
-                                notifyError("ReSyncApiKeyMissing");
-                            }
-                        });
-                    });
+                if (config == null || config.port <= 0) {
+                    failConnectionAttempt("ReSync Is Not Enabled", generation);
+                    return Async.completed(null);
                 }
-                abandonConnectionGeneration(generation);
-                notifyError("ReSyncNotEnabled");
-                return Async.completed(null);
+                String endpoint;
+                try {
+                    endpoint = requireHostedEndpoint(config.endpointUri, config.port, config.tlsSpkiFingerprint);
+                } catch (IllegalArgumentException failure) {
+                    failConnectionAttempt(HOSTED_TLS_FAILURE, generation);
+                    return Async.completed(null);
+                }
+                String spkiFingerprint = config.tlsSpkiFingerprint;
+                return apiClient.getReSyncApiKey(serverId).thenAccept(key -> {
+                    if (!isActiveGeneration(generation)) {
+                        return;
+                    }
+                    if (key == null || key.isBlank()) {
+                        failConnectionAttempt("ReSync API Key Is Unavailable", generation);
+                        return;
+                    }
+                    this.apiKey = key;
+                    initWebSocketConnection(endpoint, spkiFingerprint, generation);
+                });
             }).exceptionally(error -> {
                 if (!isActiveGeneration(generation) || !abandonConnectionGeneration(generation)) {
                     return null;
                 }
+                connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
                 scheduleReconnect(generation + 1);
                 if (notifyConnectionErrorUnlessRetrying("ReSync Connection Failed. Check That The Server Is Online And ReSync Is Enabled")) {
                     logger().operation("Connect").error("Could not connect to ReSync", error);
@@ -3159,11 +3149,23 @@ public class ReSyncFlowClient {
         return Async.completed(null);
     }
 
-    private void initWebSocketConnection(String wsUrl, int generation) {
+    private static String requireHostedEndpoint(String endpoint, int port, String spkiFingerprint) {
+        if (endpoint == null || endpoint.isBlank() || spkiFingerprint == null || !spkiFingerprint.matches("[0-9a-fA-F]{64}")) {
+            throw new IllegalArgumentException("A secure hosted ReSync endpoint and TLS fingerprint are required");
+        }
+        URI uri = URI.create(endpoint.strip());
+        if (!"wss".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getPort() != port
+            || port > 65_535 || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null) {
+            throw new IllegalArgumentException("The hosted ReSync endpoint is invalid");
+        }
+        return "wss:" + uri.getRawSchemeSpecificPart();
+    }
+
+    private void initWebSocketConnection(String wsUrl, String spkiFingerprint, int generation) {
         try {
             URI uri = URI.create(wsUrl);
             logger().operation("Connect").with("endpoint", wsUrl).debug("Opening ReSync WebSocket");
-            Object client = ReSyncDirectSockets.connector.open(uri, new ReSyncDirectSockets.Handler() {
+            ReSyncDirectSockets.Handler handler = new ReSyncDirectSockets.Handler() {
                 @Override
                 public void onOpen(Object socket) {
                     if (!isCurrentWebSocket(socket, generation)) {
@@ -3192,6 +3194,9 @@ public class ReSyncFlowClient {
                         ConnectionRetirement retirement = retireConnectionGeneration(generation, "websocket_closed");
                         if (!retirement.retired()) {
                             return;
+                        }
+                        if (spkiFingerprint != null) {
+                            connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
                         }
                         submitConnectionCleanup(retirement.source(), () -> {
                         authenticated.set(false);
@@ -3222,10 +3227,17 @@ public class ReSyncFlowClient {
                     if (!isCurrentWebSocket(socket, generation)) {
                         return;
                     }
+                    if (ex instanceof ReSyncDirectSockets.TlsFailure) {
+                        failConnectionAttempt(HOSTED_TLS_FAILURE, generation);
+                        return;
+                    }
                     synchronized (connectionCleanupLock) {
                         ConnectionRetirement retirement = retireConnectionGeneration(generation, "websocket_error");
                         if (!retirement.retired()) {
                             return;
+                        }
+                        if (spkiFingerprint != null) {
+                            connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
                         }
                         submitConnectionCleanup(retirement.source(), () -> {
                         logger().operation("Connect").error("ReSync WebSocket failed", ex);
@@ -3253,7 +3265,9 @@ public class ReSyncFlowClient {
                         });
                     }
                 }
-            });
+            };
+            Object client = spkiFingerprint == null ? ReSyncDirectSockets.connector.open(uri, handler)
+                : ReSyncDirectSockets.connector.openPinned(uri, spkiFingerprint, handler);
             synchronized (outboundLock) {
                 if (!isActiveGeneration(generation)) {
                     ReSyncDirectSockets.connector.close(client);
@@ -3266,6 +3280,8 @@ public class ReSyncFlowClient {
                 publishCatalogConnection();
             }
             ReSyncDirectSockets.connector.connect(client);
+        } catch (ReSyncDirectSockets.TlsFailure failure) {
+            failConnectionAttempt(HOSTED_TLS_FAILURE, generation);
         } catch (Exception e) {
             if (!isActiveGeneration(generation) || !abandonConnectionGeneration(generation)) {
                 return;
@@ -3447,6 +3463,7 @@ public class ReSyncFlowClient {
             case PROTOCOL_MISMATCH -> "ReSync Protocol Mismatch. Update ReSync And Remotely";
             case RUNTIME_VERSION_MISMATCH -> "ReSync Runtime Version Mismatch. Update ReSync And Remotely";
             case HANDSHAKE_REJECTED -> "ReSync Connection Rejected";
+            case TLS_VALIDATION_FAILED -> HOSTED_TLS_FAILURE;
             case DISPLACED -> "This Server Is Connected In Another Remotely Window";
             default -> "ReSync Endpoint Unreachable";
         };
@@ -23567,6 +23584,9 @@ public class ReSyncFlowClient {
 
     private ConnectionFailure classifyConnectionFailure(String message) {
         String text = message == null ? "" : message;
+        if (HOSTED_TLS_FAILURE.equals(text)) {
+            return ConnectionFailure.TLS_VALIDATION_FAILED;
+        }
         if (text.contains("Protocol Mismatch") || text.contains("Contract Mismatch")) {
             return ConnectionFailure.PROTOCOL_MISMATCH;
         }

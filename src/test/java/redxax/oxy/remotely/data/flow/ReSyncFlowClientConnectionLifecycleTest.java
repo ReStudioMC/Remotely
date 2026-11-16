@@ -31,6 +31,7 @@ import restudio.resync.flow.identity.ServerId;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -226,6 +227,75 @@ class ReSyncFlowClientConnectionLifecycleTest {
         client.connect().join();
 
         assertEquals(0, requests.get());
+    }
+
+    @Test
+    void hostedConnectionUsesThePublishedPinnedEndpoint() {
+        String fingerprint = "01".repeat(32);
+        ServerModels.ReSyncConfig config = new ServerModels.ReSyncConfig();
+        config.port = 25585;
+        config.endpointUri = "wss://paper.example.test:25585";
+        config.tlsSpkiFingerprint = fingerprint;
+        AtomicInteger credentialReads = new AtomicInteger();
+        ReStudioServerApi api = new ReStudioServerApi(new ReStudioApiClient(new JvmHttpTransport()) {
+            @Override
+            public CompletableFuture<ServerModels.ReSyncConfig> getReSyncConfig(String serverId) {
+                return CompletableFuture.completedFuture(config);
+            }
+
+            @Override
+            public CompletableFuture<String> getReSyncApiKey(String serverId) {
+                credentialReads.incrementAndGet();
+                return CompletableFuture.completedFuture("test-credential");
+            }
+
+            @Override
+            public CompletableFuture<List<ServerModels.ClientServerView>> getServers() {
+                throw new AssertionError("Hosted ReSync must use its published endpoint");
+            }
+        });
+        AtomicReference<URI> opened = new AtomicReference<>();
+        AtomicReference<String> pin = new AtomicReference<>();
+        ReSyncDirectSockets.Connector previous = ReSyncDirectSockets.connector;
+        ReSyncDirectSockets.connector = new ReSyncDirectSockets.Connector() {
+            @Override public Object open(URI uri, ReSyncDirectSockets.Handler handler) {
+                throw new AssertionError("Hosted ReSync must use a pinned socket");
+            }
+
+            @Override public Object openPinned(URI uri, String spkiFingerprint, ReSyncDirectSockets.Handler handler) {
+                opened.set(uri);
+                pin.set(spkiFingerprint);
+                return new Object();
+            }
+
+            @Override public void connect(Object socket) { }
+            @Override public void close(Object socket) { }
+            @Override public boolean isOpen(Object socket) { return false; }
+            @Override public void send(Object socket, byte[] frame) { }
+        };
+        try {
+            ReSyncFlowClient connected = new ReSyncFlowClient(TEST_SERVER.canonicalText(), api, null);
+            try {
+                connected.connect().join();
+                assertEquals(URI.create(config.endpointUri), opened.get());
+                assertEquals(fingerprint, pin.get());
+                assertEquals(1, credentialReads.get());
+            } finally {
+                connected.shutdown();
+            }
+
+            config.endpointUri = "ws://paper.example.test:25585";
+            ReSyncFlowClient rejected = new ReSyncFlowClient(TEST_SERVER.canonicalText(), api, null);
+            try {
+                rejected.connect().join();
+                assertEquals(ReSyncFlowClient.ConnectionFailure.TLS_VALIDATION_FAILED, rejected.connectionFailure());
+                assertEquals(1, credentialReads.get());
+            } finally {
+                rejected.shutdown();
+            }
+        } finally {
+            ReSyncDirectSockets.connector = previous;
+        }
     }
 
     @Test

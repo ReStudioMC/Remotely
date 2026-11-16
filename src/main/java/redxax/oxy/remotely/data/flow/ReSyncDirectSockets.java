@@ -22,6 +22,10 @@ public final class ReSyncDirectSockets {
     public interface Connector {
         Object open(URI uri, Handler handler);
 
+        default Object openPinned(URI uri, String spkiFingerprint, Handler handler) {
+            throw new TlsFailure(null);
+        }
+
         void connect(Object socket);
 
         void close(Object socket);
@@ -53,5 +57,11 @@ public final class ReSyncDirectSockets {
             public void send(Object socket, byte[] frame) {
             }
         };
+    }
+
+    public static final class TlsFailure extends RuntimeException {
+        TlsFailure(Throwable cause) {
+            super("ReSync TLS validation failed", cause);
+        }
     }
 }
