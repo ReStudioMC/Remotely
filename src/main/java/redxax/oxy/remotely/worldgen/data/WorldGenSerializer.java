@@ -24,7 +24,7 @@ public final class WorldGenSerializer {
         "biomeGraph.nodes", "biomeGraph.nodes[].inputValues", "surfaceGraph.nodes", "surfaceGraph.nodes[].inputValues",
         "caveGraph.nodes", "caveGraph.nodes[].inputValues", "featureGraph.nodes", "featureGraph.nodes[].inputValues",
         "structureGraph.nodes", "structureGraph.nodes[].inputValues", "spawnGraph.nodes", "spawnGraph.nodes[].inputValues",
-        "settings.biomeVanillaFeatureOverrides");
+        "settings.biomeVanillaFeatureOverrides", "fields", "fields[].nodes", "fields[].nodes[].inputValues");
 
     private WorldGenSerializer() {
     }
@@ -94,6 +94,11 @@ public final class WorldGenSerializer {
         result.add("featureGraph", graph(project.getFeatureGraph()));
         result.add("structureGraph", graph(project.getStructureGraph()));
         result.add("spawnGraph", graph(project.getSpawnGraph()));
+        JsonObject fields = new JsonObject();
+        for (var entry : project.getFields().entrySet()) {
+            fields.add(entry.getKey(), entry.getValue() == null ? JsonNull.INSTANCE : graph(entry.getValue()));
+        }
+        result.add("fields", fields);
         result.add("settings", settings(project.getSettings()));
         JsonArray profiles = new JsonArray();
         for (WorldGenBiomeProfile profile : project.getBiomeProfiles()) {
@@ -114,6 +119,14 @@ public final class WorldGenSerializer {
         project.setFeatureGraph(graph(object(root, "featureGraph")));
         project.setStructureGraph(graph(object(root, "structureGraph")));
         project.setSpawnGraph(graph(object(root, "spawnGraph")));
+        Map<String, WorldGenGraph> fields = new LinkedHashMap<>();
+        JsonObject encodedFields = object(root, "fields");
+        if (encodedFields != null) {
+            for (var entry : encodedFields.entrySet()) {
+                fields.put(entry.getKey(), entry.getValue().isJsonObject() ? graph(entry.getValue().getAsJsonObject()) : null);
+            }
+        }
+        project.setFields(fields);
         project.setSettings(settings(object(root, "settings")));
         List<WorldGenBiomeProfile> profiles = new ArrayList<>();
         for (JsonElement encoded : array(root, "biomeProfiles")) {
@@ -642,10 +655,11 @@ public final class WorldGenSerializer {
     private static Set<String> projectFields() {
         LinkedHashSet<String> fields = new LinkedHashSet<>(List.of(
             "id", "version", "terrainGraph", "biomeGraph", "surfaceGraph", "caveGraph", "featureGraph",
-            "structureGraph", "spawnGraph", "settings", "biomeProfiles"));
+            "structureGraph", "spawnGraph", "fields", "settings", "biomeProfiles"));
         for (String graph : List.of("terrainGraph", "biomeGraph", "surfaceGraph", "caveGraph", "featureGraph", "structureGraph", "spawnGraph")) {
             fields.addAll(graphFields(graph));
         }
+        fields.addAll(graphFields("fields[]"));
         fields.addAll(List.of(
             "settings.seedPolicy", "settings.minY", "settings.maxY", "settings.seaLevel", "settings.defaultBlock",
             "settings.defaultFluid", "settings.datapackNamespace", "settings.generatorBackend", "settings.generationMode",
