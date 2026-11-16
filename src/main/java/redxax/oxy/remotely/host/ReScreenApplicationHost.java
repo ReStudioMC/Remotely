@@ -119,6 +119,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
             openRemoteFiles(parent, path);
             return;
         }
+        serverScreenHost(client);
         Screen screenParent = parent instanceof Screen value ? value : null;
         Object dataDirectory = Config.applicationDir instanceof Path applicationDirectory
                 ? applicationDirectory.resolve("data") : null;
@@ -152,6 +153,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
             openRemoteFiles(parent, instance);
             return;
         }
+        serverScreenHost(client);
         Screen screenParent = parent instanceof Screen current ? current : null;
         Path path = Path.of(value.getPath());
         Object dataDirectory = Config.applicationDir instanceof Path applicationDirectory
