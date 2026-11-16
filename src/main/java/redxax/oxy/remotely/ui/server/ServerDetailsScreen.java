@@ -678,6 +678,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         contextInfos.clear();
         contextViewIds.clear();
         developmentTabs.clear();
+        disposeDevelopmentPanel();
         hideServerHealthPopup();
         super.init();
         tabs().clearTabs();
@@ -686,7 +687,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         statusBar().size(14).visible(false).build();
         setupHeader();
         setupTabs();
-        setupDevelopmentPanel();
         if (assistantPanel != null) assistantPanel.close();
         assistantPanel = null;
         if (remotelyClient.getComposition().assistantVisible()) assistantPanel = remotelyClient.getComposition().assistant(remotelyClient).mount(this, () -> {
@@ -700,14 +700,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         finishTabRestore();
         TabContext context = getActiveContext();
         if (context != null) {
-            if (developmentPanel != null) developmentPanel.activeServerChanged(context.instance);
             if (!context.views.isEmpty()) onViewChanged(context, context.views.get(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1)));
-            if (developmentRestores.isEmpty() && openDevelopmentOnStart && context.instance != null && knownView(context) != null) {
-                openDevelopment(context.instance);
-                openDevelopmentOnStart = false;
-            }
         }
-        if (!developmentRestores.isEmpty()) openDevelopmentOnStart = false;
         resetAnimForView = false;
     }
 
@@ -736,6 +730,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         viewIds.values().removeIf(id -> !retained.contains(id));
         terminalMessages.keySet().removeIf(id -> !retained.contains(id));
         pruneServerViews();
+        if (openDevelopmentOnStart) {
+            openDevelopmentOnStart = false;
+            TabContext context = getActiveContext();
+            if (development.isEmpty() && context != null && sameTab(context.instance, canonicalTab(initialInstanceToOpen))) {
+                openDevelopment(context.instance);
+            }
+        }
     }
 
     private String reinitializationKey(Object target) {
@@ -759,6 +760,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     private void restoreDevelopment(DevelopmentRestoreState restore) {
         if (restore.remote() == null || restore.local() == null) return;
+        if (developmentProvider().available()) ensureDevelopmentPanel();
         openDevelopmentTab(restore.remote(), restore.local());
         TabsManager.Tab tab = tabs().getActiveTab();
         TabContext context = tab == null ? null : tabContexts.get(tab);
@@ -1241,14 +1243,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     if (action != null && initialized != null) action.run();
                     if (owner != null && getActiveContext() == owner) {
                         TabsManager.Tab active = tabs().getActiveTab();
-                        if (failure == null && initialized != null && active != null) {
-                            if (developmentPanel == null && owner.instance != null) setupDevelopmentPanel();
-                            onTabSelected(active);
-                            if (openDevelopmentOnStart && owner.instance != null) {
-                                openDevelopment(owner.instance);
-                                openDevelopmentOnStart = false;
-                            }
-                        }
+                        if (failure == null && initialized != null && active != null) onTabSelected(active);
                         else if (!owner.views.isEmpty()) onViewSwitched(owner, Math.clamp(owner.selectedViewIndex, 0, owner.views.size() - 1));
                     }
                 }));
@@ -3407,41 +3402,26 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (context != null) screenHost().openReSyncStudio(this, screenHost().serverView(context.instance));
     }
 
-    private boolean isDevModeEligible(Object instance){
-        return instance != null && screenHost().supportsDevelopment(instance);
-    }
-
     private void openDevModeScreen() {
         TabContext context = getActiveContext();
-        if (context == null || context.instance == null) {
-            return;
-        }
+        if (context == null || context.instance == null) return;
         DevelopmentTabState development = developmentTabs.get(context);
-        if (development != null) {
-            developmentPanel.toggle(development.remote);
-            return;
-        }
-        if (!isDevModeEligible(context.instance)) {
+        if (development == null && !screenHost().supportsDevelopment(context.instance)) {
             new Notification.Builder().message("Development Unavailable").description("Remote Servers Only").type(Notification.Type.ERROR).build();
             return;
         }
-        if (!screenHost().developmentProvider().available()) {
-            screenHost().openDevelopment(this, screenHost().serverView(context.instance));
-            return;
-        }
-        if (developmentPanel != null) {
-            developmentPanel.toggle(context.instance);
-        }
+        openDevelopment(development == null ? context.instance : development.remote, true);
     }
 
-    private void setupDevelopmentPanel() {
-        if (developmentPanel != null) {
-            developmentPanel.dispose();
-            developmentPanel = null;
-        }
-        TabContext context = getActiveContext();
-        if (knownView(context) == null) return;
-        developmentPanel = new ServerDevelopmentPanel(this, knownCapabilities(context));
+    private ServerDevelopmentPanel ensureDevelopmentPanel() {
+        if (developmentPanel == null) developmentPanel = new ServerDevelopmentPanel(this, screenHost().capabilities(null));
+        return developmentPanel;
+    }
+
+    private void disposeDevelopmentPanel() {
+        ServerDevelopmentPanel panel = developmentPanel;
+        developmentPanel = null;
+        if (panel != null) panel.dispose();
     }
 
     @Override
@@ -3453,12 +3433,18 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     public void openDevelopment(Object source) {
+        openDevelopment(source, false);
+    }
+
+    private void openDevelopment(Object source, boolean toggle) {
         if (source == null) return;
-        if (!screenHost().developmentProvider().available()) {
+        if (developmentPanel == null && !developmentProvider().available()) {
             screenHost().openDevelopment(this, screenHost().serverView(source));
             return;
         }
-        if (developmentPanel != null) developmentPanel.open(source);
+        ServerDevelopmentPanel panel = ensureDevelopmentPanel();
+        if (toggle) panel.toggle(source);
+        else panel.open(source);
     }
 
     public void refreshDevelopmentAvailability(Object source) {
@@ -4795,10 +4781,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             resourcePoolController.dispose();
             resourcePoolController = null;
         }
-        if (developmentPanel != null) {
-            developmentPanel.dispose();
-            developmentPanel = null;
-        }
+        disposeDevelopmentPanel();
         if (shouldClearBrowserDetailState(clearBrowserDetailStateOnRemove, browserRuntime(), remotelyClient != null)) remotelyClient.clearBrowserDetailState();
         else persistBrowserViewContext(getActiveContext());
         syncTabStoreFromTabs();

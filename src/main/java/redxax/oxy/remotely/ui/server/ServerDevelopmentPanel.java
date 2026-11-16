@@ -59,7 +59,7 @@ final class ServerDevelopmentPanel {
     private final ServerUiCapabilityProvider capabilities;
     private final SidePanel panel;
     private final Container content;
-    private final List<SquareButtonWidget> gitTools = new ArrayList<>();
+    private final Map<SquareButtonWidget, Capability> gitTools = new LinkedHashMap<>();
     private final TextInputWidget search;
     private final SquareButtonWidget publish;
     private final SquareButtonWidget sync;
@@ -76,6 +76,7 @@ final class ServerDevelopmentPanel {
     private long requestNonce;
     private boolean loading;
     private boolean inspectionLoading;
+    private long inspectionGeneration;
     private boolean requestedVisible;
     private boolean disposed;
     private GitJobProvider gitJobs;
@@ -85,8 +86,6 @@ final class ServerDevelopmentPanel {
     private GitChangesTreeWidget gitChangesTree;
     private boolean gitPreparing;
     private GitStatus gitStatus;
-    private String gitStatusKey = "";
-    private boolean publishInspectionReady;
 
     ServerDevelopmentPanel(ServerDevelopmentHost host, ServerUiCapabilityProvider capabilities) {
         this.host = host;
@@ -100,25 +99,29 @@ final class ServerDevelopmentPanel {
             query = normalize(value);
             if (gitChangesTree != null) gitChangesTree.setQuery(query);
         }).build();
-        panel = host.createSidePanel("server-development").dismissible("Development").right().y(60).minWidth(190).maxWidth(Integer.MAX_VALUE).maxWidthRatio(100).width(310).height(Math.max(80, host.getHeight() - 80));
+        panel = host.createSidePanel("server-development").collapsible("Development").right()
+                .minWidth(190).maxWidth(Integer.MAX_VALUE).maxWidthRatio(100).width(310);
         panel.onUserVisibilityChanged(visible -> requestedVisible = visible);
         panel.container().layout(new FreeLayout()).backgroundDrawing(true).enableSelecting(false).setAnimateLayout(false);
         addGitToolbarButton(Capability.REFRESH, "reload.png", "Refresh", this::refresh);
-        addGitToolbarButton(Capability.STAGE, "add.png", "Stage Selected", () -> {
-            if (gitChangesTree != null) gitChangesTree.stageSelected();
-        });
-        addGitToolbarButton(Capability.UNSTAGE, "unmerge.png", "Unstage Selected", () -> {
-            if (gitChangesTree != null) gitChangesTree.unstageSelected();
-        });
+        if (!development.available()) {
+            addGitToolbarButton(Capability.STAGE, "add.png", "Stage Selected", () -> {
+                if (gitChangesTree != null) gitChangesTree.stageSelected();
+            });
+            addGitToolbarButton(Capability.UNSTAGE, "unmerge.png", "Unstage Selected", () -> {
+                if (gitChangesTree != null) gitChangesTree.unstageSelected();
+            });
+        }
         addGitToolbarButton(Capability.COMMIT, "checkmark.png", "Commit Selected", () -> showGitCommit(gitChangesTree == null ? List.of() : gitChangesTree.selectedChanges()));
         addGitToolbarButton(Capability.STASH, "save.png", "Stash", () -> runGitOperation(gitJobs == null ? null : gitJobs.stash(), "Stashed", "Stash Failed"));
         gitActions = addGitToolbarButton("manager.png", "Git Actions", this::showGitActions);
         content = new Container("server-development-content", 0, 0, 310, 120);
-        content.layout(new ManagedLayout()).columns(1).padding(2).verticalSpacing(1).scrolling(true).backgroundDrawing(false).enableSelecting(true).enableDoubleClick(false).setAnimateLayout(false);
-        content.setOnSelectionChanged(this::selectionChanged);
+        content.layout(new ManagedLayout()).columns(1).padding(2).verticalSpacing(1).scrolling(true).scrollbarInside(true).backgroundDrawing(false).enableSelecting(true).enableDoubleClick(false).setAnimateLayout(false);
         panel.addWidget(search, settings, history, sync, publish, content);
-        gitTools.forEach(panel::addWidget);
-        panel.hide();
+        gitTools.keySet().forEach(panel::addWidget);
+        panel.addWidget(gitActions);
+        host.screen().rightPanelSlot();
+        layout();
     }
 
     void open(Object candidate) {
@@ -163,8 +166,8 @@ final class ServerDevelopmentPanel {
     }
 
     void activeServerChanged(Object active) {
-        if (disposed || active == null) return;
-        if (!development.available()) {
+        if (disposed) return;
+        if (active == null || !development.available()) {
             if (sameInstance(active, source) && panel.isVisible()) refresh();
             else hideTemporarily();
             return;
@@ -189,9 +192,9 @@ final class ServerDevelopmentPanel {
         developmentServer = local;
         initializeGitWorkspace();
         if (requestedVisible) {
-            if (!panel.isVisible()) panel.toggle();
+            panel.expand(false);
             layout();
-            refresh();
+            if (panel.isVisible()) refresh();
         }
     }
 
@@ -200,15 +203,15 @@ final class ServerDevelopmentPanel {
     }
 
     void restoreVisibility(boolean visible) {
-        if (visible) showPanel();
-        else {
-            requestedVisible = false;
-            hideTemporarily();
-        }
+        requestedVisible = visible;
+        if (visible) {
+            panel.expand(false);
+            layout();
+        } else hideTemporarily();
     }
 
     void layout() {
-        panel.y(60).height(Math.max(80, host.getHeight() - 80));
+        panel.y(60).height(Math.max(0, host.getHeight() - 80 - host.screen().getTotalBottomSidePanelHeight()));
         panel.updateContainerBounds();
         Container shell = panel.container();
         int x = shell.getX();
@@ -225,11 +228,12 @@ final class ServerDevelopmentPanel {
         search.setPosition(x + 4, y + 4);
         search.setSize(Math.max(50, toolX - x - 4), 16);
         int gitToolX = x + 4;
-        for (SquareButtonWidget widget : gitTools) {
+        for (SquareButtonWidget widget : gitTools.keySet()) {
             widget.setPosition(gitToolX, y + 24);
             widget.setSize(18, 18);
             gitToolX += 20;
         }
+        gitActions.setPosition(gitToolX, y + 24);
         content.setPosition(x + 2, y + 44);
         content.setSize(Math.max(0, width - 4), Math.max(0, height - 46));
         content.updateWidgetPositions();
@@ -243,6 +247,7 @@ final class ServerDevelopmentPanel {
     void dispose() {
         disposed = true;
         requestNonce++;
+        host.screen().removeSidePanel(panel);
     }
 
     private void openWorkspace(Object target, Workspace targetWorkspace) {
@@ -354,18 +359,17 @@ final class ServerDevelopmentPanel {
 
     private void showPanel() {
         requestedVisible = true;
-        if (!panel.isVisible()) panel.toggle();
+        panel.expand();
         layout();
     }
 
     private void hidePanel() {
         requestedVisible = false;
-        hideTemporarily();
+        panel.collapse(false);
     }
 
     private void hideTemporarily() {
-        if (!panel.isVisible()) return;
-        panel.toggle();
+        panel.hide();
     }
 
     private void refresh() {
@@ -382,8 +386,6 @@ final class ServerDevelopmentPanel {
             if (disposed || nonce != requestNonce) return;
             loading = false;
             if (error != null) {
-                publish.setActive(false);
-                publish.setHint("Could Not Check Changes");
                 showGitFailure(error);
                 return;
             }
@@ -394,7 +396,7 @@ final class ServerDevelopmentPanel {
     private void applyInspection() {
         changes.clear();
         if (inspection != null && inspection.visibleChanges() != null) {
-            inspection.visibleChanges().stream().filter(change -> isVisibleGitPath(change.relativePath())).forEach(change -> changes.put(normalizePath(change.relativePath()), change));
+            inspection.visibleChanges().forEach(change -> changes.put(normalizePath(change.relativePath()), change));
         }
         boolean serverChanged = inspection != null && inspection.remoteDrift() != null && !inspection.remoteDrift().isEmpty();
         sync.setHint(serverChanged ? "Sync Server Changes" : "Sync From Server");
@@ -402,11 +404,28 @@ final class ServerDevelopmentPanel {
         layout();
     }
 
+    private void clearInspection() {
+        inspection = null;
+        changes.clear();
+        sync.setHint("Sync From Server");
+    }
+
+    private void invalidateInspection() {
+        inspectionGeneration++;
+        inspectionLoading = false;
+        clearInspection();
+        updatePublishState();
+    }
+
     private void initializeGitWorkspace() {
         if (workspace == null || developmentServer == null || workspace.workspacePath == null || workspace.workspacePath.isBlank()) return;
         RemotePath root = RemotePath.of(workspace.workspacePath);
         if (Objects.equals(gitRoot, root) && gitChangesTree != null) return;
         gitRoot = root;
+        gitStatus = null;
+        requestNonce++;
+        loading = false;
+        invalidateInspection();
         developer = capabilities.developer(developmentServer);
         gitJobs = developer.git(root);
         gitProvider = developer.logicalFilesystem();
@@ -423,7 +442,9 @@ final class ServerDevelopmentPanel {
             refresh();
             return;
         }
+        GitJobProvider preparedJobs = gitJobs;
         development.prepareGitWorkspace(source, workspace.id).whenComplete((repaired, error) -> ScreenManager.getInstance().execute(() -> {
+            if (disposed || gitJobs != preparedJobs) return;
             gitPreparing = false;
             if (error != null) {
                 showGitFailure(error);
@@ -447,12 +468,8 @@ final class ServerDevelopmentPanel {
             showGitFailure(load == null ? null : load.error());
             return;
         }
+        if (!Objects.equals(gitStatus, load.status())) clearInspection();
         gitStatus = load.status();
-        String statusKey = buildGitStatusKey(gitStatus);
-        if (!Objects.equals(gitStatusKey, statusKey)) {
-            gitStatusKey = statusKey;
-            publishInspectionReady = false;
-        }
         List<GitFileStatus> visibleFiles = gitStatus.files().stream().filter(file -> isVisibleGitPath(file.path())).toList();
         GitStatus visibleStatus = new GitStatus(gitStatus.branch(), gitStatus.upstream(), gitStatus.ahead(), gitStatus.behind(), visibleFiles);
         gitChangesTree.setRepositories(List.of(new GitChangesTreeWidget.RepositoryChanges(workspace.name, gitRoot, gitJobs, visibleStatus)));
@@ -560,41 +577,21 @@ final class ServerDevelopmentPanel {
             popup.show();
     }
 
-    private void selectionChanged(List<AnimatedWidget> selected) {
-        updatePublishState();
-    }
-
     private void updatePublishState() {
-        if (!development.available()) {
-            publish.setActive(false);
-            publish.setHint("Publishing Requires A Desktop Workspace");
-            return;
+        boolean available = development.available();
+        publish.setActive(available && workspace != null && !inspectionLoading);
+        publish.setHint(!available ? "Publishing Requires A Desktop Workspace"
+                : inspectionLoading ? "Checking Changes To Publish" : "Publish Changes");
+    }
+
+    private Set<String> selectedPublishPaths() {
+        Set<String> paths = new LinkedHashSet<>();
+        if (gitChangesTree != null) {
+            for (GitChangesTreeWidget.Selection selection : gitChangesTree.selectedChanges()) {
+                for (GitFileStatus file : selection.files()) paths.add(normalizePath(file.path()));
+            }
         }
-        boolean remoteChanges = inspection != null && inspection.remoteDrift() != null && !inspection.remoteDrift().isEmpty();
-        List<String> selected = selectedGitPaths();
-        boolean selectionActive = hasGitSelection();
-        int count = selectionActive ? selected.size() : publishInspectionReady ? changes.size() : gitChangePaths().size();
-        publish.setActive(count > 0 && !remoteChanges);
-        publish.setHint(remoteChanges ? "Sync Before Publishing" : count == 0 ? "No Changes To Publish" : selectionActive ? "Publish " + count + (count == 1 ? " Selected Change" : " Selected Changes") : "Publish All Changes");
-        publish.setAccent(remoteChanges ? ThemeManager.getAccent("danger") : ThemeManager.getAccent("nice"));
-    }
-
-    private List<String> selectedGitPaths() {
-        if (gitChangesTree == null) return List.of();
-        Set<String> publishable = new LinkedHashSet<>();
-        if (publishInspectionReady) changes.values().forEach(change -> publishable.add(normalizePath(change.relativePath())));
-        else gitChangePaths().forEach(path -> publishable.add(normalizePath(path)));
-        return gitChangesTree.selectedChanges().stream()
-                .flatMap(selection -> selection.files().stream())
-                .map(GitFileStatus::path)
-                .filter(path -> publishable.contains(normalizePath(path)))
-                .distinct()
-                .toList();
-    }
-
-    private List<String> gitChangePaths() {
-        if (gitStatus == null || gitStatus.files() == null) return List.of();
-        return gitStatus.files().stream().map(GitFileStatus::path).filter(this::isVisibleGitPath).distinct().toList();
+        return paths;
     }
 
     private boolean isVisibleGitPath(String path) {
@@ -606,20 +603,9 @@ final class ServerDevelopmentPanel {
         return development.isRuntimeStatePath(file.path()) ? "Server Data" : "";
     }
 
-    private String buildGitStatusKey(GitStatus status) {
-        StringBuilder key = new StringBuilder();
-        for (GitFileStatus file : status.files()) key.append(file.path()).append(':').append(file.indexStatus()).append(':').append(file.workTreeStatus()).append('\n');
-        return key.toString();
-    }
-
-    private boolean hasGitSelection() {
-        return gitChangesTree != null && !gitChangesTree.selectedChanges().isEmpty();
-    }
-
     private void extendGitContextMenu(List<GitChangesTreeWidget.Selection> selection, ContextMenuWidget.Builder menu) {
-        Set<String> publishable = new LinkedHashSet<>();
-        changes.values().forEach(change -> publishable.add(normalizePath(change.relativePath())));
-        List<String> paths = selection.stream().flatMap(selected -> selected.files().stream()).map(GitFileStatus::path).filter(path -> publishable.contains(normalizePath(path))).distinct().toList();
+        List<String> paths = selection.stream().flatMap(selected -> selected.files().stream()).map(GitFileStatus::path)
+                .filter(path -> changes.containsKey(normalizePath(path))).distinct().toList();
         if (paths.isEmpty()) return;
         menu.addIconItem("Restore Selected", "goback.png", () -> confirmRestoreSelected(paths), paths.size() + (paths.size() == 1 ? " File" : " Files"));
         menu.addIconItem("Ignore Selected", "hide.png", () -> ignoreSelected(paths), "Hide From Development Changes");
@@ -637,6 +623,7 @@ final class ServerDevelopmentPanel {
             reference[0].hide();
             development.restoreWorkspacePaths(targetWorkspace.id, paths).whenComplete((ignored, error) -> ScreenManager.getInstance().execute(() -> {
                 if (error == null && sameWorkspace(target, targetWorkspace)) {
+                    invalidateInspection();
                     refresh();
                 }
             }));
@@ -653,6 +640,7 @@ final class ServerDevelopmentPanel {
         Workspace targetWorkspace = workspace;
         development.addIgnorePaths(targetWorkspace.id, paths).whenComplete((updated, error) -> ScreenManager.getInstance().execute(() -> {
             if (error == null && sameWorkspace(target, targetWorkspace)) {
+                invalidateInspection();
                 workspace = updated;
                 refresh();
             }
@@ -668,6 +656,7 @@ final class ServerDevelopmentPanel {
             reference[0].hide();
             development.restoreWorkspacePath(targetWorkspace.id, change.relativePath()).whenComplete((ignored, error) -> ScreenManager.getInstance().execute(() -> {
                 if (error == null && sameWorkspace(target, targetWorkspace)) {
+                    invalidateInspection();
                     refresh();
                 }
             }));
@@ -770,10 +759,13 @@ final class ServerDevelopmentPanel {
             }
             reference[0].hide();
             List<Async<Void>> commits = selection.stream().map(selected -> {
-                List<String> paths = selected.files().stream().map(GitFileStatus::path).toList();
-                return gitJobs != null && !gitJobs.supports(GitJobProvider.Operation.STAGE)
-                        ? selected.repository().api().commit(value, paths)
-                        : selected.repository().api().add(paths).thenCompose(ignored -> selected.repository().api().commit(value, paths));
+                GitJobProvider api = selected.repository().api();
+                List<String> paths = selected.files().stream().map(GitFileStatus::path).distinct().toList();
+                if (!api.supports(GitJobProvider.Operation.STAGE)) return api.commit(value, paths);
+                List<String> untracked = selected.files().stream()
+                        .filter(file -> file.indexStatus() == GitFileStatus.Status.UNTRACKED || file.workTreeStatus() == GitFileStatus.Status.UNTRACKED)
+                        .map(GitFileStatus::path).distinct().toList();
+                return untracked.isEmpty() ? api.commit(value, paths) : api.add(untracked).thenCompose(ignored -> api.commit(value, paths));
             }).toList();
             runGitOperations(commits, "Committed", "Commit Failed");
         }, PopupWidget.TitleActionRole.PRIMARY);
@@ -931,7 +923,7 @@ final class ServerDevelopmentPanel {
         var files = developer.capabilities().get(CapabilityIds.FILES);
         if (files != null && files.available()) supported.add(Capability.OPEN_FILE);
         if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.DIFF)) supported.add(Capability.SHOW_DIFF);
-        if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.STAGE)) {
+        if (!development.available() && (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.STAGE))) {
             supported.add(Capability.STAGE);
             supported.add(Capability.UNSTAGE);
         }
@@ -942,21 +934,18 @@ final class ServerDevelopmentPanel {
                 || gitJobs.supports(GitJobProvider.Operation.STASH_LIST)
                 || gitJobs.supports(GitJobProvider.Operation.STASH_DROP)) supported.add(Capability.STASH);
         if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.STASH_POP)) supported.add(Capability.POP_STASH);
-        if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.PULL)) supported.add(Capability.PULL);
-        if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.PUSH)) supported.add(Capability.PUSH);
+        if (!development.available()) {
+            if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.PULL)) supported.add(Capability.PULL);
+            if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.PUSH)) supported.add(Capability.PUSH);
+        }
         if (gitJobs == null || gitJobs.supports(GitJobProvider.Operation.STATUS)) supported.add(Capability.REFRESH);
         return GitChangesTreeWidget.Capabilities.of(supported.toArray(Capability[]::new));
     }
 
     private void updateGitTools() {
-        if (gitTools.size() < 6) return;
         GitChangesTreeWidget.Capabilities supported = gitCapabilities();
-        gitTools.get(0).setActive(supported.allows(Capability.REFRESH));
-        gitTools.get(1).setActive(supported.allows(Capability.STAGE));
-        gitTools.get(2).setActive(supported.allows(Capability.UNSTAGE));
-        gitTools.get(3).setActive(supported.allows(Capability.COMMIT));
-        gitTools.get(4).setActive(supported.allows(Capability.STASH));
-        gitTools.get(5).setActive(supported.allowsAny(Capability.BRANCHES, Capability.HISTORY, Capability.STASH, Capability.POP_STASH,
+        gitTools.forEach((button, capability) -> button.setActive(supported.allows(capability)));
+        gitActions.setActive(supported.allowsAny(Capability.BRANCHES, Capability.HISTORY, Capability.STASH, Capability.POP_STASH,
                 Capability.PULL, Capability.PUSH));
     }
 
@@ -972,29 +961,47 @@ final class ServerDevelopmentPanel {
     }
 
     private void showPublish() {
-        if (!publishInspectionReady) {
-            loadPublishInspection();
-            return;
-        }
-        List<String> selected = selectedGitPaths();
-        boolean selectionActive = hasGitSelection();
-        if (selectionActive && selected.isEmpty()) {
-            new Notification("Nothing To Publish", "The Selection Contains Git-Only Files", Notification.Type.INFO);
-            return;
-        }
-        List<String> publishPaths = selectionActive ? selected : changes.values().stream().map(FileChange::relativePath).toList();
-        if (source == null || workspace == null || publishPaths.isEmpty()) return;
-        if (inspection != null && inspection.remoteDrift() != null && !inspection.remoteDrift().isEmpty()) {
-            new Notification("Sync Required", "The Server Changed Since Your Last Sync", Notification.Type.ERROR);
-            return;
-        }
+        if (!development.available() || inspectionLoading || source == null || workspace == null) return;
         Object target = source;
         Workspace targetWorkspace = workspace;
+        Set<String> selected = selectedPublishPaths();
+        long generation = ++inspectionGeneration;
+        inspectionLoading = true;
+        updatePublishState();
+        development.inspectLocal(target, targetWorkspace.id).whenComplete((result, error) -> ScreenManager.getInstance().execute(() -> {
+            if (disposed || generation != inspectionGeneration) return;
+            inspectionLoading = false;
+            updatePublishState();
+            if (!panel.isVisible() || !sameWorkspace(target, targetWorkspace)) return;
+            if (error != null) {
+                Notification.error("Could Not Check Changes", message(error), error);
+                return;
+            }
+            inspection = result;
+            workspace = result.workspace();
+            applyInspection();
+            List<String> publishPaths = changes.entrySet().stream()
+                    .filter(entry -> selected.isEmpty() || selected.contains(entry.getKey()))
+                    .map(entry -> entry.getValue().relativePath()).toList();
+            if (publishPaths.isEmpty()) {
+                new Notification("Nothing To Publish", selected.isEmpty() ? "No Changes Against The Server Copy"
+                        : "The Selected Files Have No Changes To Publish", Notification.Type.INFO);
+                return;
+            }
+            if (result.remoteDrift() != null && !result.remoteDrift().isEmpty()) {
+                new Notification("Sync Required", "The Server Changed Since Your Last Sync", Notification.Type.ERROR);
+                return;
+            }
+            confirmPublish(target, workspace, publishPaths);
+        }));
+    }
+
+    private void confirmPublish(Object target, Workspace targetWorkspace, List<String> publishPaths) {
         TextInputWidget message = new TextInputWidget.Builder().placeholder("What Changed?").build();
         PopupWidget.Builder builder = new PopupWidget.Builder("Publish Changes").width(390).setResizable(false);
         builder.addRow(new PopupWidget.PopupRow.Builder("Summary", message).description("This Appears In Version History").build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("", row(publishPaths.size() + (publishPaths.size() == 1 ? " Change" : " Changes"), "A Restorable Version Is Saved Automatically", ThemeManager.getAccent("nice"))).build());
         PopupWidget[] reference = new PopupWidget[1];
+        builder.addRow(new PopupWidget.PopupRow.Builder("", row(publishPaths.size() + (publishPaths.size() == 1 ? " Change" : " Changes"), "A Restorable Version Is Saved Automatically", ThemeManager.getAccent("nice"))).build());
         builder.addTitleAction("Publish", () -> {
             if (!sameWorkspace(target, targetWorkspace)) return;
             if (message.getText() == null || message.getText().isBlank()) {
@@ -1011,6 +1018,9 @@ final class ServerDevelopmentPanel {
             request.failOnRemoteDrift = true;
             development.deploy(target, request, loading("Publishing", targetWorkspace.name)).whenComplete((result, error) -> ScreenManager.getInstance().execute(() -> {
                 if (error == null && sameWorkspace(target, targetWorkspace)) {
+                    invalidateInspection();
+                    Workspace updated = development.workspaceForSource(target);
+                    if (sameWorkspace(target, updated)) workspace = updated;
                     refresh();
                 }
             }));
@@ -1019,27 +1029,6 @@ final class ServerDevelopmentPanel {
         reference[0] = popup;
         host.addDrawableChild(popup);
         popup.show();
-    }
-
-    private void loadPublishInspection() {
-        if (inspectionLoading || source == null || workspace == null) return;
-        inspectionLoading = true;
-        Object target = source;
-        String twinId = workspace.id;
-        new Notification("Checking Server Changes", workspace.name, Notification.Type.INFO);
-        development.inspectLocal(target, twinId).whenComplete((result, error) -> ScreenManager.getInstance().execute(() -> {
-            inspectionLoading = false;
-            if (disposed || workspace == null || !Objects.equals(workspace.id, twinId)) return;
-            if (error != null) {
-                Notification.error("Could Not Check Changes", message(error), error);
-                return;
-            }
-            inspection = result;
-            workspace = inspection.workspace();
-            publishInspectionReady = true;
-            applyInspection();
-            showPublish();
-        }));
     }
 
     private void confirmSync() {
@@ -1053,7 +1042,8 @@ final class ServerDevelopmentPanel {
             if (!sameWorkspace(target, targetWorkspace)) return;
             reference[0].hide();
             development.pull(target, targetWorkspace.id, loading("Syncing From Server", host.developmentInstanceName(target))).whenComplete((updated, error) -> ScreenManager.getInstance().execute(() -> {
-                if (error == null && sameInstance(source, target)) {
+                if (error == null && sameWorkspace(target, targetWorkspace)) {
+                    invalidateInspection();
                     workspace = updated;
                     refresh();
                 }
@@ -1112,6 +1102,7 @@ final class ServerDevelopmentPanel {
             reference[0].hide();
             development.rollback(target, targetWorkspace.id, version.id(), loading("Restoring Version", label)).whenComplete((restored, error) -> ScreenManager.getInstance().execute(() -> {
                 if (error == null && sameWorkspace(target, targetWorkspace)) {
+                    invalidateInspection();
                     refresh();
                 }
             }));
@@ -1167,10 +1158,14 @@ final class ServerDevelopmentPanel {
             updatedScope.includePaths = paths(additional.getText());
             development.updateSettings(targetWorkspace.id, updatedScope, paths(ignored.getText())).whenComplete((updated, error) -> ScreenManager.getInstance().execute(() -> {
                 if (error == null && sameInstance(source, target)) {
+                    invalidateInspection();
                     workspace = updated;
                     development.pull(target, updated.id, loading("Updating Development Files", host.developmentInstanceName(target))).whenComplete((synced, syncError) -> ScreenManager.getInstance().execute(() -> {
                         if (!sameInstance(source, target)) return;
-                        if (syncError == null) workspace = synced;
+                        if (syncError == null) {
+                            invalidateInspection();
+                            workspace = synced;
+                        }
                         refresh();
                     }));
                 }
@@ -1232,8 +1227,7 @@ final class ServerDevelopmentPanel {
                     source = null;
                     developmentServer = null;
                     workspace = null;
-                    inspection = null;
-                    changes.clear();
+                    invalidateInspection();
                 }
             }));
         }, PopupWidget.TitleActionRole.DESTRUCTIVE);
@@ -1269,13 +1263,11 @@ final class ServerDevelopmentPanel {
     }
 
     private SquareButtonWidget addGitToolbarButton(String image, String hint, Runnable action) {
-        SquareButtonWidget button = new SquareButtonWidget.Builder().imagePath(image).hint(hint).onClick(action).animateElevation(false).entranceAnimation(false).size(18, 18).build();
-        gitTools.add(button);
-        return button;
+        return new SquareButtonWidget.Builder().imagePath(image).hint(hint).onClick(action).animateElevation(false).entranceAnimation(false).size(18, 18).build();
     }
 
     private void addGitToolbarButton(Capability capability, String image, String hint, Runnable action) {
-        if (developer == null || gitCapabilities().allows(capability)) addGitToolbarButton(image, hint, action);
+        gitTools.put(addGitToolbarButton(image, hint, action), capability);
     }
 
     private MountableButtonWidget row(String title, String description, Accent accent) {
@@ -1347,7 +1339,7 @@ final class ServerDevelopmentPanel {
     }
 
     private String normalizePath(String value) {
-        return value == null ? "" : value.replace('\\', '/').replaceAll("^/+", "").toLowerCase(Locale.ROOT);
+        return value == null ? "" : value.replace('\\', '/').replaceAll("^/+", "");
     }
 
     private String normalize(String value) {

@@ -5343,13 +5343,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public void openDevelopment(Screen current, ServerModels.ClientServerView server) {
         Instance instance = resolve(server);
-        if (instance != null) {
-            if (mergeServerScreen(current, server, true)) {
-                return;
-            }
-            unavailable(Action.DEVELOPMENT);
-            return;
-        }
+        if (instance != null && developmentProvider().available() && mergeServerScreen(current, server, true)) return;
         unavailable(Action.DEVELOPMENT);
     }
 
