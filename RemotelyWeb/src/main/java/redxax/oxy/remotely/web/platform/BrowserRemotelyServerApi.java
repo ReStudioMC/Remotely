@@ -2116,8 +2116,27 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     @Override
     public Async<Void> deleteServer(String serverId, String serverName) {
-        return job("/servers/" + path(serverId) + "/delete", Map.of("confirmServerId", serverId,
-                "confirmName", serverName == null ? "" : serverName));
+        if (serverId == null || serverId.isBlank() || serverName == null || serverName.isBlank()) {
+            return Async.failed(new IllegalArgumentException("Server Identity And Name Are Required"));
+        }
+        BrowserLaunchSession.Metadata authority = session();
+        String sessionKey = BrowserLaunchSession.authorityKey();
+        String impersonation = BrowserLaunchSession.impersonationToken();
+        BooleanSupplier current = () -> !closed && authority != null && authority.sameAuthority(session())
+                && sessionKey.equals(BrowserLaunchSession.authorityKey()) && impersonation.equals(BrowserLaunchSession.impersonationToken());
+        String endpoint = "/servers/" + path(serverId) + "/delete";
+        String body = json(Map.of("confirmServerId", serverId, "confirmName", serverName));
+        long deadline = clock.millis() + Duration.ofMinutes(2).toMillis();
+        return requestOnce("POST", endpoint, body, true, requestIdempotencyKey("POST", endpoint, body), Duration.ofSeconds(20), current)
+                .thenApply(response -> decode(BrowserJson.object(response), BrowserRemotelyServerApi::capabilityJob))
+                .thenCompose(job -> {
+                    if (job == null || job.id == null || job.id.isBlank() || !serverId.equals(job.serverId) || !"server.delete".equals(job.operation)) {
+                        return Async.failed(new IllegalStateException("Server Deletion Status Is Invalid"));
+                    }
+                    Async<ServerModels.CapabilityJob> result = Async.pending();
+                    poll(job, deadline, result, pending -> new IllegalStateException("Server Deletion Is Still Pending"), current);
+                    return result.thenApply(ignored -> (Void) null);
+                });
     }
 
     @Override
@@ -2643,7 +2662,16 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     private void poll(ServerModels.CapabilityJob job, long deadline, Async<ServerModels.CapabilityJob> result,
                       Function<ServerModels.CapabilityJob, Throwable> pending) {
+        poll(job, deadline, result, pending, () -> true);
+    }
+
+    private void poll(ServerModels.CapabilityJob job, long deadline, Async<ServerModels.CapabilityJob> result,
+                      Function<ServerModels.CapabilityJob, Throwable> pending, BooleanSupplier current) {
         if (result.isDone()) return;
+        if (!current.getAsBoolean()) {
+            result.fail(new Async.Cancellation());
+            return;
+        }
         if (job == null || job.status == null) {
             result.fail(new IllegalStateException("Capability job response is invalid"));
             return;
@@ -2662,13 +2690,24 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         }
         scheduler.schedule(() -> {
             if (result.isDone()) return;
-            get("/jobs/" + path(job.id), BrowserRemotelyServerApi::capabilityJob).whenComplete((next, failure) -> {
-                if (result.isDone()) return;
-            if (failure != null) {
-                result.fail(failure);
-            } else {
-                poll(next, deadline, result, pending);
+            if (!current.getAsBoolean()) {
+                result.fail(new Async.Cancellation());
+                return;
             }
+            Async<ServerModels.CapabilityJob> observation = "server.delete".equals(job.operation)
+                    ? requestOnce("GET", "/jobs/" + path(job.id), null, true, null, Duration.ofSeconds(20), current)
+                    .thenApply(response -> decode(BrowserJson.object(response), BrowserRemotelyServerApi::capabilityJob))
+                    : get("/jobs/" + path(job.id), BrowserRemotelyServerApi::capabilityJob);
+            observation.whenComplete((next, failure) -> {
+                if (result.isDone()) return;
+                if (failure != null) {
+                    result.fail(failure);
+                } else if (next == null || !Objects.equals(job.id, next.id) || !Objects.equals(job.serverId, next.serverId)
+                        || !Objects.equals(job.operation, next.operation)) {
+                    result.fail(new IllegalStateException("Capability Job Identity Changed"));
+                } else {
+                    poll(next, deadline, result, pending, current);
+                }
             });
         }, JOB_POLL_DELAY);
     }

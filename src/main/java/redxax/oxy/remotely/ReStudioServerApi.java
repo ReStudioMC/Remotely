@@ -397,34 +397,52 @@ public class ReStudioServerApi implements RemotelyServerApi {
         if (serverId == null || serverId.isBlank() || serverName == null || serverName.isBlank()) {
             return Async.failed(new IllegalArgumentException("Server Identity And Name Are Required"));
         }
+        ReStudio studio = ReStudio.getInstance();
+        if (studio == null || !studio.isAuthenticated() || studio.getApi() != delegate
+                || studio.getUserId() == null || studio.getSessionId() == null) {
+            return Async.failed(new IllegalStateException("Server Deletion Account Is Unavailable"));
+        }
+        UUID sessionId = studio.getSessionId();
+        String userId = studio.getUserId();
+        ReStudioEnvironment environment = studio.getEnvironment();
+        BooleanSupplier current = () -> ReStudio.getInstance() == studio && studio.isAuthenticated() && studio.getApi() == delegate
+                && studio.getEnvironment() == environment && sessionId.equals(studio.getSessionId()) && userId.equals(studio.getUserId());
         String path = "/servers/" + URLEncoder.encode(serverId, StandardCharsets.UTF_8);
         String body = GSON.toJson(Map.of("confirmServerId", serverId, "confirmName", serverName));
         long started = System.nanoTime();
-        CompletableFuture<Void> deletion = JvmAsyncBridge.toFuture(delegate.async().communityRequest("POST", path + "/delete", body))
-                .thenCompose(response -> settleDeletion(serverId, path, started, response, null))
+        CompletableFuture<Void> deletion = JvmAsyncBridge.toFuture(delegate.async().communityRequest("POST", path + "/delete", body, current))
+                .thenCompose(response -> settleDeletion(serverId, path, started, response, null, current))
                 .exceptionallyCompose(failure -> uncertainDeletion(failure)
-                        ? recoverDeletion(serverId, path, started, failure)
+                        ? recoverDeletion(serverId, path, started, failure, current)
                         : CompletableFuture.failedFuture(failure));
-        return JvmAsyncBridge.fromFuture(deletion);
+        return JvmAsyncBridge.fromFuture(deletion.orTimeout(DELETION_RECOVERY_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                .exceptionallyCompose(failure -> failure instanceof TimeoutException
+                        ? CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Could Not Be Confirmed. Refresh Resources To Check Its Status"))
+                        : CompletableFuture.failedFuture(failure)));
     }
 
-    private CompletableFuture<Void> recoverDeletion(String serverId, String path, long started, Throwable originalFailure) {
-        return retry(() -> JvmAsyncBridge.toFuture(delegate.async().communityRequest("GET", path + "/deletion", null)), 2)
-                .thenCompose(response -> settleDeletion(serverId, path, started, response, originalFailure))
+    private CompletableFuture<Void> recoverDeletion(String serverId, String path, long started, Throwable originalFailure, BooleanSupplier current) {
+        if (!current.getAsBoolean()) return CompletableFuture.failedFuture(new Async.Cancellation());
+        if (System.nanoTime() - started >= DELETION_RECOVERY_TIMEOUT.toNanos()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Is Still Pending"));
+        }
+        return retry(() -> JvmAsyncBridge.toFuture(delegate.async().communityRequest("GET", path + "/deletion", null, current)), 2)
+                .thenCompose(response -> settleDeletion(serverId, path, started, response, originalFailure, current))
                 .exceptionallyCompose(failure -> {
-                    Throwable current = failure;
-                    while (current != null) {
-                        if (current instanceof ReStudioApiClient.ApiException api && api.getStatus() == 404 && originalFailure != null) {
+                    Throwable cause = failure;
+                    while (cause != null) {
+                        if (cause instanceof ReStudioApiClient.ApiException api && api.getStatus() == 404 && originalFailure != null) {
                             return CompletableFuture.failedFuture(originalFailure);
                         }
-                        if (current.getCause() == current) break;
-                        current = current.getCause();
+                        if (cause.getCause() == cause) break;
+                        cause = cause.getCause();
                     }
                     return CompletableFuture.failedFuture(failure);
                 });
     }
 
-    private CompletableFuture<Void> settleDeletion(String serverId, String path, long started, String response, Throwable originalFailure) {
+    private CompletableFuture<Void> settleDeletion(String serverId, String path, long started, String response, Throwable originalFailure, BooleanSupplier current) {
+        if (!current.getAsBoolean()) return CompletableFuture.failedFuture(new Async.Cancellation());
         ServerDeletionStatus status = GSON.fromJson(response, ServerDeletionStatus.class);
         if (status == null || !serverId.equals(status.serverId()) || status.status() == null) {
             return CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Status Is Invalid"));
@@ -433,11 +451,13 @@ public class ReStudioServerApi implements RemotelyServerApi {
             case "COMPLETED" -> CompletableFuture.completedFuture(null);
             case "NEEDS_REVIEW" -> CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Needs Review"));
             case "SUPERSEDED" -> CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Was Superseded"));
-            case "PENDING", "RUNNING", "RETRYING", "FAILED" -> {
+            case "RETRYING", "FAILED" -> CompletableFuture.failedFuture(new IllegalStateException(
+                    "Server Deletion Will Retry In The Background. Refresh Resources To Follow Progress"));
+            case "PENDING", "RUNNING" -> {
                 if (System.nanoTime() - started >= DELETION_RECOVERY_TIMEOUT.toNanos()) {
                     yield CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Is Still Pending"));
                 }
-                yield delay().thenCompose(ignored -> recoverDeletion(serverId, path, started, originalFailure));
+                yield delay().thenCompose(ignored -> recoverDeletion(serverId, path, started, originalFailure, current));
             }
             default -> CompletableFuture.failedFuture(new IllegalStateException("Server Deletion Status Is Unknown"));
         };
