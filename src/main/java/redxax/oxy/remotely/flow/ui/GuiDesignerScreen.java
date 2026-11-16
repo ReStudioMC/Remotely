@@ -15,6 +15,7 @@ import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.flow.data.*;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncCollaborationDocuments;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncCollaborativeView;
+import redxax.oxy.remotely.flow.ui.studio.ReSyncEditorDiagnosticView;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncResourceCreator;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
@@ -56,6 +57,8 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Notification;
 import restudio.resync.flow.workspace.WorkspacePatch;
+import restudio.resync.flow.contract.EditorDiagnostic;
+import restudio.resync.flow.contract.EditorError;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -71,7 +74,7 @@ import java.util.function.Consumer;
 import static redxax.oxy.remotely.flow.ui.FocusedJsonResourceDesignerScreen.materialIdentity;
 import static restudio.rescreen.config.Config.desktopMode;
 
-public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, ReSyncCollaborativeView, StudioCloseHandledScreen, StudioResourceRenameAware, CollaborativeSlotView, StudioSaveProvider {
+public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBehaviorProvider, ReSyncCollaborativeView, ReSyncEditorDiagnosticView, StudioCloseHandledScreen, StudioResourceRenameAware, CollaborativeSlotView, StudioSaveProvider {
     private static final int GRID_COLUMNS = 9;
     private static final int PANEL_PADDING = 8;
     private static final int MIN_SLOT_SIZE = 16;
@@ -1559,6 +1562,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         captureSnapshot();
         String saved = storedText(optionalObject(savedElement(selectedElement), "visual"), "material");
         visual.setMaterial(sameMaterial(material, saved) ? saved : material);
+        clearEditorError();
         placementTemplate = visual.copy();
         applySlotState();
         refreshMaterialSelector();
@@ -1891,6 +1895,35 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         dragPreviewSlots.clear();
         applySlotState();
         buildInspectorPanel();
+    }
+
+    @Override
+    public void applyEditorError(EditorError error) {
+        clearEditorError();
+        if (error == null || !"gui".equals(error.resourceType()) || !gui.getId().equals(error.resourceId())) return;
+        for (EditorDiagnostic diagnostic : error.diagnostics()) {
+            String[] path = diagnostic.path().split("/");
+            if (path.length < 3 || !"elements".equals(path[1])) continue;
+            try {
+                int index = Integer.parseInt(path[2]);
+                if (index < 0 || index >= gui.getElements().size()) continue;
+                selectElement(gui.getElements().get(index));
+                if (materialButton != null) {
+                    materialButton.setAccent(ThemeManager.getAccent("danger"));
+                    materialButton.setHint(diagnostic.message() + "\n" + diagnostic.remediation());
+                }
+                break;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void clearEditorError() {
+        if (materialButton != null) {
+            materialButton.setAccent(ThemeManager.getDefaultAccent());
+            materialButton.setHint("");
+        }
     }
 
     private void removeElement(GuiElement element) {

@@ -24,6 +24,7 @@ import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.data.flow.CoreGraphAuthoringAdapter;
 import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
 import redxax.oxy.remotely.data.flow.CoreGraphLiveWorkspace;
+import restudio.resync.flow.workspace.CoreWorkspaceDocument;
 import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
 import redxax.oxy.remotely.data.flow.PropertyFamilyPinModel;
 import restudio.resync.flow.workspace.CoreGraphWorkspacePatch;
@@ -62,6 +63,7 @@ import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.contract.canonical.CanonicalCodec;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.contract.identity.IdentityCodec;
+import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.contract.EditorDiagnostic;
 import restudio.resync.flow.contract.EditorError;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
@@ -141,10 +143,8 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
-import restudio.rescreen.platform.FadeMask;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
-import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -190,6 +190,7 @@ import java.util.stream.Stream;
 
 import static restudio.rescreen.config.Config.desktopMode;
 import static restudio.rescreen.config.Config.shadow;
+import static restudio.rescreen.render.TextRenderer.metricsRevision;
 import static restudio.rescreen.render.TextRenderer.tr;
 
 public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvider, DesktopWindowBehaviorProvider,
@@ -207,6 +208,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private static final int CORE_MUTATION_QUEUE_LIMIT = 128;
     private static final int CORE_MUTATION_DIAGNOSTIC_NODE_LIMIT = 16;
     private CoreGraphLiveWorkspace coreLiveWorkspace;
+    private CoreDiscardRequest coreDiscardRequest;
+    private boolean coreDiscardStarted;
     private boolean coreLivePreparationPending;
     private final AsyncTaskWorker lifecycleTasks = new AsyncTaskWorker(1, 1, 4);
     private volatile long lifecycleTaskGeneration = 1L;
@@ -330,6 +333,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private double selectionEndY = 0;
     private static final int WORKSPACE_UPDATE_LIMIT = 512;
     private static final int WORKSPACE_AWARENESS_UPDATE_LIMIT = 128;
+    private static final long WORKSPACE_AWARENESS_INTERVAL_MS = 35;
+    private static final long WORKSPACE_AWARENESS_KEEPALIVE_MS = 1500;
     private static final int WORKSPACE_UPDATE_FRAME_LIMIT = 48;
     private static final int WORKSPACE_DEFERRED_MUTATION_LIMIT = 129;
     private static final int WORKSPACE_PENDING_OPERATION_LIMIT = 1;
@@ -361,12 +366,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private record WorkspaceDomain(Map<String, Object> stamps, Map<String, JsonElement> fields, JsonObject state) { }
 
+    private record WorkspaceCatalog(long revision, Map<String, CollaborationService.Snapshot> values) { }
+
     private record WorkspaceFrameInput(ReSyncWorkspaceClient.Awareness awareness, WorkspaceDomain previous, long generation, long snapshots) { }
 
     private final Map<String, WorkspaceFrameInput> workspaceFrameInputs = new LinkedHashMap<>();
     private boolean workspaceFrameQueued;
     private volatile WorkspacePresence workspacePresence;
-    private long workspaceCompactSequence;
 
     private final class WorkspacePresence implements AutoCloseable {
         private final ReSyncFlowClient client;
@@ -377,8 +383,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private final CollaborationService service;
         private final CollaborationPublication publication;
         private final CollaborationPresentation.Reader reader = new CollaborationPresentation.Reader();
-        private volatile Map<String, CollaborationService.Snapshot> snapshots = Map.of();
-        private volatile long revision;
+        private volatile WorkspaceCatalog catalog = new WorkspaceCatalog(0, Map.of());
         private boolean readFailed;
         private final Object snapshotLock = new Object();
         private final Consumer<List<CollaborationService.Snapshot>> listener = this::acceptSnapshots;
@@ -388,8 +393,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 if (values != service.catalogSnapshots()) return;
                 Map<String, CollaborationService.Snapshot> next = new HashMap<>();
                 values.forEach(value -> next.put(value.participantId() + '\u0000' + value.id(), value));
-                snapshots = Map.copyOf(next);
-                revision++;
+                catalog = new WorkspaceCatalog(catalog.revision() + 1, Map.copyOf(next));
             }
             FrameSchedule.request();
         }
@@ -411,7 +415,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             readFailed = true;
             ReLog.logger(LogTypes.FLOW).source(LogSource.server(serverId, serverId)).component(GraphEditorScreen.class)
                 .operation("Workspace Presentation").warn("Shared interaction could not be prepared: type=" + type
-                    + ",resource=" + id + ",snapshots=" + snapshots.size(), failure);
+                    + ",resource=" + id + ",snapshots=" + catalog.values().size(), failure);
         }
 
         private boolean matches(ReSyncFlowClient client, long lifecycle, String type, String id) {
@@ -532,14 +536,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private long lastWorkspaceSnapshotCaptureAt;
     private long lastWorkspaceAwarenessAt;
     private long lastWorkspaceAwarenessCaptureAt;
-    private String lastWorkspaceAwareness = "";
     private JsonObject lastWorkspaceAwarenessState;
-    private long workspaceAwarenessPointerVersion;
-    private long workspaceAwarenessSurfaceVersion = 1L;
-    private long workspacePublishedAwarenessPointerVersion = -1L;
-    private long workspacePublishedAwarenessSurfaceVersion = -1L;
-    private int workspaceAwarenessMouseX = Integer.MIN_VALUE;
-    private int workspaceAwarenessMouseY = Integer.MIN_VALUE;
     private boolean workspaceAwarenessPublicationInFlight;
     private final BrowserSafeState.ReferenceValue<WorkspaceAwarenessPublicationResult> workspaceAwarenessPublicationResult = new BrowserSafeState.ReferenceValue<>();
     private boolean workspaceResyncPending;
@@ -724,15 +721,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private double worldX;
         private double worldY;
 
-        private boolean move(GraphEditorScreen editor, Screen screen, double nextX, double nextY, long sampledAt) {
-            if (!Double.isFinite(nextX) || !Double.isFinite(nextY)
-                || Math.abs(nextX) > 1_000_000_000 || Math.abs(nextY) > 1_000_000_000) { reset(); return false; }
-            double[] next = editor.worldToScreen(nextX, nextY);
-            double[] previous = editor.worldToScreen(worldX, worldY);
-            if (!Double.isFinite(next[0]) || !Double.isFinite(next[1])
-                || Math.abs(next[0]) > Integer.MAX_VALUE || Math.abs(next[1]) > Integer.MAX_VALUE) { reset(); return false; }
-            boolean visible = project(screen, new CollaborationPresentation.Pointer((int) Math.round(next[0]), (int) Math.round(next[1])),
-                new CollaborationPresentation.Pointer((int) Math.round(previous[0]), (int) Math.round(previous[1])),
+        private boolean move(GraphEditorScreen editor, GraphEditorScreen screen, double nextX, double nextY, long sampledAt) {
+            CollaborationPresentation.Pointer next = screen.graphCursorPoint(editor, nextX, nextY);
+            if (next == null || !screen.graphCursorArea(next.x(), next.y())) { reset(); return false; }
+            boolean visible = project(screen, next, screen.graphCursorPoint(editor, worldX, worldY),
                 nextX == worldX && nextY == worldY, sampledAt, Config.deltaTime);
             worldX = nextX;
             worldY = nextY;
@@ -757,13 +749,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    private record NodeSelectorVariant(NodeDefinition.PinDefinition selectorPin, String option) {
+    private record NodeSelectorVariant(String option, Map<String, Object> values) {
+        private NodeSelectorVariant {
+            values = Map.copyOf(values);
+        }
     }
 
     private record NodeSelectorTypePair(String sourceId, String targetId) {
     }
 
-    private record NodeSelectorItemToken(NodeSelectorVariant variant, String autoWirePin) {
+    private record NodeSelectorItemToken(NodeSelectorVariant variant, String autoWirePin, FlowDataType type) {
     }
 
     private record NodeSelectorPrepared(List<NodeDefinition> definitions,
@@ -771,8 +766,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                                         Map<NodeDefinition.NodeCategory, List<NodeDefinition>> typedCategories,
                                         Map<String, FlowDataType> resolvedTypes,
                                         Set<NodeSelectorTypePair> convertibleTypes,
-                                        Map<NodeDefinition.NodeCategory, String> categoryGroups,
-                                        Map<NodeDefinition.NodeCategory, String> categoryBadges,
                                         Map<NodeDefinition, Integer> priorities) {
         private NodeSelectorPrepared {
             definitions = definitions != null ? List.copyOf(definitions) : List.of();
@@ -785,8 +778,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             typedCategories = Collections.unmodifiableMap(copiedCategories);
             resolvedTypes = resolvedTypes != null ? Map.copyOf(resolvedTypes) : Map.of();
             convertibleTypes = convertibleTypes != null ? Set.copyOf(convertibleTypes) : Set.of();
-            categoryGroups = categoryGroups != null ? Map.copyOf(categoryGroups) : Map.of();
-            categoryBadges = categoryBadges != null ? Map.copyOf(categoryBadges) : Map.of();
             priorities = priorities != null
                 ? Collections.unmodifiableMap(new IdentityHashMap<>(priorities)) : Map.of();
         }
@@ -858,8 +849,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             List<NodeDefinition> definitions = addableNodeDefinitions(model, commandDocument);
             List<NodeDefinition.NodeCategory> categoryOrder;
             Map<NodeDefinition.NodeCategory, List<NodeDefinition>> typedCategories = Map.of();
-            List<FlowCategoryMetadata> categoryMetadata = legacySnapshot != null
-                ? legacySnapshot.categoryMetadata() : List.of();
             if (typedPalette != null) {
                 categoryOrder = List.copyOf(typedPalette.categoryOrder());
                 LinkedHashMap<NodeDefinition.NodeCategory, List<NodeDefinition>> copiedCategories = new LinkedHashMap<>();
@@ -872,16 +861,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
             Map<String, FlowDataType> resolvedTypes = captureResolvedTypes();
             Set<NodeSelectorTypePair> convertibleTypes = captureConversions();
-            Map<NodeDefinition.NodeCategory, String> categoryGroups = captureCategoryGroups(categoryMetadata, categoryOrder,
-                definitions);
-            Map<NodeDefinition.NodeCategory, String> categoryBadges = categoryGroups.entrySet().stream()
-                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> selectorGroupBadge(entry.getValue())));
             IdentityHashMap<NodeDefinition, Integer> priorities = new IdentityHashMap<>();
             definitions.forEach(definition -> priorities.put(definition, definition.getPriority()));
             typedCategories.values().forEach(values -> values.forEach(definition ->
                 priorities.putIfAbsent(definition, definition.getPriority())));
             return new NodeSelectorPrepared(definitions, categoryOrder, typedCategories, resolvedTypes, convertibleTypes,
-                categoryGroups, categoryBadges, priorities);
+                priorities);
         }
 
         private Map<String, FlowDataType> captureResolvedTypes() {
@@ -917,131 +902,65 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return sourceType != null && legacyCompatibility;
         }
 
-        private Map<NodeDefinition.NodeCategory, String> captureCategoryGroups(List<FlowCategoryMetadata> metadata,
-                                                                                List<NodeDefinition.NodeCategory> categoryOrder,
-                                                                                List<NodeDefinition> definitions) {
-            Map<String, String> metadataGroups = new HashMap<>();
-            if (metadata != null) {
-                for (FlowCategoryMetadata value : metadata) {
-                    if (value != null && value.getId() != null && !value.getId().isBlank()
-                        && value.getGroupName() != null && !value.getGroupName().isBlank()) {
-                        metadataGroups.put(value.getId().toLowerCase(Locale.ROOT), value.getGroupName());
-                    }
-                }
-            }
-            LinkedHashSet<NodeDefinition.NodeCategory> categories = new LinkedHashSet<>();
-            if (categoryOrder != null) {
-                categories.addAll(categoryOrder);
-            }
-            if (definitions != null) {
-                definitions.forEach(definition -> categories.add(selectorCategory(definition)));
-            }
-            LinkedHashMap<NodeDefinition.NodeCategory, String> groups = new LinkedHashMap<>();
-            for (NodeDefinition.NodeCategory category : categories) {
-                groups.put(category, metadataGroups.getOrDefault(category.getId(), fallbackCategoryGroup(category)));
-            }
-            return groups;
-        }
-
-        private String fallbackCategoryGroup(NodeDefinition.NodeCategory category) {
-            return switch (category != null ? category.getId() : "") {
-                case "logic", "data", "variable", "flow", "function", "utility" -> "Flow";
-                case "event", "action", "player", "entity", "block", "world", "inventory", "item", "visual", "world_gen" -> "Minecraft";
-                case "command", "network", "chat", "scoreboard", "trade", "npc", "loot", "menu", "tab_list", "dialog", "custom_content", "recipe", "advancement", "text", "permission", "ability" -> "ReSync";
-                default -> "Integrations";
-            };
-        }
-
         private NodeSelectorPrepared prepared() {
             return preparedCatalog.get();
         }
 
         private List<ItemSelectorWidget.VirtualItem<NodeDefinition>> compatibleEntries(List<NodeDefinition> source) {
-            List<NodeDefinition> compatible = new ArrayList<>(source);
-            compatible.removeIf(definition -> compatibilityScore(definition) == Integer.MAX_VALUE);
-            Comparator<NodeDefinition> catalogOrder = selectorCatalogOrder();
-            compatible.sort(Comparator.comparingInt((NodeDefinition definition) -> compatibilityScore(definition))
-                .thenComparing(catalogOrder));
-            List<ItemSelectorWidget.VirtualItem<NodeDefinition>> result = new ArrayList<>();
-            int displayedCompatibilityScore = Integer.MIN_VALUE;
-            for (NodeDefinition definition : compatible) {
-                int score = compatibilityScore(definition);
-                if (score != displayedCompatibilityScore) {
-                    result.add(ItemSelectorWidget.VirtualItem.section(smartDropSectionLabel(score)));
-                    displayedCompatibilityScore = score;
+            List<NodeDefinition> ordered = new ArrayList<>(source);
+            ordered.sort(selectorCatalogOrder());
+            List<ItemSelectorWidget.VirtualItem<NodeDefinition>> candidates = new ArrayList<>();
+            for (NodeDefinition definition : ordered) {
+                addCompatibleItem(candidates, definition, null);
+                for (NodeSelectorVariant variant : selectorVariants(definition)) {
+                    addCompatibleItem(candidates, definition, variant);
                 }
-                String autoWirePin = compatiblePin(definition);
-                result.add(nodeItem(definition, null, autoWirePin, score));
-                addVariantItems(result, definition, autoWirePin, score);
+            }
+            candidates.sort(Comparator.comparingInt((ItemSelectorWidget.VirtualItem<NodeDefinition> item) -> item.rankingPriority()));
+            List<ItemSelectorWidget.VirtualItem<NodeDefinition>> result = new ArrayList<>();
+            int displayedScore = Integer.MIN_VALUE;
+            for (ItemSelectorWidget.VirtualItem<NodeDefinition> item : candidates) {
+                if (item.rankingPriority() != displayedScore) {
+                    result.add(ItemSelectorWidget.VirtualItem.section(smartDropSectionLabel(item.rankingPriority())));
+                    displayedScore = item.rankingPriority();
+                }
+                result.add(item);
             }
             return result;
         }
 
-        private int compatibilityScore(NodeDefinition definition) {
-            String pinName = compatiblePin(definition);
-            if (pinName == null) {
-                return Integer.MAX_VALUE;
-            }
-            if (sourceType == FlowDataType.EXECUTION) {
-                return 0;
-            }
-            NodeDefinition.PinDefinition pin = findPin(definition, pinName);
-            return pin != null ? compatibilityScore(sourceType, pin.getDataType()) : Integer.MAX_VALUE;
+        private void addCompatibleItem(List<ItemSelectorWidget.VirtualItem<NodeDefinition>> items,
+                                       NodeDefinition definition, NodeSelectorVariant variant) {
+            String pinName = compatiblePin(definition, variant);
+            if (pinName == null) return;
+            NodeDefinition.PinDefinition pin = selectorVariantPin(definition, findPin(definition, pinName), variant);
+            int score = sourceType == FlowDataType.EXECUTION ? 0 : compatibilityScore(sourceType, pin.getDataType());
+            items.add(nodeItem(definition, variant, pinName, score));
         }
 
-        private String compatiblePin(NodeDefinition definition) {
+        private String compatiblePin(NodeDefinition definition, NodeSelectorVariant variant) {
             List<NodeDefinition.PinDefinition> pins = sourceIsInput ? definition.getOutputs() : definition.getInputs();
             String bestPin = null;
             int bestScore = Integer.MAX_VALUE;
-            for (NodeDefinition.PinDefinition pin : pins) {
-                if (pin.getVisibleWhen() != null && !pin.getVisibleWhen().isEmpty()
-                    && !compatibleFamilyPinVisible(definition, pin)) {
-                    continue;
-                }
+            for (NodeDefinition.PinDefinition declared : pins) {
+                if (!sourceIsInput && variant != null && variant.values().containsKey(declared.getName())) continue;
+                if (!variantExposesPin(definition, variant, declared)) continue;
+                NodeDefinition.PinDefinition pin = selectorVariantPin(definition, declared, variant);
                 if (sourceType == FlowDataType.EXECUTION) {
                     if (pin.getType() == NodeDefinition.PinType.FLOW && pin.getDataType() == FlowDataType.EXECUTION) {
                         return pin.getName();
                     }
                     continue;
                 }
-                if (pin.getType() != NodeDefinition.PinType.DATA) {
-                    continue;
-                }
+                if (pin.getType() != NodeDefinition.PinType.DATA) continue;
                 int score = compatibilityScore(sourceType, pin.getDataType());
                 if (score < bestScore) {
                     bestScore = score;
                     bestPin = pin.getName();
-                    if (score == 0) {
-                        break;
-                    }
+                    if (score == 0) break;
                 }
             }
             return bestPin;
-        }
-
-        private boolean compatibleFamilyPinVisible(NodeDefinition definition, NodeDefinition.PinDefinition candidate) {
-            if (definition.getKind() != NodeDefinition.NodeKind.FAMILY || candidate.getVisibleWhen() == null
-                || candidate.getVisibleWhen().isEmpty()) {
-                return false;
-            }
-            for (NodeDefinition.PinDefinition input : definition.getInputs()) {
-                if (input.getDirection() == NodeDefinition.PinDirection.INPUT
-                    && input.getType() == NodeDefinition.PinType.DATA
-                    && (input.getName().equalsIgnoreCase("mode") || input.getName().equalsIgnoreCase("action"))) {
-                    if (input.getOptions() == null) {
-                        return false;
-                    }
-                    for (String value : candidate.getVisibleWhen().values()) {
-                        for (String option : value.split(",")) {
-                            if (input.getOptions().contains(option.trim())) {
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
-                }
-            }
-            return false;
         }
 
         private int compatibilityScore(FlowDataType source, FlowDataType pin) {
@@ -1100,52 +1019,22 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     target.getId().toLowerCase(Locale.ROOT)));
         }
 
-        private String groupName(NodeDefinition.NodeCategory category) {
-            return prepared().categoryGroups().getOrDefault(category, "Integrations");
-        }
-
-        private String groupBadge(NodeDefinition.NodeCategory category) {
-            return prepared().categoryBadges().getOrDefault(category, "App");
-        }
-
-        private String variantSearchTerms(NodeDefinition definition, NodeSelectorVariant variant) {
-            StringBuilder label = new StringBuilder(selectorSearchTerms(definition));
-            label.append(" ")
-                .append(definition.getDisplayName())
-                .append(" ")
-                .append(variant.selectorPin().getName())
-                .append(" ")
-                .append(variant.option())
-                .append(" ")
-                .append(formatSelectorOption(variant.option()))
-                .append(" ")
-                .append(formatSelectorModeName(variant.selectorPin().getName()));
-            if (definition.getCategory() != null) {
-                label.append(" ").append(definition.getCategory().getDisplayName());
-                label.append(" ").append(groupName(definition.getCategory()));
-                label.append(" ").append(groupBadge(definition.getCategory()));
-            }
-            return label.toString();
-        }
-
         private List<ItemSelectorWidget.VirtualItem<NodeDefinition>> allEntries(List<NodeDefinition> source) {
             List<ItemSelectorWidget.VirtualItem<NodeDefinition>> result = new ArrayList<>();
             Map<NodeDefinition.NodeCategory, List<NodeDefinition>> categories = categories(source);
-            String displayedGroup = null;
             for (NodeDefinition.NodeCategory category : categoryOrder(categories)) {
-                List<NodeDefinition> values = categories.getOrDefault(category, List.of());
-                if (values.isEmpty()) {
-                    continue;
+                Map<String, List<NodeDefinition>> groups = new LinkedHashMap<>();
+                for (NodeDefinition definition : categories.getOrDefault(category, List.of())) {
+                    groups.computeIfAbsent(selectorDomain(definition), ignored -> new ArrayList<>()).add(definition);
                 }
-                String group = groupName(category);
-                if (!group.equals(displayedGroup)) {
-                    result.add(ItemSelectorWidget.VirtualItem.section(group));
-                    displayedGroup = group;
-                }
-                result.add(ItemSelectorWidget.VirtualItem.section(getCategoryLabel(category)));
-                for (NodeDefinition definition : values) {
-                    result.add(nodeItem(definition, null, null, 0));
-                    addVariantItems(result, definition, null, 0);
+                for (Map.Entry<String, List<NodeDefinition>> group : groups.entrySet()) {
+                    result.add(ItemSelectorWidget.VirtualItem.section(group.getKey()));
+                    for (NodeDefinition definition : group.getValue()) {
+                        result.add(nodeItem(definition, null, null, 0));
+                        for (NodeSelectorVariant variant : selectorVariants(definition)) {
+                            result.add(nodeItem(definition, variant, null, 0));
+                        }
+                    }
                 }
             }
             return result;
@@ -1186,47 +1075,25 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private ItemSelectorWidget.VirtualItem<NodeDefinition> nodeItem(NodeDefinition definition,
                                                                           NodeSelectorVariant variant,
                                                                           String autoWirePin, int rankingPriority) {
-            String label = variant == null ? selectorLabel(definition) : selectorVariantLabel(definition, variant);
+            String label = variant == null ? selectorLabel(definition)
+                : selectorLabel(definition) + " / " + selectorVariantLabel(definition, variant);
             String hint = variant == null ? selectorHint(definition) : selectorVariantHint(definition, variant);
-            String searchTerms = variant == null ? selectorSearchTerms(definition) : variantSearchTerms(definition, variant);
-            String key = variant == null ? label : selectorVariantUsageKey(definition, variant, autoWirePin);
+            String searchTerms = variant == null ? selectorSearchTerms(definition) : selectorVariantSearchTerms(definition, variant);
+            String key = variant == null ? label
+                : definition.getOwner() + "/" + definition.getId() + " " + CanonicalJson.canonicalize(variant.values());
+            FlowDataType type = variant != null ? selectorVariantDataType(definition, variant, autoWirePin) : null;
             return new ItemSelectorWidget.VirtualItem<>(definition,
-                new NodeSelectorItemToken(variant, autoWirePin), key, label, "", hint, searchTerms,
-                rankingPriority, variant == null ? groupName(selectorCategory(definition)) : "", false, false);
-        }
-
-        private void addVariantItems(List<ItemSelectorWidget.VirtualItem<NodeDefinition>> result, NodeDefinition definition,
-                                     String autoWirePin, int rankingPriority) {
-            for (NodeSelectorVariant variant : selectorVariants(definition)) {
-                if (autoWirePin != null && !variantExposesPin(definition, variant, autoWirePin)) {
-                    continue;
-                }
-                result.add(nodeItem(definition, variant, autoWirePin, rankingPriority));
-            }
-        }
-
-        private String selectorVariantUsageKey(NodeDefinition definition, NodeSelectorVariant variant, String autoWirePin) {
-            return definition.getDisplayName() + " " + selectorVariantLabel(definition, variant) + " "
-                + selectorVariantDataType(definition, variant, autoWirePin).getDisplayName();
+                new NodeSelectorItemToken(variant, autoWirePin, type), key, label, "", hint, searchTerms,
+                rankingPriority, type != null ? type.getDisplayName() : selectorDomain(definition), false, false);
         }
 
         @Override
         public AnimatedWidget create(ItemSelectorWidget.VirtualItem<NodeDefinition> item, Runnable onSelect) {
-            if (item.section()) {
-                return ItemSelectorWidget.VirtualItemProvider.super.create(item, onSelect);
-            }
             NodeSelectorItemToken token = item.token() instanceof NodeSelectorItemToken value ? value : null;
-            if (token == null || token.variant() == null) {
-                AnimatedWidget entry = ItemSelectorWidget.VirtualItemProvider.super.create(item, onSelect);
-                entry.addOnEnter(ignored -> onSelect.run());
-                return entry;
-            }
-            NodeDefinition definition = item.value();
-            FamilyVariantSelectorEntry entry = new FamilyVariantSelectorEntry(definition.getDisplayName(),
-                selectorVariantLabel(definition, token.variant()), selectorVariantDataType(definition, token.variant(), token.autoWirePin()),
-                0, onSelect);
-            entry.addOnEnter(ignored -> onSelect.run());
-            entry.hint = selectorVariantHint(definition, token.variant());
+            AnimatedWidget entry = token != null && token.variant() != null
+                ? new NodeSelectorEntry(item.value().getDisplayName(), selectorVariantLabel(item.value(), token.variant()), token.type(), onSelect)
+                : ItemSelectorWidget.VirtualItemProvider.super.create(item, onSelect);
+            if (!item.section()) entry.addOnEnter(ignored -> onSelect.run());
             return entry;
         }
 
@@ -1240,10 +1107,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (token != null && token.variant() != null) {
                 captureSnapshot();
                 if (atCenter) {
-                    addNodeAtCenter(catalogNodeType(definition), Map.of(token.variant().selectorPin().getName(), token.variant().option()));
+                    addNodeAtCenter(catalogNodeType(definition), token.variant().values());
                 } else {
                     addNode(worldX, worldY, catalogNodeType(definition), token.autoWirePin(),
-                        Map.of(token.variant().selectorPin().getName(), token.variant().option()));
+                        token.variant().values());
                 }
                 return;
             }
@@ -1266,10 +1133,42 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    record WorkspaceSelectionSnapshot(long updatedAt, int color, Set<String> nodeIds) {
+    private static final class NodeSelectorEntry extends IconButton {
+        private final FlowDataType type;
+        private long metrics = Long.MIN_VALUE;
+        private int typeWidth;
+
+        private NodeSelectorEntry(String family, String operation, FlowDataType type, Runnable action) {
+            super(0, 0, 150, 14, family + " / " + operation, null);
+            this.type = type;
+            setLabelParts(List.of(new LabelPart(family + " / ", true), new LabelPart(operation, false)));
+            setOnClick(action);
+            entranceAnimationEnabled = false;
+            animateElevation = false;
+        }
+
+        @Override
+        protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+            long revision = metricsRevision();
+            if (metrics != revision) {
+                metrics = revision;
+                typeWidth = tr.getWidth(type.getDisplayName());
+                setTrailingSpace(typeWidth + 24);
+            }
+            super.drawContent(context, mouseX, mouseY);
+            int x = getX() + getWidth() - typeWidth - 18;
+            int y = getY() + (getHeight() - 8) / 2;
+            context.fill(x, y, x + 8, y + 8, type.getColor());
+        }
+    }
+
+    record WorkspaceSelectionSnapshot(int color, Set<String> nodeIds, JsonArray selection) {
         WorkspaceSelectionSnapshot {
             nodeIds = Set.copyOf(nodeIds);
+            selection = selection == null ? null : selection.deepCopy();
         }
+
+        @Override public JsonArray selection() { return selection == null ? null : selection.deepCopy(); }
     }
 
     private record FuzzyWireTarget(FlowNodeWidget widget, String pinName, boolean input, double score) {
@@ -1278,156 +1177,47 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private record WirePreviewTarget(FlowNodeWidget widget, String pinName, boolean input) {
     }
 
-    private record WireCompatibilityPreview(String label, int color) {
+    private record WireCompatibilityPreview(String label, Accent accent) {
     }
 
-    private static class FamilyVariantSelectorEntry extends AnimatedWidget {
-        private static final int ENTRY_GAP = 1;
-        private final String label;
-        private final String familyLabel;
-        private final VariantLabelWidget labelWidget;
-        private final VariantTypeWidget typeWidget;
-        private final int typeColumnWidth;
+    private final AnimatedButton wirePreview = new AnimatedButton.Builder().label("").size(60, 18)
+        .clickableSurface(false).enableHoverColors(false).animateElevation(false).animateLayout(false)
+        .entranceAnimation(false).build();
+    private long wirePreviewMetrics = Long.MIN_VALUE;
+    private int wirePreviewWidth;
+    private WirePreviewTarget hoveredPin;
+    private WireCompatibilityPreview hoveredCompatibility;
+    private FlowConnection hoveredWire;
+    private final Map<FlowConnection, ThemeManager.Color> wireHoverColors = new IdentityHashMap<>();
+    private NodeInsertion hoveredInsertion;
+    private GraphHoverStamp graphHoverStamp;
+    private ResourceMorph resourceMorph;
+    private long graphClickTime;
+    private int graphClickCount;
+    private double graphClickX;
+    private double graphClickY;
+    private FlowGraph graphClickGraph;
 
-        private FamilyVariantSelectorEntry(String familyLabel, String label, FlowDataType type, int typeColumnWidth, Runnable action) {
-            super(0, 0, 150, 14, variantMessage(familyLabel, label, type));
-            this.familyLabel = familyLabel != null ? familyLabel : "";
-            this.label = label;
-            this.labelWidget = new VariantLabelWidget(this.familyLabel, this.label, action);
-            this.typeWidget = new VariantTypeWidget(type);
-            this.typeColumnWidth = typeColumnWidth > 0 ? typeColumnWidth : typeWidget.desiredWidth();
-            this.entranceAnimationEnabled = false;
-            this.animateElevation = false;
-            this.enableHoverColors = false;
-            this.transparent = true;
-            setHint("Family Variant\n" + this.familyLabel + "\n" + this.label + "\n" + this.typeWidget.typeLabel);
-        }
+    private record ResourceMorph(String nodeId, CoreGraphEditorSession session, FlowGraph graph, long dragGeneration) {
+    }
 
-        private static String variantMessage(String familyLabel, String label, FlowDataType type) {
-            String typeLabel = type != null ? type.getDisplayName() : FlowDataType.ANY.getDisplayName();
-            return (familyLabel != null ? familyLabel : "") + " " + (label != null ? label : "") + " " + typeLabel;
-        }
+    private record CoreDiscardRequest(StudioDocument document, CoreGraphEditorSession session,
+                                      CoreGraphUiProjection.EditorSnapshot expected, CoreWorkspaceDocument baseline,
+                                      boolean close) {
+    }
 
-        private static int variantTypeWidth(FlowDataType type) {
-            return VariantTypeWidget.desiredWidth(type);
-        }
+    private record GraphHoverStamp(FlowGraph graph, GraphRenderIndex index, long preview, long geometry,
+                                  int x, int y, float zoom, Widget dragged, int selection, boolean wiring,
+                                  String sourceNode, String sourcePin, boolean sourceInput, Object catalog, boolean blocked) {
+    }
 
-        @Override
-        protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
-            int typeWidth = typeColumnWidth;
-            int typeX = getX() + getWidth() - typeWidth;
-            labelWidget.setPosition(getX(), getY());
-            labelWidget.setSize(Math.max(0, typeX - getX() - ENTRY_GAP), getHeight());
-            labelWidget.render(ctx, mouseX, mouseY, 0f);
+    private record NodeInsertion(FlowConnection wire, String input, String output) {
+    }
 
-            typeWidget.setPosition(typeX, getY());
-            typeWidget.setSize(typeWidth, getHeight());
-            typeWidget.render(ctx, mouseX, mouseY, 0f);
-        }
+    private record SmartPin(String name, NodeDefinition.PinType kind, FlowTypeRef type, FlowDataType value) {
+    }
 
-        @Override
-        public boolean mouseClicked(ReMouseEvent event) {
-            if (!visible || !active || !isMouseOver(event.x(), event.y())) {
-                return false;
-            }
-            if (Widget.dispatchMouseClicked(labelWidget, event.retarget(labelWidget, event.x(), event.y()))) {
-                return true;
-            }
-            return typeWidget.isMouseOver(event.x(), event.y());
-        }
-
-        private static class VariantLabelWidget extends AnimatedWidget {
-            private final String familyLabel;
-            private final String label;
-            private final String displayLabel;
-            private final Runnable action;
-            private int familyWidth;
-            private int separatorWidth;
-            private long textMetricsRevision = Long.MIN_VALUE;
-
-            private VariantLabelWidget(String familyLabel, String label, Runnable action) {
-                super(0, 0, 100, 14, (familyLabel != null ? familyLabel : "") + " " + (label != null ? label : ""));
-                this.familyLabel = familyLabel != null ? familyLabel : "";
-                this.label = label != null ? label : "";
-                this.displayLabel = this.familyLabel.isBlank() ? this.label : this.familyLabel + " / " + this.label;
-                this.action = action;
-                this.entranceAnimationEnabled = false;
-                this.animateElevation = false;
-                this.selectable = true;
-                setCursorHoverReactive(true);
-            }
-
-            @Override
-            protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
-                int mutedTextColor = ThemeManager.getColor(ThemeColor.textDark);
-                int textX = getX() + 5;
-                int textY = getY() + (getHeight() - ITextRenderer.fontHeight) / 2 + 1;
-                int maxLabelWidth = Math.max(0, getWidth() - 10);
-                String separator = " / ";
-                if (maxLabelWidth <= 0) return;
-                FadeMask mask = FadeMask.text(textX, textY - 2, maxLabelWidth, ITextRenderer.fontHeight + 2,
-                        textX, TextRenderer.cachedWidth(displayLabel), 10, bgColor);
-                ctx.renderFaded(mask, () -> {
-                    if (familyLabel.isBlank()) {
-                        ctx.drawText(label, textX, textY, textColor, shadow);
-                    } else {
-                        long revision = TextRenderer.metricsRevision();
-                        if (textMetricsRevision != revision) {
-                            familyWidth = tr.getWidth(familyLabel);
-                            separatorWidth = tr.getWidth(separator);
-                            textMetricsRevision = revision;
-                        }
-                        ctx.drawText(familyLabel, textX, textY, mutedTextColor, shadow);
-                        ctx.drawText(separator, textX + familyWidth, textY, mutedTextColor, shadow);
-                        ctx.drawText(label, textX + familyWidth + separatorWidth, textY, textColor, shadow);
-                    }
-                });
-            }
-
-            @Override
-            public void onClick(double mouseX, double mouseY, int button) {
-                if (button == 0 && action != null) {
-                    action.run();
-                }
-            }
-
-        }
-
-        private static class VariantTypeWidget extends AnimatedWidget {
-            private static final int TYPE_PIN_SIZE = 8;
-            private final String typeLabel;
-            private final int typeColor;
-
-            private VariantTypeWidget(FlowDataType type) {
-                super(0, 0, 32, 14, type != null ? type.getDisplayName() : FlowDataType.ANY.getDisplayName());
-                this.typeLabel = type != null ? type.getDisplayName() : FlowDataType.ANY.getDisplayName();
-                this.typeColor = type != null ? type.getColor() : FlowDataType.ANY.getColor();
-                this.active = false;
-                this.enableHoverColors = false;
-                this.animateElevation = false;
-                this.entranceAnimationEnabled = false;
-            }
-
-            private int desiredWidth() {
-                return desiredWidth(typeLabel);
-            }
-
-            private static int desiredWidth(FlowDataType type) {
-                return desiredWidth(type != null ? type.getDisplayName() : FlowDataType.ANY.getDisplayName());
-            }
-
-            private static int desiredWidth(String typeLabel) {
-                return TYPE_PIN_SIZE + 10 + tr.getWidth(typeLabel);
-            }
-
-            @Override
-            protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
-                int pinY = getY() + (getHeight() - TYPE_PIN_SIZE) / 2;
-                int textY = getY() + (getHeight() - ITextRenderer.fontHeight) / 2 + 1;
-                ctx.fill(getX() + 3, pinY, getX() + 3 + TYPE_PIN_SIZE, pinY + TYPE_PIN_SIZE, typeColor);
-                ctx.drawText(typeLabel, getX() + TYPE_PIN_SIZE + 8, textY, ThemeManager.getColor(ThemeColor.textDark), shadow);
-            }
-        }
+    private record SmartWire(String existing, String created, boolean flow) {
     }
 
     private final DragState dragState;
@@ -1956,14 +1746,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private record WorkspaceAwarenessPublicationJob(long generation, String type, String resourceId,
-                                                     long pointerVersion, long surfaceVersion, JsonObject state,
-                                                     JsonObject previousState, String previousSignature, boolean keepalive,
+                                                     JsonObject state, JsonObject previousState, boolean keepalive,
                                                      ReSyncFlowClient client) {
     }
 
     private record WorkspaceAwarenessPublicationResult(long generation, String type, String resourceId,
-                                                        long pointerVersion, long surfaceVersion, JsonObject state, String signature,
-                                                        boolean published, boolean failed) {
+                                                        JsonObject state, boolean published, boolean failed) {
     }
 
     private record WorkspaceUpdate(long sequence, WorkspaceUpdateKind kind, Runnable action) {
@@ -2139,6 +1927,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private final Map<ConnectionRouteKey, List<FlowConnection>> connectionsByRoute = new HashMap<>();
         private final IdentityHashMap<FlowConnection, WireRenderGroup> groupsByConnection = new IdentityHashMap<>();
         private final Map<String, List<WireRenderGroup>> groupsByNode = new HashMap<>();
+        private final Map<String, Set<String>> connectedInputs = new HashMap<>();
+        private final Map<String, Set<String>> connectedOutputs = new HashMap<>();
         private WorldBounds worldBounds;
         private int worldSignature;
         private int unresolvedDefinitions;
@@ -2158,7 +1948,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private record GraphRenderConnectionSnapshot(FlowConnection connection, String sourceNodeId, String sourcePin,
                                                  String editorSourceNodeId, String editorSourcePin, String targetNodeId,
-                                                 String targetPin, PinPoint source, PinPoint target, boolean dataSource,
+                                                 String targetPin, String targetViewPin, PinPoint source, PinPoint target, boolean dataSource,
                                                  double targetNodeX, double targetNodeY) {
     }
 
@@ -3176,7 +2966,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         double dropX = event.x();
         double dropY = event.y();
-        if (deferWorkspaceMutation(() -> dropStudioResource(payload, dropX, dropY))) {
+        long dragGeneration = studioResourceDragGeneration();
+        if (deferWorkspaceMutation(() -> {
+            if (dragGeneration == studioResourceDragGeneration() && !dropStudioResource(payload, dropX, dropY)) {
+                cancelStudioResourceDrop();
+            }
+        })) {
+            awaitStudioResourceDrop();
             return true;
         }
         return dropStudioResource(payload, dropX, dropY);
@@ -3204,7 +3000,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             String pin = target.getInputPinAtPosition(worldX, worldY);
             if (pin != null && acceptsResource(target, pin, payload)) {
                 if (isActiveCoreStudioDocument()) {
-                    boolean assigned = coreSetLiteralInput(targetNodeId, pin, payload.id(), payload);
+                    boolean assigned = coreSetLiteralInput(targetNodeId, pin, payload);
                     if (assigned) {
                         completeStudioResourceDragToWorldBounds(target);
                     }
@@ -3228,9 +3024,71 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
         ReSyncResourceDropCapabilities.DropResult dropResult = resolvePublishedResourceDrop(payload);
         if (!dropResult.isAvailable()) {
+            if (typedCatalogDrop && "ambiguous_drop_target".equals(dropResult.code())) {
+                return chooseResourceDrop(payload, dropX, dropY);
+            }
+            new Notification("Drop Unavailable", dropResult.spec().reason(), Notification.Type.WARN);
             return false;
         }
-        ReSyncResourceDropCapabilities.DropSpec spec = dropResult.spec();
+        return placeResourceDrop(payload, dropResult.spec(), dropX, dropY);
+        } finally {
+            completeWorkspaceInteraction();
+        }
+    }
+
+    private boolean chooseResourceDrop(ReSyncResourceDragPayload payload, double x, double y) {
+        ReSyncTypedInteractionProjection projection = typedInteractionProjection().orElse(null);
+        if (projection == null) {
+            return false;
+        }
+        List<ReSyncResourceDropCapabilities.DropSpec> choices = ReSyncResourceDropCapabilities.typedChoices(payload, projection);
+        if (choices.isEmpty()) {
+            return false;
+        }
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        FlowGraph droppedGraph = graph;
+        long dragGeneration = studioResourceDragGeneration();
+        boolean[] selected = {false};
+        ItemSelectorWidget[] selector = new ItemSelectorWidget[1];
+        ItemSelectorWidget.Builder builder = new ItemSelectorWidget.Builder(this).usageScope("resource-drop").dismissOnSelect(false)
+            .onClose(() -> {
+                removeNodeItemSelector(selector[0]);
+                if (!selected[0] && dragGeneration == studioResourceDragGeneration()) cancelStudioResourceDrop();
+            });
+        for (ReSyncResourceDropCapabilities.DropSpec choice : choices) {
+            ReSyncTypedInteractionProjection.DropAuthoring authoring = resolvePublishedDropAuthoring(choice);
+            if (authoring == null) continue;
+            builder.addItem(authoring.definition().getDisplayName() + " · " + choice.inputPin(), () -> {
+                selected[0] = true;
+                selector[0].hide();
+                try {
+                    if (dragGeneration != studioResourceDragGeneration()) return;
+                    if (session != activeCoreGraphSession() || droppedGraph != graph
+                        || !typedInteractionProjection().map(current -> current.key().equals(projection.key())
+                            && current.revision() == projection.revision()).orElse(false)
+                        || !placeResourceDrop(payload, choice, x, y)) {
+                        cancelStudioResourceDrop();
+                    }
+                } finally {
+                    completeWorkspaceInteraction();
+                }
+            });
+        }
+        closeNodeItemSelector();
+        nodeItemSelector = builder.build();
+        selector[0] = nodeItemSelector;
+        addDrawableChild(nodeItemSelector);
+        nodeItemSelector.show((int) x, (int) y);
+        awaitStudioResourceDrop();
+        return true;
+    }
+
+    private boolean placeResourceDrop(ReSyncResourceDragPayload payload, ReSyncResourceDropCapabilities.DropSpec spec,
+                                       double dropX, double dropY) {
+        double[] undistorted = unDistortMouse(dropX, dropY);
+        double[] world = screenToWorld(undistorted[0], undistorted[1]);
+        int worldX = (int) world[0];
+        int worldY = (int) world[1];
         ReSyncResourceDropCapabilities.DropTarget dropTarget = spec.target();
         ReSyncTypedInteractionProjection.DropAuthoring dropAuthoring = hasTypedCatalogProjection()
             ? resolvePublishedDropAuthoring(spec) : null;
@@ -3253,7 +3111,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (nodeId == null) {
                 return false;
             }
-            morphStudioResourceIntoNode(widgetCache.get(nodeId));
+            morphStudioResourceIntoNode(nodeId);
             return true;
         }
         captureSnapshot();
@@ -3263,7 +3121,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (nodeId == null) {
                 return false;
             }
-            morphStudioResourceIntoNode(widgetCache.get(nodeId));
+            morphStudioResourceIntoNode(nodeId);
             graph.getConnections().remove(connection);
             FlowConnection incoming = new FlowConnection(connection.getSourceNodeId(), connection.getSourcePin(), nodeId, "flow");
             copyEditorSource(connection, incoming);
@@ -3277,11 +3135,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (nodeId == null) {
             return false;
         }
-        morphStudioResourceIntoNode(widgetCache.get(nodeId));
+        morphStudioResourceIntoNode(nodeId);
         return true;
-        } finally {
-            completeWorkspaceInteraction();
-        }
     }
 
     private ReSyncResourceDropCapabilities.DropResult resolvePublishedResourceDrop(ReSyncResourceDragPayload payload) {
@@ -3626,26 +3481,57 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return selectedNodeIds.stream().anyMatch(this::isEditableNode);
     }
 
-    private void morphStudioResourceIntoNode(FlowNodeWidget widget) {
-        int[] source = takeStudioResourceDragBounds();
-        if (widget == null || source == null) {
+    private void morphStudioResourceIntoNode(String nodeId) {
+        resourceMorph = new ResourceMorph(nodeId, activeCoreGraphSession(), graph, studioResourceDragGeneration());
+        awaitStudioResourceDrop();
+        applyResourceMorph();
+    }
+
+    private void applyResourceMorph() {
+        ResourceMorph morph = resourceMorph;
+        if (morph == null) {
             return;
         }
+        if (morph.dragGeneration() != studioResourceDragGeneration()) {
+            resourceMorph = null;
+            return;
+        }
+        if (morph.session() != activeCoreGraphSession() || morph.session() == null && morph.graph() != graph) {
+            resourceMorph = null;
+            cancelStudioResourceDrop();
+            return;
+        }
+        FlowNodeWidget widget = widgetCache.get(morph.nodeId());
+        if (widget == null) {
+            if (morph.session() != null && !hasPendingCoreMutation(morph.session()) && coreNode(morph.session(), morph.nodeId()) == null) {
+                resourceMorph = null;
+                cancelStudioResourceDrop();
+            }
+            return;
+        }
+        int[] source = studioResourceDragBounds();
+        resourceMorph = null;
+        if (source == null) {
+            return;
+        }
+        widget.snapLayout();
+        double[] targetStart = worldToScreen(widget.getX(), widget.getY());
+        double[] targetEnd = worldToScreen(widget.getX() + widget.getWidth(), widget.getY() + widget.getHeight());
+        morphStudioResourceDragTo((int) Math.round(targetStart[0]), (int) Math.round(targetStart[1]),
+            (int) Math.round(targetEnd[0] - targetStart[0]), (int) Math.round(targetEnd[1] - targetStart[1]));
         double[] startScreen = unDistortMouse(source[0], source[1]);
         double[] endScreen = unDistortMouse(source[0] + source[2], source[1] + source[3]);
         double[] startWorld = screenToWorld(startScreen[0], startScreen[1]);
         double[] endWorld = screenToWorld(endScreen[0], endScreen[1]);
         int sourceWidth = Math.max(1, (int) Math.round(endWorld[0] - startWorld[0]));
         int sourceHeight = Math.max(1, (int) Math.round(endWorld[1] - startWorld[1]));
-        int initialWidth = Math.min(sourceWidth, Math.max(32, Math.round(widget.getWidth() * 0.45f)));
-        int initialHeight = Math.min(sourceHeight, Math.max(12, Math.round(widget.getHeight() * 0.35f)));
         double centerX = (startWorld[0] + endWorld[0]) / 2.0;
         double centerY = (startWorld[1] + endWorld[1]) / 2.0;
-        widget.morphFromBounds(
-            (int) Math.round(centerX - initialWidth / 2.0),
-            (int) Math.round(centerY - initialHeight / 2.0),
-            initialWidth,
-            initialHeight
+        widget.morphResourceFromBounds(
+            (int) Math.round(centerX - sourceWidth / 2.0),
+            (int) Math.round(centerY - sourceHeight / 2.0),
+            sourceWidth,
+            sourceHeight
         );
     }
 
@@ -3668,6 +3554,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private boolean acceptsResource(FlowNodeWidget widget, String pin, ReSyncResourceDragPayload payload) {
+        if (isActiveCoreStudioDocument()) {
+            CoreRepeatableUiProjection.PinEndpoint endpoint = widget.corePinEndpoint(pin);
+            TypeExpr type = corePinType(findNodeId(widget), endpoint != null ? endpoint.pinId() : corePinId(pin));
+            while (type instanceof TypeExpr.OptionalType optional) type = optional.element();
+            if (type instanceof TypeExpr.ResourceType resource) {
+                return resource.resourceType().ownerId().equals("restudio.resync")
+                    && resource.resourceType().localId().equals(payload.type());
+            }
+        }
         String source = widget.getInputOptionsSource(pin);
         if (("server:resync:" + payload.type()).equals(source)) {
             return true;
@@ -3676,7 +3571,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (typeRef == null) {
             return false;
         }
-        if (resourceValueType(payload.type()).equals(typeRef.getTypeId())) {
+        if (Objects.equals(resourceValueType(payload.type()), typeRef.getTypeId())) {
             return true;
         }
         return "resource_reference".equals(typeRef.getTypeId()) && !typeRef.getArguments().isEmpty()
@@ -3866,6 +3761,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private CoreGraphEditorSession coreInteractionSession() {
         CoreGraphEditorSession active = activeCoreGraphSession();
+        if (coreDiscardRequest != null && coreDiscardRequest.session() == active) return null;
         CoreStructuralPreview preview = coreStructuralPreview;
         CoreMutationCommit pending = coreMutationCommitPending;
         if (preview != null && pending == preview.mutation() && preview.graph() == graph && pending.session() == active
@@ -4011,6 +3907,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (session == null) {
             return false;
         }
+        if (hasPendingCoreMutation(session)) {
+            return true;
+        }
         if (ownsCoreGraphSession(session)) {
             return session.dirty();
         }
@@ -4018,12 +3917,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         ReSyncResourceType type = document != null ? ReSyncResourceType.byTypeId(document.type()) : null;
         String id = document != null ? document.id() : session.resource() != null ? session.resource().id() : "";
         if (manager == null || type == null || serverId == null || serverId.isBlank() || id == null || id.isBlank()) {
-            return true;
+            return session.dirty();
         }
         if (manager.isPendingCoreGraphCreationSession(session)) return session.dirty();
         if (manager.isCoreGraphEditorSessionStale(serverId, type, id, session)
             || !manager.isCurrentCoreGraphEditorSession(serverId, type, id, session)) {
-            return true;
+            return session.dirty();
         }
         return manager.isCoreGraphEditorSessionDirty(serverId, type, id, session);
     }
@@ -4735,6 +4634,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             GraphRenderIndex overlay = buildGraphRenderIndex(new GraphRenderSnapshot(graph, graphRenderMutationVersion,
                 0L, coreProjectionGeneration, coreTopologyChecksum, nodeSnapshots, connectionSnapshots));
+            preparePreviewPinConnections(overlay, hiddenGroups);
             coreStructuralPreview = new CoreStructuralPreview(mutation, graph, addedNodes, removedNodes,
                 addedWidgets, removedWidgets, previousConnections, targets, coreStructuralPreview.selection(),
                 hiddenGroups, overlay, startedAtNanos);
@@ -7492,26 +7392,40 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return changed;
     }
 
-    private boolean coreSetLiteralInput(String nodeId, String pinName, String value, ReSyncResourceDragPayload payload) {
+    private boolean coreSetLiteralInput(String nodeId, String pinName, ReSyncResourceDragPayload payload) {
         CoreGraphEditorSession session = activeCoreGraphSession();
         GraphNode node = coreNode(session, nodeId);
         NodeInstanceId identity = coreNodeId(nodeId);
-        PinId pinId = corePinId(pinName);
+        FlowNodeWidget widget = widgetCache.get(nodeId);
+        CoreRepeatableUiProjection.PinEndpoint endpoint = widget != null ? widget.corePinEndpoint(pinName) : null;
+        PinId pinId = endpoint != null ? endpoint.pinId() : corePinId(pinName);
         if (session == null || node == null || identity == null || pinId == null) {
             return false;
         }
-        PinValue previous = node.values().get(pinId);
-        if (previous == null || previous.value().state() != TypedValue.State.LOCATOR || previous.value().locator() == null
-            || payload == null || payload.id() == null || payload.id().isBlank()) {
+        RepeatableGroupId group = endpoint != null && endpoint.elementId() != null ? corePinRepeatableGroup(nodeId, pinId) : null;
+        PinValue previous = group != null ? coreRepeatableValue(node, group, pinId, endpoint.elementId()) : node.values().get(pinId);
+        TypeExpr type = corePinType(nodeId, pinId);
+        if (type == null || payload == null || !acceptsResource(widget, pinName, payload)) {
             return false;
         }
         try {
-            ServerResourceLocator locator = new ServerResourceLocator(previous.value().locator().serverId(),
-                previous.value().locator().type(), payload.id(), previous.value().locator().unknown());
-            TypedValue replacement = new TypedValue(previous.value().type(), TypedValue.State.LOCATOR,
-                previous.value().variantId(), null, locator, previous.value().unknown());
-            return commitCoreMutation("Resource Input", current -> {
-                current.setNodeValue(identity, new PinValue(pinId, replacement, previous.unknown()));
+            TypeReference resource = coreResourceType(type);
+            if (resource == null) return false;
+            Map<String, Object> locator = Map.of("serverId", session.resource().serverId().canonicalText(),
+                "type", Map.of("ownerId", resource.ownerId(), "localId", resource.localId()), "id", payload.id());
+            TypedValue replacement = coreTypedValue(previous != null ? previous.value() : TypedValue.absent(type),
+                locator, session.resource().serverId());
+            if (replacement == null) return false;
+            NodeWidget.NodeValueMutation mutation = new NodeWidget.NodeValueMutation(UUID.randomUUID(), identity, pinId,
+                endpoint != null ? endpoint.elementId() : null, locator, false, replacement);
+            return commitCoreStructuralMutation("Resource Input", current -> {
+                if (group != null) {
+                    if (!applyCoreRepeatableValue(current, mutation, group, replacement)) return false;
+                } else {
+                    current.setNodeValue(identity, new PinValue(pinId, replacement, previous != null ? previous.unknown() : OpaqueData.empty()));
+                }
+                current.setConnections(coreGraphDocument(current).connections().stream()
+                    .filter(connection -> !coreConnectionEndpointMatches(connection.target(), nodeId, pinName)).toList());
                 return true;
             }, identity.canonicalText());
         } catch (RuntimeException exception) {
@@ -7904,6 +7818,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         fitViewportToBounds(renderIndex.worldBounds, graphFitRect());
+        zoomLevel = targetZoomLevel;
+        panX = targetPanX;
+        panY = targetPanY;
         initialViewportFitPending = false;
         graphViewport().completeInitialFit();
         ReSyncFlowClient.traceLifecycle(serverId, "viewport_fit_applied", "serverId", serverId, "resourceKey",
@@ -7967,9 +7884,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         targetZoomLevel = fitZoom;
         targetPanX = (viewportCenterX - width / 2.0F) / fitZoom - centerX + width / 2.0F;
         targetPanY = (viewportCenterY - height / 2.0F) / fitZoom - centerY + height / 2.0F;
-        zoomLevel = targetZoomLevel;
-        panX = targetPanX;
-        panY = targetPanY;
         isZoomingToMouse = false;
     }
 
@@ -9981,6 +9895,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected boolean discardStudioDocumentForClose(StudioDocument document) {
+        if (studioMode && document != null && document.coreSession() != null && document.coreSession().baselineRevision() > 0L) {
+            requestCoreDiscard(document, true);
+            return false;
+        }
         if (document != null && document == activeStudioDocument && document.view() == null
             && document.coreSession() == null && document.graph() != null) {
             retireWorkspaceCaptureForDiscard();
@@ -9989,7 +9907,93 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return false;
             }
         }
-        return super.discardStudioDocumentForClose(document);
+        boolean discarded = super.discardStudioDocumentForClose(document);
+        if (discarded && document != null && document.coreSession() != null) {
+            discardQueuedCoreEdits(document.coreSession());
+        }
+        return discarded;
+    }
+
+    private void requestCoreDiscard(StudioDocument document, boolean close) {
+        if (coreDiscardRequest != null) return;
+        if (document != activeStudioDocument) selectStudioDocument(document.key());
+        StudioDocument current = findStudioDocument(document.key());
+        CoreGraphEditorSession session = current != null ? current.coreSession() : null;
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient client = manager != null ? manager.existingFlowClient(serverId) : null;
+        if (current != activeStudioDocument || session == null || client == null || !client.isConnectedState()
+            || !catalogAuthorityAllowsWorkspacePublication() || session.baselineRevision() == 0L) {
+            new Notification("Discard Unavailable", "Reconnect And Wait For The Resource To Load Before Discarding", Notification.Type.WARN);
+            return;
+        }
+        discardQueuedCoreEdits(session);
+        CoreWorkspaceDocument baseline = new CoreWorkspaceDocument(session.baselineGraphDocument(), session.baselineFunctionSourceDocument());
+        coreDiscardRequest = new CoreDiscardRequest(current, session, CoreGraphUiProjection.EditorSnapshot.capture(session), baseline, close);
+        coreDiscardStarted = false;
+        FrameSchedule.request();
+    }
+
+    private void finishCoreDiscard(CoreDiscardRequest request, CoreGraphLiveWorkspace.DiscardResult result) {
+        if (coreDiscardRequest != request) return;
+        coreDiscardRequest = null;
+        coreDiscardStarted = false;
+        if (!result.discarded()) {
+            new Notification("Discard Failed", result.message(), Notification.Type.ERROR);
+            return;
+        }
+        StudioDocument current = findStudioDocument(request.document().key());
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(request.document().type());
+        if (!isWorkspaceLifecycleActive() || current == null || current.coreSession() != request.session() || manager == null
+            || !manager.ownsCoreGraphEditorSession(serverId, type, current.id(), request.session())
+            || !manager.discardCoreGraphSession(serverId, type, current.id())) {
+            new Notification("Discard Failed", "The Editor Changed While Discarding. Reload The Resource", Notification.Type.ERROR);
+            return;
+        }
+        try {
+            CoreGraphEditorSession session = request.session();
+            synchronized (session) {
+                CoreWorkspaceDocument baseline = new CoreWorkspaceDocument(session.graphDocument(), session.functionSourceDocument());
+                if (result.document() != null && !session.applyWorkspaceEdit(
+                    CoreGraphEditorSession.prepareWorkspaceEdit(baseline, baseline, result.document()))) {
+                    throw new IllegalStateException("The Workspace Changed While Discarding");
+                }
+            }
+        } catch (RuntimeException failure) {
+            new Notification("Discard Failed", "The Saved Resource Changed. Reload Before Trying Again", Notification.Type.ERROR);
+            refreshCoreProjection();
+            return;
+        }
+        clearStudioDiscardPrompt(current.key());
+        if (request.close()) {
+            TabsManager.Tab tab = findStudioTab(current.key(), studioTabsManager.getTabs());
+            if (tab != null) studioTabsManager.removeTabConfirmed(studioTabsManager.getTabs().indexOf(tab));
+        } else {
+            refreshCoreProjection();
+            resetGraphEditorState(false);
+            syncStudioDocumentTabs();
+            updateStudioTabStates();
+        }
+    }
+
+    private void discardQueuedCoreEdits(CoreGraphEditorSession session) {
+        coreMutationQueue.removeIf(command -> {
+            if (command.session() != session) return false;
+            rejectUnstartedCoreMutation(command);
+            return true;
+        });
+        coreDeferredSaves.removeIf(save -> {
+            if (save.session() != session) return false;
+            DesignerSaveNotifications.detachResumable(save.ticket());
+            return true;
+        });
+        if (coreMutationCommitPending != null && coreMutationCommitPending.session() == session) {
+            rejectUnstartedCoreMutation(coreMutationCommitPending.command());
+            restoreCoreStructuralPreview(coreMutationCommitPending, false);
+            coreMutationCommitPending = null;
+            invalidateCoreProjectionRequests();
+            if (!startNextCoreMutation()) dispatchDeferredCoreSaves();
+        }
     }
 
     private void retireWorkspaceCaptureForDiscard() {
@@ -10016,6 +10020,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected void discardStudioDocument(StudioDocument document) {
+        if (studioMode && document != null && document.coreSession() != null && document.coreSession().baselineRevision() > 0L) {
+            requestCoreDiscard(document, false);
+            return;
+        }
         if (deferWorkspaceMutation(() -> discardStudioDocument(document))) {
             return;
         }
@@ -10026,6 +10034,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 coreOperationUnavailable("Discard");
                 return;
             }
+            discardQueuedCoreEdits(document.coreSession());
             if (document == activeStudioDocument) {
                 refreshCoreProjection();
                 resetGraphEditorState(false);
@@ -11536,76 +11545,61 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (graph.getNodes() == null || graph.getNodes().isEmpty()) {
             return;
         }
-        Map<String, List<String>> predecessors = new HashMap<>();
-        for (String nodeId : graph.getNodes().keySet()) {
-            predecessors.put(nodeId, new ArrayList<>());
+        List<String> nodeIds = new ArrayList<>(graph.getNodes().keySet());
+        sortOrganizeNodes(nodeIds, graph.getNodes(), this::organizeSortPriority);
+        List<GraphLayout.Node> nodes = new ArrayList<>();
+        int minX = Integer.MAX_VALUE;
+        int minY = Integer.MAX_VALUE;
+        for (String nodeId : nodeIds) {
+            FlowNode node = graph.getNodes().get(nodeId);
+            FlowNodeWidget widget = widgetCache.get(nodeId);
+            if (node == null || widget == null) {
+                continue;
+            }
+            minX = Math.min(minX, (int) Math.round(node.getX()));
+            minY = Math.min(minY, (int) Math.round(node.getY()));
+            String flowInput = widget.getVisibleInputPins().stream()
+                .filter(pin -> widget.getPinKind(pin, true) == NodeDefinition.PinType.FLOW).findFirst().orElse(null);
+            String flowOutput = widget.getVisibleOutputPins().stream()
+                .filter(pin -> widget.getPinKind(pin, false) == NodeDefinition.PinType.FLOW).findFirst().orElse(null);
+            boolean execution = flowInput != null || flowOutput != null;
+            PinPoint anchor = execution ? pinPoint(widget, flowInput != null ? flowInput : flowOutput, flowInput != null) : null;
+            int offset = anchor != null ? (int) Math.round(anchor.y() - widget.getY()) : 0;
+            nodes.add(new GraphLayout.Node(nodeId, widget.getWidth(), widget.getHeight(), execution, offset));
         }
+        if (nodes.isEmpty()) {
+            return;
+        }
+        List<GraphLayout.Edge> edges = new ArrayList<>();
         if (graph.getConnections() != null) {
             for (FlowConnection connection : graph.getConnections()) {
                 if (connection == null) {
                     continue;
                 }
-                if (!graph.getNodes().containsKey(connection.getSourceNodeId()) || !graph.getNodes().containsKey(connection.getTargetNodeId())) {
+                String sourceId = editorSourceNodeId(connection);
+                FlowNodeWidget source = widgetCache.get(sourceId);
+                FlowNodeWidget target = widgetCache.get(connection.getTargetNodeId());
+                if (source == null || target == null) {
                     continue;
                 }
-                predecessors.computeIfAbsent(connection.getTargetNodeId(), ignored -> new ArrayList<>()).add(connection.getSourceNodeId());
+                String sourcePin = coreConnectionViewPin(source, editorSourcePin(connection), connection, true);
+                PinPoint start = sourceOutputPoint(connection);
+                PinPoint end = targetInputPoint(connection);
+                edges.add(new GraphLayout.Edge(sourceId, connection.getTargetNodeId(),
+                    source.getPinKind(sourcePin, false) == NodeDefinition.PinType.FLOW,
+                    start != null ? start.y() - source.getY() : 0,
+                    end != null ? end.y() - target.getY() : 0,
+                    start != null ? start.x() - source.getX() : 0,
+                    end != null ? end.x() - target.getX() : 0));
             }
         }
-
-        Map<String, Integer> layers = new HashMap<>();
-        for (String nodeId : graph.getNodes().keySet()) {
-            computeOrganizeLayer(nodeId, predecessors, layers, new HashSet<>());
-        }
-
-        Map<Integer, List<String>> layerNodes = new LinkedHashMap<>();
-        int maxLayer = 0;
-        for (Map.Entry<String, Integer> entry : layers.entrySet()) {
-            int layer = Math.max(0, entry.getValue());
-            maxLayer = Math.max(maxLayer, layer);
-            layerNodes.computeIfAbsent(layer, ignored -> new ArrayList<>()).add(entry.getKey());
-        }
-        for (int layer = 0; layer <= maxLayer; layer++) {
-            layerNodes.computeIfAbsent(layer, ignored -> new ArrayList<>());
-        }
-
-        int minX = Integer.MAX_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int maxWidth = 0;
-        for (Map.Entry<String, FlowNode> entry : graph.getNodes().entrySet()) {
-            FlowNode node = entry.getValue();
-            FlowNodeWidget widget = widgetCache.get(entry.getKey());
-            if (node == null) {
-                continue;
-            }
-            minX = Math.min(minX, (int) Math.round(node.getX()));
-            minY = Math.min(minY, (int) Math.round(node.getY()));
-            if (widget != null) {
-                maxWidth = Math.max(maxWidth, widget.getWidth());
-            }
-        }
-        if (minX == Integer.MAX_VALUE) {
-            minX = (int) screenToWorld(width / 2.0, height / 2.0)[0];
-            minY = (int) screenToWorld(width / 2.0, height / 2.0)[1];
-        }
-
-        int xSpacing = Math.max(280, maxWidth + 120);
-        int ySpacing = 48;
         Map<String, NodePosition> positions = new LinkedHashMap<>();
-        for (int layer = 0; layer <= maxLayer; layer++) {
-            List<String> nodes = layerNodes.getOrDefault(layer, new ArrayList<>());
-            sortOrganizeNodes(nodes, graph.getNodes(), this::organizeSortPriority);
-            int y = minY;
-            for (String nodeId : nodes) {
-                FlowNode node = graph.getNodes().get(nodeId);
-                FlowNodeWidget widget = widgetCache.get(nodeId);
-                if (node == null || widget == null || !isEditableNode(nodeId)) {
-                    continue;
-                }
-                int x = minX + layer * xSpacing;
-                if (roundedGraphRenderPositionChanged(widget.getX(), widget.getY(), x, y)) {
-                    positions.put(nodeId, new NodePosition(x, y));
-                }
-                y += widget.getHeight() + ySpacing;
+        for (Map.Entry<String, GraphLayout.Position> entry : GraphLayout.arrange(nodes, edges, minX, minY, WIRE_OUT_OFFSET).entrySet()) {
+            FlowNodeWidget widget = widgetCache.get(entry.getKey());
+            GraphLayout.Position position = entry.getValue();
+            if (isEditableNode(entry.getKey())
+                && roundedGraphRenderPositionChanged(widget.getX(), widget.getY(), position.x(), position.y())) {
+                positions.put(entry.getKey(), new NodePosition(position.x(), position.y()));
             }
         }
         if (positions.isEmpty()) {
@@ -11650,26 +11644,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private static double organizeCoordinate(FlowNode node, boolean horizontal) {
         return node == null ? Double.POSITIVE_INFINITY : horizontal ? node.getX() : node.getY();
-    }
-
-    private int computeOrganizeLayer(String nodeId, Map<String, List<String>> predecessors, Map<String, Integer> layers, Set<String> visiting) {
-        Integer existing = layers.get(nodeId);
-        if (existing != null) {
-            return existing;
-        }
-        if (!visiting.add(nodeId)) {
-            return 0;
-        }
-        int layer = 0;
-        for (String predecessor : predecessors.getOrDefault(nodeId, new ArrayList<>())) {
-            if (predecessor == null || predecessor.equals(nodeId)) {
-                continue;
-            }
-            layer = Math.max(layer, computeOrganizeLayer(predecessor, predecessors, layers, visiting) + 1);
-        }
-        visiting.remove(nodeId);
-        layers.put(nodeId, layer);
-        return layer;
     }
 
     private int organizeSortPriority(String nodeId) {
@@ -11833,6 +11807,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     public void removed() {
         graphPaint.clear();
+        wirePreview.releasePaint();
+        graphHoverStamp = null;
+        hoveredPin = null;
+        hoveredWire = null;
+        wireHoverColors.clear();
+        hoveredInsertion = null;
+        hoveredCompatibility = null;
+        resourceMorph = null;
         preparedGraphNodes = List.of();
         preparedStudioView = null;
         runCleanup(this::closeItemComponentEditor, this::closeLifecycle, this::cleanupCoreWidgetTopology, super::removed);
@@ -11957,7 +11939,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         applyWorkspaceAwarenessPublicationResult();
         drainWorkspaceAwareness();
-        if (!client.isConnectedState() || !catalogAuthorityAllowsWorkspacePublication()) {
+        if (!client.isCatalogReady() || !catalogAuthorityAllowsWorkspacePublication()) {
+            if (coreDiscardRequest != null) {
+                if (coreDiscardStarted && coreLiveWorkspace != null) closeCoreLiveWorkspace();
+                else finishCoreDiscard(coreDiscardRequest, new CoreGraphLiveWorkspace.DiscardResult(false,
+                    "Reconnect Before Discarding Live Changes", null));
+            }
             applyWorkspaceDragPositions(delta);
             return true;
         }
@@ -11976,6 +11963,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return true;
             }
         }
+        if (coreDiscardRequest != null && !coreDiscardStarted) {
+            CoreDiscardRequest discard = coreDiscardRequest;
+            if (discard.session() != session || !coreLiveWorkspace.discard(discard.expected(), discard.baseline(),
+                result -> finishCoreDiscard(discard, result))) {
+                coreDiscardRequest = null;
+                new Notification("Discard Failed", "The Workspace Changed. Reload Before Trying Again", Notification.Type.ERROR);
+            } else {
+                coreDiscardStarted = true;
+            }
+        }
         publishWorkspaceAwareness(client, mouseX, mouseY, System.currentTimeMillis());
         applyWorkspaceDragPositions(delta);
         if (coreMutationCommitPending != null || !coreMutationQueue.isEmpty() || catalogRefresh != null
@@ -11988,7 +11985,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             if (!coreLiveWorkspace.current(prepared)) {
                 coreLiveWorkspace.discard(prepared);
             } else {
-                if (!prepared.failure().isEmpty()) {
+                if (coreLiveWorkspace.discarding()) {
+                    coreLiveWorkspace.accept(prepared);
+                    if (activeCoreGraphSession() != session || coreLiveWorkspace == null) return true;
+                } else if (!prepared.failure().isEmpty()) {
                     coreLiveWorkspace.accept(prepared);
                     new Notification("Live Updates Paused", prepared.failure() + ". Your local changes are retained.", Notification.Type.ERROR);
                 } else if (prepared.edit() == null && prepared.latest() != null) {
@@ -12922,15 +12922,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     public JsonObject collaborationAnchor(int mouseX, int mouseY) {
-        if (!isWorkspaceGraphView()) return null;
-        ItemSelectorWidget selector = activeWorkspaceSelector();
-        if (CollaborationPresentation.hit(workspaceScreen(), mouseX, mouseY, selector) != null
-            || selector != null && selector.isMouseOver(mouseX, mouseY)) return null;
+        if (!isWorkspaceGraphView() || !graphCursorArea(mouseX, mouseY)) return null;
         GraphEditorScreen editor = workspaceEditor();
-        double[] undistorted = editor.unDistortMouse(mouseX, mouseY);
-        double[] world = editor.targetScreenToWorld(undistorted[0], undistorted[1]);
-        if (!Double.isFinite(world[0]) || !Double.isFinite(world[1])
-            || Math.abs(world[0]) > 1_000_000_000 || Math.abs(world[1]) > 1_000_000_000) return null;
+        Screen.Point local = editor.pointFrom(this, mouseX, mouseY);
+        if (editor != this && !editor.graphCursorArea(local.x(), local.y())) return null;
+        ItemSelectorWidget selector = activeWorkspaceSelector();
+        if (CollaborationPresentation.hit(editor, local.x(), local.y(), selector) != null
+            || selector != null && selector.isMouseOver(local.x(), local.y())) return null;
+        double[] world = editor.screenToWorld(local.x(), local.y());
+        if (!validGraphPointer(world[0], world[1])) return null;
         JsonObject anchor = new JsonObject();
         anchor.addProperty("space", "graph");
         anchor.addProperty("x", world[0]);
@@ -12941,13 +12941,34 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     public CollaborationPresentation.Pointer collaborationAnchorPosition(JsonObject anchor) {
         if (!isWorkspaceGraphView() || anchor == null || !"graph".equals(stringValue(anchor.get("space")))) return null;
-        double x = numberValue(anchor.get("x"), Double.NaN);
-        double y = numberValue(anchor.get("y"), Double.NaN);
-        if (!Double.isFinite(x) || !Double.isFinite(y) || Math.abs(x) > 1_000_000_000 || Math.abs(y) > 1_000_000_000) return null;
-        double[] point = workspaceEditor().worldToScreen(x, y);
+        CollaborationPresentation.Pointer point = graphCursorPoint(workspaceEditor(), numberValue(anchor.get("x"), Double.NaN),
+            numberValue(anchor.get("y"), Double.NaN));
+        return point != null && graphCursorArea(point.x(), point.y()) ? point : null;
+    }
+
+    private static boolean validGraphPointer(double x, double y) {
+        return Math.abs(x) <= 1_000_000_000 && Math.abs(y) <= 1_000_000_000;
+    }
+
+    private CollaborationPresentation.Pointer graphCursorPoint(GraphEditorScreen editor, double x, double y) {
+        if (!validGraphPointer(x, y)) return null;
+        double[] point = editor.worldToScreen(x, y);
         if (!Double.isFinite(point[0]) || !Double.isFinite(point[1])
             || Math.abs(point[0]) > Integer.MAX_VALUE || Math.abs(point[1]) > Integer.MAX_VALUE) return null;
-        return new CollaborationPresentation.Pointer((int) Math.round(point[0]), (int) Math.round(point[1]));
+        int graphX = (int) Math.round(point[0]);
+        int graphY = (int) Math.round(point[1]);
+        if (editor != this && !editor.graphCursorArea(graphX, graphY)) return null;
+        Screen.Point local = pointFrom(editor, graphX, graphY);
+        return new CollaborationPresentation.Pointer(local.x(), local.y());
+    }
+
+    @Override
+    public boolean graphCursorArea(int x, int y) {
+        if (studioMode && activeStudioDocument == null) return false;
+        int left = viewportFitLeft();
+        int top = viewportFitTop();
+        return x >= left && x < Math.min(width, left + viewportFitWidth())
+            && y >= top && y < Math.min(height, top + viewportFitHeight());
     }
 
     private GraphEditorScreen activeWorkspaceEditor() {
@@ -13835,7 +13856,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void completeWorkspaceInteraction() {
         completeWorkspaceMutation();
-        workspaceAwarenessSurfaceVersion++;
     }
 
     protected final void completeQueuedWorkspaceMutation() {
@@ -14129,6 +14149,37 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return graphRenderConnectionSnapshot(connection, widgetCache);
     }
 
+    private void preparePreviewPinConnections(GraphRenderIndex overlay, Set<WireRenderGroup> hidden) {
+        Set<String> nodeIds = new LinkedHashSet<>(overlay.groupsByNode.keySet());
+        hidden.forEach(group -> nodeIds.addAll(group.nodeIds));
+        for (String nodeId : nodeIds) {
+            List<WireRenderGroup> groups = new ArrayList<>(graphRenderIndex.groupsByNode.getOrDefault(nodeId, List.of()));
+            groups.removeAll(hidden);
+            groups.addAll(overlay.groupsByNode.getOrDefault(nodeId, List.of()));
+            Set<String> inputs = new HashSet<>();
+            Set<String> outputs = new HashSet<>();
+            FlowNodeWidget widget = widgetCache.get(nodeId);
+            for (WireRenderGroup group : groups) {
+                for (FlowConnection connection : group.connections) {
+                    if (nodeId.equals(editorSourceNodeId(connection))) {
+                        String pin = coreConnectionViewPin(widget, editorSourcePin(connection), connection, true);
+                        if (pin != null) {
+                            outputs.add(pin);
+                        }
+                    }
+                    if (nodeId.equals(connection.getTargetNodeId())) {
+                        String pin = coreConnectionViewPin(widget, connection.getTargetPin(), connection, false);
+                        if (pin != null) {
+                            inputs.add(pin);
+                        }
+                    }
+                }
+            }
+            overlay.connectedInputs.put(nodeId, Set.copyOf(inputs));
+            overlay.connectedOutputs.put(nodeId, Set.copyOf(outputs));
+        }
+    }
+
     private GraphRenderConnectionSnapshot graphRenderConnectionSnapshot(FlowConnection connection,
                                                                           Map<String, FlowNodeWidget> widgets) {
         if (connection == null) {
@@ -14141,7 +14192,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         String sourceViewPin = coreConnectionViewPin(sourceWidget, editorPin, connection, true);
         String targetViewPin = coreConnectionViewPin(targetWidget, connection.getTargetPin(), connection, false);
         return new GraphRenderConnectionSnapshot(connection, safeString(connection.getSourceNodeId()), safeString(connection.getSourcePin()),
-            editorNodeId, sourceViewPin, safeString(connection.getTargetNodeId()), safeString(connection.getTargetPin()),
+            editorNodeId, sourceViewPin, safeString(connection.getTargetNodeId()), safeString(connection.getTargetPin()), targetViewPin,
             pinPoint(sourceWidget, sourceViewPin, false), pinPoint(targetWidget, targetViewPin, true),
             sourceWidget != null && sourceWidget.getPinKind(sourceViewPin, false) == NodeDefinition.PinType.DATA,
             targetWidget != null ? targetWidget.getX() : Double.MAX_VALUE,
@@ -14202,15 +14253,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void publishWorkspaceAwareness(ReSyncFlowClient client, int mouseX, int mouseY, long now) {
-        if (mouseX != workspaceAwarenessMouseX || mouseY != workspaceAwarenessMouseY) {
-            workspaceAwarenessMouseX = mouseX;
-            workspaceAwarenessMouseY = mouseY;
-            workspaceAwarenessPointerVersion++;
-        }
-        boolean keepalive = now - lastWorkspaceAwarenessAt >= 500L;
-        if (workspaceAwarenessPublicationInFlight || !keepalive && now - lastWorkspaceAwarenessCaptureAt < 35L) {
+        if (workspaceAwarenessPublicationInFlight) return;
+        long nextCapture = lastWorkspaceAwarenessCaptureAt + WORKSPACE_AWARENESS_INTERVAL_MS;
+        if (now < nextCapture) {
+            FrameSchedule.deadline(nextCapture);
             return;
         }
+        boolean keepalive = now - lastWorkspaceAwarenessAt >= WORKSPACE_AWARENESS_KEEPALIVE_MS;
         GraphEditorScreen editor = activeWorkspaceEditor();
         if (editor == null) {
             return;
@@ -14222,16 +14271,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         ItemSelectorWidget selector = activeWorkspaceSelector();
-        Widget pointerTarget = CollaborationPresentation.hit(screen, mouseX, mouseY, selector);
-        boolean graphPointer = isWorkspaceGraphView() && pointerTarget == null && (selector == null || !selector.isMouseOver(mouseX, mouseY));
+        Screen.Point local = screen.pointFrom(this, mouseX, mouseY);
+        boolean available = ScreenManager.getInstance().isRenderingPointerAvailable()
+            && CollaborationPresentation.isPointerPublic(this, mouseX, mouseY);
+        JsonObject graphPointer = available && CollaborationPresentation.isPointerPublic(screen, local.x(), local.y())
+            ? collaborationAnchor(mouseX, mouseY) : null;
         JsonObject state = new JsonObject();
         if (isWorkspaceGraphView()) {
-            addGraphWorkspaceAwareness(state, editor, mouseX, mouseY, graphPointer);
+            addGraphWorkspaceAwareness(state, editor, graphPointer);
         }
-        addDesignerWorkspaceAwareness(state, screen, editor, selector, mouseX, mouseY, graphPointer);
+        addDesignerWorkspaceAwareness(state, screen, editor, selector, available ? local.x() : -1, available ? local.y() : -1, graphPointer != null);
         WorkspaceAwarenessPublicationJob job = new WorkspaceAwarenessPublicationJob(workspacePublicationGeneration,
-            workspaceType, workspaceResourceId, workspaceAwarenessPointerVersion, workspaceAwarenessSurfaceVersion,
-            state, lastWorkspaceAwarenessState, lastWorkspaceAwareness, keepalive, client);
+            workspaceType, workspaceResourceId, state, lastWorkspaceAwarenessState, keepalive, client);
         workspaceAwarenessPublicationInFlight = true;
         try {
             WORKSPACE_PUBLICATIONS.execute(() -> prepareWorkspaceAwarenessPublication(job));
@@ -14241,7 +14292,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    private void addGraphWorkspaceAwareness(JsonObject state, GraphEditorScreen editor, int mouseX, int mouseY, boolean graphPointer) {
+    private void addGraphWorkspaceAwareness(JsonObject state, GraphEditorScreen editor, JsonObject graphPointer) {
         double[] center = editor.targetScreenToWorld(editor.width / 2.0, editor.height / 2.0);
         JsonArray camera = new JsonArray();
         camera.add(center[0]);
@@ -14251,12 +14302,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         JsonArray selected = new JsonArray();
         editor.selectedNodeIds.stream().sorted().forEach(selected::add);
         state.add("selectedNodeIds", selected);
-        state.addProperty("graphPointer", graphPointer);
-        double[] undistorted = editor.unDistortMouse(mouseX, mouseY);
-        double[] world = editor.targetScreenToWorld(undistorted[0], undistorted[1]);
-        if (graphPointer) {
-            state.addProperty("x", world[0]);
-            state.addProperty("y", world[1]);
+        state.addProperty("graphPointer", graphPointer != null);
+        if (graphPointer != null) {
+            state.add("x", graphPointer.get("x"));
+            state.add("y", graphPointer.get("y"));
         }
         if (editor.movingSelectedNodes) {
             JsonObject positions = new JsonObject();
@@ -14271,13 +14320,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             state.add("nodePositions", positions);
         }
-        if (graphPointer && editor.dragState.isDragging && editor.dragState.sourceNodeId != null && editor.dragState.sourcePin != null) {
+        if (graphPointer != null && editor.dragState.isDragging && editor.dragState.sourceNodeId != null && editor.dragState.sourcePin != null) {
             JsonObject wire = new JsonObject();
             wire.addProperty("sourceNodeId", editor.dragState.sourceNodeId);
             wire.addProperty("sourcePin", editor.dragState.sourcePin);
             wire.addProperty("sourceIsInput", editor.dragState.sourceIsInput);
-            wire.addProperty("x", world[0]);
-            wire.addProperty("y", world[1]);
+            wire.add("x", graphPointer.get("x"));
+            wire.add("y", graphPointer.get("y"));
             state.add("wire", wire);
         }
     }
@@ -14291,7 +14340,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (presentation.has("selector") && selector == editor.nodeItemSelector && isWorkspaceGraphView()) {
             JsonObject selectorState = presentation.getAsJsonObject("selector");
             if (!selectorState.has("anchorPath")) {
-                double[] world = editor.targetScreenToWorld(selector.getX(), selector.getY());
+                double[] world = editor.screenToWorld(selector.getX(), selector.getY());
                 selectorState.addProperty("graphX", world[0]);
                 selectorState.addProperty("graphY", world[1]);
             }
@@ -14346,16 +14395,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         WorkspaceAwarenessPublicationResult result;
         try {
-            boolean compact = job.client().workspaceSnapshotsAvailable();
-            boolean unchanged = job.previousState() != null && job.previousState().equals(job.state());
-            String signature = compact ? unchanged ? job.previousSignature() : "compact:" + ++workspaceCompactSequence
-                : workspaceAwarenessSignature(job.state(), job.previousState(), job.previousSignature());
-            boolean publish = job.keepalive() || !unchanged;
+            boolean publish = job.keepalive() || workspaceAwarenessChanged(job.state(), job.previousState());
             if (publish) {
                 if (job.generation() != workspacePublicationGeneration) {
                     return;
                 }
-                if (compact) {
+                if (job.client().workspaceSnapshotsAvailable()) {
                     WorkspacePresence presence = workspacePresence(job.client(), job.generation(), job.type(), job.resourceId());
                     if (presence == null) return;
                     presence.publication.publish(job.state(), 0, 0, false).whenComplete((ignored, failure) -> {
@@ -14366,18 +14411,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 } else job.client().publishWorkspaceAwareness(job.type(), job.resourceId(), job.state());
             }
             result = new WorkspaceAwarenessPublicationResult(job.generation(), job.type(), job.resourceId(),
-                job.pointerVersion(), job.surfaceVersion(), job.state(), signature, publish, false);
+                job.state(), publish, false);
         } catch (RuntimeException exception) {
             result = new WorkspaceAwarenessPublicationResult(job.generation(), job.type(), job.resourceId(),
-                job.pointerVersion(), job.surfaceVersion(), job.previousState(), job.previousSignature(), false, true);
+                job.previousState(), false, true);
         }
         if (job.generation() == workspacePublicationGeneration) {
             if (workspaceAwarenessPublicationResult.compareAndSet(null, result)) FrameSchedule.request();
         }
     }
 
-    static String workspaceAwarenessSignature(JsonObject state, JsonObject previous, String signature) {
-        return previous != null && previous.equals(state) ? signature : GSON.toJson(state);
+    static boolean workspaceAwarenessChanged(JsonObject state, JsonObject previous) {
+        return !Objects.equals(state, previous);
     }
 
     private WorkspacePresence workspacePresence(ReSyncFlowClient client, long generation, String type, String id) {
@@ -14427,13 +14472,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 if (input.generation() == workspacePublicationGeneration && client != null) {
                     WorkspacePresence presence = workspacePresence(client, input.generation(), awareness.type(), awareness.resourceId());
                     if (presence != null) {
-                        snapshots = presence.revision;
+                        WorkspaceCatalog catalog = presence.catalog;
+                        snapshots = catalog.revision();
                         frame = presence.reader.frame(awareness.state(), awareness.updatedAt(), id -> {
-                            CollaborationService.Snapshot value = presence.snapshots.get(awareness.authorSessionId() + '\u0000' + id);
+                            CollaborationService.Snapshot value = catalog.values().get(awareness.authorSessionId() + '\u0000' + id);
                             return value == null ? null : new CollaborationPresentation.Payload(value, value.payload(), value.bytes());
                         });
                         domain = presence.domain(input.previous(), frame);
-                        resolved = new ReSyncWorkspaceClient.Awareness(awareness.type(), awareness.resourceId(), awareness.authorSessionId(), awareness.author(), domain.state(), awareness.updatedAt());
+                        resolved = awareness.withState(domain.state());
                     }
                 }
             } catch (RuntimeException unavailable) {
@@ -14448,7 +14494,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             long revision = snapshots;
             synchronized (workspaceUpdateLock) { workspaceFrameInputs.remove(awareness.authorSessionId(), input); }
             ScreenManager.getInstance().execute(() -> {
-                if (input.generation() != workspacePublicationGeneration || workspaceAwareness.get(awareness.authorSessionId()) != awareness) {
+                ReSyncWorkspaceClient.Awareness current = workspaceAwareness.get(awareness.authorSessionId());
+                WorkspacePresence presence = workspacePresence;
+                if (input.generation() != workspacePublicationGeneration || current == null || presence == null
+                        || revision != presence.catalog.revision()
+                        || current != awareness && (prepared == null || !sameWorkspaceSurface(awareness, current))) {
                     if (prepared != null) prepared.close();
                     return;
                 }
@@ -14473,13 +14523,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (result.failed() || !workspaceType.equals(result.type()) || !workspaceResourceId.equals(result.resourceId())) {
             return;
         }
-        workspacePublishedAwarenessPointerVersion = result.pointerVersion();
-        workspacePublishedAwarenessSurfaceVersion = result.surfaceVersion();
         lastWorkspaceAwarenessState = result.state();
-        lastWorkspaceAwareness = result.signature();
         if (result.published()) {
             lastWorkspaceAwarenessAt = System.currentTimeMillis();
         }
+        FrameSchedule.deadline(lastWorkspaceAwarenessAt + WORKSPACE_AWARENESS_KEEPALIVE_MS);
     }
 
     private double[] targetScreenToWorld(double screenX, double screenY) {
@@ -15213,13 +15261,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceSelectionSnapshots.clear();
         clearWorkspaceFrames();
         workspaceAwarenessSnapshot.set(null);
-        lastWorkspaceAwareness = "";
         lastWorkspaceAwarenessState = null;
         lastWorkspaceAwarenessAt = 0L;
         lastWorkspaceAwarenessCaptureAt = 0L;
-        workspacePublishedAwarenessPointerVersion = -1L;
-        workspacePublishedAwarenessSurfaceVersion = -1L;
-        workspaceAwarenessSurfaceVersion++;
         workspaceResyncPending = false;
         workspacePublishedMutationVersion = -1L;
         clearWorkspaceUpdates();
@@ -15738,13 +15782,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             activeSessions.add(sessionId);
             WorkspaceSelectionSnapshot current = workspaceSelectionSnapshots.get(sessionId);
             int color = workspaceColor(sessionId);
-            if (current != null && current.updatedAt() == awareness.updatedAt() && current.color() == color) {
-                continue;
-            }
             JsonObject state = workspaceState(awareness);
             JsonArray selected = state != null && state.has("selectedNodeIds") && state.get("selectedNodeIds").isJsonArray()
                 ? state.getAsJsonArray("selectedNodeIds") : null;
-            WorkspaceSelectionSnapshot next = workspaceSelectionSnapshot(current, awareness.updatedAt(), color, selected);
+            WorkspaceSelectionSnapshot next = workspaceSelectionSnapshot(current, color, selected);
             if (next != current) {
                 workspaceSelectionSnapshots.put(sessionId, next);
             }
@@ -15768,20 +15809,19 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    static WorkspaceSelectionSnapshot workspaceSelectionSnapshot(WorkspaceSelectionSnapshot current, long updatedAt, int color,
-                                                                  JsonArray selected) {
-        if (current != null && current.updatedAt() == updatedAt) {
-            return current.color() == color ? current : new WorkspaceSelectionSnapshot(updatedAt, color, current.nodeIds());
+    static WorkspaceSelectionSnapshot workspaceSelectionSnapshot(WorkspaceSelectionSnapshot current, int color, JsonArray selected) {
+        if (current != null && Objects.equals(current.selection, selected)) {
+            return current.color() == color ? current : new WorkspaceSelectionSnapshot(color, current.nodeIds(), current.selection);
         }
         Set<String> selectedNodeIds = new HashSet<>();
         if (selected != null) {
             for (JsonElement value : selected) {
-                if (value.isJsonPrimitive()) {
+                if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
                     selectedNodeIds.add(value.getAsString());
                 }
             }
         }
-        return new WorkspaceSelectionSnapshot(updatedAt, color, selectedNodeIds);
+        return new WorkspaceSelectionSnapshot(color, selectedNodeIds, selected);
     }
 
     private int workspaceColor(String sessionId) {
@@ -15977,6 +16017,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         preparedStudioView = null;
         preparedGraphDelta = delta;
         syncWorkspace(mouseX, mouseY, delta);
+        applyResourceMorph();
         if (delegatedWorkspaceAwareness == null) {
             prepareWorkspaceCollaborationView();
         }
@@ -16067,14 +16108,39 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     "projectionGeneration", coreProjectionGeneration, "topologyChecksum", coreTopologyChecksum);
             }
         }
+        updateGraphHover(worldMouseX, worldMouseY);
         prepareWorkspaceSelectionColors(visibleNodes);
         renderWires(worldContext, renderBounds, visibleNodes);
         renderDebugWireOverlay(worldContext);
         long wiresFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
 
         FlowDebugController debug = debugController();
+        GraphRenderIndex pinIndex = visibleGraphRenderIndex();
+        CoreStructuralPreview pinPreview = visibleCorePreview();
+        GraphRenderIndex previewPins = pinPreview != null && pinPreview.graph() == graph ? pinPreview.overlay() : null;
         for (FlowNodeWidget flowNodeWidget : visibleNodes) {
             String nodeId = findNodeId(flowNodeWidget);
+            GraphRenderIndex connections = previewPins != null && previewPins.connectedInputs.containsKey(nodeId) ? previewPins : pinIndex;
+            flowNodeWidget.setConnectedPins(connections != null ? connections.connectedInputs.getOrDefault(nodeId, Set.of()) : Set.of(),
+                connections != null ? connections.connectedOutputs.getOrDefault(nodeId, Set.of()) : Set.of());
+            String hoverInput = hoveredPin != null && hoveredPin.widget() == flowNodeWidget && hoveredPin.input() ? hoveredPin.pinName() : null;
+            String hoverOutput = hoveredPin != null && hoveredPin.widget() == flowNodeWidget && !hoveredPin.input() ? hoveredPin.pinName() : null;
+            if (dragState.isDragging && dragPinWidget == flowNodeWidget) {
+                if (dragState.sourceIsInput) {
+                    hoverInput = dragState.sourcePin;
+                } else {
+                    hoverOutput = dragState.sourcePin;
+                }
+            }
+            if (hoveredWire != null) {
+                if (Objects.equals(nodeId, hoveredWire.getTargetNodeId())) {
+                    hoverInput = coreConnectionViewPin(flowNodeWidget, hoveredWire.getTargetPin(), hoveredWire, false);
+                }
+                if (Objects.equals(nodeId, editorSourceNodeId(hoveredWire))) {
+                    hoverOutput = coreConnectionViewPin(flowNodeWidget, editorSourcePin(hoveredWire), hoveredWire, true);
+                }
+            }
+            flowNodeWidget.setHoveredPins(hoverInput, hoverOutput);
             flowNodeWidget.setSelected(nodeId != null && selectedNodeIds.contains(nodeId));
             boolean breakpoint = debug != null && nodeId != null && debug.hasBreakpoint(graph, nodeId);
             boolean pausedHere = debug != null && nodeId != null && debug.isPausedAt(graph.getId(), nodeId);
@@ -16109,7 +16175,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         context.getMatrices().pop();
         renderCoreCreationStatus(context);
         renderCoreWidgetPublicationFailure(context);
-        renderWireCompatibilityPreview(context, worldMouseX, worldMouseY);
+        renderWireCompatibilityPreview(context);
         renderSelectionBox(context);
         renderStudioDocumentPreview(context);
 
@@ -16230,16 +16296,16 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     @Override
-    protected boolean rendersWorkspaceCursor(String sessionId) {
+    public boolean rendersWorkspaceCursor(String sessionId) {
         ReSyncWorkspaceClient.Awareness awareness = (delegatedWorkspaceAwareness == null ? workspaceAwareness : delegatedWorkspaceAwareness).get(sessionId);
-        if (awareness == null) return false;
+        if (awareness == null || System.currentTimeMillis() - awareness.receivedAt() > 5000) return false;
         JsonObject state = workspaceState(awareness);
         if (state == null) return false;
-        if (sharesWorkspaceScope(awareness) && booleanValue(state.get("graphPointer")) && state.has("x") && state.has("y")) return true;
-        WorkspacePointer pointer = workspaceDesignerCursorPositions.get(sessionId);
-        return booleanValue(state.get("designer")) && state.has("pointer") && state.get("pointer").isJsonObject()
-            && (sharesWorkspaceScope(awareness) || hasDesignerAnchor(workspaceScreen(), state.getAsJsonObject("pointer")))
-            && pointer != null && pointer.presented();
+        if (booleanValue(state.get("graphPointer"))) return isWorkspaceGraphView() && sharesWorkspaceScope(awareness);
+        JsonObject pointer = FlowJson.object(state, "pointer");
+        Screen screen = workspaceScreen();
+        return pointer != null && screen != null && booleanValue(state.get("designer"))
+            && (sharesWorkspaceScope(awareness) || hasDesignerAnchor(screen, pointer));
     }
 
     @Override
@@ -16249,7 +16315,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private Collection<ReSyncWorkspaceClient.Awareness> activeWorkspaceAwareness() {
-        return workspaceAwarenessValues().stream().filter(this::sharesWorkspaceScope).toList();
+        long now = System.currentTimeMillis();
+        return workspaceAwarenessValues().stream().filter(awareness -> now - awareness.receivedAt() <= 5000 && sharesWorkspaceScope(awareness)).toList();
     }
 
     private Collection<ReSyncWorkspaceClient.Awareness> workspaceAwarenessValues() {
@@ -16259,7 +16326,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private JsonObject workspaceState(ReSyncWorkspaceClient.Awareness awareness) {
         WorkspacePresentation prepared = workspacePresentations.get(awareness.authorSessionId());
         WorkspacePresence presence = workspacePresence;
-        return prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.revision)
+        return prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.catalog.revision())
             ? prepared.resolved().state() : awareness.state();
     }
 
@@ -16268,9 +16335,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (screen == null || awareness == null || awareness.state() == null) {
             return false;
         }
-        String localScope = screen.collaborationScope();
-        String remoteScope = stringValue(workspaceState(awareness).get("scope"));
-        return localScope.isBlank() && remoteScope.isBlank() || localScope.equals(remoteScope);
+        JsonObject state = workspaceState(awareness);
+        return screen.collaborationScope().equals(stringValue(state.get("scope")))
+            && screen.collaborationScopeKey().equals(stringValue(state.get("scopeKey")));
+    }
+
+    private boolean sameWorkspaceSurface(ReSyncWorkspaceClient.Awareness previous, ReSyncWorkspaceClient.Awareness next) {
+        return Objects.equals(previous.author(), next.author())
+            && Objects.equals(previous.state().get("scope"), next.state().get("scope"))
+            && Objects.equals(previous.state().get("scopeKey"), next.state().get("scopeKey"));
     }
 
     private void clearWorkspaceFrames() {
@@ -16307,15 +16380,22 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowManager manager = FlowManager.getInstance();
         RemotelyClient client = manager == null ? null : manager.getClient();
         String followed = client == null || client.collaboration() == null ? "" : client.collaboration().followingReSyncSession(collaborationSource());
+        long now = System.currentTimeMillis();
         for (ReSyncWorkspaceClient.Awareness awareness : workspaceAwarenessValues()) {
+            if (now - awareness.receivedAt() > 5000) continue;
+            FrameSchedule.deadline(awareness.receivedAt() + 5001);
             String participant = awareness.authorSessionId();
             active.add(participant);
             WorkspacePresentation retained = workspacePresentations.get(participant);
             WorkspacePresence presence = workspacePresence;
-            long revision = presence == null ? -1 : presence.revision;
+            long revision = presence == null ? -1 : presence.catalog.revision();
             if (retained == null || retained.publication() != awareness || retained.snapshots() != revision) queueWorkspaceFrame(awareness, revision);
             int color = workspaceColor(participant);
-            if (retained != null && retained.publication() == awareness && retained.snapshots() == revision && retained.frame() != null) frames.add(new CollaborationPresentation.RemoteFrame(participant, color, awareness.updatedAt(), retained.frame()));
+            if (retained != null && retained.snapshots() == revision && retained.frame() != null
+                    && now - retained.publication().receivedAt() <= 5000
+                    && sameWorkspaceSurface(retained.publication(), awareness)) {
+                frames.add(new CollaborationPresentation.RemoteFrame(participant, color, retained.publication().updatedAt(), retained.frame()));
+            }
             if (!sharesWorkspaceScope(awareness)) continue;
             JsonObject state = workspaceState(awareness);
             if (participant.equals(followed) && isWorkspaceGraphView()) followWorkspaceCamera(workspaceEditor(), state);
@@ -16347,7 +16427,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             workspaceAwareness.forEach((participant, awareness) -> {
                 WorkspacePresentation prepared = workspacePresentations.get(participant);
                 WorkspacePresence presence = workspacePresence;
-                delegated.put(participant, prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.revision) ? prepared.resolved() : awareness);
+                delegated.put(participant, prepared != null && prepared.publication() == awareness && prepared.snapshots() == (presence == null ? -1 : presence.catalog.revision()) ? prepared.resolved() : awareness);
             });
             editor.delegatedWorkspaceAwareness = delegated;
         }
@@ -16403,19 +16483,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         ReSyncCollaborationClient collaboration = client.collaboration();
-        Map<String, ReSyncCollaborationClient.Presence> presenceBySession = new HashMap<>();
-        collaboration.snapshot().forEach(presence -> presenceBySession.put(presence.sessionId(), presence));
         GraphEditorScreen editor = workspaceEditor();
+        Screen screen = workspaceScreen();
         Set<String> activeSessions = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : awarenessValues) {
             JsonObject state = workspaceState(awareness);
-            ReSyncCollaborationClient.Presence presence = presenceBySession.get(awareness.authorSessionId());
+            ReSyncCollaborationClient.Presence presence = collaboration.presence(awareness.authorSessionId());
             if (state == null || presence == null || !presence.active() || collaboration.isSelf(presence)
-                || overridesReSyncCursor(awareness.authorSessionId())
-                || System.currentTimeMillis() - presence.updatedAt() > 5000
                 || !booleanValue(state.get("graphPointer")) || !state.has("x") || !state.has("y")) {
                 continue;
             }
+            if (roomGraphCursor(client, screen, awareness.authorSessionId())) continue;
             workspaceDesignerCursorPositions.remove(awareness.authorSessionId());
             activeSessions.add(awareness.authorSessionId());
             WorkspaceCursor position = workspaceCursorPositions.computeIfAbsent(awareness.authorSessionId(), ignored -> new WorkspaceCursor());
@@ -16430,6 +16508,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (screen == null) {
             return;
         }
+        ReSyncFlowClient client = collaborationSource();
         Set<String> activeSessions = new HashSet<>();
         for (ReSyncWorkspaceClient.Awareness awareness : workspaceAwarenessValues()) {
             JsonObject state = workspaceState(awareness);
@@ -16438,19 +16517,29 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             if (!sharesWorkspaceScope(awareness) && !hasDesignerAnchor(screen, state.getAsJsonObject("pointer"))) continue;
             String sessionId = awareness.authorSessionId();
+            if (roomGraphCursor(client, screen, sessionId)) continue;
             ReSyncCollaborationClient.Presence presence = collaborationPresence(sessionId);
-            if (presence == null || !presence.active() || overridesReSyncCursor(sessionId)
-                || System.currentTimeMillis() - presence.updatedAt() > 5000) continue;
+            if (presence == null || !presence.active() || System.currentTimeMillis() - awareness.receivedAt() > 5000) continue;
             workspaceCursorPositions.remove(sessionId);
             activeSessions.add(sessionId);
             WorkspacePointer position = workspaceDesignerCursorPositions.computeIfAbsent(sessionId, ignored -> new WorkspacePointer());
             WorkspacePresence owner = workspacePresence;
-            CollaborationPresentation.PointerState retained = position.accept(awareness, state, owner == null ? -1 : owner.revision);
+            CollaborationPresentation.PointerState retained = position.accept(awareness, state, owner == null ? -1 : owner.catalog.revision());
             if (position.resolve(screen, retained, workspacePresentationChannel, sessionId, awareness.updatedAt(), Config.deltaTime)) {
-                renderCollaborationCursor(context, presence, (int) Math.round(position.x), (int) Math.round(position.y));
+                Screen.Point point = pointFrom(screen, (int) Math.round(position.x), (int) Math.round(position.y));
+                if (CollaborationPresentation.isPointerPublic(this, point.x(), point.y())) {
+                    renderCollaborationCursor(context, presence, point.x(), point.y());
+                }
             }
         }
         workspaceDesignerCursorPositions.keySet().removeIf(sessionId -> !activeSessions.contains(sessionId));
+    }
+
+    private boolean roomGraphCursor(ReSyncFlowClient source, Screen screen, String session) {
+        FlowManager manager = FlowManager.getInstance();
+        RemotelyClient application = manager == null ? null : manager.getClient();
+        return source != null && application != null && application.collaboration() != null && isWorkspaceGraphView()
+            && application.collaboration().overridesReSyncGraphCursor(source, session, screen);
     }
 
     private boolean hasDesignerAnchor(Screen screen, JsonObject pointer) {
@@ -16567,6 +16656,35 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 double[] mouseWorld = screenToWorld(dragMouseX, dragMouseY);
                 int dragWireColor = (sourceType != null) ? sourceType.getColor() : (ThemeManager.getColor(ThemeColor.innerBorder) & 0x00FFFFFF) | 0x88000000;
                 drawWire(context, (float)sourcePinWorld[0], (float)sourcePinWorld[1], (float)mouseWorld[0], (float)mouseWorld[1], dragWireColor);
+            }
+        }
+        FlowConnection highlighted = hoveredInsertion != null ? hoveredInsertion.wire() : hoveredWire;
+        CoreStructuralPreview preview = visibleCorePreview();
+        GraphRenderIndex overlay = preview != null ? preview.overlay() : null;
+        if (index == null) {
+            wireHoverColors.clear();
+        }
+        if (highlighted != null && !wireHoverColors.containsKey(highlighted)) {
+            ThemeManager.Color transition = new ThemeManager.Color();
+            transition.update(wireColor(highlighted));
+            wireHoverColors.put(highlighted, transition);
+        }
+        Iterator<Map.Entry<FlowConnection, ThemeManager.Color>> highlights = wireHoverColors.entrySet().iterator();
+        while (highlights.hasNext()) {
+            Map.Entry<FlowConnection, ThemeManager.Color> entry = highlights.next();
+            FlowConnection connection = entry.getKey();
+            if (index != null && !index.groupsByConnection.containsKey(connection)
+                && (overlay == null || !overlay.groupsByConnection.containsKey(connection))) {
+                highlights.remove();
+                continue;
+            }
+            boolean hovered = connection == highlighted;
+            ThemeManager.Color transition = entry.getValue();
+            int color = transition.update(hovered ? ThemeManager.getDefaultAccent().getAccentHoverColor() : wireColor(connection));
+            drawConnectionRoute(context, connection, color);
+            if (!transition.settled()) FrameSchedule.animate();
+            if (!hovered && transition.settled()) {
+                highlights.remove();
             }
         }
         renderWorkspaceWires(context);
@@ -16727,6 +16845,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         Set<FanoutKey> groupedFanouts = new HashSet<>();
         int wireOrder = 0;
         for (GraphRenderConnectionSnapshot connection : snapshot.connections()) {
+            if (connection.editorSourceNodeId() != null && connection.editorSourcePin() != null) {
+                index.connectedOutputs.computeIfAbsent(connection.editorSourceNodeId(), ignored -> new HashSet<>())
+                    .add(connection.editorSourcePin());
+            }
+            if (connection.targetNodeId() != null && connection.targetViewPin() != null) {
+                index.connectedInputs.computeIfAbsent(connection.targetNodeId(), ignored -> new HashSet<>())
+                    .add(connection.targetViewPin());
+            }
             ConnectionRouteKey routeKey = new ConnectionRouteKey(connection.sourceNodeId(), connection.sourcePin(),
                 connection.targetNodeId(), connection.targetPin());
             index.connectionsByRoute.computeIfAbsent(routeKey, ignored -> new ArrayList<>()).add(connection.connection());
@@ -16755,6 +16881,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             applySnapshotWireGeometry(index, group, connections);
         }
+        index.connectedInputs.replaceAll((nodeId, pins) -> Set.copyOf(pins));
+        index.connectedOutputs.replaceAll((nodeId, pins) -> Set.copyOf(pins));
         rebuildOverflowWireIndex(index);
         return index;
     }
@@ -17498,26 +17626,175 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
-    private void renderWireCompatibilityPreview(IDrawContext context, int worldMouseX, int worldMouseY) {
-        if (dragState.isDragging) {
-            double[] point = screenToWorld(dragMouseX, dragMouseY);
-            worldMouseX = (int) point[0];
-            worldMouseY = (int) point[1];
-        }
-        WirePreviewTarget target = findWirePreviewTarget(worldMouseX, worldMouseY);
-        if (target == null) {
+    private void renderWireCompatibilityPreview(IDrawContext context) {
+        WireCompatibilityPreview preview = dragState.isDragging ? hoveredCompatibility : null;
+        if (preview == null) {
             return;
         }
-        WireCompatibilityPreview preview = describeWireCompatibility(target);
-        int textWidth = tr.getWidth(preview.label());
-        int boxWidth = textWidth + 12;
-        int boxHeight = ITextRenderer.fontHeight + 8;
-        int left = Math.clamp((int) dragMouseX + 14, 4, Math.max(4, width - boxWidth - 4));
-        int top = Math.clamp((int) dragMouseY + 14, 4, Math.max(4, height - boxHeight - 4));
-        int background = (ThemeManager.getColor(ThemeColor.innerBorder) & 0x00FFFFFF) | 0xEE000000;
-        context.fill(left, top, left + boxWidth, top + boxHeight, background);
-        context.fill(left, top, left + 3, top + boxHeight, preview.color());
-        context.drawText(preview.label(), left + 7, top + 4, preview.color(), shadow);
+        long metrics = metricsRevision();
+        if (!preview.label().equals(wirePreview.getMessage()) || wirePreviewMetrics != metrics) {
+            wirePreviewMetrics = metrics;
+            wirePreview.setMessage(preview.label());
+            wirePreviewWidth = tr.getWidth(preview.label()) + 12;
+            wirePreview.setHeight(ITextRenderer.fontHeight + 9);
+        }
+        wirePreview.setWidth(Math.min(wirePreviewWidth, Math.max(1, width - 8)));
+        wirePreview.setAccent(preview.accent());
+        int left = Math.clamp((int) dragMouseX + 14, 4, Math.max(4, width - wirePreview.getWidth() - 4));
+        int top = Math.clamp((int) dragMouseY + 14, 4, Math.max(4, height - wirePreview.getHeight() - 8));
+        wirePreview.setPosition(left, top);
+        wirePreview.render(context, mouseX, mouseY, preparedGraphDelta);
+    }
+
+    private void updateGraphHover(int worldX, int worldY) {
+        GraphRenderIndex index = visibleGraphRenderIndex();
+        CoreStructuralPreview preview = visibleCorePreview();
+        boolean blocked = !isGraphDropArea(mouseX, mouseY) || nodeItemSelector != null && nodeItemSelector.visible;
+        GraphHoverStamp stamp = new GraphHoverStamp(graph, index, preview != null ? preview.startedAtNanos() : 0,
+            graphRenderGeometryFlushCount, worldX, worldY, zoomLevel, draggedWidget, selectedNodeIds.size(), dragState.isDragging,
+            dragState.sourceNodeId, dragState.sourcePin, dragState.sourceIsInput, nodeSelectorCatalogKey(), blocked);
+        if (stamp.equals(graphHoverStamp)) {
+            return;
+        }
+        graphHoverStamp = stamp;
+        hoveredPin = null;
+        hoveredCompatibility = null;
+        hoveredWire = null;
+        hoveredInsertion = null;
+        if (blocked) {
+            return;
+        }
+        if (draggedWidget instanceof FlowNodeWidget dragged) {
+            hoveredInsertion = findNodeInsertion(dragged);
+            return;
+        }
+        if (dragState.isDragging) {
+            double[] point = screenToWorld(dragMouseX, dragMouseY);
+            hoveredPin = findWirePreviewTarget((int) point[0], (int) point[1]);
+            hoveredCompatibility = hoveredPin != null ? describeWireCompatibility(hoveredPin) : null;
+            return;
+        }
+        for (FlowNodeWidget widget : graphPointCandidates(worldX, worldY)) {
+            String pin = widget.getPinAtPosition(worldX, worldY);
+            if (pin != null) {
+                boolean input = isInside(worldX, worldY, widget.getPinBounds(pin, true));
+                hoveredPin = new WirePreviewTarget(widget, pin, input);
+                return;
+            }
+            if (widget.isMouseOver(worldX, worldY)) {
+                return;
+            }
+        }
+        hoveredWire = findConnectionAt(worldX, worldY);
+    }
+
+    private NodeInsertion findNodeInsertion(FlowNodeWidget widget) {
+        String id = findNodeId(widget);
+        FlowNode node = graph.getNodes().get(id);
+        GraphRenderIndex index = visibleGraphRenderIndex();
+        if (id == null || node == null || index == null || selectedNodeIds.size() > 1 || !canMutateWidgetStructure(widget)
+            || !roundedGraphRenderPositionChanged((int) Math.round(node.getX()), (int) Math.round(node.getY()), widget.getX(), widget.getY())) {
+            return null;
+        }
+        List<String> inputs = widget.getVisibleInputPins().stream()
+            .filter(pin -> widget.getPinKind(pin, true) == NodeDefinition.PinType.FLOW).toList();
+        List<String> outputs = widget.getVisibleOutputPins().stream()
+            .filter(pin -> widget.getPinKind(pin, false) == NodeDefinition.PinType.FLOW).toList();
+        if (inputs.size() != 1 || outputs.isEmpty()
+            || inputs.stream().anyMatch(index.connectedInputs.getOrDefault(id, Set.of())::contains)
+            || outputs.stream().anyMatch(index.connectedOutputs.getOrDefault(id, Set.of())::contains)) {
+            return null;
+        }
+        String output = outputs.size() == 1 ? outputs.getFirst()
+            : outputs.contains("flow") ? "flow" : outputs.contains("true") ? "true" : null;
+        if (output == null) {
+            return null;
+        }
+        String input = inputs.getFirst();
+        WorldBounds bounds = widgetBounds(widget);
+        double centerX = widget.getX() + widget.getWidth() / 2.0;
+        double centerY = widget.getY() + widget.getHeight() / 2.0;
+        double bestDistance = Double.MAX_VALUE;
+        FlowConnection best = null;
+        for (WireRenderGroup group : visibleWireGroups(index, bounds, List.of())) {
+            for (FlowConnection connection : group.connections) {
+                if (id.equals(connection.getSourceNodeId()) || id.equals(connection.getTargetNodeId()) || !isFlowConnection(connection)) {
+                    continue;
+                }
+                FlowNodeWidget source = widgetCache.get(connection.getSourceNodeId());
+                FlowNodeWidget target = widgetCache.get(connection.getTargetNodeId());
+                if (source == null || target == null || !canMutateWidgetStructure(source) || !canMutateWidgetStructure(target)
+                    || !canConnect(source, connection.getSourcePin(), widget, input)
+                    || !canConnect(widget, output, target, connection.getTargetPin())) {
+                    continue;
+                }
+                for (WireSegment segment : group.hitSegments.getOrDefault(connection, List.of())) {
+                    double left = Math.min(segment.x1(), segment.x2());
+                    double right = Math.max(segment.x1(), segment.x2());
+                    double top = Math.min(segment.y1(), segment.y2());
+                    double bottom = Math.max(segment.y1(), segment.y2());
+                    if (right < bounds.minX() || left > bounds.maxX() || bottom < bounds.minY() || top > bounds.maxY()) {
+                        continue;
+                    }
+                    double dx = centerX - Math.clamp(centerX, left, right);
+                    double dy = centerY - Math.clamp(centerY, top, bottom);
+                    double distance = dx * dx + dy * dy;
+                    if (distance < bestDistance) {
+                        best = connection;
+                        bestDistance = distance;
+                    }
+                }
+            }
+        }
+        return best != null ? new NodeInsertion(best, input, output) : null;
+    }
+
+    private boolean insertNodeOnWire(FlowNodeWidget widget, NodeInsertion insertion) {
+        String id = findNodeId(widget);
+        FlowConnection wire = insertion.wire();
+        if (isActiveCoreStudioDocument()) {
+            GraphDocument document = coreGraphDocument(coreInteractionSession());
+            ConnectionId connectionId = coreConnectionId(wire);
+            GraphConnection original = document != null ? document.connections().stream()
+                .filter(connection -> connection.connectionId().equals(connectionId)).findFirst().orElse(null) : null;
+            GraphEndpoint input = coreEndpoint(null, id, insertion.input(), false);
+            GraphEndpoint output = coreEndpoint(null, id, insertion.output(), true);
+            if (original == null || input == null || output == null) {
+                return false;
+            }
+            double[] position = {widget.getX(), widget.getY()};
+            GraphConnection incoming = new GraphConnection(original.connectionId(), original.source(), input, original.unknown());
+            GraphConnection outgoing = new GraphConnection(ConnectionId.interactive(), output, original.target());
+            return commitCoreStructuralMutation("Node Insert", current -> {
+                GraphDocument latest = coreGraphDocument(current);
+                if (latest == null || !latest.connections().contains(original)
+                    || latest.connections().stream().anyMatch(connection -> connection.target().equals(input) || connection.source().equals(output))) {
+                    return false;
+                }
+                List<GraphConnection> connections = new ArrayList<>(latest.connections());
+                connections.remove(original);
+                connections.add(incoming);
+                connections.add(outgoing);
+                applyCoreNodePositions(current, Map.of(input.nodeId(), position));
+                current.setConnections(connections);
+                return true;
+            }, id, wire.getSourceNodeId(), wire.getTargetNodeId());
+        }
+        if (workspaceSnapshotPending() || !graph.getConnections().remove(wire)) {
+            return false;
+        }
+        FlowConnection incoming = FlowConnection.stable(wire.getSourceNodeId(), wire.getSourcePin(), id, insertion.input());
+        copyEditorSource(wire, incoming);
+        graph.getConnections().add(incoming);
+        graph.getConnections().add(FlowConnection.stable(id, insertion.output(), wire.getTargetNodeId(), wire.getTargetPin()));
+        FlowNode node = graph.getNodes().get(id);
+        node.setX(widget.getX());
+        node.setY(widget.getY());
+        refreshInputWidgets(id);
+        refreshInputWidgets(wire.getTargetNodeId());
+        graphRenderMutationPending = true;
+        queueWorkspaceMutation();
+        return true;
     }
 
     private WirePreviewTarget findWirePreviewTarget(int worldMouseX, int worldMouseY) {
@@ -17544,8 +17821,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         String sourcePin = target.input() ? dragState.sourcePin : target.pinName();
         FlowNodeWidget targetWidget = target.input() ? target.widget() : dragPinWidget;
         String targetPin = target.input() ? target.pinName() : dragState.sourcePin;
-        int validColor = ThemeManager.getDefaultAccent().getAccentColor();
-        int invalidColor = ThemeManager.getAccent("danger").getAccentColor();
+        Accent validColor = ThemeManager.getDefaultAccent();
+        Accent invalidColor = ThemeManager.getAccent("danger");
         FlowDataType sourceType = sourceWidget.getPinType(sourcePin, false);
         FlowDataType targetType = targetWidget.getPinType(targetPin, true);
         String sourceLabel = sourceType != null ? sourceType.getDisplayName() : "Unknown";
@@ -17556,11 +17833,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowTypeRef sourceRef = sourceWidget.getPinTypeRef(sourcePin, false);
         FlowTypeRef targetRef = targetWidget.getPinTypeRef(targetPin, true);
         if (hasTypedCatalogProjection()) {
-            return sourceRef != null && targetRef != null && sourceRef.equals(targetRef)
+            return sourceRef != null && targetRef != null && targetRef.isAssignableFrom(sourceRef)
                 ? new WireCompatibilityPreview("Direct", validColor)
                 : sourceType != null && sourceType.equals(targetType)
                     ? new WireCompatibilityPreview("Direct", validColor)
-                    : new WireCompatibilityPreview("Incompatible · " + sourceLabel + " → " + targetLabel, invalidColor);
+                    : new WireCompatibilityPreview("Convert · " + sourceLabel + " → " + targetLabel, validColor);
         }
         if (!legacyCatalogAllowed()) {
             return new WireCompatibilityPreview("Catalog Unavailable", invalidColor);
@@ -17576,7 +17853,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowConversionRule rule = registry != null ? registry.findConversionRule(nodeRegistryServerId(), sourceType, targetType) : null;
         if (rule != null) {
             String quality = rule.isLossy() ? "Lossy" : rule.isSafe() ? "Safe" : "Validated";
-            int color = rule.isLossy() ? ThemeManager.getAccent("danger").getAccentColor() : validColor;
+            Accent color = rule.isLossy() ? ThemeManager.getAccent("danger") : validColor;
             return new WireCompatibilityPreview("Convert · Cost " + rule.getCost() + " · " + quality, color);
         }
         return new WireCompatibilityPreview("Convert · " + sourceLabel + " → " + targetLabel, validColor);
@@ -17720,6 +17997,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 int moveX = newX - draggedStart[0];
                 int moveY = newY - draggedStart[1];
                 selectedNodeMove.queue(moveX, moveY);
+                FrameSchedule.request();
                 return true;
             }
         }
@@ -17750,7 +18028,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void drawConnectionRoute(IDrawContext context, FlowConnection connection, int color) {
-        GraphRenderIndex index = ensureGraphRenderIndex();
+        CoreStructuralPreview preview = visibleCorePreview();
+        GraphRenderIndex index = preview != null && preview.overlay() != null && preview.overlay().groupsByConnection.containsKey(connection)
+            ? preview.overlay() : visibleGraphRenderIndex();
         WireRenderGroup group = index != null ? index.groupsByConnection.get(connection) : null;
         List<WireSegment> cached = group != null ? group.connectionSegments.get(connection) : null;
         if (cached != null) {
@@ -18055,6 +18335,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
+        long previousGraphClickTime = graphClickTime;
+        graphClickTime = 0L;
         validateNodeChildAuthority();
         clearPointerOwner();
         double mouseX = event.x();
@@ -18170,6 +18452,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
             Widget inputWidget = widget.getInputWidgetAt(wx, wy);
             if (inputWidget != null) {
+                if (event.button() == ReMouseButton.MIDDLE && widget.openInputReference(inputWidget)) {
+                    return true;
+                }
                 if (!isEditableNode(interactionNodeId)) {
                     clearFocusedNodeChild();
                     setFocusedWidget(null);
@@ -18218,6 +18503,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         clearFocusedNodeChild();
         setFocusedWidget(null);
         if (button == ReMouseButton.LEFT.code()) {
+            if (focusOnTripleClick(event, previousGraphClickTime)) {
+                return true;
+            }
             if (event.modifiers().shift() || event.modifiers().control()) {
                 startSelection(headerCoords[0], headerCoords[1], event.modifiers().shift() || event.modifiers().control());
                 return true;
@@ -18228,6 +18516,32 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         } finally {
             completeWorkspaceInteraction();
         }
+    }
+
+    private boolean focusOnTripleClick(ReMouseEvent event, long previousClickTime) {
+        if (event.modifiers().hasAny()) {
+            graphClickCount = 0;
+            return false;
+        }
+        long now = event.timestampNanos();
+        double dx = event.x() - graphClickX;
+        double dy = event.y() - graphClickY;
+        graphClickCount = previousClickTime > 0L && now >= previousClickTime && now - previousClickTime <= 450_000_000L
+            && graphClickGraph == graph && dx * dx + dy * dy <= 64.0 ? graphClickCount + 1 : 1;
+        graphClickTime = now;
+        graphClickGraph = graph;
+        graphClickX = event.x();
+        graphClickY = event.y();
+        if (graphClickCount < 3) return false;
+        graphClickTime = 0L;
+        graphClickCount = 0;
+        GraphRenderIndex index = ensureGraphRenderIndex();
+        if (currentGraphRenderIndex(index) && index.worldBounds != null) {
+            fitViewportToBounds(index.worldBounds, graphFitRect());
+            cancelInitialViewportFit();
+            FrameSchedule.request();
+        }
+        return true;
     }
 
     private boolean handleStartupMouseClicked(ReMouseEvent event) {
@@ -18402,15 +18716,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             && canMoveWidget(draggedNode)) {
             drainSelectedNodeMove();
             captureSnapshot();
-            if (movingSelectedNodes) {
-                syncNodePositions(selectedDragStartPositions.keySet());
-            } else {
-                syncNodePosition((FlowNodeWidget) draggedWidget);
+            NodeInsertion insertion = findNodeInsertion(draggedNode);
+            if (insertion == null || !insertNodeOnWire(draggedNode, insertion)) {
+                if (movingSelectedNodes) {
+                    syncNodePositions(selectedDragStartPositions.keySet());
+                } else {
+                    syncNodePosition(draggedNode);
+                }
             }
             movingSelectedNodes = false;
             selectedDragStartPositions.clear();
             selectedNodeMove.clear();
             draggedWidget = null;
+            hoveredInsertion = null;
+            graphHoverStamp = null;
         }
 
         for (FlowNodeWidget widget : graphPointCandidates(wx, wy)) {
@@ -19128,6 +19447,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 return true;
             }
             selectNode(widget, additiveSelection);
+            if (widget.hasAdvancedOutputs()) {
+                ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(this)
+                    .addIconItem(widget.showingAdvancedOutputs() ? "Hide Advanced Outputs" : "Show Advanced Outputs", "edit.png", () -> {
+                        widget.setShowAdvancedOutputs(!widget.showingAdvancedOutputs());
+                        queueGraphRenderGeometry(List.of(findNodeId(widget)));
+                    }, "Show Or Hide Result And Error Details. Connected Outputs Stay Visible");
+                showContextMenu(screenX, screenY, menu);
+                return true;
+            }
             if (isEditableWidget(widget) && widget.isFunctionStartOrEnd()) {
                 showFunctionNodeContextMenu(screenX, screenY, widget);
             }
@@ -19409,10 +19737,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             selectedNodeIds.clear();
             selectedNodeIds.add(nodeId);
         }
+        FrameSchedule.request();
     }
 
     private void clearSelection() {
+        if (selectedNodeIds.isEmpty()) return;
         selectedNodeIds.clear();
+        FrameSchedule.request();
     }
 
     private void startSelection(double screenX, double screenY, boolean additiveSelection) {
@@ -19468,6 +19799,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             selectedNodeIds.addAll(selectionBase);
         }
         selectedNodeIds.addAll(selection);
+        FrameSchedule.request();
     }
 
     private void renderSelectionBox(IDrawContext context) {
@@ -20224,15 +20556,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             legacyCompatibility, strictTypeCompatibility, isActiveCoreCommandDocument());
     }
 
-    private String selectorGroupBadge(String group) {
-        return switch (group) {
-            case "ReSync" -> "Re";
-            case "Minecraft" -> "MC";
-            case "Integrations" -> "App";
-            default -> "Flow";
-        };
-    }
-
     private Object nodeSelectorCatalogKey() {
         Optional<ReSyncTypedInteractionProjection> interaction = typedInteractionProjection();
         if (hasTypedCatalogProjection()) {
@@ -20273,13 +20596,26 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private List<NodeSelectorVariant> selectorVariants(NodeDefinition definition) {
         List<NodeSelectorVariant> variants = new ArrayList<>();
+        NodeDefinition.PinDefinition property = findPin(definition, "property");
         for (NodeDefinition.PinDefinition input : definition.getInputs()) {
-            if (!isModeSelectorPin(input)) {
-                continue;
-            }
-            for (String option : input.getOptions()) {
-                if (option != null && !option.isBlank()) {
-                    variants.add(new NodeSelectorVariant(input, option));
+            if (!isModeSelectorPin(input)) continue;
+            if (property != null && property.getDirection() == NodeDefinition.PinDirection.INPUT
+                && property.getOptions() != null && !property.getOptions().isEmpty()) {
+                for (String selected : property.getOptions()) {
+                    if (selected == null || selected.isBlank()) continue;
+                    List<String> actions = PropertyFamilyPinModel.enabled(definition)
+                        ? PropertyFamilyPinModel.actions(definition, selected, input.getOptions()) : input.getOptions();
+                    for (String option : actions) {
+                        if (option != null && !option.isBlank()) {
+                            variants.add(new NodeSelectorVariant(option, Map.of(input.getName(), option, property.getName(), selected)));
+                        }
+                    }
+                }
+            } else {
+                for (String option : input.getOptions()) {
+                    if (option != null && !option.isBlank()) {
+                        variants.add(new NodeSelectorVariant(option, Map.of(input.getName(), option)));
+                    }
                 }
             }
         }
@@ -20290,150 +20626,120 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return input.getDirection() == NodeDefinition.PinDirection.INPUT
             && input.getType() == NodeDefinition.PinType.DATA
             && (input.getName().equalsIgnoreCase("mode") || input.getName().equalsIgnoreCase("action"))
-            && input.getOptions() != null
-            && !input.getOptions().isEmpty();
-    }
-
-    private boolean variantExposesPin(NodeDefinition definition, NodeSelectorVariant variant, String pinName) {
-        NodeDefinition.PinDefinition pin = findPin(definition, pinName);
-        if (pin == null || pin.getVisibleWhen() == null || pin.getVisibleWhen().isEmpty()) {
-            return true;
-        }
-        String expected = pin.getVisibleWhen().get(variant.selectorPin().getName());
-        if (expected == null || expected.isBlank()) {
-            return true;
-        }
-        for (String option : expected.split(",")) {
-            if (option.trim().equalsIgnoreCase(variant.option())) {
-                return true;
-            }
-        }
-        return false;
+            && input.getOptions() != null && !input.getOptions().isEmpty();
     }
 
     private NodeDefinition.PinDefinition findPin(NodeDefinition definition, String pinName) {
         for (NodeDefinition.PinDefinition input : definition.getInputs()) {
-            if (input.getName().equals(pinName)) {
-                return input;
-            }
+            if (input.getName().equals(pinName)) return input;
         }
         for (NodeDefinition.PinDefinition output : definition.getOutputs()) {
-            if (output.getName().equals(pinName)) {
-                return output;
-            }
+            if (output.getName().equals(pinName)) return output;
         }
         return null;
+    }
+
+    private boolean variantExposesPin(NodeDefinition definition, NodeSelectorVariant variant, NodeDefinition.PinDefinition pin) {
+        for (Map.Entry<String, String> condition : pin.getVisibleWhen().entrySet()) {
+            Object selected = variant != null ? variant.values().get(condition.getKey()) : null;
+            if (selected == null) {
+                NodeDefinition.PinDefinition selector = findPin(definition, condition.getKey());
+                selected = selector != null ? selector.getDefaultValue() : null;
+            }
+            boolean matches = false;
+            for (String option : condition.getValue().split(",")) {
+                if (option.trim().equalsIgnoreCase(String.valueOf(selected))) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (!matches) return false;
+        }
+        return true;
+    }
+
+    private NodeDefinition.PinDefinition selectorVariantPin(NodeDefinition definition, NodeDefinition.PinDefinition pin,
+                                                           NodeSelectorVariant variant) {
+        if (!PropertyFamilyPinModel.enabled(definition)) return pin;
+        Map<String, Object> values = variant != null ? variant.values() : Map.of();
+        return PropertyFamilyPinModel.effective(definition, pin, PropertyFamilyPinModel.property(definition, values), false);
     }
 
     private FlowDataType selectorVariantDataType(NodeDefinition definition, NodeSelectorVariant variant, String autoWirePin) {
+        if (variant.option().equals("has")) return FlowDataType.BOOLEAN;
+        Object property = variant.values().get("property");
+        if (property instanceof String selected) {
+            NodeDefinition.PinDefinition output = PropertyFamilyPinModel.output(definition, selected);
+            if (output != null) return output.getDataType();
+        }
         if (autoWirePin != null) {
             NodeDefinition.PinDefinition pin = findPin(definition, autoWirePin);
-            if (pin != null) {
-                return selectorPinDataType(pin);
+            if (pin != null && pin.getType() == NodeDefinition.PinType.DATA) {
+                return selectorVariantPin(definition, pin, variant).getDataType();
             }
         }
-        NodeDefinition.PinDefinition output = firstVariantDataPin(definition.getOutputs(), variant);
-        if (output != null) {
-            return selectorPinDataType(output);
+        for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
+            if (pin.getType() == NodeDefinition.PinType.DATA && variantExposesPin(definition, variant, pin)) return pin.getDataType();
         }
-        NodeDefinition.PinDefinition input = firstVariantDataPin(definition.getInputs(), variant);
-        if (input != null) {
-            return selectorPinDataType(input);
+        for (NodeDefinition.PinDefinition pin : definition.getInputs()) {
+            if (pin.getType() == NodeDefinition.PinType.DATA && !variant.values().containsKey(pin.getName())
+                && variantExposesPin(definition, variant, pin)) return selectorVariantPin(definition, pin, variant).getDataType();
         }
-        return selectorPinDataType(variant.selectorPin());
-    }
-
-    private NodeDefinition.PinDefinition firstVariantDataPin(List<NodeDefinition.PinDefinition> pins, NodeSelectorVariant variant) {
-        for (NodeDefinition.PinDefinition pin : pins) {
-            if (pin == variant.selectorPin() || pin.getType() != NodeDefinition.PinType.DATA || !variantExposesPin(pin, variant)) {
-                continue;
-            }
-            return pin;
-        }
-        return null;
-    }
-
-    private boolean variantExposesPin(NodeDefinition.PinDefinition pin, NodeSelectorVariant variant) {
-        if (pin.getVisibleWhen() == null || pin.getVisibleWhen().isEmpty()) {
-            return true;
-        }
-        String expected = pin.getVisibleWhen().get(variant.selectorPin().getName());
-        if (expected == null || expected.isBlank()) {
-            return true;
-        }
-        for (String option : expected.split(",")) {
-            if (option.trim().equalsIgnoreCase(variant.option())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private FlowDataType selectorPinDataType(NodeDefinition.PinDefinition pin) {
-        if (pin == null) {
-            return FlowDataType.ANY;
-        }
-        if (pin.getType() == NodeDefinition.PinType.FLOW) {
-            return FlowDataType.EXECUTION;
-        }
-        FlowDataType type = pin.getDataType();
-        return type != null ? type : FlowDataType.ANY;
+        return FlowDataType.ANY;
     }
 
     private String selectorVariantLabel(NodeDefinition definition, NodeSelectorVariant variant) {
-        return formatSelectorOption(variant.option()) + " " + formatSelectorModeName(variant.selectorPin().getName());
+        Object property = variant.values().get("property");
+        String label = formatSelectorOption(variant.option());
+        if (property instanceof String selected) {
+            NodeDefinition.PinDefinition output = PropertyFamilyPinModel.output(definition, selected);
+            label += " " + (output != null && output.getVisibleWhen().containsKey("property")
+                ? output.getDisplayName() : formatSelectorOption(selected));
+        }
+        return label;
     }
 
     private String selectorVariantHint(NodeDefinition definition, NodeSelectorVariant variant) {
-        String modeText = formatSelectorOption(variant.option()) + " " + formatSelectorModeName(variant.selectorPin().getName());
-        String baseHint = selectorHint(definition);
-        if (baseHint.isBlank()) {
-            return "Adds " + definition.getDisplayName() + " In " + modeText;
+        Object property = variant.values().get("property");
+        if (property instanceof String selected) {
+            for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
+                if (selected.equals(pin.getVisibleWhen().get("property")) && variantExposesPin(definition, variant, pin)
+                    && pin.getDescription() != null && !pin.getDescription().isBlank()) {
+                    return pin.getDescription() + "\n" + selectorHint(definition);
+                }
+            }
         }
-        return "Adds " + definition.getDisplayName() + " In " + modeText + "\n" + baseHint;
+        return selectorHint(definition);
     }
 
     private String selectorVariantSearchTerms(NodeDefinition definition, NodeSelectorVariant variant) {
-        StringBuilder label = new StringBuilder(selectorSearchTerms(definition));
-        label.append(" ")
-            .append(definition.getDisplayName())
-            .append(" ")
-            .append(variant.selectorPin().getName())
-            .append(" ")
-            .append(variant.option())
-            .append(" ")
-            .append(formatSelectorOption(variant.option()))
-            .append(" ")
-            .append(formatSelectorModeName(variant.selectorPin().getName()));
-        if (definition.getCategory() != null) {
-            label.append(" ").append(definition.getCategory().getDisplayName());
-            label.append(" ").append(catalogGroupName(definition.getCategory()));
-            label.append(" ").append(catalogGroupBadge(definition.getCategory()));
+        String subject = selectorLabel(definition);
+        for (String suffix : List.of(" Properties", " State")) {
+            if (subject.endsWith(suffix)) subject = subject.substring(0, subject.length() - suffix.length());
         }
-        return label.toString();
+        StringBuilder terms = new StringBuilder(subject).append(" ").append(selectorVariantLabel(definition, variant));
+        appendSearchTerms(terms, definition.getAliases());
+        appendSearchTerms(terms, definition.getTags());
+        terms.append(" ").append(selectorDomain(definition));
+        return terms.toString();
     }
 
-    private String formatSelectorModeName(String name) {
-        return "action".equalsIgnoreCase(name) ? "Action" : "Mode";
+    private String selectorDomain(NodeDefinition definition) {
+        String family = definition.getFamily();
+        if ("gui".equalsIgnoreCase(family)) return "ReSync GUIs";
+        if ("menu".equalsIgnoreCase(family)) return "Inventory Menus";
+        if (definition.getInputs().stream().anyMatch(pin -> pin.getTypeRef().getTypeId().equals("gui_definition"))) return "ReSync GUIs";
+        return getCategoryLabel(selectorCategory(definition));
     }
 
     private String formatSelectorOption(String option) {
-        if (option == null || option.isBlank()) {
-            return "";
-        }
-        String[] parts = option.replace('-', '_').split("_");
+        if (option == null || option.isBlank()) return "";
         StringBuilder result = new StringBuilder();
-        for (String part : parts) {
-            if (part.isBlank()) {
-                continue;
-            }
-            if (!result.isEmpty()) {
-                result.append(" ");
-            }
-            result.append(part.substring(0, 1).toUpperCase());
-            if (part.length() > 1) {
-                result.append(part.substring(1).toLowerCase());
-            }
+        for (String part : option.replace('-', '_').split("_")) {
+            if (part.isBlank()) continue;
+            if (!result.isEmpty()) result.append(" ");
+            result.append(part.substring(0, 1).toUpperCase(Locale.ROOT));
+            if (part.length() > 1) result.append(part.substring(1).toLowerCase(Locale.ROOT));
         }
         return result.toString();
     }
@@ -20443,7 +20749,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (definition.getDescription() != null && !definition.getDescription().isBlank()) {
             hint.append(definition.getDescription());
         }
-        if (!"builtin".equalsIgnoreCase(definition.getOwner())) {
+        if (!"builtin".equalsIgnoreCase(definition.getOwner()) && !"restudio.resync".equalsIgnoreCase(definition.getOwner())) {
             if (!hint.isEmpty()) {
                 hint.append("\n");
             }
@@ -20503,6 +20809,85 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private String addNode(int x, int y, String type, String autoWirePin) {
         return addNode(x, y, type, autoWirePin, Map.of());
+    }
+
+    private List<SmartWire> smartWires(String existingId, String existingPin, boolean existingInput,
+                                        NodeDefinition created, Map<String, Object> values, String createdPin,
+                                        GraphDocument document) {
+        FlowNodeWidget widget = widgetCache.get(existingId);
+        FlowNode existing = graph.getNodes().get(existingId);
+        if (widget == null || existing == null || created == null || createdPin == null || !canMutateWidgetStructure(widget)) {
+            return List.of();
+        }
+        Set<String> occupied = new HashSet<>();
+        if (document != null) {
+            for (GraphConnection connection : document.connections()) {
+                GraphEndpoint endpoint = existingInput ? connection.target() : connection.source();
+                if (endpoint.nodeId().canonicalText().equals(existingId)) {
+                    String view = widget.coreViewPin(endpoint.pinId(), endpoint.elementId());
+                    occupied.add(view != null ? view : endpoint.pinId().canonicalText());
+                }
+            }
+        } else {
+            for (FlowConnection connection : graph.getConnections()) {
+                if (existingId.equals(existingInput ? connection.getTargetNodeId() : connection.getSourceNodeId())) {
+                    occupied.add(existingInput ? connection.getTargetPin() : connection.getSourcePin());
+                }
+            }
+        }
+        List<String> visible = existingInput ? widget.getVisibleInputPins() : widget.getVisibleOutputPins();
+        long existingFlows = visible.stream().filter(pin -> widget.getPinKind(pin, existingInput) == NodeDefinition.PinType.FLOW).count();
+        List<SmartPin> existingPins = new ArrayList<>();
+        for (String pin : visible) {
+            NodeDefinition.PinType kind = widget.getPinKind(pin, existingInput);
+            if (pin.equals(existingPin) || NodeWidget.isPassthroughOutputPin(pin)
+                || occupied.contains(pin) && (existingInput || kind == NodeDefinition.PinType.FLOW)
+                || kind == NodeDefinition.PinType.FLOW && existingFlows != 1
+                || existingInput && existing.getInputValues() != null && existing.getInputValues().get(pin) != null) {
+                continue;
+            }
+            existingPins.add(new SmartPin(pin, kind, widget.getPinTypeRef(pin, existingInput), widget.getPinType(pin, existingInput)));
+        }
+        List<NodeDefinition.PinDefinition> candidates = existingInput ? created.getOutputs() : created.getInputs();
+        long createdFlows = candidates.stream().filter(pin -> pin.getType() == NodeDefinition.PinType.FLOW).count();
+        List<SmartPin> createdPins = new ArrayList<>();
+        for (NodeDefinition.PinDefinition pin : candidates) {
+            String name = pin.getId().canonicalText();
+            if (name.equals(createdPin) || pin.getRepeatable() != null
+                || pin.getVisibleWhen() != null && !pin.getVisibleWhen().isEmpty()
+                || !existingInput && (pin.getOptions() != null && !pin.getOptions().isEmpty()
+                    || pin.getOptionsSource() != null && !pin.getOptionsSource().isBlank())
+                || existingInput && pin.getType() == NodeDefinition.PinType.FLOW && createdFlows != 1
+                || !existingInput && values != null && values.get(name) != null) {
+                continue;
+            }
+            createdPins.add(new SmartPin(name, pin.getType(), pin.getTypeRef(), pin.getDataType()));
+        }
+        List<SmartWire> wires = new ArrayList<>();
+        for (SmartPin pin : existingPins) {
+            List<SmartPin> matches = createdPins.stream().filter(candidate -> directSmartMatch(pin, candidate)).toList();
+            if (matches.size() != 1) {
+                continue;
+            }
+            SmartPin match = matches.getFirst();
+            if (existingPins.stream().filter(candidate -> directSmartMatch(candidate, match)).count() == 1) {
+                wires.add(new SmartWire(pin.name(), match.name(), pin.kind() == NodeDefinition.PinType.FLOW));
+            }
+        }
+        return wires;
+    }
+
+    private static boolean directSmartMatch(SmartPin first, SmartPin second) {
+        if (first.kind() != second.kind() || first.value() == null || second.value() == null) {
+            return false;
+        }
+        if (first.kind() == NodeDefinition.PinType.FLOW) {
+            return first.value() == FlowDataType.EXECUTION && second.value() == FlowDataType.EXECUTION;
+        }
+        if (first.kind() != NodeDefinition.PinType.DATA || first.value() == FlowDataType.ANY || second.value() == FlowDataType.ANY) {
+            return false;
+        }
+        return first.type() != null && second.type() != null ? first.type().equals(second.type()) : first.value().equals(second.value());
     }
 
     private String addNodeAtCenter(String type, Map<String, Object> inputValues) {
@@ -20570,6 +20955,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 removeExistingInputConnection(id, autoWirePin);
             }
             graph.getConnections().add(newConnection);
+            if (pendingEditorSourceNodeId == null || pendingEditorSourceNodeId.isBlank()) {
+                for (SmartWire companion : smartWires(pendingSourceNodeId, pendingSourcePin, pendingSourceIsInput,
+                    definition, inputValues, autoWirePin, null)) {
+                    graph.getConnections().add(pendingSourceIsInput
+                        ? FlowConnection.stable(id, companion.created(), pendingSourceNodeId, companion.existing())
+                        : FlowConnection.stable(pendingSourceNodeId, companion.existing(), id, companion.created()));
+                }
+            }
             refreshInputWidgets(pendingSourceIsInput ? pendingSourceNodeId : id);
         }
 
@@ -20633,6 +21026,24 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     ? new GraphConnection(ConnectionId.interactive(), createdEndpoint.endpoint(), existingEndpoint)
                     : new GraphConnection(ConnectionId.interactive(), existingEndpoint, createdEndpoint.endpoint());
             GraphNode createdNode = autoWireConnection != null ? createdEndpoint.node() : node;
+            List<GraphConnection> companions = new ArrayList<>();
+            Set<GraphEndpoint> linearSources = new HashSet<>();
+            if (autoWireConnection != null && (pendingEditorSourceNodeId == null || pendingEditorSourceNodeId.isBlank())) {
+                for (SmartWire wire : smartWires(pendingNodeId, pendingPin, pendingInput, createdDefinition,
+                    inputValues, autoWirePin, document)) {
+                    GraphEndpoint existing = coreEndpoint(null, pendingNodeId, wire.existing(), !pendingInput);
+                    GraphEndpoint addedEndpoint = new GraphEndpoint(identity, PinId.of(wire.created()));
+                    if (existing == null) {
+                        continue;
+                    }
+                    GraphConnection companion = new GraphConnection(ConnectionId.interactive(),
+                        pendingInput ? addedEndpoint : existing, pendingInput ? existing : addedEndpoint);
+                    companions.add(companion);
+                    if (wire.flow()) {
+                        linearSources.add(companion.source());
+                    }
+                }
+            }
             boolean added = commitCoreCreateMutation("Node Add", current -> {
                 GraphDocument currentDocument = coreGraphDocument(current);
                 if (currentDocument == null) {
@@ -20647,6 +21058,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     connections.removeIf(connection -> coreConnectionEndpointMatches(connection.target(), autoWireTargetNodeId,
                         autoWireTargetPin));
                     connections.add(autoWireConnection);
+                }
+                for (GraphConnection companion : companions) {
+                    boolean occupied = connections.stream().anyMatch(connection -> connection.target().equals(companion.target())
+                        || linearSources.contains(companion.source()) && connection.source().equals(companion.source()));
+                    if (!occupied) {
+                        connections.add(companion);
+                    }
                 }
                 List<GraphPassthrough> passthroughs = corePassthroughs(currentDocument, nodes, connections);
                 current.replaceGraph(new GraphDocument(currentDocument.schemaVersion(), currentDocument.resource(),

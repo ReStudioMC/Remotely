@@ -91,14 +91,12 @@ class GraphEditorWorkspacePublicationTest {
     @Test
     void workspaceAwarenessPreservesPickerChangesWithoutPointerMovement() {
         JsonObject loading = object("{\"selector\":{\"loading\":true,\"items\":[]},\"x\":12}");
-        String published = GraphEditorScreen.workspaceAwarenessSignature(loading, null, "");
+        assertTrue(GraphEditorScreen.workspaceAwarenessChanged(loading, null));
         JsonObject unchanged = object("{\"x\":12,\"selector\":{\"items\":[],\"loading\":true}}");
-        assertEquals(published, GraphEditorScreen.workspaceAwarenessSignature(unchanged, loading, published));
+        assertFalse(GraphEditorScreen.workspaceAwarenessChanged(unchanged, loading));
 
         JsonObject loaded = object("{\"selector\":{\"loading\":false,\"items\":[\"Stone\"]},\"x\":12}");
-        String completed = GraphEditorScreen.workspaceAwarenessSignature(loaded, loading, published);
-        assertEquals(loaded, JsonParser.parseString(completed));
-        assertEquals(loading, JsonParser.parseString(published));
+        assertTrue(GraphEditorScreen.workspaceAwarenessChanged(loaded, loading));
     }
 
     @Test

@@ -41,6 +41,8 @@ import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import redxax.oxy.remotely.flow.ui.GuiDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ManagedResourceDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ResourceDesigners;
+import redxax.oxy.remotely.flow.ui.ResourceIcons;
+import restudio.resync.flow.identity.ServerResourceLocator;
 import redxax.oxy.remotely.flow.ui.ScoreboardDesignerScreen;
 import redxax.oxy.remotely.flow.ui.StudioCloseHandledScreen;
 import redxax.oxy.remotely.flow.ui.TabDesignerScreen;
@@ -56,6 +58,7 @@ import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
 import redxax.oxy.remotely.worldgen.ui.WorldGenEditorScreen;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.FrameSchedule;
+import restudio.rescreen.config.Config;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -81,12 +84,14 @@ import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
+import restudio.rescreen.ui.widgets.MarkdownWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.ReorderableWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
+import restudio.resync.protocol.ProjectFolderLayout;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.resync.permissions.LuckPermsManagementContract;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
@@ -156,6 +161,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     @Override protected void prepareFrame() {
         super.prepareFrame();
         ensureRenderScope();
+        updateFolderLayoutPrompt();
     }
 
     private void ensureRenderScope() {
@@ -173,6 +179,11 @@ public class StudioScreen extends StudioInfiniteScreen {
         renderScopeLease = ServerPackContent.acquire(host, target, serverId);
         setMinecraftRenderScope(renderScopeLease.scope());
     }
+
+    private PopupWidget folderLayoutPopup;
+    private FlowManager.ServerConnectionToken folderLayoutPromptToken;
+    private boolean folderLayoutSaving;
+    private long folderLayoutLifecycle;
 
     protected boolean studioMode;
     protected TabsManager studioTabsManager;
@@ -285,8 +296,10 @@ public class StudioScreen extends StudioInfiniteScreen {
     private int studioResourceDragSourceY;
     private int studioResourceDragSourceWidth;
     private int studioResourceDragSourceHeight;
-    private int studioResourceDragDetachedWidth;
     private int studioResourceDragGrabX;
+    private boolean studioResourceDropPending;
+    private boolean studioResourceDragMorph;
+    private long studioResourceDragGeneration;
     private int studioResourceDragGrabY;
     private StudioResourceDragDestination studioResourceDragDestination;
     private final Map<String, Long> studioResourceOpenIntents = new HashMap<>();
@@ -992,6 +1005,18 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
     }
 
+    public boolean openWorkspaceResource(ServerResourceLocator resource) {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient client = manager != null ? manager.existingFlowClient(studioServerId()) : null;
+        if (resource == null || client == null || !"restudio.resync".equals(resource.owner().value())
+            || client.catalogPublicationProjection().expectedServerId().filter(resource.serverId()::equals).isEmpty()) {
+            new Notification("Resource Unavailable", "Open This Resource From Its Connected Server", Notification.Type.WARN);
+            return false;
+        }
+        openWorkspaceResource(resource.resourceType().value(), resource.id());
+        return true;
+    }
+
     public void openWorkspaceResource(String type, String id) {
         if (type == null || type.isBlank() || id == null || id.isBlank()) {
             ReSyncFlowClient.traceLifecycle(studioServerId(), "studio_open_rejected", "serverId", studioServerId(),
@@ -1282,13 +1307,18 @@ public class StudioScreen extends StudioInfiniteScreen {
                 return false;
             }
             if (!manager.discardCoreGraphSession(studioServerId(), type, document.id())) {
-                new Notification("Core Editor Unavailable", "Discard Unavailable", Notification.Type.ERROR);
+                String creation = manager.coreGraphCreationStatus(document.coreSession());
+                new Notification("Discard Unavailable", creation.isBlank() ? "The Draft Could Not Be Discarded"
+                    : "Resource Creation Has Not Settled Yet: " + creation, Notification.Type.ERROR);
                 return false;
             }
             return true;
         }
         if (manager != null && type != null) {
             manager.discardResourceDraft(studioServerId(), type, document.id());
+        }
+        if (document.view() != null) {
+            document.view().discardUnsavedChanges();
         }
         if (document.view() == null && document == activeStudioDocument) {
             discardUnsavedChanges();
@@ -1854,6 +1884,76 @@ public class StudioScreen extends StudioInfiniteScreen {
         })) {
             new Notification("Permissions Unavailable", "Connection Changed", Notification.Type.ERROR);
         }
+    }
+
+    private void updateFolderLayoutPrompt() {
+        if (!studioMode) return;
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null) return;
+        String serverId = studioServerId();
+        if (folderLayoutPopup == null && manager.projectFolderLayout(serverId) != ProjectFolderLayout.PENDING) return;
+        FlowManager.ServerConnectionToken token = manager.currentServerConnectionToken(serverId);
+        if (folderLayoutPopup != null && (!manager.isCurrentServerConnection(folderLayoutPromptToken)
+            || manager.projectFolderLayout(serverId) != ProjectFolderLayout.PENDING)) {
+            folderLayoutPopup.hide();
+            folderLayoutPopup = null;
+            folderLayoutSaving = false;
+            folderLayoutLifecycle++;
+        }
+        if (folderLayoutPopup != null || Objects.equals(folderLayoutPromptToken, token)
+            || !manager.isCurrentServerConnection(token) || manager.projectFolderLayout(serverId) != ProjectFolderLayout.PENDING
+            || ScreenManager.getInstance().getPopupOverlay().getActivePopup() != null) return;
+        folderLayoutPromptToken = token;
+        long lifecycle = ++folderLayoutLifecycle;
+        List<MountableButtonWidget> buttons = new ArrayList<>();
+        PopupWidget.Builder builder = new PopupWidget.Builder("Choose Folder Layout").setResizable(false).width(460);
+        MarkdownWidget explanation = new MarkdownWidget(
+            "New Resources Now Start At Root Unless You Choose A Folder. Folders Remain Available. "
+                + "Choose How To Organize Your Existing Resources.", 0, 0, 448, 0);
+        explanation.entranceAnimationEnabled = false;
+        builder.addRow("", explanation);
+        builder.addRow("", folderLayoutButton("Move All Resources To Root",
+            "Keep Resources, Safely Handle Name Clashes And Remove All Folders.", ProjectFolderLayout.MOVE_TO_ROOT,
+            manager, token, lifecycle, buttons));
+        builder.addRow("", folderLayoutButton("Keep Existing Folders",
+            "Keep Every Resource And Folder In Its Current Location.", ProjectFolderLayout.KEEP_FOLDERS,
+            manager, token, lifecycle, buttons));
+        builder.addRow("", folderLayoutButton("Remove Unused Folders",
+            "Remove Empty Folder Trees. Keep All Resources And Needed Folders.", ProjectFolderLayout.REMOVE_UNUSED,
+            manager, token, lifecycle, buttons));
+        builder.onClose(() -> {
+            if (folderLayoutLifecycle == lifecycle) folderLayoutPopup = null;
+        });
+        folderLayoutPopup = builder.build();
+        addDrawableChild(folderLayoutPopup);
+        folderLayoutPopup.show();
+    }
+
+    private MountableButtonWidget folderLayoutButton(String label, String description, ProjectFolderLayout choice, FlowManager manager,
+                                                    FlowManager.ServerConnectionToken token, long lifecycle,
+                                                    List<MountableButtonWidget> buttons) {
+        MountableButtonWidget button = new MountableButtonWidget.Builder(label).description(description).entranceAnimation(false).onClick(() -> {
+            if (folderLayoutSaving || folderLayoutLifecycle != lifecycle || FlowManager.getInstance() != manager
+                || !manager.isCurrentServerConnection(token)) return;
+            folderLayoutSaving = true;
+            buttons.forEach(value -> value.setActive(false));
+            manager.chooseProjectFolderLayout(token, choice).whenComplete((saved, failure) ->
+                ScreenManager.getInstance().execute(() -> {
+                    if (folderLayoutLifecycle != lifecycle || FlowManager.getInstance() != manager
+                        || !manager.isCurrentServerConnection(token)) return;
+                    folderLayoutSaving = false;
+                    if (failure == null && Boolean.TRUE.equals(saved)) {
+                        if (folderLayoutPopup != null) folderLayoutPopup.hide();
+                        folderLayoutPopup = null;
+                        refreshStudioWorkspace(true);
+                    } else {
+                        buttons.forEach(value -> value.setActive(true));
+                        new Notification("Folder Layout Not Saved", "Reload The Project And Try Again", Notification.Type.ERROR);
+                    }
+                }));
+        }).build();
+        buttons.add(button);
+        return button;
     }
 
     protected void showReSyncInstallationStatus(ReSyncInstallationStatus status) {
@@ -4280,7 +4380,7 @@ public class StudioScreen extends StudioInfiniteScreen {
             ReSyncResourceDragPayload payload = studioResourceDrag;
             studioResourceDrag = null;
             boolean accepted = dropStudioResource(payload, event);
-            if (studioResourceDragWidget != null && studioResourceDragDestination == null) {
+            if (studioResourceDragWidget != null && studioResourceDragDestination == null && !studioResourceDropPending) {
                 if (accepted) {
                     completeStudioResourceDragTo((int) event.x() - 4, (int) event.y() - 4, 8, 8, true);
                 } else {
@@ -4325,11 +4425,8 @@ public class StudioScreen extends StudioInfiniteScreen {
             studioResourceDragSourceY = transition.getY();
             studioResourceDragSourceWidth = transition.getWidth();
             studioResourceDragSourceHeight = transition.getHeight();
-            String label = payload.displayName() == null || payload.displayName().isBlank() ? payload.id() : payload.displayName();
             studioResourceDragGrabX = Math.clamp(grabX, 0, studioResourceDragSourceWidth);
             studioResourceDragGrabY = Math.clamp(grabY, 0, studioResourceDragSourceHeight);
-            studioResourceDragDetachedWidth = Math.clamp(Math.max(tr.getWidth(label) + 40, studioResourceDragGrabX + 12),
-                96, studioResourceDragSourceWidth);
             studioResourceDragDestination = null;
         }
     }
@@ -4338,6 +4435,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (studioResourceDragWidget == null) {
             return;
         }
+        studioResourceDropPending = false;
         studioResourceDragDestination = new StudioResourceDragDestination(x, y, Math.max(1, width), Math.max(1, height), close);
         studioResourceDragWidget.setAnimateLayoutPosition(true);
         studioResourceDragWidget.setPosition(x, y);
@@ -4346,21 +4444,47 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected int[] takeStudioResourceDragBounds() {
-        if (studioResourceDragWidget == null) {
-            return null;
-        }
-        int[] bounds = {
-            studioResourceDragWidget.getX(),
-            studioResourceDragWidget.getY(),
-            studioResourceDragWidget.getWidth(),
-            studioResourceDragWidget.getHeight()
-        };
+        int[] bounds = studioResourceDragBounds();
         clearStudioResourceDragWidget();
         studioResourceDragDestination = null;
         return bounds;
     }
 
+    protected int[] studioResourceDragBounds() {
+        if (studioResourceDragWidget == null) {
+            return null;
+        }
+        return new int[]{
+            studioResourceDragWidget.getX(),
+            studioResourceDragWidget.getY(),
+            studioResourceDragWidget.getWidth(),
+            studioResourceDragWidget.getHeight()
+        };
+    }
+
+    protected void awaitStudioResourceDrop() {
+        studioResourceDropPending = studioResourceDragWidget != null;
+    }
+
+    protected long studioResourceDragGeneration() {
+        return studioResourceDragGeneration;
+    }
+
+    protected void cancelStudioResourceDrop() {
+        studioResourceDragMorph = false;
+        completeStudioResourceDragTo(studioResourceDragSourceX, studioResourceDragSourceY,
+            studioResourceDragSourceWidth, studioResourceDragSourceHeight, false);
+    }
+
+    protected void morphStudioResourceDragTo(int x, int y, int width, int height) {
+        completeStudioResourceDragTo(x, y, width, height, true);
+        studioResourceDragMorph = studioResourceDragWidget != null;
+    }
+
     private void clearStudioResourceDragWidget() {
+        studioResourceDragGeneration++;
+        studioResourceDropPending = false;
+        studioResourceDragMorph = false;
         if (studioResourceDragWidget == null) {
             return;
         }
@@ -5195,10 +5319,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         if (client == null) {
             return null;
         }
-        return client.collaboration().snapshot().stream()
-            .filter(presence -> Objects.equals(sessionId, presence.sessionId()))
-            .findFirst()
-            .orElse(null);
+        return client.collaboration().presence(sessionId);
     }
 
     private void renderRemoteResourceChange(IDrawContext context, ReSyncCollaborationClient collaboration) {
@@ -5259,6 +5380,11 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     @Override
     public void removed() {
+        folderLayoutLifecycle++;
+        if (folderLayoutPopup != null) folderLayoutPopup.hide();
+        folderLayoutPopup = null;
+        folderLayoutPromptToken = null;
+        folderLayoutSaving = false;
         studioAgentStamp = null;
         studioAgentFocus = AgentFocus.empty();
         studioOverlayPaint.clear();
@@ -5292,8 +5418,15 @@ public class StudioScreen extends StudioInfiniteScreen {
             int targetX = mouseX - studioResourceDragGrabX;
             int targetY = mouseY - studioResourceDragGrabY;
             studioResourceDragWidget.setPosition(targetX, targetY);
-            studioResourceDragWidget.setWidth(studioResourceDragDetachedWidth);
+            studioResourceDragWidget.setWidth(studioResourceDragSourceWidth);
             studioResourceDragWidget.setHeight(Math.max(18, studioResourceDragSourceHeight));
+        }
+        if (studioResourceDragMorph) {
+            float opacity = studioResourceDragWidget.getOpacity();
+            float step = Math.min(1f, Config.globalMovementSpeed * deltaTime);
+            float next = Config.animationsEnabled ? opacity * (1f - step) : 0f;
+            studioResourceDragWidget.setOpacity(next < 0.01f ? 0f : next);
+            if (next >= 0.01f) FrameSchedule.animate();
         }
         studioResourceDragWidget.render(context, mouseX, mouseY, delta);
         if (studioResourceDragDestination == null) {
@@ -5305,6 +5438,13 @@ public class StudioScreen extends StudioInfiniteScreen {
             && Math.abs(studioResourceDragWidget.getWidth() - destination.width()) <= 1
             && Math.abs(studioResourceDragWidget.getHeight() - destination.height()) <= 1;
         if (!arrived) {
+            return;
+        }
+        if (studioResourceDragMorph) {
+            if (studioResourceDragWidget.getOpacity() == 0f) {
+                clearStudioResourceDragWidget();
+                studioResourceDragDestination = null;
+            }
             return;
         }
         if (!destination.close()) {
@@ -5423,33 +5563,7 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected String studioResourceIconPath(String type, String id) {
-        return switch (type) {
-            case AUTOMATION_DOCUMENT_TYPE -> "resources.png";
-            case ReSyncResourceDragPayload.FUNCTION -> "json.png";
-            case ReSyncResourceDragPayload.COMMAND -> "terminal.png";
-            case ReSyncResourceDragPayload.CUSTOM_CONTENT -> "content.png";
-            case ReSyncResourceDragPayload.GUI -> "fullPanel.png";
-            case ReSyncResourceDragPayload.SCOREBOARD -> "panel.png";
-            case ReSyncResourceDragPayload.TAB -> "topPanel.png";
-            case ReSyncResourceDragPayload.CHAT -> "chat.png";
-            case ReSyncResourceDragPayload.COMPONENT_BUILDER -> "item.png";
-            case ReSyncResourceDragPayload.MOTD_PROFILE -> "hi.png";
-            case ReSyncResourceDragPayload.MESSAGE_RULE -> "edit.png";
-            case ReSyncResourceDragPayload.RECIPE_DEFINITION -> "crafting.png";
-            case ReSyncResourceDragPayload.TEXT_TEMPLATE -> "text.png";
-            case ReSyncResourceDragPayload.ADVANCEMENT_TREE -> "advancement.png";
-            case ReSyncResourceDragPayload.DIALOG -> "VanillaButton.png";
-            case ReSyncResourceDragPayload.TRADE_PROFILE -> "trade.png";
-            case ReSyncResourceDragPayload.NPC_DEFINITION -> "steve.png";
-            case ReSyncResourceDragPayload.HOLOGRAM_DEFINITION -> "text.png";
-            case ReSyncResourceDragPayload.HISTORY_TYPE_DEFINITION -> "history.png";
-            case ReSyncResourceDragPayload.WORLDGEN -> "map.png";
-            case ReSyncResourceDragPayload.WORLD -> "earth.png";
-            case ReSyncResourceDragPayload.VARIABLE_DEFINITION -> "snippets.png";
-            case ReSyncResourceDragPayload.TIMER_DEFINITION -> "history.png";
-            case ReSyncResourceDragPayload.SCHEDULE_DEFINITION -> "calendar.png";
-            default -> "flow.png";
-        };
+        return ResourceIcons.forType(type);
     }
 
     protected String safeStudioText(String value) {

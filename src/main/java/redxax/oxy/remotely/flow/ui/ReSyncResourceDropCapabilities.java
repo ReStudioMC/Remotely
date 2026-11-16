@@ -4,6 +4,8 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.flow.data.FlowResourceReference;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.data.flow.ReSyncTypedInteractionProjection;
+import redxax.oxy.remotely.data.flow.ReSyncResourceType;
+import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
@@ -18,7 +20,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 public final class ReSyncResourceDropCapabilities {
@@ -26,9 +27,19 @@ public final class ReSyncResourceDropCapabilities {
     private static final String BUILTIN_OWNER = "builtin";
     private static final Map<String, DropCatalog> ACTIVE_CATALOGS = BrowserSafeState.map();
     private static final Map<String, TypedCatalogBundle> ACTIVE_BUNDLES = BrowserSafeState.map();
+    private static final Map<String, TypedDropCatalog> TYPED_CATALOGS = BrowserSafeState.map();
     private static final Object PUBLICATION_LOCK = new Object();
 
     private ReSyncResourceDropCapabilities() {
+    }
+
+    private record TypedDropCatalog(CatalogCacheKey key, long revision, DropCatalog catalog) {
+    }
+
+    private record DropIdentity(DropKey key, DropTarget target, String pin, String referenceKind, String referenceOwner) {
+        private DropIdentity(DropContribution contribution) {
+            this(contribution.key(), contribution.target(), contribution.inputPin(), contribution.referenceKind(), contribution.referenceOwner());
+        }
     }
 
     static DropSpec forResource(ReSyncResourceDragPayload resource) {
@@ -76,6 +87,7 @@ public final class ReSyncResourceDropCapabilities {
             String key = normalizeServerId(serverId);
             ACTIVE_CATALOGS.remove(key);
             ACTIVE_BUNDLES.remove(key);
+            TYPED_CATALOGS.remove(key);
         }
     }
 
@@ -100,8 +112,25 @@ public final class ReSyncResourceDropCapabilities {
             return resolve(resource, (DropCatalog) null);
         }
         DropCatalog catalog = DropCatalog.fromTypedProjection(projection);
-        return resolve(resource, catalog, projection.key().serverId().canonicalText(),
+        return resolve(typedResource(resource), catalog, projection.key().serverId().canonicalText(),
             projection.key().catalogGeneration(), projection.key().snapshotChecksum().canonicalText());
+    }
+
+    static List<DropSpec> typedChoices(ReSyncResourceDragPayload resource, ReSyncTypedInteractionProjection projection) {
+        if (projection == null || !validResource(resource)) {
+            return List.of();
+        }
+        ResourceIdentity identity = resourceIdentity(typedResource(resource));
+        return DropCatalog.fromTypedProjection(projection).contributionsFor(identity.type(), identity.owner()).stream()
+            .map(contribution -> DropSpec.available(contribution, contribution.resourceType())).toList();
+    }
+
+    private static ReSyncResourceDragPayload typedResource(ReSyncResourceDragPayload resource) {
+        if (resource == null || ReSyncResourceType.byTypeId(resource.type()) == null
+            && !ReSyncResourceDragPayload.WORLD.equals(resource.type()) && !ReSyncResourceDragPayload.WORLDGEN.equals(resource.type())) {
+            return resource;
+        }
+        return new ReSyncResourceDragPayload("restudio.resync:" + resource.type(), resource.id(), resource.displayName(), resource.path());
     }
 
     static DropResult resolve(ReSyncResourceDragPayload resource, DropCatalog catalog, String serverId, long generation, String checksum) {
@@ -719,7 +748,7 @@ public final class ReSyncResourceDropCapabilities {
         private final PublicationStatus status;
         private final String diagnosticCode;
         private final String reason;
-        private final Map<DropKey, DropContribution> byKey;
+        private final Map<DropIdentity, DropContribution> byKey;
         private final Map<ResourceIdentity, List<DropContribution>> byResource;
 
         DropCatalog(Collection<DropContribution> contributions) {
@@ -734,7 +763,7 @@ public final class ReSyncResourceDropCapabilities {
             this.serverId = serverId != null && !serverId.isBlank() ? normalizeServerId(serverId) : "";
             this.generation = generation;
             this.checksum = checksum != null ? checksum.trim() : "";
-            Map<DropKey, DropContribution> indexed = new LinkedHashMap<>();
+            Map<DropIdentity, DropContribution> indexed = new LinkedHashMap<>();
             String issueCode = "";
             String issueReason = "";
             if (this.serverId.isBlank() && (generation >= 0 || !this.checksum.isBlank())) {
@@ -756,9 +785,9 @@ public final class ReSyncResourceDropCapabilities {
                         issueReason = "drop catalog contains a null contribution";
                         continue;
                     }
-                    if (indexed.putIfAbsent(contribution.key(), contribution) != null && issueReason.isBlank()) {
+                    if (indexed.putIfAbsent(new DropIdentity(contribution), contribution) != null && issueReason.isBlank()) {
                         issueCode = "duplicate_drop_contribution";
-                         issueReason = "drop catalog contains duplicate resource owner, type, target owner, and capability contributions";
+                        issueReason = "drop catalog contains duplicate resource, target node, pin, and capability contributions";
                     }
                 }
             }
@@ -797,6 +826,11 @@ public final class ReSyncResourceDropCapabilities {
             if (projection == null) {
                 return empty();
             }
+            String server = projection.key().serverId().canonicalText();
+            TypedDropCatalog cached = TYPED_CATALOGS.get(server);
+            if (cached != null && cached.key().equals(projection.key()) && cached.revision() == projection.revision()) {
+                return cached.catalog();
+            }
             List<DropContribution> contributions = projection.allDropContributions().stream()
                 .map(value -> {
                     ContractRef<NodeId> target = value.target();
@@ -810,8 +844,10 @@ public final class ReSyncResourceDropCapabilities {
                 })
                 .filter(Objects::nonNull)
                 .toList();
-            return published(projection.key().serverId().canonicalText(), projection.key().catalogGeneration(),
+            DropCatalog catalog = published(server, projection.key().catalogGeneration(),
                 projection.key().snapshotChecksum().canonicalText(), contributions);
+            TYPED_CATALOGS.put(server, new TypedDropCatalog(projection.key(), projection.revision(), catalog));
+            return catalog;
         }
 
         String serverId() {

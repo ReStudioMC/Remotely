@@ -22,6 +22,7 @@ import restudio.rebase.restudio.api.ReStudioApiClient;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rebase.platform.jvm.JvmHttpTransport;
 import restudio.rescreen.platform.TaskScheduler;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.platform.Async;
@@ -937,6 +938,7 @@ class ReSyncFlowClientConnectionLifecycleTest {
         private final AtomicInteger requests;
 
         private FailingApi(AtomicInteger requests) {
+            super(new JvmHttpTransport());
             this.requests = requests;
         }
 

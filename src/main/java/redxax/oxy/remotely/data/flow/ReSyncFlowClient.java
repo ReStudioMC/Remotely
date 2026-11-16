@@ -137,10 +137,13 @@ import restudio.resync.flow.protocol.ResourceActivateRequest;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceCreateRequest;
 import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.protocol.ResourceUsagePage;
 import restudio.resync.flow.protocol.QaQuery;
 import restudio.resync.flow.protocol.ResourceCreateResult;
 import restudio.resync.flow.protocol.ResourceDeleteRequest;
 import restudio.resync.flow.protocol.ResourceDuplicateRequest;
+import restudio.resync.flow.protocol.ResourceMoveRequest;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
@@ -889,6 +892,11 @@ public class ReSyncFlowClient {
     private final ProtocolEnvelopeCodec<Map<String, Object>> protocolEnvelopeCodec = new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json());
     private final ReSyncResourceRevisionReconciler resourceRevisionReconciler = new ReSyncResourceRevisionReconciler();
     private final Map<String, Long> resourceRevisionWatermarks = BrowserSafeState.map();
+    private final Map<UsageRequestKey, Async<ResourceUsagePage>> usageRequests = new LinkedHashMap<>();
+    private long usageVersion;
+
+    private record UsageRequestKey(ServerResourceLocator resource, String cursor, int generation, long epoch, long version) {
+    }
     private final Map<UUID, CoreResourcePageCursor> coreResourcePageCursors = BrowserSafeState.map();
     private final Map<UUID, CoreGraphResourceCache.Snapshot> coreListBaselines = BrowserSafeState.map();
     private final Object coreSaveRecoveryLock = new Object();
@@ -1035,7 +1043,7 @@ public class ReSyncFlowClient {
         this.workspaces = new ReSyncWorkspaceClient(gson, collaboration);
         this.workspaces.bindLifecycleAdmission(() -> !shutdownRequested);
         this.workspaces.bindMutationAdmission(() -> !shutdownRequested && catalogAuthorityAllowsWorkspacePublication());
-        this.collaborationSnapshots = new ReSyncCollaborationSnapshots(this, gson, (target, snapshot) -> {
+        this.collaborationSnapshots = new ReSyncCollaborationSnapshots(this, (target, snapshot) -> {
             JsonObject request = workspaceTarget(target);
             snapshot.entrySet().forEach(entry -> request.add(entry.getKey(), entry.getValue()));
             return sendWorkspacePacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS, request, true);
@@ -1882,6 +1890,64 @@ public class ReSyncFlowClient {
         return resourceAuthoringAvailable() && hasNegotiatedFlowCapability(resourceCapabilities(), ResourceAuthoringQuery.SCHEMA_CAPABILITY.id().value());
     }
 
+    public boolean resourceUsagesAvailable() {
+        return resourceAuthoringAvailable() && hasNegotiatedFlowCapability(resourceCapabilities(), ResourceAuthoringQuery.USAGES_CAPABILITY.id().value());
+    }
+
+    public Async<ResourceUsagePage> requestResourceUsages(ServerResourceLocator resource, String cursor, boolean fresh) {
+        if (!resourceUsagesAvailable() || !protocolServerId().equals(resource.serverId())) {
+            return Async.failed(new IllegalStateException("Update ReSync To View Resource Usages"));
+        }
+        UsageRequestKey key;
+        Async<ResourceUsagePage> result;
+        synchronized (usageRequests) {
+            key = new UsageRequestKey(resource, cursor == null ? "" : cursor, activeTransportGeneration, handshakeAuthorityEpoch, usageVersion);
+            if (!fresh && usageRequests.containsKey(key)) return usageRequests.get(key);
+            result = Async.pending();
+            if (usageRequests.size() >= 128) usageRequests.remove(usageRequests.keySet().iterator().next());
+            usageRequests.put(key, result);
+        }
+        requestResourceAuthoring(ResourceAuthoringQuery.usages(resource, key.cursor(), 100), () -> usageRequestCurrent(key))
+            .whenComplete((envelope, failure) -> {
+                try {
+                    if (failure != null) throw new IllegalStateException("Resource Usages Could Not Be Loaded", failure);
+                    if (!usageRequestCurrent(key) || !(envelope.body() instanceof ProtocolBody.ControlResponse response)) {
+                        throw new IllegalStateException("Resource Usages Changed. Reload The List");
+                    }
+                    ResourceUsagePage page = ResourceUsagePage.decode(response.values());
+                    if (!resource.equals(page.resource())) throw new IllegalStateException("Resource Usage Identity Changed");
+                    result.complete(page);
+                } catch (RuntimeException exception) {
+                    synchronized (usageRequests) { usageRequests.remove(key, result); }
+                    result.completeExceptionally(exception);
+                }
+            });
+        return result;
+    }
+
+    public Async<ResourceUsagePage> requestResourceUsages(String type, String id, String cursor, boolean fresh) {
+        try {
+            return requestResourceUsages(new ServerResourceLocator(protocolServerId(),
+                ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of(type)), id), cursor, fresh);
+        } catch (RuntimeException exception) {
+            return Async.failed(exception);
+        }
+    }
+
+    private boolean usageRequestCurrent(UsageRequestKey key) {
+        synchronized (usageRequests) {
+            return usageVersion == key.version() && activeTransportGeneration == key.generation()
+                && handshakeAuthorityEpoch == key.epoch() && resourceUsagesAvailable();
+        }
+    }
+
+    private void invalidateResourceUsages() {
+        synchronized (usageRequests) {
+            usageVersion++;
+            usageRequests.clear();
+        }
+    }
+
     public boolean qaAvailable() {
         return isConnectedState() && hasNegotiatedFlowCapability(resourceCapabilities(), QaQuery.CAPABILITY.id().value());
     }
@@ -1895,7 +1961,7 @@ public class ReSyncFlowClient {
     }
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestResource(ResourceOperation operation, BooleanSupplier admission) {
-        return requestResource(operation, operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L, admission);
+        return requestResource(operation, operationRevision(operation), admission);
     }
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestResource(ResourceOperation operation, long expectedRevision,
@@ -1946,16 +2012,16 @@ public class ReSyncFlowClient {
                                                                                BooleanSupplier admission) {
         Objects.requireNonNull(operation, "Typed resource operation is required");
         Objects.requireNonNull(admission, "Current authority is required");
-        ServerResourceLocator resource = operation instanceof ResourceLoadRequest load ? load.resource()
-            : operation instanceof ResourceCreateRequest<?> create ? create.resource()
-            : operation instanceof ResourceSaveRequest<?> save ? save.resource() : null;
+        ServerResourceLocator resource = operationResource(operation);
         ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.resourceType().value())
             : operation instanceof ResourceListRequest list ? ReSyncResourceType.byTypeId(list.type().id().value()) : null;
         if (!isProtocolResourceType(type) || protocolServerId() == null
             || resource != null && (!protocolServerId().equals(resource.serverId()) || !PROTOCOL_OWNER.equals(resource.owner()))
             || operation instanceof ResourceListRequest list && !PROTOCOL_OWNER.equals(list.type().owner())
-            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE).contains(operation.kind())) {
-            return Async.failed(new IllegalArgumentException("A supported typed resource read, create or save is required"));
+            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE,
+                ResourceOperationKind.DELETE, ResourceOperationKind.DUPLICATE, ResourceOperationKind.RENAME, ResourceOperationKind.MOVE,
+                ResourceOperationKind.ACTIVATE).contains(operation.kind())) {
+            return Async.failed(new IllegalArgumentException("A supported typed resource operation is required"));
         }
         if (type.isGraph()) return requestCoreResource(operation, expectedRevision, admission);
         if (expectedRevision < 0L || expectedRevision == Long.MAX_VALUE
@@ -1965,8 +2031,7 @@ public class ReSyncFlowClient {
         if (operation instanceof ResourceListRequest list && normalizeOptionalText(list.cursor()) != null) {
             return Async.failed(new IllegalArgumentException("An authoritative resource list must start at its first page"));
         }
-        UUID mutation = operation instanceof ResourceCreateRequest<?> create ? create.mutationId()
-            : operation instanceof ResourceSaveRequest<?> save ? save.mutationId() : null;
+        UUID mutation = operationMutation(operation);
         CanonicalPayload<?> payload = operation instanceof ResourceCreateRequest<?> create ? create.canonicalPayload()
             : operation instanceof ResourceSaveRequest<?> save ? save.canonicalPayload() : null;
         ContentHash hash = payload != null ? payload.checksum() : null;
@@ -2012,7 +2077,7 @@ public class ReSyncFlowClient {
                 return call.result;
             }
         }
-        if (mutation != null) {
+        if (payload != null) {
             TypedSaveDraft draft = new TypedSaveDraft(call.requestId, mutation, resource, type, null,
                 resourceSaveGeneration(type, resource.id()), hash);
             String rejection = null;
@@ -2037,8 +2102,10 @@ public class ReSyncFlowClient {
                 return call.result;
             }
         }
+        call.mutationId = mutation;
+        boolean activationEnabled = operation instanceof ResourceActivateRequest activate && activate.targetState() == ResourceActivationState.ACTIVE;
         PendingTypedResourceRequest pending = typedResourceRequest(type, operation, resource, expectedRevision, mutation,
-            hash, mutation != null, false, query, null, null, false, call.requestId, call.correlationId, call.traceId, null, true);
+            hash, mutation != null, false, query, null, null, activationEnabled, call.requestId, call.correlationId, call.traceId, null, true);
         if (pending == null || !dispatchTypedResourceRequest(pending)) {
             finishCoreResourceCall(call, null, new IllegalStateException("The typed resource request was not admitted"));
         }
@@ -2046,7 +2113,7 @@ public class ReSyncFlowClient {
     }
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestCoreResource(ResourceOperation operation, BooleanSupplier admission) {
-        return requestCoreResource(operation, operation instanceof ResourceSaveRequest<?> save ? save.expectedRevision() : 0L, admission);
+        return requestCoreResource(operation, operationRevision(operation), admission);
     }
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestCoreResource(ResourceOperation operation, long expectedRevision, BooleanSupplier admission) {
@@ -2062,17 +2129,16 @@ public class ReSyncFlowClient {
             return Async.failed(new IllegalArgumentException("Exact expected revision is required"));
         }
         Objects.requireNonNull(admission, "Current authority is required");
-        ServerResourceLocator resource = operation instanceof ResourceLoadRequest load ? load.resource()
-            : operation instanceof ResourceCreateRequest<?> create ? create.resource()
-            : operation instanceof ResourceSaveRequest<?> save ? save.resource() : null;
+        ServerResourceLocator resource = operationResource(operation);
         ReSyncResourceType type = resource != null ? ReSyncResourceType.byTypeId(resource.resourceType().value())
             : operation instanceof ResourceListRequest list ? ReSyncResourceType.byTypeId(list.type().id().value()) : null;
         if (type == null || !type.isGraph() || protocolServerId() == null || resource != null && !protocolServerId().equals(resource.serverId())
-            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE).contains(operation.kind())) {
-            return Async.failed(new IllegalArgumentException("A typed graph read, create or save is required"));
+            || !Set.of(ResourceOperationKind.LOAD, ResourceOperationKind.LIST, ResourceOperationKind.CREATE, ResourceOperationKind.SAVE,
+                ResourceOperationKind.DELETE, ResourceOperationKind.DUPLICATE, ResourceOperationKind.RENAME, ResourceOperationKind.MOVE,
+                ResourceOperationKind.ACTIVATE).contains(operation.kind())) {
+            return Async.failed(new IllegalArgumentException("A typed graph operation is required"));
         }
-        UUID mutation = operation instanceof ResourceCreateRequest<?> create ? create.mutationId()
-            : operation instanceof ResourceSaveRequest<?> save ? save.mutationId() : null;
+        UUID mutation = operationMutation(operation);
         long expected = expectedRevision;
         ContentHash hash = operation instanceof ResourceCreateRequest<?> create ? create.payloadHash()
             : operation instanceof ResourceSaveRequest<?> save ? save.payloadHash() : null;
@@ -2108,6 +2174,7 @@ public class ReSyncFlowClient {
             call.presentation = create.presentation();
             call.mutationId = mutation;
         }
+        call.mutationId = mutation;
         PendingCoreGraphRequest pending = coreRequest(call.requestId, type, operation.kind(), resource, expected, mutation,
             query, cursor, call.correlationId, call.traceId, hash, null);
         if (!dispatchCoreGraphRequest(pending, operation, hash, mutation != null)) {
@@ -2116,10 +2183,52 @@ public class ReSyncFlowClient {
         return call.result;
     }
 
+    private static ServerResourceLocator operationResource(ResourceOperation operation) {
+        return switch (operation) {
+            case ResourceLoadRequest load -> load.resource();
+            case ResourceCreateRequest<?> create -> create.resource();
+            case ResourceSaveRequest<?> save -> save.resource();
+            case ResourceDeleteRequest delete -> delete.resource();
+            case ResourceDuplicateRequest duplicate -> duplicate.target();
+            case ResourceRenameRequest rename -> rename.resource();
+            case ResourceMoveRequest move -> move.resource();
+            case ResourceActivateRequest activate -> activate.resource();
+            default -> null;
+        };
+    }
+
+    private static UUID operationMutation(ResourceOperation operation) {
+        return switch (operation) {
+            case ResourceCreateRequest<?> create -> create.mutationId();
+            case ResourceSaveRequest<?> save -> save.mutationId();
+            case ResourceDeleteRequest delete -> delete.mutationId();
+            case ResourceDuplicateRequest duplicate -> duplicate.mutationId();
+            case ResourceRenameRequest rename -> rename.mutationId();
+            case ResourceMoveRequest move -> move.mutationId();
+            case ResourceActivateRequest activate -> activate.mutationId();
+            default -> null;
+        };
+    }
+
+    private static long operationRevision(ResourceOperation operation) {
+        return switch (operation) {
+            case ResourceSaveRequest<?> save -> save.expectedRevision();
+            case ResourceDeleteRequest delete -> delete.expectedRevision();
+            case ResourceDuplicateRequest duplicate -> duplicate.expectedRevision();
+            case ResourceRenameRequest rename -> rename.expectedRevision();
+            case ResourceMoveRequest move -> move.expectedRevision();
+            case ResourceActivateRequest activate -> activate.expectedRevision();
+            default -> 0L;
+        };
+    }
+
     public Async<ProtocolEnvelope<Map<String, Object>>> requestResourceAuthoring(ResourceAuthoringQuery query, BooleanSupplier admission) {
         Objects.requireNonNull(query, "Resource authoring query is required");
         if (query.kind() == ResourceAuthoringQuery.Kind.SCHEMA && !resourceSchemasAvailable()) {
             return Async.failed(new IllegalStateException("This ReSync server needs an update to expose resource authoring schemas"));
+        }
+        if (query.kind() == ResourceAuthoringQuery.Kind.USAGES && !resourceUsagesAvailable()) {
+            return Async.failed(new IllegalStateException("Update ReSync To View Resource Usages"));
         }
         if (!resourceAuthoringAvailable() || !protocolServerId().equals(query.resource().serverId())) {
             return Async.failed(new IllegalStateException("This ReSync server does not advertise resource authoring validation and durable mutation lookup"));
@@ -2132,6 +2241,7 @@ public class ReSyncFlowClient {
             genericResourceContractVersion, UUID.randomUUID(), call.requestId, call.correlationId, call.traceId,
             protocolServerId(), null, 0L, call.authorityEpoch, null, ResourceAuthoringQuery.OPERATION,
             query.kind() == ResourceAuthoringQuery.Kind.SCHEMA ? Set.of(ResourceAuthoringQuery.CAPABILITY, ResourceAuthoringQuery.SCHEMA_CAPABILITY)
+                : query.kind() == ResourceAuthoringQuery.Kind.USAGES ? Set.of(ResourceAuthoringQuery.CAPABILITY, ResourceAuthoringQuery.USAGES_CAPABILITY)
                 : Set.of(ResourceAuthoringQuery.CAPABILITY), ResourceAuthoringQuery.TYPE, null, null, false,
             null, null, null, null, null, 0L, ProtocolEnvelope.Status.ACCEPTED, List.of(), Map.of(), query.body());
         try {
@@ -4063,9 +4173,11 @@ public class ReSyncFlowClient {
         if (packet == ReSyncProtocolContract.FLOW_PACKET_TRACE_SNAPSHOT) {
             return replaceableInboundAdmission("trace:" + generation + ':', inboundResourceKey(frame, start + 13));
         }
-        if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS && snapshotControl(frame, start + 13)) return InboundAdmission.critical();
         if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT
-            || packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS) {
+            || packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS && snapshotControl(frame, start + 13)) {
+            return InboundAdmission.critical();
+        }
+        if (packet == ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS) {
             return replaceableInboundAdmission("workspace:" + generation + ':' + (packet & 0xFF) + ':',
                 inboundResourceKey(frame, start + 13));
         }
@@ -4306,7 +4418,9 @@ public class ReSyncFlowClient {
                 && ResourceAuthoringQuery.TYPE.equals(envelope.payloadType()) && envelope.capabilities().contains(ResourceAuthoringQuery.CAPABILITY)
                 && directCall.contractVersion.equals(envelope.contractVersion()) && directCall.authoringQuery != null
                 && (directCall.authoringQuery.kind() != ResourceAuthoringQuery.Kind.SCHEMA
-                    || envelope.capabilities().contains(ResourceAuthoringQuery.SCHEMA_CAPABILITY));
+                    || envelope.capabilities().contains(ResourceAuthoringQuery.SCHEMA_CAPABILITY))
+                && (directCall.authoringQuery.kind() != ResourceAuthoringQuery.Kind.USAGES
+                    || envelope.capabilities().contains(ResourceAuthoringQuery.USAGES_CAPABILITY));
             if (!matches) {
                 finishCoreResourceCall(directCall, null, new IllegalStateException("The authoring response did not match its request identity or current connection"));
                 return;
@@ -7235,6 +7349,7 @@ public class ReSyncFlowClient {
                     coreOpenIncompatibilities.remove(new OpenResourceKey(type, projection.resource().id()));
                 }
                 if (result.applied() || publishDuplicateRediscovery && result.duplicate()) {
+                    if (result.applied()) invalidateResourceUsages();
                     ResourceDocument<Map<String, Object>> document = projection.resourceDocument();
                     traceLifecycle(serverId, "authoritative_cache_applied", "serverId", serverId, "resourceKey",
                         type.typeId() + ":" + projection.resource().id(), "requestId", "event", "mutationId",
@@ -9856,8 +9971,11 @@ public class ReSyncFlowClient {
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT:
                 JsonObject snapshot = JsonTreeParser.parseStrict(readRemainingJson(buffer)).getAsJsonObject();
-                acceptWorkspaceSnapshots(snapshot, true);
-                workspaceSource.applySnapshot(snapshot, generation);
+                try {
+                    acceptWorkspaceSnapshots(snapshot, true);
+                } finally {
+                    workspaceSource.applySnapshot(snapshot, generation);
+                }
                 break;
             case ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_OPERATION:
                 workspaceSource.applyOperation(readRemainingJson(buffer), generation);
@@ -12158,6 +12276,7 @@ public class ReSyncFlowClient {
             return;
         }
         if (object.has("invalidation") && object.get("invalidation").getAsBoolean() || !legacyReadCompatibilityAllowed()) {
+            invalidateResourceUsages();
             collaboration.applyResourceChange(new ReSyncCollaborationClient.ResourceChange(event.type(), event.resourceId(),
                 event.authorSessionId(), event.author(), event.changedAt(), deleted));
             requestResourceList(type);
@@ -13958,7 +14077,10 @@ public class ReSyncFlowClient {
         if (type == null || id == null || id.isBlank() || revision <= 0L) {
             return;
         }
-        resourceRevisionWatermarks.merge(resourceRevisionKey(type, id), revision, Math::max);
+        String key = resourceRevisionKey(type, id);
+        long previous = resourceRevisionWatermarks.getOrDefault(key, 0L);
+        resourceRevisionWatermarks.merge(key, revision, Math::max);
+        if (revision > previous) invalidateResourceUsages();
     }
 
     private String resourceRevisionKey(ReSyncResourceType type, String id) {
@@ -17120,16 +17242,7 @@ public class ReSyncFlowClient {
                                                                        long expectedAuthorityEpoch) {
         ContractRef<ResourceTypeId> payloadType = pending.operation() == ResourceOperationKind.LIST
             || pending.operation() == ResourceOperationKind.QUERY ? RESOURCE_PAGE_TYPE : RESOURCE_DOCUMENT_TYPE;
-        Set<ContractRef<CapabilityId>> capabilities = pending.operation() == ResourceOperationKind.ACTIVATE
-            ? RESOURCE_ACTIVATION_CAPABILITIES : pending.mutationId() != null
-            && pendingCreatePresentations.containsKey(pending.mutationId())
-            ? aggregateResourceEnvelopeCapabilities() : genericResourceEnvelopeCapabilities();
-        if (operation instanceof ResourceDuplicateRequest duplicate && (duplicate.presentation() != null || !duplicate.copies().isEmpty())) {
-            LinkedHashSet<ContractRef<CapabilityId>> copied = new LinkedHashSet<>(capabilities);
-            copied.add(ResourceDuplicateRequest.COPY_CAPABILITY);
-            copied.add(ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
-            capabilities = Set.copyOf(copied);
-        }
+        Set<ContractRef<CapabilityId>> capabilities = resourceRequestCapabilities(pending.operation(), pending.mutationId(), operation);
         return new ProtocolEnvelope<>(
             ProtocolEnvelope.Kind.REQUEST,
             pending.contractVersion(),
@@ -17976,6 +18089,19 @@ public class ReSyncFlowClient {
         failTypedResourceRequest(pending, "ReSync did not confirm the typed resource request.");
     }
 
+    private Set<ContractRef<CapabilityId>> resourceRequestCapabilities(ResourceOperationKind kind, UUID mutation, ResourceOperation operation) {
+        Set<ContractRef<CapabilityId>> capabilities = kind == ResourceOperationKind.ACTIVATE
+            ? RESOURCE_ACTIVATION_CAPABILITIES : mutation != null && pendingCreatePresentations.containsKey(mutation)
+            ? aggregateResourceEnvelopeCapabilities() : genericResourceEnvelopeCapabilities();
+        if (operation instanceof ResourceDuplicateRequest duplicate && (duplicate.presentation() != null || !duplicate.copies().isEmpty())) {
+            LinkedHashSet<ContractRef<CapabilityId>> copied = new LinkedHashSet<>(capabilities);
+            copied.add(ResourceDuplicateRequest.COPY_CAPABILITY);
+            copied.add(ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
+            capabilities = Set.copyOf(copied);
+        }
+        return capabilities;
+    }
+
     private ProtocolEnvelope<Map<String, Object>> typedResourceEnvelope(PendingTypedResourceRequest pending) {
         return typedResourceEnvelope(pending, 0L);
     }
@@ -17984,10 +18110,7 @@ public class ReSyncFlowClient {
                                                                          long expectedAuthorityEpoch) {
         ContractRef<ResourceTypeId> payloadType = pending.operation() == ResourceOperationKind.LIST
             || pending.operation() == ResourceOperationKind.QUERY ? RESOURCE_PAGE_TYPE : RESOURCE_DOCUMENT_TYPE;
-        Set<ContractRef<CapabilityId>> capabilities = pending.operation() == ResourceOperationKind.ACTIVATE
-            ? RESOURCE_ACTIVATION_CAPABILITIES : pending.mutationId() != null
-            && pendingCreatePresentations.containsKey(pending.mutationId())
-            ? aggregateResourceEnvelopeCapabilities() : genericResourceEnvelopeCapabilities();
+        Set<ContractRef<CapabilityId>> capabilities = resourceRequestCapabilities(pending.operation(), pending.mutationId(), pending.resourceOperation());
         return new ProtocolEnvelope<>(
             ProtocolEnvelope.Kind.REQUEST,
             pending.contractVersion(),
@@ -18235,19 +18358,31 @@ public class ReSyncFlowClient {
     }
 
     void requestResourceList(ReSyncResourceType type) {
+        requestResourceList(type, true);
+    }
+
+    void ensureResourceList(ReSyncResourceType type) {
+        if (!isResourceListAuthoritative(type)) requestResourceList(type, false);
+    }
+
+    private void requestResourceList(ReSyncResourceType type, boolean refresh) {
         if (shutdownRequested) return;
         if (!isProtocolResourceType(type)) {
             return;
         }
-        deferredResourceLists.add(type);
+        if (refresh) deferredResourceLists.add(type);
         if (!resourceListsReady()) {
+            deferredResourceLists.add(type);
             ensureConnected();
             return;
         }
         boolean active = type.isGraph() ? activeCoreListCorrelations.containsKey(new CoreListKey(type, null))
             : activeTypedResourceListCorrelations.containsKey(new TypedResourceListKey(type, null))
                 || pendingResourceListRequests.containsKey(type);
-        if (active) return;
+        if (active) {
+            return;
+        }
+        if (!refresh) deferredResourceLists.add(type);
         if (!deferredResourceLists.remove(type)) return;
         if (type.isGraph()) {
             sendCoreGraphList(type, null, "", UUID.randomUUID(), UUID.randomUUID());
@@ -20827,7 +20962,7 @@ public class ReSyncFlowClient {
             pendingResourceActivations.remove(retained.requestId(), pending);
         } else {
             PendingTypedResourceRequest pending = retainedTypedRequest(retained.requestId());
-            if (pending != null && !manager.completeResourceActivationReconciled(token, type,
+            if (pending != null && !pending.directRequest() && !manager.completeResourceActivationReconciled(token, type,
                 retained.resource().id(), pending.legacyRequestId())) return false;
         }
         return isConnectionReadyGeneration(generation) && manager.isCurrentServerConnection(token);

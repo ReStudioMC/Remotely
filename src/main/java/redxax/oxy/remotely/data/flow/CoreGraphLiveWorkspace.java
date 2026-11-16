@@ -21,6 +21,7 @@ import java.util.function.Consumer;
 
 public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Listener {
     private static final String SNAPSHOT_TIMEOUT = "Workspace Snapshot Timed Out";
+    private static final long DISCARD_TIMEOUT = 15_000L;
     private final ReSyncFlowClient client;
     private final CoreGraphEditorSession session;
     private final String type;
@@ -45,6 +46,23 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     private CoreWorkspaceDocument sent;
     private CoreGraphUiProjection.EditorSnapshot observed;
     private String conflict = "";
+    private Discard discard;
+
+    private static final class Discard {
+        private final CoreGraphUiProjection.EditorSnapshot expected;
+        private final CoreWorkspaceDocument baseline;
+        private final Consumer<DiscardResult> completion;
+        private final long deadline;
+        private String operation = "";
+
+        private Discard(CoreGraphUiProjection.EditorSnapshot expected, CoreWorkspaceDocument baseline,
+                        Consumer<DiscardResult> completion) {
+            this.expected = expected;
+            this.baseline = baseline;
+            this.completion = completion;
+            deadline = System.currentTimeMillis() + DISCARD_TIMEOUT;
+        }
+    }
 
     public CoreGraphLiveWorkspace(ReSyncFlowClient client, CoreGraphEditorSession session, Consumer<ReSyncWorkspaceClient.Awareness> awareness) {
         this(client, session, awareness, ignored -> { });
@@ -106,17 +124,42 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     }
 
     public synchronized long retryAt() {
-        return closed || !conflict.isEmpty() ? 0L : retryAt;
+        if (closed || !conflict.isEmpty()) return 0L;
+        return discard == null ? retryAt : retryAt == 0L ? discard.deadline : Math.min(retryAt, discard.deadline);
+    }
+
+    public boolean discard(CoreGraphUiProjection.EditorSnapshot expected, CoreWorkspaceDocument baseline,
+                           Consumer<DiscardResult> completion) {
+        Objects.requireNonNull(expected, "Discard snapshot is required");
+        Objects.requireNonNull(baseline, "Discard baseline is required");
+        Objects.requireNonNull(completion, "Discard completion is required");
+        synchronized (this) {
+            if (closed || discard != null || !conflict.isEmpty() || expected.owner() != session
+                || !expected.currentFor(session) || session.baselineGraphDocument() != baseline.graph()
+                || session.baselineFunctionSourceDocument() != baseline.source()) return false;
+            discard = new Discard(expected, baseline, completion);
+            inputGeneration++;
+            observed = null;
+        }
+        changed.run();
+        return true;
+    }
+
+    public synchronized boolean discarding() {
+        return discard != null;
     }
 
     public void close() {
         Prepared abandoned;
         String operation;
+        Discard cancelled;
         synchronized (awarenessGate) {
             synchronized (this) {
                 abandoned = prepared;
                 operation = pending;
                 pending = "";
+                cancelled = discard;
+                discard = null;
                 closed = true;
                 inputs.clear();
                 prepared = null;
@@ -130,6 +173,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             client.workspaces().discard(operation);
         }
         client.leaveWorkspace(type, resourceId, this);
+        if (cancelled != null) cancelled.completion.accept(new DiscardResult(false,
+            "Discard Was Not Confirmed Before The Editor Closed", null));
     }
 
     @Override
@@ -194,7 +239,9 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     }
 
     public synchronized Request capture(CoreGraphUiProjection.EditorSnapshot snapshot) {
-        if (closed || !conflict.isEmpty() || System.currentTimeMillis() < retryAt) {
+        long now = System.currentTimeMillis();
+        boolean expired = discard != null && now >= discard.deadline;
+        if (closed || !conflict.isEmpty() || !expired && now < retryAt) {
             return null;
         }
         Input input = inputs.peek();
@@ -202,8 +249,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             input = new Input(null, null, SNAPSHOT_TIMEOUT);
             inputs.add(input);
         }
-        if (input == null && (confirmed == null || !pending.isEmpty()
-            || observed != null && observed.currentFor(session))) {
+        if (!expired && input == null && (confirmed == null || !pending.isEmpty()
+            || discard == null && observed != null && observed.currentFor(session))) {
             return null;
         }
         CoreWorkspaceDocument base = confirmed != null ? confirmed : initial;
@@ -251,7 +298,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             synchronized (this) {
                 if (!closed) {
                     pending = result.operationId();
-                    sent = document(result.request().snapshot());
+                    sent = result.latest() != null ? result.latest() : document(result.request().snapshot());
+                    if (discard != null && result.latest() != null) discard.operation = result.operationId();
                     observed = null;
                 }
             }
@@ -261,6 +309,20 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
 
     public Prepared prepare(Request request) {
         try {
+            Discard discarding;
+            String discardOperation;
+            synchronized (this) {
+                discarding = discard;
+                discardOperation = discarding != null ? discarding.operation : "";
+                if (discarding != null) {
+                    if (System.currentTimeMillis() >= discarding.deadline) {
+                        throw new IllegalStateException("Discard Was Not Confirmed. Refresh Before Trying Again");
+                    }
+                    if (!discardCurrent(discarding)) {
+                        throw new IllegalStateException("The Resource Changed While Discarding. Reload Before Trying Again");
+                    }
+                }
+            }
             Input input = request.input();
             if (input != null && !input.reason().isEmpty()) {
                 if (retries >= 3) {
@@ -273,23 +335,26 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
             }
             CoreWorkspaceDocument current = document(request.snapshot());
             if (input == null) {
-                List<WorkspacePatch<JsonElement>> patches = request.base().diff(current).stream()
+                CoreWorkspaceDocument desired = discarding == null ? current
+                    : document(discarding.expected).rebase(discarding.baseline, request.base());
+                List<WorkspacePatch<JsonElement>> patches = request.base().diff(desired).stream()
                     .map(patch -> new WorkspacePatch<JsonElement>(patch.op(), patch.path(),
                         patch.value() != null ? gsonValue(patch.value()) : null)).toList();
                 String operationId = "";
                 if (!patches.isEmpty()) {
                     synchronized (this) {
-                        if (closed || inputGeneration != request.generation()) {
+                        if (closed || inputGeneration != request.generation() || discard != discarding) {
                             return new Prepared(request, null, null, null, request.sequence(), null, "");
                         }
                     }
                     operationId = client.workspaces().publishOperation(type, resourceId, request.stamp(), patches,
-                        () -> !closed && inputGeneration == request.generation());
+                        () -> publicationCurrent(request, discarding));
                     if (operationId == null || operationId.isEmpty()) {
                         operationId = null;
                     }
                 }
-                return new Prepared(request, null, null, null, request.sequence(), operationId, "");
+                return new Prepared(request, null, null, discarding != null ? desired : null,
+                    request.sequence(), operationId, "");
             }
             long nextSequence;
             CoreWorkspaceDocument latest;
@@ -309,7 +374,16 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
                 nextSequence = input.operation().sequence();
             }
             if (latest.document().revision() != current.document().revision()) {
+                if (discarding != null) throw new IllegalStateException("The Saved Resource Changed While Discarding. Reload Before Trying Again");
                 return new Prepared(request, null, null, latest, nextSequence, "", "");
+            }
+            if (discarding != null) {
+                String confirmedOperation = "";
+                if (input.snapshot() != null && !discardOperation.isEmpty()) {
+                    CoreWorkspaceDocument desired = document(discarding.expected).rebase(discarding.baseline, latest);
+                    if (latest.diff(desired).isEmpty()) confirmedOperation = discardOperation;
+                }
+                return new Prepared(request, null, null, latest, nextSequence, confirmedOperation, "");
             }
             CoreWorkspaceDocument mergeBase = request.base();
             CoreWorkspaceDocument mergeTarget = latest;
@@ -376,6 +450,14 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     }
 
     public void accept(Prepared result) {
+        Discard discarding;
+        synchronized (this) {
+            discarding = discard;
+        }
+        if (discarding != null) {
+            acceptDiscard(result, discarding);
+            return;
+        }
         String retired = "";
         synchronized (this) {
             if (!current(result)) {
@@ -422,6 +504,74 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
         }
     }
 
+    private synchronized boolean publicationCurrent(Request request, Discard discarding) {
+        return !closed && inputGeneration == request.generation() && discard == discarding
+            && (discarding == null || discardCurrent(discarding));
+    }
+
+    private boolean discardCurrent(Discard discarding) {
+        return discarding.expected.currentFor(session) && session.baselineGraphDocument() == discarding.baseline.graph()
+            && session.baselineFunctionSourceDocument() == discarding.baseline.source();
+    }
+
+    private void acceptDiscard(Prepared result, Discard discarding) {
+        String retired = "";
+        DiscardResult outcome = null;
+        synchronized (this) {
+            if (discard != discarding || !current(result)) return;
+            if (!discardCurrent(discarding)) {
+                outcome = new DiscardResult(false, "The Resource Changed While Discarding. Reload Before Trying Again", null);
+            } else if (!result.failure().isEmpty()) {
+                outcome = new DiscardResult(false, result.failure(), null);
+            } else {
+                Input input = result.request().input();
+                if (input != null) {
+                    inputs.removeFirst();
+                    if (!input.reason().isEmpty()) {
+                        observed = null;
+                        retries++;
+                        awaitingSnapshot = true;
+                        retryAt = System.currentTimeMillis() + 3000L;
+                    } else {
+                        confirmed = result.latest();
+                        sequence = result.sequence();
+                        stamp = input.snapshot() != null ? input.snapshot().stamp() : input.operation().stamp();
+                        retries = 0;
+                        retryAt = 0L;
+                        boolean echoed = !discarding.operation.isEmpty() && (input.operation() != null
+                            && discarding.operation.equals(input.operation().operationId())
+                            || discarding.operation.equals(result.operationId()));
+                        if (input.snapshot() != null || input.operation() != null && pending.equals(input.operation().operationId())) {
+                            retired = pending;
+                            pending = "";
+                            sent = null;
+                        }
+                        if (echoed) outcome = new DiscardResult(true, "", confirmed);
+                        else if (input.snapshot() != null) discarding.operation = "";
+                        observed = null;
+                    }
+                } else if (result.operationId() == null) {
+                    retryAt = System.currentTimeMillis() + 250L;
+                } else if (result.operationId().isEmpty()) {
+                    outcome = new DiscardResult(true, "", result.latest());
+                } else {
+                    discarding.operation = result.operationId();
+                    pending = result.operationId();
+                    sent = result.latest();
+                    observed = result.request().snapshot();
+                }
+            }
+            if (outcome != null) {
+                discard = null;
+                observed = null;
+                retryAt = 0L;
+                if (!outcome.discarded()) conflict = outcome.message();
+            }
+        }
+        if (!retired.isEmpty()) client.workspaces().discard(retired);
+        if (outcome != null) discarding.completion.accept(outcome);
+    }
+
     private static CoreWorkspaceDocument document(CoreGraphUiProjection.EditorSnapshot snapshot) {
         return new CoreWorkspaceDocument(snapshot.graphDocument(), snapshot.functionSourceDocument());
     }
@@ -437,5 +587,8 @@ public final class CoreGraphLiveWorkspace implements ReSyncWorkspaceClient.Liste
     public record Prepared(Request request, CoreGraphEditorSession.WorkspaceEdit edit,
                            CoreGraphUiProjection.ProjectionResult projection, CoreWorkspaceDocument latest,
                            long sequence, String operationId, String failure) {
+    }
+
+    public record DiscardResult(boolean discarded, String message, CoreWorkspaceDocument document) {
     }
 }

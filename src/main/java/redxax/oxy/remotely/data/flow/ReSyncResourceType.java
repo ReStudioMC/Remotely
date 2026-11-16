@@ -175,6 +175,11 @@ public enum ReSyncResourceType {
             ReSyncResourceType::renameJsonObject, ReSyncResourceType::jsonObjectId, ReSyncResourceType::jsonObjectName
     ),
 
+    WORLDGEN(
+            ReSyncResourceType::serializeJsonObject, ReSyncResourceType::deserializeJsonObject,
+            ReSyncResourceType::renameJsonObject, ReSyncResourceType::jsonObjectId, ReSyncResourceType::jsonObjectName
+    ),
+
     SCHEDULE_DEFINITION(
             ReSyncResourceType::serializeJsonObject, ReSyncResourceType::deserializeJsonObject,
             ReSyncResourceType::renameJsonObject, ReSyncResourceType::jsonObjectId, ReSyncResourceType::jsonObjectName
@@ -228,7 +233,7 @@ public enum ReSyncResourceType {
         this.deleteByte = packets != null ? packets.delete() : 0;
         this.saveAckByte = packets != null ? packets.saveAck() : 0;
         this.displayName = resource != null ? resource.displayName() : typeId;
-        this.defaultFolder = resource != null ? resource.defaultFolder() : "Blueprints/Flows";
+        this.defaultFolder = resource != null ? resource.defaultFolder() : "";
         this.enabled = resource != null;
         this.serializer = serializer;
         this.deserializer = deserializer;
@@ -306,7 +311,7 @@ public enum ReSyncResourceType {
 
     public static String defaultFolderFor(String typeId) {
         ReSyncProtocolContract.ResourceContract resource = ReSyncProtocolContract.resource(typeId);
-        return resource != null ? resource.defaultFolder() : "Blueprints/Flows";
+        return resource != null ? resource.defaultFolder() : "";
     }
 
     private static String serializeGraph(Object item, String type) {

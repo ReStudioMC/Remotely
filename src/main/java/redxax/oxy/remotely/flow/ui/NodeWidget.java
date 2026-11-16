@@ -39,6 +39,7 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.inspector.InspectorOptionSource;
 import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.resource.ResourceNames;
 import restudio.resync.flow.type.TypeReference;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import restudio.resync.flow.contract.FlowTypeMetadata;
@@ -83,6 +84,7 @@ import restudio.resync.flow.type.TypedValue;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -264,6 +266,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private final NodeDefinition definition;
     private final Map<String, Widget> inputWidgets = new HashMap<>();
     private final Map<String, String> searchableSelectorValues = new HashMap<>();
+    private final Map<AnimatedWidget, TypedValue> resourceSelectorValues = new HashMap<>();
+    private String resourceNameStamp = "";
     private final Map<String, NodeValueMutation> inputValuePreviews = new LinkedHashMap<>();
     private final Set<String> deferredInputValues = new LinkedHashSet<>();
     private boolean reconcilingInputValues;
@@ -274,6 +278,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private final Map<String, NodeDefinition.PinDefinition> visibleInputsById = new HashMap<>();
     private final Set<String> stringTemplateInputNames = new LinkedHashSet<>();
     private Set<String> hiddenInputs = Set.of();
+    private final Set<String> advancedOutputPins;
+    private boolean showAdvancedOutputs;
     private boolean selectedCoreBranches;
     private List<String> selectedCoreBranchIds = List.of();
     private final List<FlowBranch> flowBranches = new ArrayList<>();
@@ -285,6 +291,22 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private final List<OutputPinLayout> outputPinLayouts = new ArrayList<>();
     private final Map<String, PinBounds> inputPinBounds = new HashMap<>();
     private final Map<String, PinBounds> outputPinBounds = new HashMap<>();
+    private Set<String> connectedInputs = Set.of();
+    private Set<String> connectedOutputs = Set.of();
+    private String hoveredInput;
+    private String hoveredOutput;
+    private boolean resourceMorph;
+    private final Map<String, PinHover> inputHoverColors = new HashMap<>();
+    private final Map<String, PinHover> outputHoverColors = new HashMap<>();
+
+    private static final class PinHover {
+        private final ThemeManager.Color color = new ThemeManager.Color();
+        private int value;
+
+        private PinHover(int value) {
+            this.value = color.update(value);
+        }
+    }
     private final Map<String, AnimatedButton> branchWidgetsByOutput = new HashMap<>();
     private final Map<String, CoreRepeatableUiProjection.PinEndpoint> corePinEndpoints = new LinkedHashMap<>();
     private final Map<String, String> coreViewPins = new LinkedHashMap<>();
@@ -449,6 +471,44 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         diagnosticPulseUntil = editorDiagnostics.isEmpty() ? 0L : System.currentTimeMillis() + DIAGNOSTIC_PULSE_DURATION_MILLIS;
     }
 
+    void setConnectedPins(Set<String> inputs, Set<String> outputs) {
+        if (connectedInputs == inputs && connectedOutputs == outputs) {
+            return;
+        }
+        boolean outputChanged = !connectedOutputs.equals(outputs);
+        connectedInputs = inputs;
+        connectedOutputs = outputs;
+        if (outputChanged && !showAdvancedOutputs && !advancedOutputPins.isEmpty()) {
+            createOutputWidgets();
+            updateSize();
+        }
+        invalidatePaint();
+    }
+
+    public boolean hasAdvancedOutputs() {
+        return !advancedOutputPins.isEmpty();
+    }
+
+    public boolean showingAdvancedOutputs() {
+        return showAdvancedOutputs;
+    }
+
+    public void setShowAdvancedOutputs(boolean show) {
+        if (showAdvancedOutputs == show) return;
+        showAdvancedOutputs = show;
+        createOutputWidgets();
+        updateSize();
+    }
+
+    void setHoveredPins(String input, String output) {
+        if (Objects.equals(hoveredInput, input) && Objects.equals(hoveredOutput, output)) {
+            return;
+        }
+        hoveredInput = input;
+        hoveredOutput = output;
+        invalidatePaint();
+    }
+
     private boolean hasEditorDiagnostic(String field) {
         return editorDiagnostics.stream().anyMatch(diagnostic -> field.equals(diagnostic.field()) && !resolved(diagnostic));
     }
@@ -530,6 +590,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         loadCallParameters();
         this.definition = definitionOverride != null ? definitionOverride
             : authorityLookupBlocked ? null : resolveDefinition(serverId, node.getType());
+        Object advanced = this.definition != null && this.definition.getHandlerConfig() != null
+            ? this.definition.getHandlerConfig().get("advancedOutputs") : null;
+        advancedOutputPins = advanced instanceof Collection<?> values
+            ? values.stream().filter(value -> value instanceof String).map(value -> (String) value).collect(Collectors.toUnmodifiableSet()) : Set.of();
         this.definitionReadOnlyReason = readOnlyReason(node, definitionReadOnly, coreResource != null, definition);
         this.definitionReadOnly = !definitionReadOnlyReason.isBlank();
         if (definition == null && !authorityLookupBlocked) {
@@ -1434,9 +1498,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 return;
             }
             BrowserSafeState.ReferenceValue<ItemSelectorWidget> selector = new BrowserSafeState.ReferenceValue<>();
-            selector.set(new ItemSelectorWidget.Builder(screen)
+            selector.set(new ResourceSelector.Builder(screen)
                 .size(180, 220)
-                .dismissOnSelect(true)
                 .asyncItems(null, OptionCatalogSelector.coreSource(
                     () -> coreOptionCatalog(input.getOptionSourceRef()), () -> corePinValue(input), value -> {
                         CoreOptionSelection selection = coreOptionSelection(input.getOptionSourceRef()).orElse(null);
@@ -1468,9 +1531,14 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private void updateCoreSelectorButton(AnimatedWidget button, NodeDefinition.PinDefinition input, TypedValue value) {
         OptionCatalogLoader.CoreSnapshot snapshot = coreOptionCatalog(input.getOptionSourceRef());
         if (button instanceof ItemValueButton itemButton && !itemButton.admit(snapshot, value)) return;
-        OptionItem option = snapshot != null && snapshot.catalog() != null
-            ? snapshot.catalog().items().stream().filter(item -> item.value().equals(value)).findFirst().orElse(null) : null;
-        button.setMessage(option != null ? option.label() : typedValueLabel(value));
+        OptionItem option = OptionCatalogSelector.option(snapshot, value).orElse(null);
+        button.setMessage(OptionCatalogSelector.label(snapshot, value));
+        button.setHint(value != null && value.locator() != null ? "Middle Click To Open Resource" : "");
+        if (value != null && value.locator() != null && "restudio.resync".equals(value.locator().owner().value())) {
+            resourceSelectorValues.put(button, value);
+        }
+        else resourceSelectorValues.remove(button);
+        resourceNameStamp = "";
         if (!(button instanceof IconButton itemButton)) {
             return;
         }
@@ -1556,9 +1624,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 return;
             }
             BrowserSafeState.ReferenceValue<ItemSelectorWidget> selector = new BrowserSafeState.ReferenceValue<>();
-            selector.set(new ItemSelectorWidget.Builder(screen)
+            selector.set(new ResourceSelector.Builder(screen)
                 .size(220, 240)
-                .dismissOnSelect(true)
                 .asyncItems(null, OptionCatalogSelector.coreSource(() -> coreOptionCatalog(field.optionSource()),
                         () -> exactValue.get() != null ? exactValue.get() : original.typedValue(), value -> {
                         CoreOptionSelection selection = coreOptionSelection(field.optionSource()).orElse(null);
@@ -1676,18 +1743,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private static String typedValueLabel(TypedValue value) {
-        if (value == null) {
-            return "Not Set";
-        }
-        return switch (value.state()) {
-            case ABSENT -> "Absent";
-            case NULL -> "Null";
-            case VALUE -> value.value() instanceof String text ? text
-                : value.value() instanceof Map<?, ?> snapshot && "paper-item-v1".equals(snapshot.get("format"))
-                    ? String.valueOf(snapshot.get("material")) : CanonicalJson.canonicalize(value.value());
-            case LOCATOR -> value.locator().id();
-            case OPAQUE -> "Unavailable";
-        };
+        return value == null ? "Not Set" : OptionCatalogSelector.typedLabel(value);
     }
 
     private ItemSelectorWidget.AsyncItemSnapshot catalogSelectorSnapshot(NodeDefinition.PinDefinition input, Consumer<String> onSelected) {
@@ -1746,6 +1802,24 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             requestOptionCatalog(input.getOptionsSource(), optionCatalogContext(input), true);
             openManagedResource(resourceType, result.id());
         });
+    }
+
+    public boolean openInputReference(Widget field) {
+        for (Map.Entry<String, Widget> entry : inputWidgets.entrySet()) {
+            if (entry.getValue() != field) continue;
+            NodeDefinition.PinDefinition input = findInputDefinition(entry.getKey());
+            TypedValue value = input != null ? corePinValue(input) : null;
+            if (value != null && value.locator() != null) {
+                return ResourceSelector.openReference(ScreenManager.getInstance().getCurrentScreen(), value.locator());
+            }
+            String type = managedResourceType(input);
+            String id = resourceId(presentationInputValue(entry.getKey()));
+            if (type != null && !id.isBlank()) {
+                openManagedResource(type, id);
+                return true;
+            }
+        }
+        return false;
     }
 
     private void openManagedResource(String resourceType, String id) {
@@ -2009,6 +2083,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (!accepted) {
             rejectInputValuePreview(mutation);
             return false;
+        }
+        if (PropertyFamilyPinModel.enabled(definition) && input.getId().canonicalText().equals("property")) {
+            createInputWidgets();
+            updateSize();
         }
         if (updateStringTemplatePins()) {
             createInputWidgets();
@@ -2438,6 +2516,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         createInputWidgets();
         createOutputWidgets();
         reconcileInputValues();
+        resourceSelectorValues.keySet().removeIf(widget -> !inputWidgets.containsValue(widget));
         updateSize();
     }
 
@@ -3875,10 +3954,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     public void morphFromBounds(int startX, int startY, int startWidth, int startHeight) {
-        targetX = getX();
-        targetY = getY();
-        targetWidth = getWidth();
-        targetHeight = getHeight();
+        if (!animationsEnabled) {
+            snapLayout();
+            return;
+        }
         animatedX = startX;
         animatedY = startY;
         animatedWidth = Math.max(1, startWidth);
@@ -3889,11 +3968,21 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         height = Math.round(animatedHeight);
         layoutInitialized = true;
         recomputeRelativeScissor();
+        invalidateChildLayout();
+        invalidateComposition();
+        FrameSchedule.animate();
+    }
+
+    public void morphResourceFromBounds(int startX, int startY, int startWidth, int startHeight) {
+        morphFromBounds(startX, startY, startWidth, startHeight);
+        resourceMorph = animationsEnabled;
+        setOpacity(animationsEnabled ? 0f : 1f);
     }
 
     @Override
     protected void prepareContent(int mouseX, int mouseY) {
         super.prepareContent(mouseX, mouseY);
+        refreshResourceLabels();
         ensureChildLayout();
         beginPinHintFrame();
         for (InputPinLayout layout : inputPinLayouts) {
@@ -3912,6 +4001,14 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     @Override
     protected void advanceContent(int mouseX, int mouseY) {
         super.advanceContent(mouseX, mouseY);
+        advancePinHover(inputHoverColors, hoveredInput);
+        advancePinHover(outputHoverColors, hoveredOutput);
+        if (resourceMorph) {
+            float next = animationsEnabled ? getOpacity() + (1f - getOpacity()) * Math.min(1f, globalMovementSpeed * deltaTime) : 1f;
+            setOpacity(next > 0.99f ? 1f : next);
+            resourceMorph = getOpacity() < 1f;
+            if (resourceMorph) FrameSchedule.animate();
+        }
         float target = pinHint.hovered ? 1f : 0f;
         pinHint.progress = pinHintProgress(target);
         if (Math.abs(target - pinHint.progress) > 0.001f) FrameSchedule.animate();
@@ -3995,7 +4092,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         drawPassthroughGuides(ctx);
 
         for (InputPinLayout layout : inputPinLayouts) {
-            drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
+            drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()),
+                connectedInputs.contains(pinId(layout.pin())), inputHoverColors);
             ctx.drawText(layout.label(), layout.textX(), layout.textY(),
                 pinLabelColor(layout.pin(), layout.textX(), layout.textY(), labelText, headerText), shadow);
         }
@@ -4005,7 +4103,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                 ctx.drawText(layout.label(), layout.labelX(), layout.textY(),
                     pinLabelColor(layout.pin(), layout.labelX(), layout.textY(), labelText, headerText), shadow);
             }
-            drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()));
+            drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()),
+                connectedOutputs.contains(pinId(layout.pin())), outputHoverColors);
         }
 
         for (int i = visibleInputs.size() - 1; i >= 0; i--) {
@@ -4760,6 +4859,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             outputPinBounds.putIfAbsent(pinId(output), new PinBounds(outputPinX, pinY));
             childLayoutOperationCount++;
         }
+        inputHoverColors.keySet().retainAll(inputPinBounds.keySet());
+        outputHoverColors.keySet().retainAll(outputPinBounds.keySet());
     }
 
     private void layoutTitleButtons() {
@@ -4891,12 +4992,48 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         return getY() + TITLE_HEIGHT + PADDING;
     }
 
-    private void drawPinButton(IDrawContext ctx, int x, int y, int color, String diagnosticField) {
-        int background = ThemeManager.getColor(ThemeColor.inClickableBackground);
+    private void advancePinHover(Map<String, PinHover> hoverColors, String hovered) {
         int border = ThemeManager.getColor(ThemeColor.innerBorder);
+        if (hovered != null) hoverColors.computeIfAbsent(hovered, ignored -> new PinHover(border));
+        var entries = hoverColors.entrySet().iterator();
+        while (entries.hasNext()) {
+            Map.Entry<String, PinHover> entry = entries.next();
+            boolean active = entry.getKey().equals(hovered);
+            PinHover transition = entry.getValue();
+            int next = transition.color.update(active ? ThemeManager.getDefaultAccent().getAccentHoverColor() : border, 0.80);
+            if (next != transition.value) invalidatePaint();
+            transition.value = next;
+            if (!transition.color.settled()) FrameSchedule.animate();
+            else if (!active) entries.remove();
+        }
+    }
+
+    private void refreshResourceLabels() {
+        if (resourceSelectorValues.isEmpty()) return;
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null) return;
+        ResourceNames names = manager.resourceNames(catalogServerId());
+        if (names.stamp().equals(resourceNameStamp)) return;
+        resourceNameStamp = names.stamp();
+        resourceSelectorValues.forEach((button, value) -> {
+            ServerResourceLocator resource = value.locator();
+            var key = ResourceNames.key(resource.resourceType().value(), resource.id());
+            if (names.contains(key)) button.setMessage(names.label(key));
+        });
+    }
+
+    private void drawPinButton(IDrawContext ctx, int x, int y, int color, String diagnosticField, boolean connected,
+                               Map<String, PinHover> hoverColors) {
+        int background = ThemeManager.getColor(ThemeColor.inClickableBackground);
+        PinHover transition = hoverColors.get(diagnosticField);
+        int border = transition != null ? transition.value : ThemeManager.getColor(ThemeColor.innerBorder);
         Render.drawLayeredInnerBorder(ctx, x, y, PIN_BUTTON_SIZE, PIN_BUTTON_SIZE, background, border);
         int inset = 2;
         ctx.fill(x + inset, y + inset, x + PIN_BUTTON_SIZE - inset, y + PIN_BUTTON_SIZE - inset, color);
+        if (!connected) {
+            ctx.fill(x + inset + 1, y + inset + 1, x + PIN_BUTTON_SIZE - inset - 1,
+                y + PIN_BUTTON_SIZE - inset - 1, background);
+        }
         int diagnosticBorder = diagnosticPinBorder(diagnosticField);
         if (diagnosticBorder != 0) {
             ctx.fill(x - 2, y - 2, x + PIN_BUTTON_SIZE + 2, y - 1, diagnosticBorder);
@@ -5472,7 +5609,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
         List<NodeDefinition.PinDefinition> metadataVisibleOutputs = new ArrayList<>();
         for (NodeDefinition.PinDefinition output : outputs) {
-            if (evaluateVisibleWhen(output, output.getVisibleWhen())) {
+            if (evaluateVisibleWhen(output, output.getVisibleWhen()) && (showAdvancedOutputs
+                || !advancedOutputPins.contains(pinId(output)) || connectedOutputs.contains(pinId(output)))) {
                 metadataVisibleOutputs.add(output);
             }
         }

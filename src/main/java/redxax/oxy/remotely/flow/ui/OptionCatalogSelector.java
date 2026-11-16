@@ -9,18 +9,25 @@ import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.OptionItem;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.flow.canonical.CanonicalJson;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 public final class OptionCatalogSelector {
+    public interface ResourceSource extends ItemSelectorWidget.AsyncItemSource {
+        ServerResourceLocator reference(String label);
+    }
+
     private OptionCatalogSelector() {
     }
 
@@ -41,9 +48,9 @@ public final class OptionCatalogSelector {
         return () -> request(requestSupplier).ifPresent(OptionCatalogLoader::refresh);
     }
 
-    public static ItemSelectorWidget.AsyncItemSource coreSource(Supplier<OptionCatalogLoader.CoreSnapshot> catalogSupplier,
+    public static ResourceSource coreSource(Supplier<OptionCatalogLoader.CoreSnapshot> catalogSupplier,
         Supplier<TypedValue> selectedSupplier, Consumer<TypedValue> onSelected, String emptyMessage) {
-        return new ItemSelectorWidget.AsyncItemSource() {
+        return new ResourceSource() {
             private OptionCatalogCache.CoreKey key;
             private OptionCatalogCache.CompletedCoreCatalog catalog;
             private boolean loading;
@@ -51,6 +58,12 @@ public final class OptionCatalogSelector {
             private String diagnostic;
             private TypedValue selected;
             private ItemSelectorWidget.AsyncItemSnapshot resident;
+            private Map<String, ServerResourceLocator> references = Map.of();
+
+            @Override
+            public ServerResourceLocator reference(String label) {
+                return references.get(label);
+            }
 
             @Override
             public ItemSelectorWidget.AsyncItemSnapshot snapshot() {
@@ -66,6 +79,23 @@ public final class OptionCatalogSelector {
                     || !Objects.equals(diagnostic, nextDiagnostic) || !Objects.equals(selected, nextSelected)) {
                     resident = next == null ? new ItemSelectorWidget.AsyncItemSnapshot(List.of(), false, nextDiagnostic)
                         : OptionCatalogSelector.snapshot(next, () -> nextSelected, onSelected, emptyMessage);
+                    Map<String, ServerResourceLocator> indexed = new LinkedHashMap<>();
+                    Set<String> ambiguous = new HashSet<>();
+                    if (next != null) {
+                        for (OptionItem item : next.items()) {
+                            if (item.value().locator() == null) continue;
+                            String label = label(item);
+                            ServerResourceLocator previous = indexed.putIfAbsent(label, item.value().locator());
+                            if (previous != null && !previous.equals(item.value().locator())) ambiguous.add(label);
+                        }
+                    }
+                    if (nextSelected != null && nextSelected.locator() != null) {
+                        String label = typedLabel(nextSelected);
+                        ServerResourceLocator previous = indexed.putIfAbsent(label, nextSelected.locator());
+                        if (previous != null && !previous.equals(nextSelected.locator())) ambiguous.add(label);
+                    }
+                    ambiguous.forEach(indexed::remove);
+                    references = Map.copyOf(indexed);
                     key = nextKey;
                     catalog = nextCatalog;
                     loading = nextLoading;
@@ -133,21 +163,23 @@ public final class OptionCatalogSelector {
             TypedValue value = item.value();
             String identity = value.canonicalJson();
             String hint = item.description();
+            if (value.locator() != null) hint += (hint.isBlank() ? "" : "\n") + "Middle Click To Open Resource";
             if (!item.available() && item.reason() != null) {
                 hint = hint.isBlank() ? item.reason() : hint + " | " + item.reason();
             }
             Runnable action = item.available() && onSelected != null ? () -> onSelected.accept(value) : null;
-            String icon = String.valueOf(item.presentation().getOrDefault("icon", ""));
+            String icon = ResourceIcons.forResource(value.locator(), String.valueOf(item.presentation().getOrDefault("icon", "")));
             String group = String.valueOf(item.presentation().getOrDefault("group", ""));
             String terms = value.value() instanceof Map<?, ?> snapshot && "paper-item-v1".equals(snapshot.get("format"))
                 ? String.valueOf(snapshot.get("material")) : identity;
-            items.add(new ItemSelectorWidget.AsyncItem(item.label(), icon, hint,
-                item.label() + " " + item.description() + " " + group + " " + terms, 0,
+            String label = label(item);
+            items.add(new ItemSelectorWidget.AsyncItem(label, icon, hint,
+                label + " " + item.description() + " " + group + " " + terms, 0,
                 item.available() ? "" : "Unavailable", group, action));
         }
         boolean loading = catalog != null && catalog.loading();
         TypedValue selected = selectedSupplier != null ? selectedSupplier.get() : null;
-        if (selected != null && !options.containsKey(selected)) {
+        if (selected != null && options.values().stream().noneMatch(item -> sameValue(item.value(), selected))) {
             items.add(loading ? selected(selected) : unavailable(typedLabel(selected), selected.canonicalJson()));
         }
         String message = emptyMessage != null && !emptyMessage.isBlank() ? emptyMessage : "No Options";
@@ -290,7 +322,8 @@ public final class OptionCatalogSelector {
         if (!item.isAvailable() && reason != null && !reason.toString().isBlank()) {
             hint = hint.isBlank() ? reason.toString() : hint + " | " + reason;
         }
-        return new ItemSelectorWidget.AsyncItem(label, item.getIcon(), hint, searchTerms, 0, badge, item.getGroup(), action);
+        return new ItemSelectorWidget.AsyncItem(label, ResourceIcons.forResource(item.getResource(), item.getIcon()), hint,
+            searchTerms, 0, badge, item.getGroup(), action);
     }
 
     private static ItemSelectorWidget.AsyncItem unavailable(String label, String searchTerms) {
@@ -306,27 +339,50 @@ public final class OptionCatalogSelector {
     private static String resourceLabel(ServerResourceLocator resource) {
         FlowManager manager = FlowManager.getInstance();
         String type = resource.resourceType().value();
-        return manager == null ? ResourceNames.empty().label(type, resource.id())
+        return manager == null || !"restudio.resync".equals(resource.owner().value()) ? ResourceNames.empty().label(type, resource.id())
             : manager.resourceName(resource.serverId().canonicalText(), type, resource.id());
     }
 
-    private static String typedLabel(TypedValue value) {
+    public static String typedLabel(TypedValue value) {
         if (value == null) {
-            return "";
+            return "Not Set";
         }
         return value.locator() != null ? resourceLabel(value.locator()) : switch (value.state()) {
             case ABSENT -> "Absent";
             case NULL -> "Null";
             case VALUE -> value.value() instanceof String text ? text
                 : value.value() instanceof Map<?, ?> snapshot && "paper-item-v1".equals(snapshot.get("format"))
-                    ? String.valueOf(snapshot.get("material")) : String.valueOf(value.value());
+                    ? String.valueOf(snapshot.get("material")) : CanonicalJson.canonicalize(value.value());
             case OPAQUE -> "Unavailable";
             case LOCATOR -> resourceLabel(value.locator());
         };
     }
 
     private static String label(OptionCatalogItem item, String fallback) {
-        return item != null && item.getLabel() != null && !item.getLabel().isBlank() ? item.getLabel() : fallback;
+        return item != null && item.getLabel() != null && !item.getLabel().isBlank() && !ResourceNames.opaque(item.getLabel())
+            ? item.getLabel() : item != null && item.getResource() != null ? resourceLabel(item.getResource()) : fallback;
+    }
+
+    public static Optional<OptionItem> option(OptionCatalogLoader.CoreSnapshot catalog, TypedValue value) {
+        return catalog == null || value == null ? Optional.empty()
+            : catalog.items().stream().filter(item -> sameValue(item.value(), value)).findFirst();
+    }
+
+    public static String label(OptionCatalogLoader.CoreSnapshot catalog, TypedValue value) {
+        return option(catalog, value).map(OptionCatalogSelector::label).orElseGet(() -> typedLabel(value));
+    }
+
+    private static String label(OptionItem item) {
+        return item.label().isBlank() || item.value().locator() != null && ResourceNames.opaque(item.label())
+            ? typedLabel(item.value()) : item.label();
+    }
+
+    private static boolean sameValue(TypedValue left, TypedValue right) {
+        if (Objects.equals(left, right)) return true;
+        ServerResourceLocator first = left != null ? left.locator() : null;
+        ServerResourceLocator second = right != null ? right.locator() : null;
+        return first != null && second != null && first.serverId().equals(second.serverId())
+            && first.owner().equals(second.owner()) && first.resourceType().equals(second.resourceType()) && first.id().equals(second.id());
     }
 
     private static boolean real(String value) {

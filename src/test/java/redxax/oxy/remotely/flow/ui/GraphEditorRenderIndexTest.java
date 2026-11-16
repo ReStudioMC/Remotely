@@ -222,26 +222,26 @@ class GraphEditorRenderIndexTest {
     }
 
     @Test
-    void awarenessSelectionSnapshotParsesOnlyNewVersions() {
+    void awarenessSelectionSnapshotReusesUnchangedSelectionAndAdmitsResolvedSelection() {
         JsonArray firstSelection = new JsonArray();
         firstSelection.add("first");
-        GraphEditorScreen.WorkspaceSelectionSnapshot first = GraphEditorScreen.workspaceSelectionSnapshot(null, 10L, 0xFF112233,
+        GraphEditorScreen.WorkspaceSelectionSnapshot first = GraphEditorScreen.workspaceSelectionSnapshot(null, 0xFF112233,
             firstSelection);
-        JsonArray ignoredSelection = new JsonArray();
-        ignoredSelection.add("ignored");
+        JsonArray resolvedSelection = new JsonArray();
+        resolvedSelection.add("resolved");
 
-        GraphEditorScreen.WorkspaceSelectionSnapshot cached = GraphEditorScreen.workspaceSelectionSnapshot(first, 10L, 0xFF112233,
-            ignoredSelection);
-        GraphEditorScreen.WorkspaceSelectionSnapshot recolored = GraphEditorScreen.workspaceSelectionSnapshot(first, 10L, 0xFF445566,
-            ignoredSelection);
-        GraphEditorScreen.WorkspaceSelectionSnapshot updated = GraphEditorScreen.workspaceSelectionSnapshot(first, 11L, 0xFF445566,
-            ignoredSelection);
+        GraphEditorScreen.WorkspaceSelectionSnapshot cached = GraphEditorScreen.workspaceSelectionSnapshot(first, 0xFF112233,
+            firstSelection.deepCopy());
+        GraphEditorScreen.WorkspaceSelectionSnapshot recolored = GraphEditorScreen.workspaceSelectionSnapshot(first, 0xFF445566,
+            firstSelection);
+        GraphEditorScreen.WorkspaceSelectionSnapshot updated = GraphEditorScreen.workspaceSelectionSnapshot(first, 0xFF445566,
+            resolvedSelection);
 
         assertSame(first, cached);
         assertEquals(Set.of("first"), cached.nodeIds());
         assertEquals(Set.of("first"), recolored.nodeIds());
         assertEquals(0xFF445566, recolored.color());
-        assertEquals(Set.of("ignored"), updated.nodeIds());
+        assertEquals(Set.of("resolved"), updated.nodeIds());
     }
 
     private static final class CountingList<T> extends AbstractList<T> {

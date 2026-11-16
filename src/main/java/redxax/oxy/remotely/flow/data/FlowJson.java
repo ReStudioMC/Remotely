@@ -12,6 +12,8 @@ import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 
+import restudio.resync.protocol.ProjectFolderLayout;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -159,6 +161,8 @@ public final class FlowJson {
 
     public static JsonObject projectMetadata(ReSyncProjectMetadata value) {
         ReSyncProjectMetadata metadata = value == null ? new ReSyncProjectMetadata() : value; JsonObject json = new JsonObject(); put(json, "serverId", metadata.getServerId());
+        if (metadata.getFolderLayout() != null) put(json, ProjectFolderLayout.FIELD, metadata.getFolderLayout().name());
+        if (metadata.getFolderLayoutRequest() != null) put(json, ProjectFolderLayout.REQUEST, metadata.getFolderLayoutRequest().name());
         JsonArray folders = new JsonArray(); metadata.getFolders().forEach(folder -> { JsonObject item = new JsonObject(); put(item, "path", folder.getPath()); put(item, "parentPath", folder.getParentPath()); put(item, "name", folder.getName()); put(item, "sortOrder", folder.getSortOrder()); put(item, "collapsed", folder.isCollapsed()); folders.add(item); }); json.add("folders", folders);
         JsonArray resources = new JsonArray(); metadata.getResources().forEach(resource -> { JsonObject item = new JsonObject(); put(item, "type", resource.getType()); put(item, "id", resource.getId()); put(item, "displayName", resource.getDisplayName()); put(item, "path", resource.getPath()); put(item, "sortOrder", resource.getSortOrder()); resources.add(item); }); json.add("resources", resources);
         JsonArray bundles = new JsonArray(); metadata.getInstalledBundles().forEach(bundle -> { JsonObject item = new JsonObject(); put(item, "marketplaceSlug", bundle.getMarketplaceSlug()); put(item, "listingSlug", bundle.getListingSlug()); put(item, "title", bundle.getTitle()); put(item, "versionId", bundle.getVersionId()); put(item, "version", bundle.getVersion()); put(item, "rootPath", bundle.getRootPath()); put(item, "iconMediaId", bundle.getIconMediaId()); put(item, "enabled", bundle.isEnabled()); item.add("resourceKeys", strings(bundle.getResourceKeys())); bundles.add(item); }); json.add("installedBundles", bundles);
@@ -167,6 +171,10 @@ public final class FlowJson {
 
     public static ReSyncProjectMetadata projectMetadata(JsonObject json) {
         ReSyncProjectMetadata metadata = new ReSyncProjectMetadata(string(json, "serverId", null));
+        String layout = string(json, ProjectFolderLayout.FIELD, "");
+        if (!layout.isBlank()) metadata.setFolderLayout(ProjectFolderLayout.valueOf(layout));
+        String request = string(json, ProjectFolderLayout.REQUEST, "");
+        if (!request.isBlank()) metadata.setFolderLayoutRequest(ProjectFolderLayout.valueOf(request));
         List<ReSyncProjectMetadata.FolderEntry> folders = new ArrayList<>(); array(json, "folders").forEach(value -> { if (!value.isJsonObject()) return; JsonObject item = value.getAsJsonObject(); var folder = new ReSyncProjectMetadata.FolderEntry(); folder.setPath(string(item, "path", "")); folder.setParentPath(string(item, "parentPath", "")); folder.setName(string(item, "name", "")); folder.setSortOrder(integer(item, "sortOrder", 0)); folder.setCollapsed(bool(item, "collapsed", false)); folders.add(folder); }); metadata.setFolders(folders);
         List<ReSyncProjectMetadata.ResourceEntry> resources = new ArrayList<>(); array(json, "resources").forEach(value -> { if (!value.isJsonObject()) return; JsonObject item = value.getAsJsonObject(); var resource = new ReSyncProjectMetadata.ResourceEntry(); resource.setType(string(item, "type", "")); resource.setId(string(item, "id", "")); resource.setDisplayName(string(item, "displayName", "")); resource.setPath(string(item, "path", "")); resource.setSortOrder(integer(item, "sortOrder", 0)); resources.add(resource); }); metadata.setResources(resources);
         List<ReSyncProjectMetadata.InstalledBundleEntry> bundles = new ArrayList<>(); array(json, "installedBundles").forEach(value -> { if (!value.isJsonObject()) return; JsonObject item = value.getAsJsonObject(); var bundle = new ReSyncProjectMetadata.InstalledBundleEntry(); bundle.setMarketplaceSlug(string(item, "marketplaceSlug", "")); bundle.setListingSlug(string(item, "listingSlug", "")); bundle.setTitle(string(item, "title", "")); bundle.setVersionId(string(item, "versionId", "")); bundle.setVersion(string(item, "version", "")); bundle.setRootPath(string(item, "rootPath", "")); bundle.setIconMediaId(string(item, "iconMediaId", "")); bundle.setEnabled(bool(item, "enabled", true)); bundle.setResourceKeys(stringList(item, "resourceKeys")); bundles.add(bundle); }); metadata.setInstalledBundles(bundles);

@@ -46,17 +46,69 @@ public final class ReSyncGenericWidgetCapabilities {
             if (id.isBlank() || !projection.definitionKey().id().value().equals(id) || owner.isBlank()) {
                 return empty(projection, startedAt, "typed_identity_invalid");
             }
-            NodeDefinition.NodeCategory category = NodeDefinition.NodeCategory.fromString(
-                firstText(projection.descriptor(), "category", "domain", "family"));
+            Object categoryValue = projection.descriptor().get("category");
+            String categoryId = categoryValue instanceof Map<?, ?> reference ? text(reference.get("localId")) : text(categoryValue);
+            if (categoryId.isBlank()) categoryId = firstText(projection.descriptor(), "domain", "family");
+            NodeDefinition.NodeCategory category = NodeDefinition.NodeCategory.fromString(categoryId);
             String displayName = firstText(projection.descriptor(), "displayName", "title");
             if (displayName.isBlank()) {
                 displayName = id;
             }
             NodeDefinition.Builder builder = new NodeDefinition.Builder(id, displayName, category)
                 .owner(owner)
-                .description(firstText(projection.descriptor(), "description"));
-            if (projection.descriptor().get("metadata") instanceof Map<?, ?> metadata && PropertyFamilyPins.enabled(metadata)) {
-                builder.handlerConfig(Map.of("propertyFamily", true));
+                .description(firstText(projection.descriptor(), "description"))
+                .family(text(nodeProperty(projection.descriptor(), "family")))
+                .hiddenReason(text(nodeProperty(projection.descriptor(), "hiddenReason")))
+                .eventType(text(nodeProperty(projection.descriptor(), "eventType")))
+                .deprecated(Boolean.TRUE.equals(nodeProperty(projection.descriptor(), "deprecated")))
+                .recommended(Boolean.TRUE.equals(nodeProperty(projection.descriptor(), "recommended")))
+                .replacementFor(text(nodeProperty(projection.descriptor(), "replacementFor")))
+                .authorizationPolicy(text(nodeProperty(projection.descriptor(), "authorizationPolicy")))
+                .sensitive(Boolean.TRUE.equals(nodeProperty(projection.descriptor(), "sensitive")))
+                .destructive(Boolean.TRUE.equals(nodeProperty(projection.descriptor(), "destructive")))
+                .auditPolicy(text(nodeProperty(projection.descriptor(), "auditPolicy")))
+                .confirmationPolicy(text(nodeProperty(projection.descriptor(), "confirmationPolicy")))
+                .clockDomain(text(nodeProperty(projection.descriptor(), "clockDomain")));
+            if (projection.descriptor().get("metadata") instanceof Map<?, ?> metadata
+                && metadata.get("authoredSource") instanceof Map<?, ?> authored) {
+                String kind = text(authored.get("kind"));
+                if (!kind.isBlank()) builder.kind(NodeDefinition.NodeKind.valueOf(kind.toUpperCase(Locale.ROOT)));
+            }
+            Object aliases = nodeProperty(projection.descriptor(), "aliases");
+            if (aliases instanceof Collection<?> values) builder.aliases(values.stream().map(value -> (String) value).toList());
+            Object tags = nodeProperty(projection.descriptor(), "tags");
+            if (tags instanceof Collection<?> values) builder.tags(values.stream().map(value -> (String) value).toList());
+            Object examples = nodeProperty(projection.descriptor(), "examples");
+            if (examples instanceof Collection<?> values) builder.examples(values.stream().map(value -> (String) value).toList());
+            if (projection.descriptor().get("metadata") instanceof Map<?, ?> metadata) {
+                Map<String, Object> config = new LinkedHashMap<>();
+                if (PropertyFamilyPins.enabled(metadata)) config.put("propertyFamily", true);
+                if (metadata.get("propertyTypes") instanceof Map<?, ?> types) {
+                    Map<String, NodeDefinition.PinDefinition> propertyPins = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> entry : types.entrySet()) {
+                        String property = (String) entry.getKey();
+                        TypeExpr type = CoreGraphUiProjection.descriptorType(entry.getValue());
+                        FlowTypeRef reference = typeRef(entry.getValue(), type);
+                        if (reference == null) return empty(projection, startedAt, "property_type_unresolved:" + property);
+                        propertyPins.put(property, new NodeDefinition.PinBuilder(PinId.of(property), property,
+                            NodeDefinition.PinType.DATA, NodeDefinition.PinDirection.OUTPUT,
+                            FlowDataType.fromString(reference.getTypeId())).typeRef(reference).typedType(type).build());
+                    }
+                    config.put("propertyPins", Map.copyOf(propertyPins));
+                }
+                if (metadata.get("propertyActions") instanceof Map<?, ?> actions) {
+                    Map<String, List<String>> propertyActions = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> entry : actions.entrySet()) {
+                        Collection<?> values = (Collection<?>) entry.getValue();
+                        propertyActions.put((String) entry.getKey(), values.stream().map(value -> (String) value).toList());
+                    }
+                    config.put("propertyActions", Map.copyOf(propertyActions));
+                }
+                if (metadata.get("handlerConfig") instanceof Map<?, ?> declared
+                    && declared.get("advancedOutputs") instanceof Collection<?> outputs) {
+                    config.put("advancedOutputs", outputs.stream().filter(value -> value instanceof String).map(value -> (String) value).toList());
+                }
+                if (!config.isEmpty()) builder.handlerConfig(config);
             }
             Object priority = nodeProperty(projection.descriptor(), "priority");
             if (priority instanceof Number number) {

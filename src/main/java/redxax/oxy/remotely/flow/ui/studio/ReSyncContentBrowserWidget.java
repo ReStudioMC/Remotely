@@ -64,6 +64,7 @@ import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.Identifier;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.resync.permissions.LuckPermsManagementContract;
+import restudio.resync.flow.protocol.ResourceUsagePage;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
@@ -155,6 +156,15 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     private ReSyncInstallationStatus installationStatus;
     private final Set<String> pendingDeleteKeys = BrowserSafeState.set();
     private final Set<String> pendingDeleteFolders = BrowserSafeState.set();
+    private PopupWidget usagesPopup;
+    private long usageQueryGeneration;
+    private boolean deleteUsagePending;
+
+    private record DeleteUsages(Map<String, ResourceUsagePage> pages, String unavailable) {
+        private DeleteUsages {
+            pages = Map.copyOf(pages);
+        }
+    }
 
     private record AssetBrowserSnapshot(List<String> folders, List<String> resources, long collaborationRevision) {
     }
@@ -567,6 +577,10 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     private record BrowserEditStart(String label, FlowManager.ResourceReadLease metadata, Map<String, FlowManager.ResourceReadLease> resources) {
+    }
+
+    private record DeleteScope(FlowManager manager, FlowManager.ServerConnectionToken connection, long epoch,
+                               Map<String, FlowManager.ProjectResource> resources, Map<String, FlowManager.ProjectFolder> folders) {
     }
 
     private record WorldGenCopyRequest(String serverId, String sourceId, String targetId, String destination,
@@ -1257,6 +1271,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     void dispose() {
         if (disposed) return;
         disposed = true;
+        usageQueryGeneration++;
+        if (usagesPopup != null) usagesPopup.hide();
         collaborationEditors = List.of();
         collaborationAvatars.clear();
         decoratedRows.clear();
@@ -1928,6 +1944,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             .size(source.getWidth(), source.getHeight())
             .minimal(true)
             .treeRow(true)
+            .indent(source.getIndentLevel())
             .entranceAnimation(false)
             .animateElevation(false)
             .transparent(true)
@@ -1970,6 +1987,10 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         }
         if (canDelete(selection)) {
             builder.addHeaderButton("delete.png", this::deleteSelected, "Delete", ThemeManager.getAccent("danger"));
+        }
+        if (selection.resources().size() == 1 && selection.folders().isEmpty()) {
+            ReSyncProjectMetadata.ResourceEntry resource = selection.resources().getFirst();
+            builder.addIconItem("Find Usages", "search.png", () -> showUsages(resource, "", List.of(), false), "Show Resources That Use This Resource");
         }
         if (!selection.resources().isEmpty() && selection.folders().isEmpty()) {
             List<ReSyncProjectMetadata.ResourceEntry> resources = selection.resources();
@@ -2121,15 +2142,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         return ReSyncProjectMetadata.normalizePath(ReSyncResourceType.defaultFolderFor(type));
     }
 
-    private static String defaultContentFolder(String type) {
-        return switch (type == null ? "" : type) {
-            case "armor" -> "Content/Armor";
-            case "block" -> "Content/Blocks";
-            case "projectile" -> "Content/Projectiles";
-            default -> "Content/Items";
-        };
-    }
-
     private String selectedCreateTargetFolder() {
         String destination = selectionDestination(browserSelection());
         return destination != null ? destination : ReSyncProjectMetadata.normalizePath(currentFolder);
@@ -2208,7 +2220,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                     return;
                 }
                 String id = FlowManager.newResourceId();
-                String folder = explicitFolder ? targetFolder : defaultContentFolder(selectedType[0]);
+                String folder = explicitFolder ? targetFolder : "";
                 if (createContentResource(id, name, selectedType[0], selectedProvider[0], selectedAsset[0], folder,
                     () -> {
                     closeCreateContentSearchSelector();
@@ -2614,7 +2626,9 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
 
     private boolean canDelete(BrowserSelection selection) {
         if (selection.size() == 0) return false;
-        return selectedResources(selection).stream().allMatch(resource -> switch (resource.getType()) {
+        List<ReSyncProjectMetadata.ResourceEntry> resources = selectedDeleteResources(selection);
+        if (resources.isEmpty() && selection.folders().isEmpty()) return false;
+        return resources.stream().allMatch(resource -> switch (resource.getType()) {
             case ReSyncResourceDragPayload.FLOW, ReSyncResourceDragPayload.FUNCTION, ReSyncResourceDragPayload.COMMAND,
                  ReSyncResourceDragPayload.CUSTOM_CONTENT, ReSyncResourceDragPayload.GUI, ReSyncResourceDragPayload.SCOREBOARD,
                  ReSyncResourceDragPayload.TAB, ReSyncResourceDragPayload.CHAT, ReSyncResourceDragPayload.COMPONENT_BUILDER, ReSyncResourceDragPayload.MOTD_PROFILE,
@@ -3121,21 +3135,185 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         return true;
     }
 
+    private List<ReSyncProjectMetadata.ResourceEntry> selectedDeleteResources(BrowserSelection selection) {
+        return selectedResources(selection).stream()
+            .filter(resource -> !AutomationDefinitionDraft.supports(resource.getType())).toList();
+    }
+
+    private DeleteScope deleteScope(FlowManager manager, Set<String> keys, Set<String> folders) {
+        FlowManager.ServerConnectionToken connection = manager.currentServerConnectionToken(screen.studioServerId());
+        Map<String, FlowManager.ProjectResource> resources = new LinkedHashMap<>();
+        for (ReSyncProjectMetadata.ResourceEntry resource : manager.getProjectResources(screen.studioServerId())) {
+            if (keys.contains(resource.key()) || folders.stream().anyMatch(folder -> resourceWithinFolder(resource.getPath(), resource.getId(), folder))) {
+                resources.put(resource.key(), new FlowManager.ProjectResource(resource.getType(), resource.getId(),
+                    resource.getDisplayName(), resource.getPath(), resource.getSortOrder()));
+            }
+        }
+        Map<String, FlowManager.ProjectFolder> descendants = new LinkedHashMap<>();
+        for (FlowManager.ProjectFolder folder : manager.editProjectMetadata(screen.studioServerId()).folders()) {
+            if (insideDeletedFolders(folder.path(), folders)) descendants.put(folder.path(), folder);
+        }
+        return new DeleteScope(manager, connection, manager.connectionAuthorityEpoch(connection),
+            Map.copyOf(resources), Map.copyOf(descendants));
+    }
+
+    private boolean currentDeleteScope(DeleteScope scope) {
+        return !disposed && FlowManager.getInstance() == scope.manager()
+            && scope.connection().serverId().equals(screen.studioServerId())
+            && scope.manager().isCurrentServerConnection(scope.connection())
+            && scope.manager().connectionAuthorityEpoch(scope.connection()) == scope.epoch();
+    }
+
+    private boolean unchangedDeleteScope(DeleteScope scope, Set<String> keys, Set<String> folders, Set<String> deletedKeys) {
+        if (!currentDeleteScope(scope)) return false;
+        DeleteScope current = deleteScope(scope.manager(), keys, folders);
+        Map<String, FlowManager.ProjectResource> remaining = new LinkedHashMap<>(scope.resources());
+        deletedKeys.forEach(remaining::remove);
+        return currentDeleteScope(scope) && scope.connection().equals(current.connection()) && scope.epoch() == current.epoch()
+            && remaining.equals(current.resources()) && scope.folders().equals(current.folders());
+    }
+
+    private static boolean insideDeletedFolders(String path, Set<String> folders) {
+        return folders.stream().anyMatch(folder -> path.equals(folder) || path.startsWith(folder + "/"));
+    }
+
+    private void showUsages(ReSyncProjectMetadata.ResourceEntry resource, String cursor, List<String> previous, boolean fresh) {
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncFlowClient client = manager != null ? manager.existingFlowClient(screen.studioServerId()) : null;
+        if (client == null) {
+            new Notification("Usages Unavailable", "Connect To ReSync First", Notification.Type.WARN);
+            return;
+        }
+        FlowManager.ServerConnectionToken connection = manager.currentServerConnectionToken(screen.studioServerId());
+        long epoch = manager.connectionAuthorityEpoch(connection);
+        long generation = ++usageQueryGeneration;
+        if (usagesPopup != null) usagesPopup.hide();
+        PopupWidget popup = new PopupWidget.Builder("Usages Of " + manager.resourceName(screen.studioServerId(), resource.getType(), resource.getId()))
+            .width(520).virtualizeRows(true).setResizable(false)
+            .addRow("", new AnimatedButton.Builder().label("Loading Usages").clickableSurface(false).build()).build();
+        usagesPopup = popup;
+        screen.addDrawableChild(popup);
+        popup.show();
+        client.requestResourceUsages(resource.getType(), resource.getId(), cursor, fresh).whenComplete((page, failure) ->
+            ScreenManager.getInstance().execute(() -> {
+                if (disposed || generation != usageQueryGeneration || usagesPopup != popup || !popup.visible || popup.isClosingAnimationActive()
+                    || !manager.isCurrentServerConnection(connection) || manager.connectionAuthorityEpoch(connection) != epoch) return;
+                popup.clearRows();
+                popup.addTitleAction("Refresh", () -> showUsages(resource, "", List.of(), true), PopupWidget.TitleActionRole.SECONDARY);
+                if (failure != null || page == null) {
+                    Throwable cause = failure;
+                    for (int depth = 0; cause != null && cause.getCause() != null && cause.getCause() != cause && depth < 8; depth++) {
+                        cause = cause.getCause();
+                    }
+                    String reason = cause != null && cause.getMessage() != null && !cause.getMessage().isBlank()
+                        ? cause.getMessage() : "The Server Did Not Return Resource Usages";
+                    popup.addRow(new PopupWidget.PopupRow.Builder("Usages Unavailable",
+                        new AnimatedButton.Builder().label("Refresh To Try Again").onClick(() -> showUsages(resource, "", List.of(), true)).build())
+                        .description(reason).build());
+                    Notification.error("Usages Unavailable", reason, failure);
+                    return;
+                }
+                popup.addRow("References", new AnimatedButton.Builder().label(Integer.toString(page.total())).clickableSurface(false).build());
+                if (page.usages().isEmpty()) {
+                    popup.addRow("", new AnimatedButton.Builder().label("No Usages").clickableSurface(false).build());
+                }
+                for (ResourceUsagePage.Entry usage : page.usages()) {
+                    String type = usage.source().resourceType().value();
+                    String name = manager.resourceName(screen.studioServerId(), type, usage.source().id());
+                    AnimatedButton open = new AnimatedButton.Builder().label(name).hint(usage.path()).size(320, 18)
+                        .onClick(() -> {
+                            popup.hide();
+                            screen.openWorkspaceResource(type, usage.source().id());
+                        }).build();
+                    popup.addRow(new PopupWidget.PopupRow.Builder(resourceTypeName(type), open).description(usage.path()).build());
+                }
+                if (!previous.isEmpty()) {
+                    popup.addTitleAction("Previous", () -> showUsages(resource, previous.getLast(),
+                        previous.subList(0, previous.size() - 1), false), PopupWidget.TitleActionRole.SECONDARY);
+                }
+                if (!page.cursor().isEmpty()) {
+                    List<String> back = new ArrayList<>(previous);
+                    back.add(cursor);
+                    popup.addTitleAction("Next", () -> showUsages(resource, page.cursor(), List.copyOf(back), false), PopupWidget.TitleActionRole.SECONDARY);
+                }
+            }));
+    }
+
+    private void loadDeleteUsages(FlowManager manager, List<ReSyncProjectMetadata.ResourceEntry> resources, boolean fresh,
+                                  Consumer<DeleteUsages> completion) {
+        ReSyncFlowClient client = manager.existingFlowClient(screen.studioServerId());
+        if (resources.isEmpty()) {
+            completion.accept(new DeleteUsages(Map.of(), ""));
+            return;
+        }
+        if (client == null || !client.resourceUsagesAvailable()) {
+            completion.accept(new DeleteUsages(Map.of(), "Usages Could Not Be Checked. Update ReSync To Check Them"));
+            return;
+        }
+        FlowManager.ServerConnectionToken connection = manager.currentServerConnectionToken(screen.studioServerId());
+        long epoch = manager.connectionAuthorityEpoch(connection);
+        deleteUsagePending = true;
+        Async<Map<String, ResourceUsagePage>> result = Async.completed(new LinkedHashMap<>());
+        for (int start = 0; start < resources.size(); start += 8) {
+            List<ReSyncProjectMetadata.ResourceEntry> batch = List.copyOf(resources.subList(start, Math.min(resources.size(), start + 8)));
+            result = result.thenCompose(pages -> {
+                Map<String, Async<ResourceUsagePage>> requests = new LinkedHashMap<>();
+                batch.forEach(resource -> requests.put(resource.key(), client.requestResourceUsages(resource.getType(), resource.getId(), "", fresh)));
+                return Async.allOf(requests.values().toArray(new Async<?>[0])).thenApply(ignored -> {
+                    requests.forEach((key, request) -> pages.put(key, Objects.requireNonNull(request.getNow(null))));
+                    return pages;
+                });
+            });
+        }
+        result.whenComplete((pages, failure) -> ScreenManager.getInstance().execute(() -> {
+            deleteUsagePending = false;
+            if (disposed || FlowManager.getInstance() != manager || !manager.isCurrentServerConnection(connection)
+                || manager.connectionAuthorityEpoch(connection) != epoch) return;
+            if (failure != null || pages == null) {
+                completion.accept(new DeleteUsages(Map.of(), "Usages Could Not Be Checked. References May Be Broken By Deleting"));
+                return;
+            }
+            completion.accept(new DeleteUsages(pages, ""));
+        }));
+    }
+
+    private List<IconButton> usageWarnings(FlowManager manager, DeleteUsages usages) {
+        List<IconButton> warnings = new ArrayList<>();
+        if (!usages.unavailable().isEmpty()) warnings.add(DeletionPopup.entry(usages.unavailable(), "delete.png"));
+        for (ResourceUsagePage page : usages.pages().values()) {
+            if (page.total() == 0) continue;
+            String name = manager.resourceName(screen.studioServerId(), page.resource().resourceType().value(), page.resource().id());
+            warnings.add(DeletionPopup.entry(name + " Has " + page.total() + " Usages", "delete.png"));
+            List<String> sources = page.usages().stream().map(ResourceUsagePage.Entry::source).distinct()
+                .map(source -> manager.resourceName(screen.studioServerId(), source.resourceType().value(), source.id())).limit(8).toList();
+            sources.forEach(source -> warnings.add(DeletionPopup.entry("Used By " + source, "link.png")));
+            if (!page.cursor().isEmpty() || page.usages().stream().map(ResourceUsagePage.Entry::source).distinct().count() > sources.size()) {
+                warnings.add(DeletionPopup.entry("Open Find Usages To See All References", "search.png"));
+            }
+        }
+        if (usages.pages().values().stream().anyMatch(page -> page.total() > 0)) {
+            warnings.add(DeletionPopup.entry("Deleting This Will Leave Broken References", "delete.png"));
+        }
+        return warnings;
+    }
+
     private void deleteSelected() {
         FlowManager manager = FlowManager.getInstance();
         BrowserSelection selection = browserSelection();
-        if (manager == null || !canDelete(selection)) return;
-        List<ReSyncProjectMetadata.ResourceEntry> resources = selectedResources(selection);
-        if (resources.stream().anyMatch(resource -> AutomationDefinitionDraft.supports(resource.getType()))) {
-            new Notification("Delete Failed", "This Folder Contains Sub Resources. Delete Them From Their Type Screen First", Notification.Type.WARN);
-            return;
-        }
+        if (manager == null || !canDelete(selection) || deleteUsagePending) return;
+        List<ReSyncProjectMetadata.ResourceEntry> resources = selectedDeleteResources(selection);
         List<ReSyncProjectMetadata.ResourceEntry> worlds = resources.stream().filter(resource -> ReSyncResourceDragPayload.WORLD.equals(resource.getType())).toList();
         if (!worlds.isEmpty()) {
-            if (worlds.size() == 1 && resources.size() == 1 && selection.folders().isEmpty()) {
-                deleteResource(manager, worlds.getFirst());
+            if (worlds.size() == resources.size() && selection.folders().isEmpty()) {
+                Set<String> keys = worlds.stream().map(ReSyncProjectMetadata.ResourceEntry::key).collect(Collectors.toSet());
+                WorldResourceCreator.showDeletePopup(screen, screen.studioServerId(),
+                    worlds.stream().map(ReSyncProjectMetadata.ResourceEntry::getId).toList(), () -> {
+                        screen.removeStudioDocuments(keys);
+                        if (selectedResource != null && keys.contains(selectedResource.key())) selectedResource = null;
+                        rebuild();
+                    });
             } else {
-                new Notification("Delete Failed", "Delete Worlds Separately", Notification.Type.ERROR);
+                new Notification("Delete Failed", "Select Worlds Without Other Resources Or Folders", Notification.Type.ERROR);
             }
             return;
         }
@@ -3147,28 +3325,62 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                 return;
             }
         }
+        Set<String> keys = resources.stream().map(ReSyncProjectMetadata.ResourceEntry::key).collect(Collectors.toSet());
+        Set<String> folders = selection.folders().stream().map(ReSyncProjectMetadata.FolderEntry::getPath).collect(Collectors.toSet());
+        DeleteScope scope = deleteScope(manager, keys, folders);
+        if (!currentDeleteScope(scope) || !scope.resources().keySet().containsAll(keys) || scope.resources().values().stream()
+            .anyMatch(resource -> !keys.contains(resource.key()) && !AutomationDefinitionDraft.supports(resource.type()))) {
+            new Notification("Delete Failed", "Folder Contents Changed. Reload Before Deleting", Notification.Type.WARN);
+            return;
+        }
+        loadDeleteUsages(manager, resources, false,
+            usages -> confirmDeleteSelection(manager, selection, resources, scope, keys, folders, worldGenResources, usages));
+    }
+
+    private void confirmDeleteSelection(FlowManager manager, BrowserSelection selection,
+                                         List<ReSyncProjectMetadata.ResourceEntry> resources, DeleteScope scope,
+                                         Set<String> keys, Set<String> folders,
+                                         List<ReSyncProjectMetadata.ResourceEntry> worldGenResources, DeleteUsages usages) {
+        if (!unchangedDeleteScope(scope, keys, folders, Set.of())) {
+            new Notification("Delete Failed", "Folder Contents Or Connection Changed. Reload Before Deleting", Notification.Type.WARN);
+            return;
+        }
         List<IconButton> entries = new ArrayList<>();
         for (ReSyncProjectMetadata.FolderEntry folder : selection.folders()) {
             entries.add(DeletionPopup.entry(folder.getName(), "explorer.png"));
         }
-        for (ReSyncProjectMetadata.ResourceEntry resource : selection.resources()) {
+        for (ReSyncProjectMetadata.ResourceEntry resource : resources) {
             String label = resource.getDisplayName().isBlank() ? resource.getId() : resource.getDisplayName();
             entries.add(DeletionPopup.entry(label, iconPathFor(resource)));
         }
-        String serverId = screen.studioServerId();
+        entries.addAll(usageWarnings(manager, usages));
+        long preserved = scope.resources().values().stream().filter(resource -> AutomationDefinitionDraft.supports(resource.type())).count();
+        if (preserved > 0) {
+            entries.add(DeletionPopup.entry(preserved + " Hidden Definitions Will Be Kept", "explorer.png"));
+            entries.add(DeletionPopup.entry("Moved To The Nearest Remaining Folder Or Project Root", "explorer.png"));
+        }
         DeletionPopup.show(screen, entries, DeletionPopup.Action.permanent(popup -> {
             popup.hide();
-            if (disposed || !serverId.equals(screen.studioServerId()) || FlowManager.getInstance() != manager) return;
-            if (!worldGenResources.isEmpty()) {
-                deleteWorldGenResource(manager, worldGenResources.getFirst());
-            } else {
-                deleteSelection(manager, selection, resources);
+            if (!unchangedDeleteScope(scope, keys, folders, Set.of())) {
+                new Notification("Delete Failed", "Folder Contents Or Connection Changed. Reload Before Deleting", Notification.Type.WARN);
+                return;
             }
+            loadDeleteUsages(manager, resources, true, current -> {
+                if (!current.equals(usages)) {
+                    confirmDeleteSelection(manager, selection, resources, scope, keys, folders, worldGenResources, current);
+                } else if (!unchangedDeleteScope(scope, keys, folders, Set.of())) {
+                    new Notification("Delete Failed", "Folder Contents Or Connection Changed. Reload Before Deleting", Notification.Type.WARN);
+                } else if (!worldGenResources.isEmpty()) {
+                    deleteWorldGenResource(manager, worldGenResources.getFirst());
+                } else {
+                    deleteSelection(manager, selection, resources, scope);
+                }
+            });
         }));
     }
 
     private void deleteSelection(FlowManager manager, BrowserSelection selection,
-                                 List<ReSyncProjectMetadata.ResourceEntry> resources) {
+                                 List<ReSyncProjectMetadata.ResourceEntry> resources, DeleteScope scope) {
         BrowserEditStart edit = beginBrowserEdit("Delete", resources);
         if (edit == null) return;
         Set<String> requestedKeys = new HashSet<>(resources.stream().map(ReSyncProjectMetadata.ResourceEntry::key).toList());
@@ -3185,8 +3397,17 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         pendingDeleteFolders.addAll(deletedFolders);
         rebuild();
         Map<String, Async<FlowManager.ResourceDeleteResult>> settlements = new LinkedHashMap<>();
-        for (ReSyncProjectMetadata.ResourceEntry resource : resources) {
-            settlements.put(resource.key(), deleteResource(manager, resource));
+        boolean admitted = manager.runIfCurrentServerConnection(scope.connection(), () -> {
+            for (ReSyncProjectMetadata.ResourceEntry resource : resources) {
+                settlements.put(resource.key(), currentDeleteScope(scope) ? deleteResource(manager, resource)
+                    : Async.completed(new FlowManager.ResourceDeleteResult(resource.getType(), resource.getId(), false, "The ReSync Connection Changed")));
+            }
+        });
+        if (!admitted) {
+            for (ReSyncProjectMetadata.ResourceEntry resource : resources) {
+                settlements.put(resource.key(), Async.completed(new FlowManager.ResourceDeleteResult(
+                    resource.getType(), resource.getId(), false, "The ReSync Connection Changed")));
+            }
         }
         Async<?>[] futures = settlements.values().toArray(new Async<?>[0]);
         WeakReference<ReSyncContentBrowserWidget> widgetReference = new WeakReference<>(this);
@@ -3195,7 +3416,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             if (widget == null) return;
             try {
                 ScreenManager.getInstance().execute(() -> widget.finishDelete(edit, requestedKeys, deletedFolders,
-                    settlements, exception));
+                    settlements, exception, scope));
             } catch (RuntimeException rejected) {
                 widget.pendingDeleteKeys.removeAll(requestedKeys);
                 widget.pendingDeleteFolders.removeAll(deletedFolders);
@@ -3205,8 +3426,8 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
 
     private void finishDelete(BrowserEditStart edit, Set<String> requestedKeys, Set<String> requestedFolders,
                               Map<String, Async<FlowManager.ResourceDeleteResult>> settlements,
-                              Throwable exception) {
-        if (disposed) {
+                              Throwable exception, DeleteScope scope) {
+        if (!currentDeleteScope(scope)) {
             pendingDeleteKeys.removeAll(requestedKeys);
             pendingDeleteFolders.removeAll(requestedFolders);
             return;
@@ -3215,22 +3436,40 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         boolean allResourcesDeleted = exception == null && deletedKeys.size() == requestedKeys.size();
         FlowManager manager = FlowManager.getInstance();
         if (manager != null && allResourcesDeleted && !requestedFolders.isEmpty()) {
+            if (!unchangedDeleteScope(scope, requestedKeys, requestedFolders, deletedKeys)) {
+                publishDeleteResult(edit, requestedKeys, requestedFolders, settlements, deletedKeys, Set.of(),
+                    new IllegalStateException("Folder Contents Changed. Reload Before Deleting"));
+                return;
+            }
+            FlowManager.ResourceReadLease metadataLease = manager.snapshotProjectMetadata(screen.studioServerId());
             FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
-            Set<String> deletedFolders = new LinkedHashSet<>();
-            metadata.folders().stream().filter(folder -> requestedFolders.stream()
-                .anyMatch(path -> folder.path().equals(path) || folder.path().startsWith(path + "/")))
-                .map(FlowManager.ProjectFolder::path).forEach(path -> {
-                    metadata.removeFolder(path);
-                    deletedFolders.add(path);
-                });
-            if (!deletedFolders.isEmpty()) {
+            Set<String> deletedFolders = new LinkedHashSet<>(scope.folders().keySet());
+            deletedFolders.addAll(requestedFolders);
+            try {
+                rehomeDefinitions(metadata, scope, requestedFolders);
+                scope.folders().keySet().forEach(metadata::removeFolder);
+                if (metadata.resources().stream().anyMatch(resource -> requestedFolders.stream()
+                    .anyMatch(folder -> resourceWithinFolder(resource.path(), resource.id(), folder)))) {
+                    throw new IllegalStateException("Folder Contents Changed. Reload Before Deleting");
+                }
+                if (metadataLease == null || !metadataLease.isCurrent()
+                    || !unchangedDeleteScope(scope, requestedKeys, requestedFolders, deletedKeys)) {
+                    throw new IllegalStateException("Folder Contents Changed. Reload Before Deleting");
+                }
                 WeakReference<ReSyncContentBrowserWidget> widgetReference = new WeakReference<>(this);
-                manager.saveProjectMetadataSettled(metadata, true).whenComplete((saved, metadataFailure) -> {
+                manager.saveProjectMetadataSettled(metadata, true, metadataLease, scope.connection(), scope.epoch()).whenComplete((saved, metadataFailure) -> {
                     ReSyncContentBrowserWidget widget = widgetReference.get();
                     if (widget == null) return;
-                    Runnable finish = () -> widget.publishDeleteResult(edit, requestedKeys, requestedFolders,
-                        settlements, deletedKeys, Boolean.TRUE.equals(saved) && metadataFailure == null
-                            ? deletedFolders : Set.of(), metadataFailure);
+                    Runnable finish = () -> {
+                        if (!widget.currentDeleteScope(scope)) {
+                            widget.pendingDeleteKeys.removeAll(requestedKeys);
+                            widget.pendingDeleteFolders.removeAll(requestedFolders);
+                            return;
+                        }
+                        widget.publishDeleteResult(edit, requestedKeys, requestedFolders,
+                            settlements, deletedKeys, Boolean.TRUE.equals(saved) && metadataFailure == null
+                                ? deletedFolders : Set.of(), metadataFailure);
+                    };
                     try {
                         ScreenManager.getInstance().execute(finish);
                     } catch (RuntimeException rejected) {
@@ -3238,10 +3477,59 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
                         widget.pendingDeleteFolders.removeAll(requestedFolders);
                     }
                 });
-                return;
+            } catch (RuntimeException failure) {
+                publishDeleteResult(edit, requestedKeys, requestedFolders, settlements, deletedKeys, Set.of(), failure);
             }
+            return;
         }
         publishDeleteResult(edit, requestedKeys, requestedFolders, settlements, deletedKeys, Set.of(), exception);
+    }
+
+    private void rehomeDefinitions(FlowManager.ProjectMetadataEdit metadata, DeleteScope scope, Set<String> removedFolders) {
+        List<FlowManager.ProjectResource> definitions = scope.resources().values().stream()
+            .filter(resource -> AutomationDefinitionDraft.supports(resource.type()))
+            .sorted(Comparator.comparing(FlowManager.ProjectResource::key)).toList();
+        Set<String> moving = definitions.stream().map(FlowManager.ProjectResource::key).collect(Collectors.toSet());
+        Set<String> occupied = new HashSet<>();
+        occupied.add("project.json");
+        for (FlowManager.ProjectResource resource : metadata.resources()) {
+            if (!moving.contains(resource.key())) occupied.add(deleteResourcePath(resource).toLowerCase(Locale.ROOT));
+            String parent = resourceFolderPath(resource.path(), resource.id());
+            while (!parent.isBlank()) {
+                occupied.add(parent.toLowerCase(Locale.ROOT));
+                parent = parentFolder(parent);
+            }
+        }
+        for (FlowManager.ProjectFolder folder : metadata.folders()) {
+            String parent = folder.path();
+            while (!parent.isBlank()) {
+                occupied.add(parent.toLowerCase(Locale.ROOT));
+                parent = parentFolder(parent);
+            }
+        }
+        for (FlowManager.ProjectResource resource : definitions) {
+            FlowManager.ProjectResource current = metadata.resource(resource.type(), resource.id());
+            if (!resource.equals(current)) throw new IllegalStateException("Hidden Definition Changed. Reload Before Deleting");
+            String folder = resourceFolderPath(resource.path(), resource.id());
+            while (!folder.isBlank() && insideDeletedFolders(folder, removedFolders)) {
+                folder = parentFolder(folder);
+            }
+            String original = deleteResourcePath(resource);
+            String file = original.substring(original.lastIndexOf('/') + 1);
+            String base = file.substring(0, file.length() - 5);
+            String path = folder.isBlank() ? file : folder + "/" + file;
+            int suffix = 2;
+            while (file.startsWith(".") || !occupied.add(path.toLowerCase(Locale.ROOT))) {
+                file = (base.startsWith(".") ? resource.type() + "_" + resource.id() : base) + "_" + suffix++ + ".json";
+                path = folder.isBlank() ? file : folder + "/" + file;
+            }
+            metadata.putResource(resource.type(), resource.id(), resource.displayName(), path, resource.sortOrder());
+        }
+    }
+
+    private static String deleteResourcePath(FlowManager.ProjectResource resource) {
+        String path = ReSyncProjectMetadata.normalizePath(resource.path());
+        return path.endsWith(".json") ? path : canonicalResourcePath(path, resource.id());
     }
 
     private void publishDeleteResult(BrowserEditStart edit, Set<String> requestedKeys, Set<String> requestedFolders,
@@ -3251,10 +3539,9 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         pendingDeleteFolders.removeAll(requestedFolders);
         if (disposed) return;
         boolean foldersDeleted = requestedFolders.isEmpty() || !deletedFolders.isEmpty();
-        String deletedCurrentFolder = deletedFolders.stream()
-            .filter(path -> currentFolder.equals(path) || currentFolder.startsWith(path + "/"))
-            .findFirst().orElse(null);
-        if (deletedCurrentFolder != null) currentFolder = parentFolder(deletedCurrentFolder);
+        while (!currentFolder.isBlank() && insideDeletedFolders(currentFolder, deletedFolders)) {
+            currentFolder = parentFolder(currentFolder);
+        }
         commitBrowserEdit(edit, deletedKeys);
         screen.removeStudioDocuments(deletedKeys);
         Set<String> failedKeys = new LinkedHashSet<>(requestedKeys);
@@ -3275,7 +3562,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         } else {
             String message = settlements.values().stream().map(ReSyncContentBrowserWidget::settledDeleteResult)
                 .map(FlowManager.ResourceDeleteResult::message).filter(value -> !value.isBlank()).findFirst()
-                .orElse(exception != null ? "Delete Failed" : "Project Metadata Delete Failed");
+                .orElse(exception != null && exception.getMessage() != null ? exception.getMessage() : "Project Metadata Delete Failed");
             Notification.error("Delete Failed", message, exception);
         }
     }
@@ -3378,23 +3665,18 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         new Notification("Deleted", "World Generation", Notification.Type.SUCCESS);
     }
 
-    private Async<FlowManager.ResourceDeleteResult> deleteResource(FlowManager manager,
-                                                                               ReSyncProjectMetadata.ResourceEntry resource) {
-        if (ReSyncResourceDragPayload.WORLD.equals(resource.getType())) {
-                WorldResourceCreator.showDeletePopup(screen, screen.studioServerId(), resource.getId(), () -> {
-                    screen.removeStudioDocuments(Set.of(resource.key()));
-                    if (selectedResource != null && selectedResource.key().equals(resource.key())) selectedResource = null;
-                    rebuild();
-                });
-            return Async.completed(new FlowManager.ResourceDeleteResult(resource.getType(),
-                resource.getId(), false, "World Delete Pending"));
-        }
+    private Async<FlowManager.ResourceDeleteResult> deleteResource(FlowManager manager, ReSyncProjectMetadata.ResourceEntry resource) {
         ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.getType());
         if (type == null) {
             return Async.completed(new FlowManager.ResourceDeleteResult(resource.getType(),
                 resource.getId(), false, "Resource Delete Unsupported"));
         }
-        return manager.deleteResourceSettled(screen.studioServerId(), type, resource.getId());
+        try {
+            return manager.deleteResourceSettled(screen.studioServerId(), type, resource.getId(), true);
+        } catch (RuntimeException failure) {
+            return Async.completed(new FlowManager.ResourceDeleteResult(resource.getType(), resource.getId(), false,
+                failure.getMessage() == null ? "Resource Delete Failed" : failure.getMessage()));
+        }
     }
 
 

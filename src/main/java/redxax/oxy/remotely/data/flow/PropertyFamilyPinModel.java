@@ -25,11 +25,19 @@ public final class PropertyFamilyPinModel {
     }
 
     public static NodeDefinition.PinDefinition output(NodeDefinition definition, String property) {
-        return definition.getOutputs().stream().filter(pin -> Objects.equals(property, pin.getVisibleWhen().get("property")))
+        NodeDefinition.PinDefinition output = definition.getOutputs().stream().filter(pin -> Objects.equals(property, pin.getVisibleWhen().get("property")))
             .findFirst().orElse(null);
+        if (output != null) return output;
+        Object properties = definition.getHandlerConfig() != null ? definition.getHandlerConfig().get("propertyPins") : null;
+        return properties instanceof Map<?, ?> pins && pins.get(property) instanceof NodeDefinition.PinDefinition pin ? pin : null;
     }
 
     public static List<String> actions(NodeDefinition definition, String property, List<String> declared) {
+        Object supported = definition.getHandlerConfig() != null ? definition.getHandlerConfig().get("propertyActions") : null;
+        if (supported instanceof Map<?, ?> properties && properties.get(property) instanceof List<?> actions) {
+            return declared.stream().filter(action -> actions.contains(action)
+                || action.equals("execute") && actions.contains("do")).toList();
+        }
         Map<String, TypeExpr> types = new LinkedHashMap<>();
         for (NodeDefinition.PinDefinition pin : definition.getOutputs()) {
             String selected = pin.getVisibleWhen().get("property");
@@ -53,8 +61,13 @@ public final class PropertyFamilyPinModel {
 
     private static NodeDefinition.PinDefinition copy(NodeDefinition.PinDefinition source, NodeDefinition.PinDefinition type,
                                                        List<String> options, String fallback) {
-        NodeDefinition.WidgetType widget = source == type ? source.getWidgetType()
-            : type.getTypeRef().getTypeId().equals("map") ? NodeDefinition.WidgetType.MULTILINE : NodeDefinition.WidgetType.AUTO;
+        NodeDefinition.WidgetType widget = source == type ? source.getWidgetType() : switch (type.getTypeRef().getTypeId()) {
+            case "boolean" -> NodeDefinition.WidgetType.TOGGLE;
+            case "number", "integer", "duration", "instant" -> NodeDefinition.WidgetType.NUMBER;
+            case "string" -> NodeDefinition.WidgetType.TEXT;
+            case "map", "vector", "vector3" -> NodeDefinition.WidgetType.MULTILINE;
+            default -> NodeDefinition.WidgetType.AUTO;
+        };
         return new NodeDefinition.PinDefinition(source.getId(), source.getDisplayName(), source.getType(), source.getDirection(),
             type.getDataType(), widget, options,
             source.getOptionsSource(), source.getOptionSourceRef(), fallback, source.getConstraints(), source.getVisibleWhen(),

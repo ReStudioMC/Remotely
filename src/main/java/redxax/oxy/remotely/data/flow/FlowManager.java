@@ -61,6 +61,7 @@ import redxax.oxy.remotely.flow.ui.FlowNodeWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
+import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
 import restudio.rebase.restudio.api.models.MarketplaceModels;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
@@ -105,6 +106,7 @@ import restudio.resync.flow.protocol.AuthoringTemplateResponse;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.protocol.ProjectFolderLayout;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
 import java.io.ByteArrayOutputStream;
@@ -2361,6 +2363,10 @@ public class FlowManager {
             && token.source().isConnectedState();
     }
 
+    public long connectionAuthorityEpoch(ServerConnectionToken token) {
+        return isCurrentServerConnection(token) ? token.source().authorityEpoch() : 0L;
+    }
+
     public boolean runIfCurrentServerConnection(ServerConnectionToken token, Runnable action) {
         if (action == null) {
             return false;
@@ -3386,34 +3392,41 @@ public class FlowManager {
         }
         if (FlowEditorScreen.hasOpenStudioScreenForServer(serverId)) flowClient.retainStudioData();
         for (ReSyncResourceType type : List.of(ReSyncResourceType.FLOW, ReSyncResourceType.FUNCTION, ReSyncResourceType.COMMAND)) {
-            if (refreshCatalogs || !flowClient.isResourceListAuthoritative(type)) {
+            if (refreshCatalogs) {
                 flowClient.requestResourceList(type);
+            } else if (!flowClient.isResourceListAuthoritative(type)) {
+                flowClient.ensureResourceList(type);
             } else {
                 requestMissingResources(flowStore, serverId, type, id -> flowClient.requestResource(type, id, false));
             }
         }
         if (refreshCatalogs || !hasResourceData(guiStore, serverId)) {
-            flowClient.requestGuiList();
+            if (refreshCatalogs) flowClient.requestGuiList();
+            else flowClient.ensureResourceList(ReSyncResourceType.GUI);
         } else {
             requestMissingResources(guiStore, serverId, id -> flowClient.requestGui(id, false));
         }
         if (refreshCatalogs || !hasResourceData(scoreboardStore, serverId)) {
-            flowClient.requestScoreboardList();
+            if (refreshCatalogs) flowClient.requestScoreboardList();
+            else flowClient.ensureResourceList(ReSyncResourceType.SCOREBOARD);
         } else {
             requestMissingResources(scoreboardStore, serverId, id -> flowClient.requestScoreboard(id, false));
         }
         if (refreshCatalogs || !hasResourceData(tabStore, serverId)) {
-            flowClient.requestTabList();
+            if (refreshCatalogs) flowClient.requestTabList();
+            else flowClient.ensureResourceList(ReSyncResourceType.TAB);
         } else {
             requestMissingResources(tabStore, serverId, id -> flowClient.requestTab(id, false));
         }
         if (refreshCatalogs || !hasResourceData(customContentStore, serverId)) {
-            flowClient.requestCustomContentList();
+            if (refreshCatalogs) flowClient.requestCustomContentList();
+            else flowClient.ensureResourceList(ReSyncResourceType.CUSTOM_CONTENT);
         } else {
             requestMissingResources(customContentStore, serverId, id -> flowClient.requestCustomContent(id, false));
         }
         if (refreshCatalogs || !hasProjectMetadataData(serverId)) {
-            flowClient.requestProjectMetadataList();
+            if (refreshCatalogs) flowClient.requestProjectMetadataList();
+            else flowClient.ensureResourceList(ReSyncResourceType.PROJECT_METADATA);
         }
         requestMissingCustomizationResources(flowClient, serverId, refreshCatalogs);
         if (worldService.getWorldSnapshot(serverId) == null) {
@@ -3479,8 +3492,10 @@ public class FlowManager {
     private void requestMissingCustomizationResources(ReSyncFlowClient flowClient, String serverId, boolean refreshCatalogs) {
         for (ReSyncResourceType type : ReSyncResourceType.values()) {
             SyncedResourceCache<JsonObject> store = jsonResourceStores.get(type);
-            if (store != null && (refreshCatalogs || !flowClient.isResourceListAuthoritative(type))) {
+            if (store != null && refreshCatalogs) {
                 flowClient.requestResourceList(type);
+            } else if (store != null && !flowClient.isResourceListAuthoritative(type)) {
+                flowClient.ensureResourceList(type);
             } else if (store != null) {
                 requestMissingResources(store, serverId, id -> flowClient.requestResource(type, id, false));
             }
@@ -8196,7 +8211,6 @@ public class FlowManager {
         } else if (type == ReSyncResourceType.PROJECT_METADATA) {
             ReSyncProjectMetadata metadata = (ReSyncProjectMetadata) item;
             metadata.setServerId(serverId);
-            metadata.ensureDefaultFolders();
             loadedProjectMetadataLists.add(serverId);
             pendingProjectMetadataDocuments.remove(serverId);
             cacheProjectMetadataSnapshot(serverId, ProjectMetadataSnapshot.from(metadata), draftVersion);
@@ -8243,7 +8257,6 @@ public class FlowManager {
             cached = cacheProjection(customContentStore, serverId, type, content.getId(), content, lease);
         } else if (type == ReSyncResourceType.PROJECT_METADATA && item instanceof ReSyncProjectMetadata metadata) {
             metadata.setServerId(serverId);
-            metadata.ensureDefaultFolders();
             cached = cacheProjectMetadataSnapshot(serverId, ProjectMetadataSnapshot.from(metadata), draftVersion, lease);
             if (cached) {
                 loadedProjectMetadataLists.add(serverId);
@@ -8292,6 +8305,23 @@ public class FlowManager {
             handleAdvancementTreeDataReceived(serverId, tree);
         } else if (type == ReSyncResourceType.DIALOG && item instanceof JsonObject dialog) {
             handleDialogDataReceived(serverId, dialog);
+        } else if (type == ReSyncResourceType.WORLDGEN) {
+            ReSyncFlowClient client = connectionManager.getFlowClient(serverId);
+            String id = type.extractId(item);
+            ReSyncResourceRevisionReconciler.Stamp stamp = client == null ? null
+                : client.resourceRevisionReconciler().stamp(serverId, type.typeId(), id);
+            WorldGenManager projects = WorldGenManager.getInstance();
+            WorldGenManager.ProjectReadSnapshot current = projects.snapshotProject(serverId, id);
+            if (stamp != null && !stamp.deleted()
+                && (current == null || current.revision() != stamp.revision() || current.authorityEpoch() != stamp.authorityEpoch())) {
+                ReSyncResourceRevisionReconciler.ResourceResult accepted = client.resourceRevisionReconciler().get(serverId, type.typeId(), id);
+                if (accepted != null && accepted.payload() != null && stamp.equals(ReSyncResourceRevisionReconciler.Stamp.from(accepted))) {
+                    projects.handleProjectData(serverId, WorldGenSerializer.deserializeProject(accepted.payload().toString()),
+                        accepted.revision(), accepted.authorityEpoch());
+                }
+            }
+            WorldGenManager.ProjectListReadSnapshot list = projects.snapshotProjectList(serverId);
+            if (list == null || !list.contains(id)) projects.requestProjectList(serverId);
         } else if ((type == ReSyncResourceType.TRADE_PROFILE || type == ReSyncResourceType.NPC_DEFINITION
             || type == ReSyncResourceType.HISTORY_TYPE_DEFINITION
             || type == ReSyncResourceType.HOLOGRAM_DEFINITION || type == ReSyncResourceType.LOOT_TABLE) && item instanceof JsonObject resource) {
@@ -8447,7 +8477,6 @@ public class FlowManager {
             Object value = authoritativeItem;
             if (type == ReSyncResourceType.PROJECT_METADATA && authoritativeItem instanceof ReSyncProjectMetadata metadata) {
                 metadata.setServerId(serverId);
-                metadata.ensureDefaultFolders();
                 value = ProjectMetadataSnapshot.from(metadata);
             }
             SyncedResourceCache.SaveSettlement settlement = publishAuthoritative(store, serverId,
@@ -8772,7 +8801,6 @@ public class FlowManager {
         ProjectMetadataSnapshot current = projectMetadataStore.get(serverId, serverId);
         if (current == null) {
             ReSyncProjectMetadata initial = new ReSyncProjectMetadata(serverId);
-            initial.ensureDefaultFolders();
             current = ProjectMetadataSnapshot.from(initial);
         }
         ProjectMetadataEdit metadata = new ProjectMetadataEdit(serverId, current.edit());
@@ -8818,6 +8846,11 @@ public class FlowManager {
     }
 
     void notifyResourceDeletionCommitted(String serverId, ReSyncResourceType type, String id, boolean removedMetadata) {
+        if (type == ReSyncResourceType.WORLDGEN) {
+            ReSyncFlowClient client = connectionManager.getFlowClient(serverId);
+            if (client != null) WorldGenManager.getInstance().handleResourceDeletion(
+                captureConnectedServerConnectionToken(serverId, client), id);
+        }
         observeResourceDeleteAbsence(serverId, type, id);
         invalidateProjectCatalog(serverId);
         refreshStudioWorkspace(serverId);
@@ -9889,14 +9922,14 @@ public class FlowManager {
                             if (reconciled != state) {
                                 coreGraphEditorSessions.put(key, reconciled);
                             }
-                            return reconciled.stale() || session.isDirty();
+                            return session.isDirty();
                         }
                     }
                 }
             }
         }
         CoreGraphSessionState state = coreGraphEditorSessions.get(new CoreGraphSessionKey(serverId, type, id));
-        return state != null && state.session() == session && (state.stale() || session.isDirty());
+        return state != null && state.session() == session && session.isDirty();
     }
 
     public boolean isCoreGraphEditorSessionStale(String serverId, ReSyncResourceType type, String id,
@@ -10950,7 +10983,7 @@ public class FlowManager {
             return false;
         }
         CreationTransaction creation = coreCreationDraft(state.session());
-        if (creation != null && !creation.isTerminal()) return true;
+        if (creation != null && !creation.isTerminal()) return false;
         if (state.session().baselineRevision() == 0L) {
             if (creation != null) coreCreationDrafts.remove(creation.key, creation);
             if (!coreGraphEditorSessions.remove(key, state)) {
@@ -10968,6 +11001,8 @@ public class FlowManager {
             } else {
                 state.session().markSaved(state.session().baselineFunctionSourceDocument());
             }
+            coreGraphDocumentAuthoring.discard(state.session().resource());
+            removeCoreTemplateIntent(state.session().resource());
             return true;
         } catch (RuntimeException exception) {
             return false;
@@ -11920,7 +11955,8 @@ public class FlowManager {
             || type == ReSyncResourceType.LOOT_TABLE
             || type == ReSyncResourceType.VARIABLE_DEFINITION
             || type == ReSyncResourceType.TIMER_DEFINITION
-            || type == ReSyncResourceType.SCHEDULE_DEFINITION;
+            || type == ReSyncResourceType.SCHEDULE_DEFINITION
+            || type == ReSyncResourceType.WORLDGEN;
     }
 
     private String jsonResourceId(JsonObject resource) {
@@ -12336,7 +12372,6 @@ public class FlowManager {
             return lease.materialize(Function.identity());
         }
         ReSyncProjectMetadata metadata = new ReSyncProjectMetadata(actualServerId);
-        metadata.ensureDefaultFolders();
         ProjectMetadataSnapshot initial = ProjectMetadataSnapshot.from(metadata);
         projectMetadataStore.putInDraft(actualServerId, initial);
         return initial;
@@ -12450,7 +12485,6 @@ public class FlowManager {
         }
         boolean deferWorkspaceRefresh = hasPendingCreationForServer(serverId);
         metadata.setServerId(serverId);
-        metadata.ensureDefaultFolders();
         loadedProjectMetadataLists.add(serverId);
         pendingProjectMetadataDocuments.remove(serverId);
         cacheProjectMetadataSnapshot(serverId, ProjectMetadataSnapshot.from(metadata), -1L);
@@ -14062,7 +14096,6 @@ public class FlowManager {
         }
         if (metadata == null) {
             ReSyncProjectMetadata initial = new ReSyncProjectMetadata(actualServerId);
-            initial.ensureDefaultFolders();
             projectMetadataStore.putInDraft(actualServerId, ProjectMetadataSnapshot.from(initial));
             metadata = projectMetadataStore.getFromDraft(actualServerId, actualServerId);
         }
@@ -14084,13 +14117,7 @@ public class FlowManager {
     }
 
     public String resourceName(String serverId, String type, String id) {
-        String actualServerId = serverId == null ? "" : serverId;
-        ProjectMetadataSnapshot metadata = currentProjectMetadataSnapshot(actualServerId);
-        ProjectResourcesView view = projectResourceViews.get(actualServerId);
-        if (view != null && view.stamp().equals(projectResourcesStamp(actualServerId, metadata))) return view.names().label(type, id);
-        ProjectMetadataSnapshot.Resource resource = metadata.resource(type, id);
-        return resource == null ? ResourceNames.empty().label(type, id)
-            : new ResourceNames.Entry(ResourceNames.key(type, id), resource.displayName(), resource.path()).address();
+        return resourceNames(serverId).label(type, id);
     }
 
     private ProjectResourcesView projectResourcesView(String serverId) {
@@ -14289,19 +14316,7 @@ public class FlowManager {
     }
 
     private String authoritativeMembershipDefaultPath(String serverId, ReSyncResourceType type, String id) {
-        String folder = type.defaultFolder();
-        if (type == ReSyncResourceType.CUSTOM_CONTENT) {
-            CustomContentDefinition content = customContentStore.getFromCache(serverId, id);
-            String contentType = content != null && content.getType() != null
-                ? content.getType().toLowerCase(Locale.ROOT) : "";
-            folder = switch (contentType) {
-                case "armor" -> "Content/Armor";
-                case "block" -> "Content/Blocks";
-                case "projectile" -> "Content/Projectiles";
-                default -> type.defaultFolder();
-            };
-        }
-        return canonicalResourcePath(type, id, folder);
+        return canonicalResourcePath(type, id, "");
     }
 
     private boolean authoritativeTypedMembershipContains(String serverId, ReSyncResourceType type, String id) {
@@ -14665,11 +14680,105 @@ public class FlowManager {
         });
     }
 
+    public Async<Boolean> saveProjectMetadataSettled(ProjectMetadataEdit edit, boolean refreshWorkspace,
+                                                    ResourceReadLease expected, ServerConnectionToken connection, long authorityEpoch) {
+        if (edit == null || expected == null || connection == null || !Objects.equals(edit.serverId, connection.serverId())
+            || !Objects.equals(expected.serverId, edit.serverId) || !Objects.equals(expected.id, edit.serverId)
+            || !ReSyncResourceType.PROJECT_METADATA.typeId().equals(expected.type)) return Async.completed(false);
+        String serverId = edit.serverId;
+        DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId,
+            ReSyncResourceType.PROJECT_METADATA, serverId, "Project Metadata");
+        if (ticket == null) return Async.completed(false);
+        BrowserSafeState.ReferenceValue<SyncedResourceCache.SaveLease<?>> submitted = new BrowserSafeState.ReferenceValue<>();
+        Async<Boolean> completion = saveTicketCompletion(ticket).thenApply(saved -> {
+            if (!saved && isCurrentServerConnection(connection) && connection.source().authorityEpoch() == authorityEpoch) {
+                SyncedResourceCache.SaveLease<?> lease = submitted.get();
+                if (lease != null && lease.discardIfCurrent()) invalidateProjectCatalog(serverId);
+                connection.source().requestProjectMetadataList();
+                refreshStudioWorkspace(serverId, true);
+            }
+            return saved;
+        });
+        try {
+            boolean admitted = runIfCurrentServerConnection(connection, () -> {
+                if (connection.source().authorityEpoch() != authorityEpoch || !canPersistProjectMetadata(serverId)) {
+                    failSaveTicket(ticket, "Project Metadata Unavailable");
+                    return;
+                }
+                SyncedResourceCache.SaveLease<?> lease = expected.compareAndPublish(edit.editor.freeze());
+                if (lease == null) {
+                    failSaveTicket(ticket, "Folder Contents Changed. Reload Before Deleting");
+                    return;
+                }
+                submitted.set(lease);
+                invalidateProjectCatalog(serverId);
+                lease.markSaving();
+                if (!connection.source().sendResourceSave(ReSyncResourceType.PROJECT_METADATA, lease, ticket)) lease.markFailed();
+                refreshStudioWorkspace(serverId, refreshWorkspace);
+            });
+            if (!admitted) failSaveTicket(ticket, "The ReSync Connection Changed");
+        } catch (RuntimeException failure) {
+            failSaveTicket(ticket, "Project Metadata Save Failed");
+        }
+        return completion;
+    }
+
+    public ProjectFolderLayout projectFolderLayout(String serverId) {
+        if (serverId == null || !loadedProjectMetadataLists.contains(serverId)) return null;
+        ProjectMetadataSnapshot metadata = projectMetadataStore.getFromCache(serverId, serverId);
+        return metadata != null ? metadata.folderLayout() : null;
+    }
+
+    public Async<Boolean> chooseProjectFolderLayout(ServerConnectionToken token, ProjectFolderLayout choice) {
+        if (token == null || choice == null || !choice.isChoice()) return Async.completed(false);
+        BrowserSafeState.ReferenceValue<Async<Boolean>> result = new BrowserSafeState.ReferenceValue<>();
+        boolean admitted = runIfCurrentServerConnection(token, () -> {
+            String serverId = token.serverId();
+            if (projectFolderLayout(serverId) != ProjectFolderLayout.PENDING) return;
+            ProjectMetadataSnapshot.Editor edit = currentProjectMetadataSnapshot(serverId).edit();
+            edit.folderLayoutRequest(choice);
+            DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startExact(serverId,
+                ReSyncResourceType.PROJECT_METADATA, serverId, "Folder Layout");
+            if (ticket == null) return;
+            SyncedResourceCache.SaveLease<ProjectMetadataSnapshot> lease = projectMetadataStore.putInDraft(serverId, edit.freeze());
+            invalidateProjectCatalog(serverId);
+            Async<Boolean> settled = Async.pending();
+            result.set(settled);
+            saveTicketCompletion(ticket).whenComplete((saved, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (failure != null) {
+                    settled.fail(failure);
+                    return;
+                }
+                BrowserSafeState.BooleanValue accepted = new BrowserSafeState.BooleanValue();
+                try {
+                    runIfCurrentServerConnection(token, () -> {
+                        if (!Boolean.TRUE.equals(saved)) {
+                            if (lease.discardIfCurrent()) invalidateProjectCatalog(serverId);
+                            token.source().requestProjectMetadataList();
+                        }
+                        refreshStudioWorkspace(serverId, true);
+                        accepted.set(Boolean.TRUE.equals(saved) && projectFolderLayout(serverId) == choice);
+                    });
+                    settled.complete(accepted.get());
+                } catch (RuntimeException invalid) {
+                    settled.fail(invalid);
+                }
+            }));
+            projectMetadataStore.markSaving(serverId, serverId);
+            if (!token.source().sendResourceSave(ReSyncResourceType.PROJECT_METADATA, lease, ticket)) {
+                DesignerSaveNotifications.failExact(ticket, "Folder Layout Could Not Be Saved");
+            }
+        });
+        Async<Boolean> completion = result.get();
+        return admitted && completion != null ? completion : Async.completed(false);
+    }
+
     public ResourceReadLease snapshotProjectMetadata(String serverId) {
         String actualServerId = serverId != null ? serverId : "";
         SyncedResourceCache.SnapshotLease<ProjectMetadataSnapshot> lease = projectMetadataStore.snapshotLease(actualServerId, actualServerId);
         return lease != null ? new ResourceReadLease(actualServerId, ReSyncResourceType.PROJECT_METADATA.typeId(), actualServerId,
-            "", lease::isCurrent, () -> lease.serialize(ReSyncResourceType.PROJECT_METADATA::serialize), null) : null;
+            "", lease::isCurrent, () -> lease.serialize(ReSyncResourceType.PROJECT_METADATA::serialize),
+            value -> value instanceof ProjectMetadataSnapshot metadata ? lease.compareAndPutInDraft(metadata) : null) : null;
     }
 
     public ReSyncProjectMetadata.ResourceEntry getProjectResource(String serverId, String type, String id) {
@@ -14982,9 +15091,10 @@ public class FlowManager {
     }
 
     public String getFlowName(String serverId, String flowId) {
+        if (flowId == null || flowId.isBlank()) return flowId;
         List<ReSyncResourceType> types = graphTypes(serverId, flowId);
         if (types.size() != 1) {
-            return types.isEmpty() ? flowId : "";
+            return types.isEmpty() ? resourceName(serverId, ReSyncResourceType.FLOW.typeId(), flowId) : "";
         }
         return getGraphName(serverId, types.getFirst(), flowId);
     }
@@ -15008,8 +15118,8 @@ public class FlowManager {
     public Optional<String> projectResourceName(String serverId, ReSyncResourceType type, String id) {
         if (serverId == null || serverId.isBlank() || type == null || id == null || id.isBlank()) return Optional.empty();
         ProjectMetadataSnapshot.Resource resource = currentProjectMetadataSnapshot(serverId).resource(type.typeId(), id);
-        return resource != null && resource.displayName() != null && !resource.displayName().isBlank()
-            ? Optional.of(resource.displayName()) : Optional.empty();
+        return resource != null ? Optional.of(new ResourceNames.Entry(ResourceNames.key(type.typeId(), id),
+            resource.displayName(), resource.path()).name()) : Optional.empty();
     }
 
     private String getGraphName(String serverId, ReSyncResourceType type, String id) {
@@ -15019,17 +15129,23 @@ public class FlowManager {
         }
         hydrateCoreGraphProjection(serverId, type, id);
         if (!coreGraphUiProjection.authoritative(serverId, type, id) && !coreGraphAuthorityEnabled(serverId)) {
-            return flowStore.getName(serverId, type, id);
+            return namedResource(serverId, type, id, flowStore.getName(serverId, type, id));
         }
-        return projectResourceName(serverId, type, id).orElse(id);
+        return projectResourceName(serverId, type, id).orElseGet(() -> ResourceNames.empty().label(type.typeId(), id));
     }
-    public String getGuiName(String serverId, String guiId) { return guiStore.getName(serverId, guiId); }
+    private String namedResource(String serverId, ReSyncResourceType type, String id, String fallback) {
+        if (id == null || id.isBlank()) return fallback;
+        return projectResourceName(serverId, type, id).orElseGet(() ->
+            new ResourceNames.Entry(ResourceNames.key(type.typeId(), id), fallback, "").name());
+    }
+
+    public String getGuiName(String serverId, String guiId) { return namedResource(serverId, ReSyncResourceType.GUI, guiId, guiStore.getName(serverId, guiId)); }
     public void setGuiName(String serverId, String guiId, String name) { guiStore.putName(serverId, guiId, name); }
-    public String getScoreboardName(String serverId, String scoreboardId) { return scoreboardStore.getName(serverId, scoreboardId); }
+    public String getScoreboardName(String serverId, String scoreboardId) { return namedResource(serverId, ReSyncResourceType.SCOREBOARD, scoreboardId, scoreboardStore.getName(serverId, scoreboardId)); }
     public void setScoreboardName(String serverId, String scoreboardId, String name) { scoreboardStore.putName(serverId, scoreboardId, name); }
-    public String getTabName(String serverId, String tabId) { return tabStore.getName(serverId, tabId); }
+    public String getTabName(String serverId, String tabId) { return namedResource(serverId, ReSyncResourceType.TAB, tabId, tabStore.getName(serverId, tabId)); }
     public void setTabName(String serverId, String tabId, String name) { tabStore.putName(serverId, tabId, name); }
-    public String getCustomContentName(String serverId, String contentId) { return customContentStore.getName(serverId, contentId); }
+    public String getCustomContentName(String serverId, String contentId) { return namedResource(serverId, ReSyncResourceType.CUSTOM_CONTENT, contentId, customContentStore.getName(serverId, contentId)); }
     public void setCustomContentName(String serverId, String contentId, String name) { customContentStore.putName(serverId, contentId, name); }
 
     public FlowGraph createFlow(String serverId) {
@@ -15281,6 +15397,11 @@ public class FlowManager {
 
     public Async<ResourceDeleteResult> deleteResourceSettled(String serverId, ReSyncResourceType type,
                                                                          String id) {
+        return deleteResourceSettled(serverId, type, id, false);
+    }
+
+    public Async<ResourceDeleteResult> deleteResourceSettled(String serverId, ReSyncResourceType type,
+                                                            String id, boolean referencesConfirmed) {
         String actualServerId = serverId == null ? "" : serverId.trim();
         String actualId = id == null ? "" : id.trim();
         ReSyncFlowClient currentClient = actualServerId.isBlank() ? null : connectionManager.getFlowClient(actualServerId);
@@ -15295,7 +15416,7 @@ public class FlowManager {
             return Async.completed(new ResourceDeleteResult(type != null ? type.typeId() : "",
                 actualId, false, "Resource Delete Unavailable"));
         }
-        if (type == ReSyncResourceType.FUNCTION) {
+        if (type == ReSyncResourceType.FUNCTION && !referencesConfirmed) {
             List<FunctionReference> callers = analyzeFunctionReferences(actualServerId, actualId).stream()
                 .filter(reference -> !actualId.equals(reference.resourceId()))
                 .toList();
@@ -15390,7 +15511,7 @@ public class FlowManager {
                 if (pending.source != token.source() || !currentAuthority.getAsBoolean()) return false;
                 if (pendingResourceDeletions.get(key) != pending) return true;
                 result = pending.settlement.acknowledge();
-                if (result == null) result = pending.settlement.observeAbsence();
+                if (result == null && resourceDeleteProjectionCurrent(key)) result = pending.settlement.observeAbsence();
             }
         }
         settleResourceDelete(key, pending, result);
@@ -15404,9 +15525,16 @@ public class FlowManager {
     private void observeResourceDeleteAbsence(String serverId, ReSyncResourceType type, String id) {
         ResourceDeleteKey key = resourceDeleteKey(serverId, type, id);
         PendingResourceDelete pending = key != null ? pendingResourceDeletions.get(key) : null;
-        if (pending != null) {
+        if (pending != null && resourceDeleteProjectionCurrent(key)) {
             settleResourceDelete(key, pending, pending.settlement.observeAbsence());
         }
+    }
+
+    private boolean resourceDeleteProjectionCurrent(ResourceDeleteKey key) {
+        if (!key.type().isGraph()) return true;
+        if (!coreGraphUiProjection.tombstoned(key.serverId(), key.type(), key.id())) return false;
+        ProjectMetadataSnapshot metadata = projectMetadataStore.get(key.serverId(), key.serverId());
+        return metadata == null || metadata.resource(key.type().typeId(), key.id()) == null;
     }
 
     private void observeResourceDeleteAbsence(String serverId, ReSyncResourceType type, List<String> liveIds) {
@@ -15414,8 +15542,7 @@ public class FlowManager {
         for (Map.Entry<ResourceDeleteKey, PendingResourceDelete> entry : List.copyOf(pendingResourceDeletions.entrySet())) {
             ResourceDeleteKey key = entry.getKey();
             if (key.serverId().equals(serverId) && key.type() == type && !live.contains(key.id())) {
-                PendingResourceDelete pending = entry.getValue();
-                settleResourceDelete(key, pending, pending.settlement.observeAbsence());
+                observeResourceDeleteAbsence(serverId, type, key.id());
             }
         }
     }
@@ -15555,7 +15682,7 @@ public class FlowManager {
         } else {
             removeResourceFromCache(serverId, type, id);
         }
-        if (removedMetadata && canPersistProjectMetadata(serverId)) {
+        if (removedMetadata) {
             saveProjectMetadata(metadata, false);
         }
         boolean removedSession = sessionKey != null && session != null && coreGraphEditorSessions.remove(sessionKey, session);
@@ -16518,7 +16645,6 @@ public class FlowManager {
 
     private void hydrateProjectMetadata(String serverId, ReSyncProjectMetadata metadata) {
         metadata.setServerId(serverId);
-        metadata.ensureDefaultFolders();
         metadata.deduplicateResources();
     }
 

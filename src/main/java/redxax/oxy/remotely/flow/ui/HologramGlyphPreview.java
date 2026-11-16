@@ -2,6 +2,7 @@ package redxax.oxy.remotely.flow.ui;
 
 import redxax.restudio.Remodel.math.Matrix4f;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
+import restudio.rescreen.text.TextDirection;
 import restudio.resync.hologram.HologramDefinition.TextAnimation;
 import restudio.resync.hologram.HologramDefinition.Transform;
 import restudio.resync.hologram.HologramGlyphLayout;
@@ -229,10 +230,7 @@ final class HologramGlyphPreview {
     }
 
     private static boolean bidirectional(int point) {
-        byte direction = Character.getDirectionality(point);
-        return direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
-            || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE
-            || direction == Character.DIRECTIONALITY_ARABIC_NUMBER || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE;
+        return TextDirection.requiresBidi(point);
     }
 
     private static String font(String font) {

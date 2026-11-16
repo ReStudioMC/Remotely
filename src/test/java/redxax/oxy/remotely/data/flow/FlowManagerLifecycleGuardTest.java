@@ -9,9 +9,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -35,8 +33,6 @@ class FlowManagerLifecycleGuardTest {
         assertDoesNotThrow(newer::shutdown);
         assertNull(FlowManager.getInstance());
 
-        Field instance = FlowManager.class.getDeclaredField("INSTANCE");
-        assertSame(AtomicReference.class, instance.getType());
     }
 
     @Test

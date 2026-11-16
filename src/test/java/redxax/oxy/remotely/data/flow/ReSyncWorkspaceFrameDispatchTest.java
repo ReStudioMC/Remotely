@@ -2,6 +2,7 @@ package redxax.oxy.remotely.data.flow;
 
 import restudio.rebase.resync.ReSyncFrameCodec;
 
+import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -14,6 +15,7 @@ import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.TaskScheduler;
@@ -40,6 +42,7 @@ import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelopeCodec;
 import restudio.resync.flow.protocol.ResourceListRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
 import java.nio.ByteBuffer;
@@ -48,7 +51,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -110,7 +116,13 @@ class ReSyncWorkspaceFrameDispatchTest {
                     assertEquals(1, join.get("documentVersion").getAsInt());
                     assertEquals(1L, join.get("authorityEpoch").getAsLong());
                     assertEquals(publication().key().canonicalText(), join.get("catalogKey").getAsString());
-                    transport.receiveFlow(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT, snapshot(), 3);
+                    JsonObject bootstrap = snapshot();
+                    if (transport == secondTransport) {
+                        JsonObject metadata = new JsonObject();
+                        metadata.addProperty("version", WorkspaceSnapshotProtocol.VERSION + 1);
+                        bootstrap.add("snapshot", metadata);
+                    }
+                    transport.receiveFlow(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_SNAPSHOT, bootstrap, 3);
                 }
                 first.drain();
                 second.drain();
@@ -136,6 +148,25 @@ class ReSyncWorkspaceFrameDispatchTest {
                 assertTrue(firstSession.isDirty());
                 assertTrue(secondSession.isDirty());
                 assertEquals(firstSession.graphDocument().canonicalJson(), secondSession.graphDocument().canonicalJson());
+
+                JsonObject presentation = new JsonObject();
+                JsonArray selected = new JsonArray();
+                selected.add(firstSession.graphDocument().nodes().getFirst().instanceId().canonicalText());
+                presentation.add("selectedNodeIds", selected);
+                assertTrue(first.client().workspacePresentation("flow", "main").publishPresence(
+                    new CollaborationService.Target("flow", "main", "workspace"), 0, 0, true, false, presentation.toString()));
+                JsonObject hello = firstTransport.awaitSnapshotRequest("hello");
+                JsonObject response = new Gson().toJsonTree(new WorkspaceSnapshotProtocol.Response(
+                    WorkspaceSnapshotProtocol.VERSION, "hello", hello.get("requestId").getAsString(),
+                    "membership", true, "", List.of(), null, 0, "")).getAsJsonObject();
+                JsonObject envelope = new JsonObject();
+                envelope.addProperty("type", "flow");
+                envelope.addProperty("resourceId", "main");
+                envelope.add("snapshot", response);
+                firstTransport.receiveFlow(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS, envelope, 5);
+                JsonObject frame = firstTransport.awaitSnapshotRequest("frame");
+                assertEquals("membership", frame.get("generation").getAsString());
+                assertEquals(presentation, JsonParser.parseString(frame.get("data").getAsString()));
             } finally {
                 firstWorkspace.close();
                 secondWorkspace.close();
@@ -302,6 +333,20 @@ class ReSyncWorkspaceFrameDispatchTest {
                 && frame.payload()[0] == packetId).reduce((first, second) -> second)
                 .map(frame -> JsonParser.parseString(new String(frame.payload(), 1, frame.payload().length - 1,
                     StandardCharsets.UTF_8)).getAsJsonObject()).orElseThrow();
+        }
+
+        JsonObject awaitSnapshotRequest(String operation) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                try {
+                    JsonObject packet = requireFlowPacket(ReSyncProtocolContract.FLOW_PACKET_WORKSPACE_AWARENESS);
+                    JsonObject request = packet.getAsJsonObject("snapshot");
+                    if (request != null && operation.equals(request.get("op").getAsString())) return request;
+                } catch (NoSuchElementException pending) {
+                }
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            throw new AssertionError("Missing Workspace Snapshot Request " + operation);
         }
     }
 }

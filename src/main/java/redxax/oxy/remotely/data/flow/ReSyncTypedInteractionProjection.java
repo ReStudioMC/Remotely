@@ -606,6 +606,7 @@ public final class ReSyncTypedInteractionProjection {
     private static List<DropContribution> dropContributions(ContractRef<NodeId> identity, Map<String, Object> descriptor) {
         List<DropContribution> result = new ArrayList<>();
         Map<String, Object> metadata = map(descriptor.get("metadata"));
+        int priority = number(map(metadata.get("handlerConfig")).get("resourceDropPriority"));
         for (String key : List.of("dropContributions", "drop_contributions", "resourceDropContributions")) {
             Object value = metadata.get(key);
             if (value instanceof Collection<?> values) {
@@ -626,10 +627,13 @@ public final class ReSyncTypedInteractionProjection {
                     continue;
                 }
                 Map<String, Object> pin = map(raw);
-                if (!"input".equals(strictText(pin.get("direction"))) || !isResourceType(pin.get("type"))) {
+                if (!"input".equals(strictText(pin.get("direction")))) {
                     continue;
                 }
-                Map<String, Object> type = map(pin.get("type"));
+                Map<String, Object> type = resourceType(pin.get("type"));
+                if (type.isEmpty()) {
+                    continue;
+                }
                 Map<String, Object> resourceType = map(type.get("resourceType"));
                 String resourceOwner = strictText(resourceType.get("ownerId"));
                 String resourceId = strictText(resourceType.get("localId"));
@@ -640,7 +644,7 @@ public final class ReSyncTypedInteractionProjection {
                 }
                 if (!resourceOwner.isBlank() && !resourceId.isBlank() && !inputPin.isBlank()) {
                     result.add(new DropContribution(resourceOwner, resourceId, capability, identity, inputPin,
-                        referenceKind(resourceOwner, resourceId), resourceOwner, 0));
+                        referenceKind(resourceOwner, resourceId), resourceOwner, priority));
                 }
             }
         }
@@ -672,10 +676,8 @@ public final class ReSyncTypedInteractionProjection {
             return null;
         }
         ReSyncGenericDescriptorProjection.Pin pin = descriptor.pin(contribution.inputPin(), true).orElse(null);
-        List<ReSyncGenericDescriptorProjection.Field> unsupported = descriptor.fields().stream()
-            .filter(field -> !field.editable()).toList();
-        if (pin == null || unsupported.size() != 1
-            || !unsupported.getFirst().id().equals("pin:" + contribution.inputPin())) {
+        if (pin == null || descriptor.fields().stream().anyMatch(field -> !field.editable()
+            && !field.id().equals("pin:" + contribution.inputPin()))) {
             return null;
         }
         TypeExpr type;
@@ -683,6 +685,9 @@ public final class ReSyncTypedInteractionProjection {
             type = CoreGraphUiProjection.descriptorType(pin.type());
         } catch (RuntimeException exception) {
             return null;
+        }
+        while (type instanceof TypeExpr.OptionalType optional) {
+            type = optional.element();
         }
         if (!(type instanceof TypeExpr.ResourceType resource)
             || !resource.resourceType().ownerId().equals(contribution.resourceOwner())
@@ -749,8 +754,12 @@ public final class ReSyncTypedInteractionProjection {
         }
     }
 
-    private static boolean isResourceType(Object value) {
-        return value instanceof Map<?, ?> raw && "resource".equals(strictText(map(raw).get("kind")));
+    private static Map<String, Object> resourceType(Object value) {
+        Map<String, Object> type = map(value);
+        while ("optional".equals(strictText(type.get("kind")))) {
+            type = map(type.get("element"));
+        }
+        return "resource".equals(strictText(type.get("kind"))) ? type : Map.of();
     }
 
     private static boolean isExecutionType(Object value) {

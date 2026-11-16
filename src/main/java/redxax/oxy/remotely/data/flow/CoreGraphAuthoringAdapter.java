@@ -466,6 +466,8 @@ public final class CoreGraphAuthoringAdapter {
             selected = typed == null ? null : text(typed, "value");
         }
         if (!(selected instanceof String property)) return null;
+        JsonObject propertyTypes = object(metadata, "propertyTypes");
+        if (propertyTypes != null && propertyTypes.has(property)) return coreType(propertyTypes.get(property));
         for (JsonElement element : descriptor.getAsJsonArray("pins")) {
             JsonObject pin = element.getAsJsonObject();
             JsonObject presentation = object(pin, "presentation");

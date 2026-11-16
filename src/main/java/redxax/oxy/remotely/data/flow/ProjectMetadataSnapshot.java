@@ -2,6 +2,8 @@ package redxax.oxy.remotely.data.flow;
 
 import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
 
+import restudio.resync.protocol.ProjectFolderLayout;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -59,6 +61,7 @@ final class ProjectMetadataSnapshot {
         private final Set<String> removedBundleOrders = new HashSet<>();
         private final Set<String> removedDocumentOrders = new HashSet<>();
         private String selectedResourceKey;
+        private ProjectFolderLayout folderLayoutRequest;
         private int nextFolderSortOrder;
         private int nextResourceSortOrder;
         private long nextFolderOrder;
@@ -69,6 +72,7 @@ final class ProjectMetadataSnapshot {
         private Editor(ProjectMetadataSnapshot base) {
             this.base = base;
             selectedResourceKey = base.selectedResourceKey;
+            folderLayoutRequest = base.folderLayoutRequest;
             nextFolderSortOrder = base.nextFolderSortOrder;
             nextResourceSortOrder = base.nextResourceSortOrder;
             nextFolderOrder = base.nextFolderOrder;
@@ -206,8 +210,12 @@ final class ProjectMetadataSnapshot {
             return nextResourceSortOrder++;
         }
 
+        void folderLayoutRequest(ProjectFolderLayout choice) {
+            folderLayoutRequest = choice;
+        }
+
         ProjectMetadataSnapshot freeze() {
-            return new ProjectMetadataSnapshot(base.serverId,
+            return new ProjectMetadataSnapshot(base.serverId, base.folderLayout, folderLayoutRequest,
                 base.folders.overlay(folders, removedFolders),
                 base.resources.overlay(resources, removedResources),
                 base.bundles.overlay(bundles, removedBundles),
@@ -342,6 +350,8 @@ final class ProjectMetadataSnapshot {
     }
 
     private final String serverId;
+    private final ProjectFolderLayout folderLayout;
+    private final ProjectFolderLayout folderLayoutRequest;
     private final OverlayMap<String, Folder> folders;
     private final OverlayMap<String, Resource> resources;
     private final OverlayMap<String, Bundle> bundles;
@@ -359,7 +369,7 @@ final class ProjectMetadataSnapshot {
     private final long nextDocumentOrder;
     private volatile long browserPresentationStamp;
 
-    private ProjectMetadataSnapshot(String serverId, OverlayMap<String, Folder> folders,
+    private ProjectMetadataSnapshot(String serverId, ProjectFolderLayout folderLayout, ProjectFolderLayout folderLayoutRequest, OverlayMap<String, Folder> folders,
                                     OverlayMap<String, Resource> resources, OverlayMap<String, Bundle> bundles,
                                     OverlayMap<String, Document> documents, OverlayMap<String, Long> folderOrders,
                                     OverlayMap<String, Long> resourceOrders, OverlayMap<String, Long> bundleOrders,
@@ -367,6 +377,8 @@ final class ProjectMetadataSnapshot {
                                     int nextFolderSortOrder, int nextResourceSortOrder, long nextFolderOrder,
                                     long nextResourceOrder, long nextBundleOrder, long nextDocumentOrder) {
         this.serverId = serverId != null ? serverId : "";
+        this.folderLayout = folderLayout;
+        this.folderLayoutRequest = folderLayoutRequest;
         this.folders = folders;
         this.resources = resources;
         this.bundles = bundles;
@@ -419,7 +431,7 @@ final class ProjectMetadataSnapshot {
             documents.put(value.key(), value);
             documentOrders.putIfAbsent(value.key(), (long) documentOrders.size());
         }
-        return new ProjectMetadataSnapshot(source.getServerId(), new OverlayMap<>(null, folders, Set.of()),
+        return new ProjectMetadataSnapshot(source.getServerId(), source.getFolderLayout(), source.getFolderLayoutRequest(), new OverlayMap<>(null, folders, Set.of()),
             new OverlayMap<>(null, resources, Set.of()), new OverlayMap<>(null, bundles, Set.of()),
             new OverlayMap<>(null, documents, Set.of()), new OverlayMap<>(null, folderOrders, Set.of()),
             new OverlayMap<>(null, resourceOrders, Set.of()), new OverlayMap<>(null, bundleOrders, Set.of()),
@@ -438,6 +450,10 @@ final class ProjectMetadataSnapshot {
         rebase(previous.documents.materialize(), local.ordered(local.documents, local.documentOrders), edit::put, edit::removeDocument);
         if (!Objects.equals(previous.selectedResourceKey, local.selectedResourceKey)) edit.selectedResourceKey(local.selectedResourceKey);
         return edit.freeze();
+    }
+
+    ProjectFolderLayout folderLayout() {
+        return folderLayout;
     }
 
     String serverId() {
@@ -539,6 +555,8 @@ final class ProjectMetadataSnapshot {
     ReSyncProjectMetadata materialize() {
         ReSyncProjectMetadata metadata = new ReSyncProjectMetadata(serverId);
         metadata.setSelectedResourceKey(selectedResourceKey);
+        metadata.setFolderLayout(folderLayout);
+        metadata.setFolderLayoutRequest(folderLayoutRequest);
         List<ReSyncProjectMetadata.FolderEntry> folderEntries = new ArrayList<>();
         for (Folder folder : ordered(folders, folderOrders).values()) {
             ReSyncProjectMetadata.FolderEntry entry = new ReSyncProjectMetadata.FolderEntry();

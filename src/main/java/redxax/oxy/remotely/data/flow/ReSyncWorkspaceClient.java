@@ -494,7 +494,15 @@ public final class ReSyncWorkspaceClient {
     }
 
     public record Awareness(String type, String resourceId, String authorSessionId,
-                            ReSyncCollaborationClient.Identity author, JsonObject state, long updatedAt) {
+                            ReSyncCollaborationClient.Identity author, JsonObject state, long updatedAt, long receivedAt) {
+        public Awareness(String type, String resourceId, String authorSessionId,
+                         ReSyncCollaborationClient.Identity author, JsonObject state, long updatedAt) {
+            this(type, resourceId, authorSessionId, author, state, updatedAt, System.currentTimeMillis());
+        }
+
+        public Awareness withState(JsonObject resolved) {
+            return new Awareness(type, resourceId, authorSessionId, author, resolved, updatedAt, receivedAt);
+        }
     }
 
     private record WorkspaceDocument(JsonObject document, ProtocolEditability editability) {

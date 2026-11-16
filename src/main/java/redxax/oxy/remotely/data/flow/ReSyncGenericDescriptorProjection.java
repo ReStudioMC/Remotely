@@ -13,6 +13,7 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.InspectorFieldId;
 import restudio.resync.flow.identity.NodeId;
 import restudio.resync.flow.identity.OwnerId;
+import restudio.resync.flow.type.TypeReference;
 
 import java.util.AbstractCollection;
 import java.util.AbstractList;
@@ -211,20 +212,27 @@ public final class ReSyncGenericDescriptorProjection {
     private static boolean catalogSelector(Object type, ContractRef<InspectorFieldId> optionSource, String widget,
                                           String editor) {
         if (optionSource == null || !editor.endsWith("/generic-editor")
-            || !Set.of("dropdown", "searchable_list").contains(widget.toLowerCase(Locale.ROOT))
+            || !Set.of("", "auto", "dropdown", "searchable_list").contains(widget.toLowerCase(Locale.ROOT))
             || !(type instanceof Map<?, ?> raw)) {
             return false;
         }
         Map<String, Object> named = readMap(raw);
+        while ("optional".equalsIgnoreCase(text(named.get("kind")))) {
+            if (!(named.get("element") instanceof Map<?, ?> element)) return false;
+            named = readMap(element);
+        }
         if (!"named".equalsIgnoreCase(text(named.get("kind")))
             || !(named.get("type") instanceof Map<?, ?> reference)
             || !(named.get("arguments") instanceof Collection<?> arguments) || !arguments.isEmpty()) {
             return false;
         }
         Map<String, Object> identity = readMap(reference);
-        return "builtin".equals(text(identity.get("ownerId")))
-            && Set.of("material", "sound", "potion_effect", "entity_type", "network_scope", "itemstack")
-                .contains(text(identity.get("localId")));
+        try {
+            TypeReference.of(text(identity.get("ownerId")), text(identity.get("localId")));
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     private static boolean qualifiedResourceType(Object value) {

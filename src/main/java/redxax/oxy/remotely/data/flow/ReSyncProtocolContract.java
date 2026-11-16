@@ -270,7 +270,7 @@ public final class ReSyncProtocolContract {
                 json.addProperty("displayName", text("id", fallbackId));
             }
             if (!json.has("folder")) {
-                json.addProperty("folder", defaultFolder == null ? "Content/Dialogs" : defaultFolder);
+                json.addProperty("folder", defaultFolder == null ? "" : defaultFolder);
             }
             if (!json.has("enabled")) {
                 json.addProperty("enabled", true);

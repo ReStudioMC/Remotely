@@ -8,17 +8,19 @@ import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.WorldUiSupport;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.DropDownWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
-import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Notification;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import static restudio.rescreen.config.Config.desktopMode;
@@ -95,39 +97,64 @@ public final class WorldResourceCreator {
     }
 
     public static void showDeletePopup(Screen screen, String serverId, String worldName, Runnable onDeleted) {
+        if (worldName != null && !worldName.isBlank()) {
+            showDeletePopup(screen, serverId, List.of(worldName), onDeleted);
+        }
+    }
+
+    public static void showDeletePopup(Screen screen, String serverId, List<String> worldNames, Runnable onDeleted) {
         FlowManager manager = FlowManager.getInstance();
-        if (screen == null || manager == null || worldName == null || worldName.isBlank()) {
+        if (screen == null || manager == null || worldNames == null) {
             return;
         }
-        List<String> fallbackOptions = fallbackWorldOptions(manager, serverId, worldName);
-        ToggleWidget deleteFiles = new ToggleWidget.Builder()
-            .label("Delete Files")
-            .toggled(false)
-            .size(115, 18)
+        List<String> targets = worldNames.stream().filter(name -> name != null && !name.isBlank()).distinct().toList();
+        if (targets.isEmpty()) {
+            return;
+        }
+        FlowManager.ServerConnectionToken connection = manager.currentServerConnectionToken(serverId);
+        long epoch = manager.connectionAuthorityEpoch(connection);
+        List<String> fallbackOptions = fallbackWorldOptions(manager, serverId, targets);
+        DropDownWidget<String> fallbackSelect = new DropDownWidget.Builder<>(fallbackOptions)
+            .selectedItem(fallbackOptions.isEmpty() ? null : selectDefaultFallbackWorld(manager, serverId, targets.getFirst(), fallbackOptions))
+            .selectionLabel("Fallback World")
+            .emptyText("No Fallback Worlds Available")
+            .active(!fallbackOptions.isEmpty())
+            .maxVisibleItems(6)
+            .size(220, 18)
             .entranceAnimation(false)
             .build();
-        TextInputWidget fallbackInput = new TextInputWidget.Builder()
-            .text(selectDefaultFallbackWorld(manager, serverId, worldName, fallbackOptions))
-            .placeholder("Fallback World")
-            .size(220, 18)
-            .build();
-        DeletionPopup.show(screen, 430, List.of(DeletionPopup.entry(worldName, "earth.png"), deleteFiles,
-                DeletionPopup.entry("Fallback World", "earth.png"), fallbackInput),
-            DeletionPopup.Action.action("Delete World", "delete.png", true, popup -> {
-                String fallbackWorld = safeText(fallbackInput.getText()).trim();
-                if (!WorldUiSupport.containsIgnoreCase(fallbackOptions, fallbackWorld)) {
-                    new Notification("World Action Failed", "Select A World From The Fallback List", Notification.Type.ERROR);
-                    return;
-                }
-                manager.deleteWorld(serverId, worldName, deleteFiles.getValue(), fallbackWorld);
-                FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
-                metadata.removeResource(ReSyncProjectMetadata.resourceKey(ReSyncResourceDragPayload.WORLD, worldName));
-                manager.saveProjectMetadata(metadata, true);
-                if (onDeleted != null) {
-                    onDeleted.run();
-                }
-                popup.hide();
-            }));
+        List<AnimatedWidget> entries = new ArrayList<>();
+        for (String worldName : targets) {
+            IconButton world = DeletionPopup.entry(manager.resourceName(serverId, ReSyncResourceDragPayload.WORLD, worldName), "earth.png");
+            world.setHint(worldName);
+            entries.add(world);
+        }
+        entries.add(fallbackSelect);
+        BiConsumer<PopupWidget, Boolean> delete = (popup, permanent) -> {
+            if (FlowManager.getInstance() != manager || !manager.isCurrentServerConnection(connection)
+                || manager.connectionAuthorityEpoch(connection) != epoch) {
+                new Notification("World Action Failed", "Connection Changed. Reopen Deletion Options", Notification.Type.ERROR);
+                return;
+            }
+            String fallbackWorld = safeText(fallbackSelect.getSelectedItem()).trim();
+            if (!WorldUiSupport.containsIgnoreCase(fallbackWorldOptions(manager, serverId, targets), fallbackWorld)) {
+                new Notification("World Action Failed", "Select A World From The Fallback List", Notification.Type.ERROR);
+                return;
+            }
+            targets.forEach(worldName -> manager.deleteWorld(serverId, worldName, permanent, fallbackWorld));
+            FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(serverId);
+            targets.forEach(worldName -> metadata.removeResource(ReSyncProjectMetadata.resourceKey(ReSyncResourceDragPayload.WORLD, worldName)));
+            manager.saveProjectMetadata(metadata, true);
+            if (onDeleted != null) {
+                onDeleted.run();
+            }
+            popup.hide();
+        };
+        boolean available = !fallbackOptions.isEmpty();
+        String reason = "Another World Must Be Available First";
+        DeletionPopup.show(screen, entries,
+            DeletionPopup.Action.permanent(popup -> delete.accept(popup, true)).available(available, reason),
+            DeletionPopup.Action.action("Remove From List", "hide.png", false, popup -> delete.accept(popup, false)).available(available, reason));
     }
 
     public static boolean worldExists(FlowManager manager, String serverId, String worldName) {
@@ -213,9 +240,9 @@ public final class WorldResourceCreator {
         }
     }
 
-    private static List<String> fallbackWorldOptions(FlowManager manager, String serverId, String worldName) {
+    private static List<String> fallbackWorldOptions(FlowManager manager, String serverId, List<String> worldNames) {
         List<String> options = new ArrayList<>(manager.getWorldsForServer(serverId).keySet());
-        options.removeIf(option -> option != null && option.equalsIgnoreCase(worldName));
+        options.removeIf(option -> option == null || WorldUiSupport.containsIgnoreCase(worldNames, option));
         options.sort(String.CASE_INSENSITIVE_ORDER);
         return options;
     }

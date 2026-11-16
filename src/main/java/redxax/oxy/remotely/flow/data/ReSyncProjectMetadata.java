@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.flow.data;
 
+import restudio.resync.protocol.ProjectFolderLayout;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -10,6 +12,8 @@ import java.util.Set;
 
 public class ReSyncProjectMetadata {
     private String serverId;
+    private ProjectFolderLayout folderLayout;
+    private ProjectFolderLayout folderLayoutRequest;
     private List<FolderEntry> folders = new ArrayList<>();
     private List<ResourceEntry> resources = new ArrayList<>();
     private List<InstalledBundleEntry> installedBundles = new ArrayList<>();
@@ -83,35 +87,20 @@ public class ReSyncProjectMetadata {
         this.selectedResourceKey = selectedResourceKey != null ? selectedResourceKey : "";
     }
 
-    public void ensureDefaultFolders() {
-        ensureFolder("Blueprints", "", 0);
-        ensureFolder("Blueprints/Flows", "Blueprints", 0);
-        ensureFolder("Blueprints/Functions", "Blueprints", 1);
-        ensureFolder("Blueprints/Commands", "Blueprints", 2);
-        ensureFolder("Content", "", 1);
-        ensureFolder("Content/Items", "Content", 0);
-        ensureFolder("Content/Armor", "Content", 1);
-        ensureFolder("Content/Blocks", "Content", 2);
-        ensureFolder("Content/Projectiles", "Content", 3);
-        ensureFolder("Content/Recipes", "Content", 3);
-        ensureFolder("Content/Advancements", "Content", 4);
-        ensureFolder("Content/Dialogs", "Content", 5);
-        ensureFolder("Content/Component Builders", "Content", 6);
-        ensureFolder("GUIs", "", 2);
-        ensureFolder("Customization", "", 3);
-        ensureFolder("Customization/Chat", "Customization", 0);
-        ensureFolder("Customization/MOTDs", "Customization", 1);
-        ensureFolder("Customization/Messages", "Customization", 2);
-        ensureFolder("Customization/Scoreboards", "Customization", 3);
-        ensureFolder("Customization/Tabs", "Customization", 4);
-        ensureFolder("Text", "", 4);
-        ensureFolder("Text/Lists", "Text", 0);
-        ensureFolder("Text/Maps", "Text", 1);
-        ensureFolder("Text/Animations", "Text", 2);
-        ensureFolder("Text/Templates", "Text", 3);
-        ensureFolder("Worlds", "", 5);
-        ensureFolder("WorldGen", "", 6);
-        ensureFolder("Groups", "", 7);
+    public ProjectFolderLayout getFolderLayout() {
+        return folderLayout;
+    }
+
+    public void setFolderLayout(ProjectFolderLayout folderLayout) {
+        this.folderLayout = folderLayout;
+    }
+
+    public ProjectFolderLayout getFolderLayoutRequest() {
+        return folderLayoutRequest;
+    }
+
+    public void setFolderLayoutRequest(ProjectFolderLayout folderLayoutRequest) {
+        this.folderLayoutRequest = folderLayoutRequest;
     }
 
     public FolderEntry ensureFolder(String path, String parentPath, int sortOrder) {

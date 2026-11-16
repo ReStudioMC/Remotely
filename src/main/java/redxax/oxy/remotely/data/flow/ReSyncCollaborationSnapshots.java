@@ -1,7 +1,8 @@
 package redxax.oxy.remotely.data.flow;
 
-import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.collaboration.CollaborationService.Identity;
 import restudio.rebase.collaboration.CollaborationService.Snapshot;
@@ -13,6 +14,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol;
+import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Author;
 import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Reference;
 import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Request;
 import restudio.resync.flow.workspace.WorkspaceSnapshotProtocol.Response;
@@ -33,7 +35,6 @@ import java.util.stream.Collectors;
 
 final class ReSyncCollaborationSnapshots {
     private final ReSyncFlowClient client;
-    private final Gson gson;
     private final BiPredicate<WorkspaceTarget, JsonObject> send;
     private final Map<WorkspaceTarget, Room> rooms = new LinkedHashMap<>();
     private final Map<String, Pending> pending = new LinkedHashMap<>();
@@ -42,9 +43,8 @@ final class ReSyncCollaborationSnapshots {
     private long receivingBytes;
     private long uploadBytes;
 
-    ReSyncCollaborationSnapshots(ReSyncFlowClient client, Gson gson, BiPredicate<WorkspaceTarget, JsonObject> send) {
+    ReSyncCollaborationSnapshots(ReSyncFlowClient client, BiPredicate<WorkspaceTarget, JsonObject> send) {
         this.client = client;
-        this.gson = gson;
         this.send = send;
     }
 
@@ -59,17 +59,31 @@ final class ReSyncCollaborationSnapshots {
     synchronized void accept(WorkspaceTarget target, JsonObject encoded, boolean bootstrap) {
         reset();
         if (!available() || !client.workspaceJoined(target)) return;
-        Response response = gson.fromJson(encoded, Response.class);
-        if (response == null || response.version() != WorkspaceSnapshotProtocol.VERSION) throw new IllegalArgumentException("Workspace Snapshot Version Is Invalid");
         Room room = room(target);
-        Pending request = pending.remove(response.requestId());
+        String requestId = FlowJson.string(encoded, "requestId", "");
+        Pending request = pending.get(requestId);
+        if (request != null && request.room != room) return;
+        Response response;
+        try {
+            response = decodeResponse(encoded, requestId);
+        } catch (IllegalArgumentException invalid) {
+            if (request != null) {
+                pending.remove(requestId);
+                request.timeout.cancel();
+                request.result.fail(invalid);
+            }
+            throw invalid;
+        }
+        if (request != null) pending.remove(requestId);
         if (request == null && (!response.requestId().isBlank() || !response.op().equals("list"))) return;
         if (request == null && !bootstrap && room.lease.isBlank()) return;
         if (request != null) {
             request.timeout.cancel();
-            if (request.room != room || request.epoch != room.epoch || !request.op.equals(response.op()) || !response.ok()
-                || !request.lease.isBlank() && !request.lease.equals(response.generation())) {
+            boolean current = request.room == room && request.epoch == room.epoch && request.op.equals(response.op());
+            if (!current || !response.ok() || !request.lease.isBlank() && !request.lease.equals(response.generation())) {
                 request.result.fail(new IllegalStateException(response.error() == null || response.error().isBlank() ? "Workspace Snapshot Was Rejected" : response.error()));
+                if (current && !response.ok() && request.lease.equals(room.lease) && ("Workspace Membership Has Changed".equals(response.error())
+                        || "Workspace Snapshot Access Has Ended".equals(response.error()))) room.rejoin();
                 return;
             }
         }
@@ -83,6 +97,7 @@ final class ReSyncCollaborationSnapshots {
             if (response.op().equals("list") || response.op().equals("hello")) room.references(response.references());
         }
         if (request != null) request.result.complete(response);
+        if (bootstrap && response.ok()) room.sendFrame();
     }
 
     synchronized void clear() {
@@ -161,11 +176,57 @@ final class ReSyncCollaborationSnapshots {
             }, Duration.ofSeconds(30));
             pending.put(id, new Pending(room, room.epoch, room.lease, op, result, timeout));
             JsonObject value = new JsonObject();
-            value.add("snapshot", gson.toJsonTree(request));
+            value.add("snapshot", encodeRequest(request));
             if (!send.test(room.target, value)) { pending.remove(id); timeout.cancel(); result.fail(new IllegalStateException("Workspace Snapshot Could Not Be Sent")); }
             result.onCancel(() -> { synchronized (ReSyncCollaborationSnapshots.this) { Pending removed = pending.remove(id); if (removed != null) removed.timeout.cancel(); } });
             return result;
         }
+    }
+
+    private static JsonObject encodeRequest(Request request) {
+        JsonObject value = new JsonObject();
+        value.addProperty("op", request.op());
+        value.addProperty("requestId", request.requestId());
+        value.addProperty("generation", request.generation());
+        value.addProperty("ownerSessionId", request.ownerSessionId());
+        value.addProperty("targetType", request.targetType());
+        value.addProperty("targetId", request.targetId());
+        value.addProperty("viewId", request.viewId());
+        value.addProperty("id", request.id());
+        value.addProperty("index", request.index());
+        value.addProperty("total", request.total());
+        value.addProperty("bytes", request.bytes());
+        value.addProperty("data", request.data());
+        return value;
+    }
+
+    private static Response decodeResponse(JsonObject encoded, String requestId) {
+        JsonElement version = encoded.get("version");
+        boolean numeric = version != null && version.isJsonPrimitive() && version.getAsJsonPrimitive().isNumber();
+        if (!numeric || version.getAsDouble() != WorkspaceSnapshotProtocol.VERSION) {
+            throw new IllegalArgumentException("Workspace Snapshot Version Is Invalid (Expected " + WorkspaceSnapshotProtocol.VERSION
+                + ", Received " + (numeric ? version.getAsDouble() : "Missing Or Invalid") + ")");
+        }
+        List<Reference> references = new ArrayList<>();
+        for (JsonElement value : FlowJson.array(encoded, "references")) {
+            if (references.size() >= WorkspaceSnapshotProtocol.MAX_REFERENCES || !value.isJsonObject()) {
+                throw new IllegalArgumentException("Workspace Snapshot References Are Invalid");
+            }
+            references.add(decodeReference(value.getAsJsonObject()));
+        }
+        JsonObject reference = FlowJson.object(encoded, "reference");
+        return new Response(WorkspaceSnapshotProtocol.VERSION, FlowJson.string(encoded, "op", ""), requestId,
+            FlowJson.string(encoded, "generation", ""), FlowJson.bool(encoded, "ok", false), FlowJson.string(encoded, "error", ""),
+            references, reference == null ? null : decodeReference(reference), FlowJson.integer(encoded, "index", -1), FlowJson.string(encoded, "data", null));
+    }
+
+    private static Reference decodeReference(JsonObject value) {
+        JsonObject identity = FlowJson.object(value, "author");
+        Author author = identity == null ? null : new Author(FlowJson.string(identity, "subjectId", ""), FlowJson.string(identity, "displayName", ""),
+            FlowJson.string(identity, "avatar", ""), FlowJson.string(identity, "source", ""));
+        return new Reference(FlowJson.string(value, "ownerSessionId", ""), author, FlowJson.string(value, "targetType", ""),
+            FlowJson.string(value, "targetId", ""), FlowJson.string(value, "viewId", ""), FlowJson.string(value, "id", ""),
+            FlowJson.integer(value, "total", 0), FlowJson.longValue(value, "bytes", -1));
     }
 
     private final class Room {
@@ -184,6 +245,7 @@ final class ReSyncCollaborationSnapshots {
         private JsonObject frame;
         private long frameVersion;
         private boolean framing;
+        private boolean rejoining;
 
         private Room(WorkspaceTarget target) {
             this.target = target;
@@ -252,15 +314,7 @@ final class ReSyncCollaborationSnapshots {
             Reference reference = new Reference("", null, target.resourceType(), target.resourceId(), "workspace", id, chunks.size(), bytes);
             Async<Response> ready;
             synchronized (ReSyncCollaborationSnapshots.this) {
-                if (!lease.isBlank()) ready = Async.completed(null);
-                else {
-                    if (hello == null) {
-                        hello = exchange(this, "hello", null, 0, "");
-                        Async<Response> attempt = hello;
-                        attempt.whenComplete((ignored, failure) -> { synchronized (ReSyncCollaborationSnapshots.this) { if (failure != null && hello == attempt) hello = null; } });
-                    }
-                    ready = hello;
-                }
+                ready = ensureLease();
             }
             Async<Response> chain = ready;
             for (int index = 0; index < chunks.size(); index++) {
@@ -273,6 +327,22 @@ final class ReSyncCollaborationSnapshots {
                 owner = committed.ownerSessionId();
                 admit(committed, payload);
             });
+        }
+
+        private Async<Response> ensureLease() {
+            if (!lease.isBlank()) return Async.completed(null);
+            if (hello != null) return hello;
+            long expected = epoch;
+            Async<Response> attempt = exchange(this, "hello", null, 0, "");
+            hello = attempt;
+            attempt.whenComplete((response, failure) -> {
+                synchronized (ReSyncCollaborationSnapshots.this) {
+                    if (expected != epoch || hello != attempt) return;
+                    hello = null;
+                    if (failure == null && !lease.isBlank()) sendFrame();
+                }
+            });
+            return attempt;
         }
 
         private void references(List<Reference> references) {
@@ -290,7 +360,11 @@ final class ReSyncCollaborationSnapshots {
         }
 
         private void sendFrame() {
-            if (framing || frame == null || lease.isBlank() || rooms.get(target) != this) return;
+            if (framing || rejoining || frame == null || rooms.get(target) != this) return;
+            if (lease.isBlank()) {
+                ensureLease();
+                return;
+            }
             framing = true;
             long expected = epoch;
             long version = frameVersion;
@@ -309,6 +383,26 @@ final class ReSyncCollaborationSnapshots {
                     }
                 }
             });
+        }
+
+        private void rejoin() {
+            if (rejoining) return;
+            clear();
+            rejoining = true;
+            long expected = epoch;
+            try {
+                client.scheduler().schedule(() -> {
+                    synchronized (ReSyncCollaborationSnapshots.this) {
+                        if (expected != epoch || rooms.get(target) != this) return;
+                        rejoining = false;
+                    }
+                    if (client.isCatalogReady() && client.workspaceJoined(target)) {
+                        client.resyncWorkspace(target.resourceType(), target.resourceId());
+                    }
+                }, Duration.ofSeconds(1));
+            } catch (IllegalStateException unavailable) {
+                rejoining = false;
+            }
         }
 
         private boolean valid(Reference reference) {
@@ -360,6 +454,7 @@ final class ReSyncCollaborationSnapshots {
             failures.clear();
             frame = null;
             framing = false;
+            rejoining = false;
             List<Pending> retired = pending.values().stream().filter(value -> value.room == this).toList();
             pending.entrySet().removeIf(entry -> entry.getValue().room == this);
             retired.forEach(value -> { value.timeout.cancel(); value.result.fail(new IllegalStateException("Workspace Membership Changed")); });
