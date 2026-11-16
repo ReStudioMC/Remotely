@@ -13,7 +13,12 @@ import restudio.rebase.agent.AgentAuthority;
 import restudio.rebase.agent.AgentAvailability;
 import restudio.rebase.agent.AgentCapability;
 import restudio.rebase.agent.AgentContext;
+import restudio.rebase.agent.AgentContribution;
+import restudio.rebase.agent.AgentHandler;
 import restudio.rebase.agent.AgentInvocation;
+import restudio.rebase.agent.AgentPack;
+import restudio.rebase.agent.AgentResult;
+import restudio.rebase.agent.AgentSchema;
 import restudio.rebase.agent.AgentTarget;
 import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.agent.files.AgentFileRegistry;
@@ -26,7 +31,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -39,6 +48,43 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentSessionTurnTest {
+    @Test
+    void relayAdmissionCompletesDuringSessionAuthorityRead() throws Exception {
+        AuthorityFence fence = new AuthorityFence();
+        AuthorityFence.Stamp authority = fence.capture(fence.epoch(), System.nanoTime() + Duration.ofMinutes(1).toNanos());
+        Object session = new Object();
+        CountDownLatch owned = new CountDownLatch(1);
+        CountDownLatch checking = new CountDownLatch(1);
+        CompletableFuture<Boolean> observed = new CompletableFuture<>();
+        CompletableFuture<Boolean> admitted = new CompletableFuture<>();
+        AgentTransport.Admission admission = new AgentTransport.Admission(authority, () -> {
+            checking.countDown();
+            synchronized (session) { return true; }
+        });
+        Thread.ofPlatform().daemon().start(() -> {
+            synchronized (session) {
+                owned.countDown();
+                try {
+                    if (!checking.await(2, TimeUnit.SECONDS)) throw new IllegalStateException("Relay Admission Did Not Start");
+                    observed.complete(authority.current());
+                } catch (Throwable failure) { observed.completeExceptionally(failure); }
+            }
+        });
+        Thread.ofPlatform().daemon().start(() -> {
+            try {
+                if (!owned.await(2, TimeUnit.SECONDS)) throw new IllegalStateException("Session Read Did Not Start");
+                admitted.complete(admission.current());
+            } catch (Throwable failure) { admitted.completeExceptionally(failure); }
+        });
+        assertTrue(observed.get(3, TimeUnit.SECONDS));
+        assertTrue(admitted.get(3, TimeUnit.SECONDS));
+        assertFalse(new AgentTransport.Admission(authority, () -> {
+            fence.begin();
+            fence.end();
+            return true;
+        }).current());
+    }
+
     @Test
     void longRunningTurnSurvivesTenMinutesAndContinuesAfterTransportLoss() {
         AuthorityFence fence = new AuthorityFence();
@@ -95,12 +141,17 @@ class AgentSessionTurnTest {
 
     @Test
     void promptSurvivesCatalogRefreshButRequiresOriginalOwnerAndAuthority() {
-        AuthorityFence fence = new AuthorityFence();
-        AuthorityFence connection = new AuthorityFence();
-        AtomicReference<AgentAccess.Identity> identity = new AtomicReference<>(new AgentAccess.Identity("user", "grants", "policy", Set.of(), System.nanoTime() + 60_000_000_000L));
+        AtomicLong now = new AtomicLong(System.nanoTime());
+        AuthorityFence fence = new AuthorityFence(now::get);
+        AuthorityFence connection = new AuthorityFence(now::get);
+        AtomicReference<AgentAccess.Identity> identity = new AtomicReference<>(new AgentAccess.Identity("user", "grants", "policy", Set.of(), now.get() + 60_000_000_000L));
         AgentAccess access = new AgentAccess() {
             @Override public AuthorityFence fence() { return fence; }
             @Override public AuthorityFence connectionFence() { return connection; }
+            @Override public Connection connection() {
+                long epoch = connection.epoch();
+                return new Connection(connection, epoch, () -> new AuthorityFence.Stamp(connection, epoch, identity.get().deadlineNanos()));
+            }
             @Override public Identity identity() { return identity.get(); }
             @Override public AgentAuthority.Decision authorize(AgentContext context, AgentCapability capability, AgentTarget target, AgentInvocation invocation) {
                 return AgentAuthority.Decision.allow();
@@ -110,25 +161,53 @@ class AgentSessionTurnTest {
         Transport transport = new Transport();
         AgentToggles toggles = AgentToggles.ready();
         AgentProfile profile = new AgentProfile("qa", "QA", "manual", toggles);
-        AgentSession.Settings settings = new AgentSession.Settings("app", AgentContext.Runtime.DESKTOP, toggles, toggles, Set.of("server"), Map.of());
-        try (AgentSession session = new AgentSession("session", profile, settings, new AgentTargets(registry), access, "definitions", List.of(), Runnable::run)) {
+        AgentSession.Settings settings = new AgentSession.Settings("app", AgentContext.Runtime.DESKTOP, toggles, toggles, Set.of("server"), Map.of("server", toggles));
+        try (AgentSession session = new AgentSession("session", profile, settings, new AgentTargets(registry), access, "definitions", List.of(echoTool(), statusTool()), Runnable::run)) {
             long generation = session.connecting();
             assertTrue(session.connected(generation, transport, new AgentSession.Protocol("acp", true)));
+            JsonObject status = new SessionMcpBridge(session).call("actions.status", new JsonObject(), new JsonObject()).value().value();
+            String statusText = status.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            assertEquals(JsonParser.parseString("{\"status\":\"SUCCEEDED\",\"data\":{\"state\":\"RUNNING\",\"ready\":true}}"), JsonParser.parseString(statusText));
             JsonObject malformed = new JsonObject();
             malformed.addProperty("includeTools", "true");
             JsonObject rejected = new SessionMcpBridge(session).call("capabilities.context", malformed, new JsonObject()).value().value();
             assertTrue(rejected.get("isError").getAsBoolean());
             assertTrue(rejected.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID"));
+            JsonObject batch = JsonParser.parseString("""
+                    {"calls":[
+                      {"name":"capabilities.context","arguments":{"targetId":"server"}},
+                      {"name":"capabilities.context","arguments":{"targetId":"missing"}},
+                      {"name":"capabilities.search","arguments":{"query":"qa.echo","limit":3,"includeSchemas":true}},
+                      {"name":"capabilities.search","arguments":{"query":"qa.echo","limit":1,"includeSchemas":true}}
+                    ]}
+                    """).getAsJsonObject();
+            JsonObject reply = new SessionMcpBridge(session).call("capabilities.batch", batch, new JsonObject()).value().value();
+            assertFalse(reply.get("isError").getAsBoolean());
+            String content = reply.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            var results = JsonParser.parseString(content).getAsJsonObject().getAsJsonObject("data").getAsJsonArray("results");
+            assertEquals(4, results.size());
+            assertEquals("server", results.get(0).getAsJsonObject().getAsJsonObject("data").getAsJsonArray("targets").get(0).getAsJsonObject().get("targetId").getAsString());
+            assertEquals("INVALID", results.get(1).getAsJsonObject().get("status").getAsString());
+            assertEquals("Echo | qa.echo | ready", results.get(2).getAsJsonObject().get("text").getAsString());
+            JsonObject exact = results.get(3).getAsJsonObject().getAsJsonObject("data").getAsJsonArray("capabilities").get(0).getAsJsonObject();
+            assertTrue(exact.get("inputSchema").isJsonObject());
+            JsonObject call = JsonParser.parseString("""
+                    {"name":"qa.echo","arguments":{"path":"skyreach.json","name":"Skyreach"}}
+                    """).getAsJsonObject();
+            JsonObject echo = new SessionMcpBridge(session).call("capabilities.call", call, new JsonObject()).value().value();
+            String projected = echo.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
+            assertEquals(JsonParser.parseString("{\"status\":\"SUCCEEDED\",\"data\":{\"revision\":\"2\"}}"), JsonParser.parseString(projected));
             Async<JsonObject> first = session.prompt("Save", "");
             assertFalse(first.isDone());
             assertTrue(transport.admissions.dispatch().current());
             AgentContext before = session.context();
             identity.set(new AgentAccess.Identity("user", "grants", "policy", Set.of(), identity.get().deadlineNanos() + 60_000_000_000L));
+            now.addAndGet(61_000_000_000L);
+            assertFalse(before.authority().current());
             AgentContext renewed = session.context();
             assertEquals(identity.get().deadlineNanos(), renewed.authority().deadlineNanos());
             assertNotEquals(before.authority().deadlineNanos(), renewed.authority().deadlineNanos());
             assertEquals(renewed, session.context());
-            assertTrue(before.authority().current());
             assertTrue(transport.admissions.response().current());
             registry.snapshot = registry.snapshot("updated");
             assertFalse(transport.admissions.dispatch().current());
@@ -179,6 +258,41 @@ class AgentSessionTurnTest {
             assertEquals(AgentSession.TurnState.FAILED, session.snapshot().turn().state());
             assertEquals(rows, session.history().size());
         }
+    }
+
+    private static AgentContribution echoTool() {
+        AgentSchema schema = new AgentSchema(JsonParser.parseString("{\"type\":\"object\",\"additionalProperties\":true}").getAsJsonObject());
+        AgentCapability capability = new AgentCapability("qa.echo", "1", "qa", "Echo", "Echo Submitted Fields",
+                Set.of(), Set.of(), AgentCapability.Effect.READ, AgentCapability.Risk.LOW, Set.of(), "", schema, schema,
+                AgentCapability.Idempotency.READ_ONLY, AgentCapability.Revision.NONE, false, false, Set.of(AgentContext.Runtime.DESKTOP));
+        AgentHandler handler = new AgentHandler() {
+            @Override public AgentCapability capability() { return capability; }
+            @Override public AgentAvailability availability(AgentContext context, AgentTarget target) { return AgentAvailability.ready(); }
+            @Override public Async<AgentResult> invoke(AgentContext context, AgentTarget target, AgentInvocation invocation) {
+                JsonObject data = invocation.arguments();
+                data.addProperty("capabilityId", invocation.capabilityId());
+                data.addProperty("revision", "2");
+                return Async.completed(AgentResult.success(data));
+            }
+        };
+        return new AgentContribution(List.of(new AgentPack("qa", "QA", "QA Tools", AgentPack.Policy.ENABLED)), List.of(handler));
+    }
+
+    private static AgentContribution statusTool() {
+        AgentSchema schema = new AgentSchema(new JsonObject());
+        AgentCapability capability = new AgentCapability("controller.server-execution.status.r" + "1".repeat(64), "1", "qa-status", "Status", "Read Status",
+                Set.of(), Set.of("server"), AgentCapability.Effect.READ, AgentCapability.Risk.LOW, Set.of(), "", schema, schema,
+                AgentCapability.Idempotency.READ_ONLY, AgentCapability.Revision.REQUIRED, false, false, Set.of(AgentContext.Runtime.DESKTOP));
+        AgentHandler handler = new AgentHandler() {
+            @Override public AgentCapability capability() { return capability; }
+            @Override public AgentAvailability availability(AgentContext context, AgentTarget target) { return AgentAvailability.ready(); }
+            @Override public Async<AgentResult> invoke(AgentContext context, AgentTarget target, AgentInvocation invocation) {
+                assertEquals(target.id(), invocation.targetId());
+                assertEquals(target.revision(), invocation.expectedRevision());
+                return Async.completed(AgentResult.success(JsonParser.parseString("{\"state\":\"RUNNING\",\"ready\":true}")));
+            }
+        };
+        return new AgentContribution(List.of(new AgentPack("qa-status", "Status", "QA Status", AgentPack.Policy.ENABLED)), List.of(handler));
     }
 
     private static final class Registry implements AgentServerRegistry {

@@ -297,8 +297,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                     @Override public void layout(Container container) {
                         allocate(container);
                         super.layout(container);
-                        transcript.setPosition(container.getX() + 1, transcript.getY());
-                        transcript.setWidth(Math.max(1, container.getEffectiveWidth() - 2));
+                    }
+                    @Override protected int width(Container container, AnimatedWidget widget, int width) {
+                        return widget == transcript ? Math.max(1, container.getEffectiveWidth() - 2) : width;
+                    }
+                    @Override protected int x(Container container, AnimatedWidget widget, int x) {
+                        return widget == transcript ? container.getX() + 1 : x;
                     }
                 });
         panel.replacement(screen.rightPanelSlot());
@@ -493,10 +497,10 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentTargets.Availability availability = pollingService == null ? null : pollingService.targets().availability();
         boolean catalogReady = availability == null || availability.available();
         String catalogFailure = catalogReady ? "" : availability.detail();
-        if (catalogReady) controls.tick();
+        controls.tick();
         connection.tick();
         directory.tick();
-        if (catalogReady) threads.tick();
+        threads.tick();
         if (page.equals("Threads") && threadsRevision != threads.revision()) {
             threadsRevision = threads.revision();
             details.bind("Threads", threads.rows());
@@ -716,7 +720,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private void sendOrStop() {
         AgentService service = assistant.service();
         AgentSession session = service == null ? null : service.session();
-        if (session == null) { chooseAgent(); return; }
+        if (session == null) {
+            if (service != null && !service.targets().ready()) return;
+            chooseAgent();
+            return;
+        }
         assistant.refresh();
         AgentSession.Snapshot snapshot = session.snapshot();
         if (service != assistant.service() || session != service.session() || session != actionOwner || actionTurn == null
@@ -731,6 +739,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void submit(boolean alternate) {
         AgentService service = assistant.service();
+        if (service != null && !service.targets().ready()) return;
         AgentSession session = service == null ? null : service.session();
         if (session == null) { chooseAgent(); return; }
         assistant.refresh();

@@ -10,6 +10,7 @@ import redxax.oxy.remotely.agent.AgentProfile;
 import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.agent.AgentSession;
 import redxax.oxy.remotely.agent.AgentTaskView;
+import redxax.oxy.remotely.agent.AgentTargets;
 import redxax.oxy.remotely.agent.AgentToggles;
 import redxax.oxy.remotely.agent.AgentToggles.Mode;
 import redxax.oxy.remotely.agent.AgentUpdate;
@@ -346,6 +347,9 @@ public final class AgentSettingsController {
         if (snapshot.state() == AgentSession.State.CLOSED) {
             return new View(owner, current, snapshot, null, null, servers, List.of(), List.of(), List.of(), null, consent, consentTarget, List.of(), List.of());
         }
+        if (owner.targets().admission() != AgentServerRegistry.Admission.READY) {
+            return new View(owner, current, snapshot, null, null, servers, List.of(), List.of(), List.of(), owner.availability(snapshot.profile()), consent, consentTarget, List.of(), List.of());
+        }
         EffectiveCapabilityCatalog effective = current.catalog();
         List<AgentTaskView> taskViews = current.taskViews();
         AgentSession.Settings controls = current.settings();
@@ -417,6 +421,15 @@ public final class AgentSettingsController {
             status.setMessage(historyName);
             status.setDescription(history.detail());
         }
+        if (service != null && historyReady) {
+            AgentTargets.Availability availability = service.targets().availability();
+            if (!availability.available()) {
+                String title = availability.admission() == AgentServerRegistry.Admission.LOADING ? "Loading Servers" : "Servers Unavailable";
+                status.setName(title);
+                status.setMessage(title);
+                status.setDescription(availability.detail());
+            }
+        }
         connect.setActive(historyReady && hostReady && !connecting && !ready);
         reconnect.setActive(session != null && hostReady && !connecting && !ready && next.snapshot().state() != AgentSession.State.CLOSED);
         disconnect.setActive(session != null && (connecting || ready));
@@ -462,7 +475,7 @@ public final class AgentSettingsController {
                 || !Objects.equals(next.consent(), consent(owner, selected))) return false;
         if (next.session() == null) return true;
         if (!next.snapshot().equals(next.session().snapshot())) return false;
-        if (next.catalog() == null) return next.snapshot().state() == AgentSession.State.CLOSED;
+        if (next.catalog() == null) return next.snapshot().state() == AgentSession.State.CLOSED || owner.targets().admission() != AgentServerRegistry.Admission.READY;
         AgentContext captured = next.catalog().context();
         return captured.equals(next.session().context()) && next.controls().equals(next.session().settings())
                 && next.snapshot().equals(next.session().snapshot()) && captured.authority().current();
@@ -1255,8 +1268,9 @@ public final class AgentSettingsController {
     }
 
     private AgentService service() {
-        if (service == null) throw new IllegalStateException("Agent Host Is Unavailable");
-        return service;
+        AgentService owner = services.get();
+        if (owner == null) throw new IllegalStateException("Agent Host Is Unavailable");
+        return owner;
     }
 
     private AgentSession requireSession() {

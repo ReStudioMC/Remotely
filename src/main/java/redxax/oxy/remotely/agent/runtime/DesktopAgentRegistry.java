@@ -190,8 +190,20 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         AdmissionChange change;
         synchronized (publicationLock) {
             if (closed) return;
-            String revision = instances.catalog().revision();
+            InstanceManager.Catalog catalog = instances.catalog();
+            String revision = catalog.revision();
             if (!force && revision.equals(requestedRevision)) return;
+            Prepared previous = resident;
+            if (!force && !admitting && !previous.loading() && previous.detail().isEmpty()
+                    && catalog.bindings().size() == previous.entries().size() && instances.catalogCurrent(catalog)
+                    && catalog.bindings().stream().allMatch(binding -> {
+                        Entry entry = previous.entries().get(binding.metadata().id());
+                        return entry != null && entry.binding.equals(binding) && binding.current() && entry.controllerCurrent();
+                    }) && resident == previous && instances.catalogCurrent(catalog)) {
+                requestedRevision = revision;
+                resident = new Prepared(revision, previous.snapshot(), previous.entries(), previous.resources(), false, "");
+                return;
+            }
             change = requestAdmission(revision);
         }
         beginAdmission(change);
@@ -253,11 +265,6 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         try {
             await(isolated(refreshed), ticket, System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
             observeControllers(catalog, ticket);
-            for (Instance.Binding binding : catalog.bindings()) {
-                if (binding.current() && binding.backend() == null && local(binding.metadata()) && binding.owner().getBackend() == null) {
-                    throw new IllegalStateException("The Registered Local Server Backend Is Unavailable");
-                }
-            }
             requireAdmission(ticket, catalog);
             Prepared prepared = prepare(catalog, previous, ticket);
             if (prepared.entries().values().stream().anyMatch(entry -> !entry.controllerCurrent())) {
@@ -488,6 +495,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                 notified = false;
             }
             ControllerStamp next = null;
+            boolean recheck;
             try {
                 synchronized (publicationLock) {
                     if (closed || controllerObservations.get(binding.metadata().id()) != this || !binding.current()) return;
@@ -496,18 +504,21 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             } finally {
                 AdmissionChange change = null;
                 synchronized (publicationLock) {
-                    boolean missed;
                     synchronized (this) {
-                        missed = notified;
+                        recheck = notified;
                         checking = false;
                     }
                     if (next != null && !closed && controllerObservations.get(binding.metadata().id()) == this && binding.current()
-                            && (missed || !stamp.equals(next))) {
+                            && !stamp.equals(next)) {
                         stamp = next;
                         change = requestAdmission(instances.catalog().revision());
                     }
                 }
                 beginAdmission(change);
+                if (recheck) {
+                    try { worker.execute(this::changed); }
+                    catch (RejectedExecutionException ignored) { }
+                }
             }
         }
 

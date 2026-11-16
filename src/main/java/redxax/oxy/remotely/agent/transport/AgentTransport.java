@@ -56,16 +56,29 @@ public interface AgentTransport extends AutoCloseable {
         default boolean fullAccess() { return false; }
     }
 
-    record Admission(AuthorityFence.Stamp authority, BooleanSupplier identity) {
+    record Admission(AuthorityFence.Stamp authority, BooleanSupplier identity, Supplier<AuthorityFence.Stamp> renewal) {
+        public Admission(AuthorityFence.Stamp authority, BooleanSupplier identity) {
+            this(authority, identity, null);
+        }
+
         public Admission {
             Objects.requireNonNull(authority, "authority");
             Objects.requireNonNull(identity, "identity");
         }
 
+        @Override public AuthorityFence.Stamp authority() {
+            if (renewal == null) return authority;
+            AuthorityFence.Stamp next = renewal.get();
+            if (next == null || next.fence() != authority.fence() || next.epoch() != authority.epoch()
+                    || next.deadlineNanos() - authority.deadlineNanos() < 0) throw new Stale();
+            return next;
+        }
+
         public boolean current() {
-            synchronized (authority.fence()) {
-                return authority.current() && identity.getAsBoolean();
-            }
+            AuthorityFence.Stamp selected;
+            try { selected = authority(); }
+            catch (RuntimeException unavailable) { return false; }
+            return selected.current() && identity.getAsBoolean() && selected.current();
         }
 
         public void admit() {
@@ -90,6 +103,11 @@ public interface AgentTransport extends AutoCloseable {
         default Async<Void> send(String message, Admission admission) {
             return Async.failed(new IllegalStateException("This Transport Cannot Fence Queued Agent Writes"));
         }
+        default Async<Void> send(JsonObject message, Admission admission) {
+            try { return send(AgentMcpEndpoint.clientFrame(message), admission); }
+            catch (RuntimeException failure) { return Async.failed(failure); }
+        }
+        default Async<Void> send(AgentMcpEndpoint.ClientFrame message, Admission admission) { return send(message.text(), admission); }
         @Override void close();
     }
 

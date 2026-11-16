@@ -1564,7 +1564,10 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             toggle.setPosition(getX(), getY());
             toggle.setWidth(getWidth());
             toggle.position();
-            if (expanded || revealed > 0) {
+            if (display.text().isBlank()) {
+                detailHeight = 0;
+                revealed = 0;
+            } else if (expanded || revealed > 0) {
                 if (bodyDisplay != display) {
                     boolean wrap = display.diff() == null;
                     if (bodyText == null || bodyWrap != wrap) body.setWordWrap(wrap);
@@ -1604,8 +1607,8 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             int bodyBottom = revealed < detailHeight ? Math.min(bottom, getY() + getHeight()) : bottom;
             body.setScissorRegion(left, bodyTop, right, bodyBottom);
         }
-        @Override public Collection<? extends Widget> getChildWidgets() { return expanded ? widgets : collapsed; }
-        @Override public Collection<? extends Widget> getPaintChildren() { return expanded || revealed > 0 ? widgets : collapsed; }
+        @Override public Collection<? extends Widget> getChildWidgets() { return expanded && detailHeight > 0 ? widgets : collapsed; }
+        @Override public Collection<? extends Widget> getPaintChildren() { return (expanded || revealed > 0) && detailHeight > 0 ? widgets : collapsed; }
 
         @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
             toggle.renderPrepared(context, mouseX, mouseY, Config.deltaTime);
@@ -1637,7 +1640,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 screen.showContextMenu(event.x(), event.y(), menu);
                 return true;
             }
-            if (!expanded || event.y() < getY() + 20 || !body.isMouseOver(event.x(), event.y())) return false;
+            if (!expanded || detailHeight == 0 || event.y() < getY() + 20 || !body.isMouseOver(event.x(), event.y())) return false;
             boolean handled = Widget.dispatchMouseClicked(body, event);
             if (handled && event.button() == ReMouseButton.LEFT) screen.setFocusedWidget(body);
             return handled;

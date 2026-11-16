@@ -17,7 +17,7 @@ import (
 )
 
 func TestLifecycleConsoleReconnectKeepsFirstInputAndDropsDisconnectedInput(t *testing.T) {
-	root := t.TempDir()
+	root := consoleTempDir(t)
 	socket := filepath.Join(root, "console.sock")
 	log := filepath.Join(root, "console.log")
 	history := bytes.Repeat([]byte("\x1b[31mHéllo\r\x1b[0m\n"), 20_000)
@@ -89,7 +89,7 @@ func TestLifecycleConsoleReconnectKeepsFirstInputAndDropsDisconnectedInput(t *te
 }
 
 func TestLifecycleConsoleHistoryStopsAtCapturedSizeWhileLogGrows(t *testing.T) {
-	root := t.TempDir()
+	root := consoleTempDir(t)
 	socket := filepath.Join(root, "console.sock")
 	log := filepath.Join(root, "console.log")
 	history := bytes.Repeat([]byte("\x1b[32mBefore Héllo\r\x1b[0m\n"), 4_000)
@@ -138,7 +138,7 @@ func TestLifecycleConsoleHistoryStopsAtCapturedSizeWhileLogGrows(t *testing.T) {
 }
 
 func TestLifecycleConsoleShortenedHistoryStillAttaches(t *testing.T) {
-	root := t.TempDir()
+	root := consoleTempDir(t)
 	socket := filepath.Join(root, "console.sock")
 	log := filepath.Join(root, "console.log")
 	history := bytes.Repeat([]byte("\x1b[32mBefore Héllo\r\x1b[0m\n"), 4_000)
@@ -186,7 +186,7 @@ func TestLifecycleConsoleShortenedHistoryStillAttaches(t *testing.T) {
 }
 
 func TestLifecycleConsoleHistoryOutputEOFRemainsFatal(t *testing.T) {
-	root := t.TempDir()
+	root := consoleTempDir(t)
 	socket := filepath.Join(root, "console.sock")
 	log := filepath.Join(root, "console.log")
 	if err := os.WriteFile(log, []byte("history"), 0600); err != nil {
@@ -248,7 +248,7 @@ func TestLifecycleConsoleStopsOnEOFAndSignalWhileDisconnected(t *testing.T) {
 			output := &consoleOutput{changed: make(chan struct{}, 1)}
 			changes := make(chan os.Signal, 4)
 			finished := make(chan error, 1)
-			socket := filepath.Join(t.TempDir(), "missing.sock")
+			socket := filepath.Join(consoleTempDir(t), "missing.sock")
 			go func() { finished <- lifecycleConsoleStream(input, output, socket, "", changes) }()
 			waitConsoleOutput(t, output, "Waiting For Start")
 			if stop == "eof" {
@@ -266,6 +266,16 @@ func TestLifecycleConsoleStopsOnEOFAndSignalWhileDisconnected(t *testing.T) {
 			}
 		})
 	}
+}
+
+func consoleTempDir(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp(os.TempDir(), "lc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	return root
 }
 
 func listenConsole(t *testing.T, socket string) (net.Listener, <-chan net.Conn) {

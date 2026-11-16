@@ -84,9 +84,21 @@ public final class DesktopAgentSocketSecurity {
     static Path create(Path parent) throws IOException {
         if (!parent.isAbsolute()) throw new IOException("Private Relay Directory Must Be Absolute");
         if (Platform.isWindows()) return Windows.create(privateDirectory(parent.toAbsolutePath().normalize()));
+        String name = "acp-" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+        int limit = Platform.isMac() ? 103 : 107;
+        Path directory = parent.resolve(name);
+        if (directory.resolve("mcp.sock").toString().getBytes(StandardCharsets.UTF_8).length > limit) {
+            Path temporary = Path.of("/tmp").toRealPath();
+            parent = temporary.resolve("restudio-agents-" + Integer.toUnsignedString(Posix.INSTANCE.geteuid()));
+            privateDirectory(parent);
+            directory = parent.resolve(name);
+        }
+        if (directory.resolve("mcp.sock").toString().getBytes(StandardCharsets.UTF_8).length > limit) {
+            throw new IOException("Private Local IPC Directory Path Is Too Long");
+        }
         Files.createDirectories(parent);
         if (!Files.getFileStore(parent).supportsFileAttributeView("posix")) throw new IOException("Private Local IPC Requires Enforced File Permissions");
-        return privateDirectory(parent.resolve("acp-" + UUID.randomUUID()));
+        return privateDirectory(directory);
     }
 
     static void protect(Path directory, Path socket) throws IOException {

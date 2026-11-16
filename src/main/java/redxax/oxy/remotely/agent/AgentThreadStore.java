@@ -7,8 +7,11 @@ import com.google.gson.JsonParser;
 import redxax.oxy.remotely.agent.transport.AgentTransport;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import restudio.rebase.agent.AgentContext;
+import restudio.resync.contract.canonical.CanonicalDigests;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -20,6 +23,8 @@ import java.util.function.Consumer;
 
 public final class AgentThreadStore {
     private static final String KEY = "remotely.agent.threads.v1";
+    private static final String INDEX = "remotely.agent.threads.v3";
+    private static final String PREFIX = "remotely.agent.thread.v3.";
     private static final int MAX_BODY = 16 * 1024 * 1024;
     private static final Set<String> THREAD_FIELDS = Set.of("user", "realm", "id", "profile", "title", "name", "agent", "packs", "application", "product", "session", "targets", "targetPacks", "updates", "started", "conversation");
     private static final Set<String> CONVERSATION_FIELDS = Set.of("sessionId", "scope");
@@ -32,12 +37,16 @@ public final class AgentThreadStore {
     private String encoded;
     private List<Thread> resident;
     private Map<Key, Stored> serialized = Map.of();
+    private final Map<String, String> committed = new HashMap<>();
+    private final Set<String> documents = new LinkedHashSet<>();
+    private List<String> indexed = List.of();
     private Set<Key> initial = Set.of();
     private boolean pruning;
-    private String documentStart = "{\"version\":2,\"threads\":[";
+    private boolean dirty;
+    private String documentStart = "{\"version\":3,\"threads\":[";
     private String documentEnd = "]}";
     private record Key(Owner owner, String id) {}
-    private record Stored(Thread thread, String body) {}
+    private record Stored(Thread thread, String key, String body) {}
 
     public record Owner(String userId, String realm) {
         public Owner {
@@ -89,41 +98,102 @@ public final class AgentThreadStore {
 
     public synchronized List<Thread> load() {
         if (resident != null) return resident;
-        encoded = config.get(KEY, null);
-        if (encoded == null || encoded.isBlank()) return resident = List.of();
-        if (!AgentUpdate.jsonShape(encoded, MAX_BODY, 32, MAX_BODY)) throw new IllegalStateException("Saved Conversations Exceed Their Structure Limits");
-        JsonObject document = JsonParser.parseString(encoded).getAsJsonObject();
+        encoded = config.document(INDEX);
+        String legacy = config.get(KEY, null);
+        committed.clear();
+        documents.clear();
+        documents.addAll(config.documents(PREFIX));
+        indexed = List.of();
+        serialized = Map.of();
+        pruning = false;
+        dirty = false;
+        documentStart = "{\"version\":3,\"threads\":[";
+        documentEnd = "]}";
+        String body = encoded == null ? legacy : encoded;
+        List<Thread> next = body == null || encoded == null && body.isBlank() ? List.of() : readDocument(body, encoded != null);
+        boolean pruned = pruning;
+        if (encoded == null && legacy != null) saveDocuments(next);
+        if (legacy != null) config.commit(KEY, legacy, null);
+        pruning = pruned;
+        resident = next;
+        Set<Key> identitiesAtLoad = new HashSet<>();
+        for (Thread thread : resident) identitiesAtLoad.add(new Key(thread.owner(), thread.id()));
+        initial = Set.copyOf(identitiesAtLoad);
+        return resident;
+    }
+
+    private List<Thread> readDocument(String body, boolean separate) {
+        if (!AgentUpdate.jsonShape(body, MAX_BODY, 32, MAX_BODY)) throw new IllegalStateException("Saved Conversations Exceed Their Structure Limits");
+        JsonObject document = JsonParser.parseString(body).getAsJsonObject();
         JsonElement format = document.get("version");
         if (format == null || !format.isJsonPrimitive() || !format.getAsJsonPrimitive().isNumber()
-                || !Set.of("1", "2").contains(format.getAsString())) throw new IllegalStateException("Saved Conversation Format Is Unsupported");
+                || !(separate ? Set.of("3") : Set.of("1", "2")).contains(format.getAsString())) throw new IllegalStateException("Saved Conversation Format Is Unsupported");
         int version = format.getAsInt();
         JsonArray entries = document.getAsJsonArray("threads");
         if (entries.size() > 256) throw new IllegalStateException("Too Many Saved Conversations");
         if (document.has("rejected") && !document.get("rejected").isJsonArray()) throw new IllegalStateException("Saved Conversation Recovery Is Invalid");
         List<Thread> next = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
+        Map<Key, Stored> cache = new LinkedHashMap<>();
         List<JsonElement> recovery = new ArrayList<>();
         boolean pruned = version == 1;
         Set<Key> identities = new HashSet<>();
         for (JsonElement entry : entries) {
+            String key = null;
+            String stored = null;
+            JsonElement rejected = entry;
+            if (separate) {
+                try {
+                    requireString(entry);
+                    key = entry.getAsString();
+                    if (!key.startsWith(PREFIX) || !key.substring(PREFIX.length()).matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Conversation Key Is Invalid");
+                } catch (RuntimeException invalid) {
+                    recovery.add(entry);
+                    pruned = true;
+                    continue;
+                }
+                keys.add(key);
+                stored = config.document(key);
+                committed.put(key, stored);
+                if (stored == null) {
+                    recovery.add(entry);
+                    pruned = true;
+                    continue;
+                }
+                JsonObject raw = new JsonObject();
+                raw.addProperty("key", key);
+                raw.addProperty("body", stored);
+                rejected = raw;
+            }
             try {
-                JsonObject value = entry.getAsJsonObject();
+                if (separate && !AgentUpdate.jsonShape(stored, MAX_BODY, 31, MAX_BODY)) throw new IllegalArgumentException("Conversation Exceeds Its Structure Limits");
+                JsonObject value = separate ? JsonParser.parseString(stored).getAsJsonObject() : entry.getAsJsonObject();
+                rejected = value;
                 shape(value);
                 AgentTransport.Conversation conversation = null;
                 boolean invalidConversation = false;
-                try { conversation = conversation(value.get("conversation"), version); }
+                try { conversation = conversation(value.get("conversation"), separate ? 2 : version); }
                 catch (RuntimeException invalid) { invalidConversation = true; }
                 Thread thread = read(value, conversation);
-                if (!identities.add(new Key(thread.owner(), thread.id()))) throw new IllegalArgumentException("Conversation Identity Is Duplicated");
+                Key identity = new Key(thread.owner(), thread.id());
+                if (separate && !documentKey(identity).equals(key)) throw new IllegalArgumentException("Conversation Identity Does Not Match Its Key");
+                if (!identities.add(identity)) throw new IllegalArgumentException("Conversation Identity Is Duplicated");
                 JsonElement started = value.get("started");
                 if (started != null && (!started.isJsonPrimitive() || !started.getAsJsonPrimitive().isBoolean())) throw new IllegalArgumentException("Conversation Start Marker Is Invalid");
                 if (invalidConversation) {
-                    recovery.add(entry);
+                    recovery.add(rejected);
                     pruned = true;
                 }
                 if (!invalidConversation && (started == null || !started.getAsBoolean()) && empty(thread)) {
                     pruned = true;
-                } else next.add(thread);
-            } catch (RuntimeException invalid) { recovery.add(entry); }
+                } else {
+                    next.add(thread);
+                    if (separate && !invalidConversation && started != null && started.getAsBoolean()) cache.put(identity, new Stored(thread, key, stored));
+                }
+            } catch (RuntimeException invalid) {
+                recovery.add(rejected);
+                if (separate) pruned = true;
+            }
         }
         if (document.has("rejected") && document.get("rejected").isJsonArray()) {
             for (JsonElement entry : document.getAsJsonArray("rejected")) recovery.add(entry);
@@ -132,18 +202,16 @@ public final class AgentThreadStore {
         document.remove("threads");
         document.remove("rejected");
         String extra = document.toString();
-        documentStart = extra.substring(0, extra.length() - 1) + (document.size() == 0 ? "" : ",") + "\"version\":2,\"threads\":[";
+        documentStart = extra.substring(0, extra.length() - 1) + (document.size() == 0 ? "" : ",") + "\"version\":3,\"threads\":[";
         if (!recovery.isEmpty()) {
             JsonArray rejected = new JsonArray();
             recovery.forEach(rejected::add);
             documentEnd = "],\"rejected\":" + rejected + "}";
         }
         pruning = pruned;
-        resident = List.copyOf(next);
-        Set<Key> identitiesAtLoad = new HashSet<>();
-        for (Thread thread : resident) identitiesAtLoad.add(new Key(thread.owner(), thread.id()));
-        initial = Set.copyOf(identitiesAtLoad);
-        return resident;
+        serialized = Map.copyOf(cache);
+        indexed = List.copyOf(keys);
+        return List.copyOf(next);
     }
 
     private static AgentTransport.Conversation conversation(JsonElement value, int version) {
@@ -239,30 +307,69 @@ public final class AgentThreadStore {
     public synchronized void save(List<Thread> threads) {
         load();
         List<Thread> next = List.copyOf(threads);
-        if (resident.equals(next) && !pruning) return;
+        if (resident.equals(next) && !pruning && !dirty && documents.size() == indexed.size() && documents.containsAll(indexed)) return;
+        saveDocuments(next);
+        resident = next;
+    }
+
+    private void saveDocuments(List<Thread> next) {
         if (next.size() > 256) throw new IllegalStateException("Too Many Saved Conversations. Delete A Conversation First");
         Map<Key, Stored> prepared = new LinkedHashMap<>();
-        StringBuilder document = new StringBuilder(documentStart);
+        List<String> keys = new ArrayList<>();
         for (Thread thread : next) {
             Key key = new Key(thread.owner(), thread.id());
             Stored entry = serialized.get(key);
             if (entry == null || entry.thread() != thread) {
                 String body = write(thread).toString();
                 if (!AgentUpdate.jsonShape(body, MAX_BODY, 31, MAX_BODY)) throw new IllegalStateException("Conversation Exceeds Its Structure Limits");
-                entry = new Stored(thread, body);
+                entry = new Stored(thread, entry == null ? documentKey(key) : entry.key(), body);
             }
             if (prepared.putIfAbsent(key, entry) != null) throw new IllegalArgumentException("Conversation Identity Is Duplicated");
-            if (prepared.size() > 1) document.append(',');
-            document.append(entry.body());
-            if (document.length() + documentEnd.length() > MAX_BODY) throw new IllegalStateException("Saved Conversations Exceed Their Limit. Delete A Conversation First");
+            keys.add(entry.key());
         }
-        String body = document.append(documentEnd).toString();
-        if (body.length() > MAX_BODY) throw new IllegalStateException("Saved Conversations Exceed Their Limit. Delete A Conversation First");
-        config.commit(KEY, encoded, body);
-        encoded = body;
-        resident = next;
+        String body = encoded;
+        if (body == null || !indexed.equals(keys) || pruning) {
+            StringBuilder document = new StringBuilder(documentStart);
+            for (String key : keys) {
+                if (document.length() > documentStart.length()) document.append(',');
+                document.append('"').append(key).append('"');
+            }
+            body = document.append(documentEnd).toString();
+            if (!AgentUpdate.jsonShape(body, MAX_BODY, 32, MAX_BODY)) throw new IllegalStateException("Saved Conversations Exceed Their Structure Limits");
+        }
+        if (!Objects.equals(config.document(INDEX), encoded)) throw new IllegalStateException("Saved Conversations Changed Before Saving");
+        dirty = true;
         serialized = Map.copyOf(prepared);
+        for (Stored entry : prepared.values()) {
+            String expected = committed(entry.key());
+            if (!Objects.equals(expected, entry.body())) {
+                config.commitDocument(entry.key(), expected, entry.body());
+                committed.put(entry.key(), entry.body());
+            }
+            documents.add(entry.key());
+        }
+        if (!Objects.equals(encoded, body)) config.commitDocument(INDEX, encoded, body);
+        encoded = body;
+        indexed = List.copyOf(keys);
         pruning = false;
+        Set<String> active = Set.copyOf(keys);
+        for (String key : List.copyOf(documents)) {
+            if (active.contains(key)) continue;
+            config.commitDocument(key, committed(key), null);
+            committed.remove(key);
+            documents.remove(key);
+        }
+        dirty = false;
+    }
+
+    private String committed(String key) {
+        if (!committed.containsKey(key)) committed.put(key, config.document(key));
+        return committed.get(key);
+    }
+
+    private static String documentKey(Key key) {
+        String identity = key.owner().userId() + '\0' + key.owner().realm() + '\0' + key.id();
+        return PREFIX + CanonicalDigests.hex(CanonicalDigests.sha256(identity.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static JsonObject write(Thread thread) {

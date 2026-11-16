@@ -180,7 +180,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         if (payload.attachments().size() >= AgentPrompt.MAX_ATTACHMENTS) { fileError(new IllegalArgumentException("Attach Up To Four Files")); return; }
         long generation = importGeneration;
         reading = true;
-        host.selectFiles(AgentPrompt.MAX_ATTACHMENTS - payload.attachments().size(), AgentPrompt.MAX_BYTES, AgentPrompt.MAX_BYTES - payload.size())
+        host.selectFiles(AgentPrompt.MAX_ATTACHMENTS - payload.attachments().size(), AgentPrompt.MAX_FILE_BYTES, AgentPrompt.MAX_BYTES - payload.size())
                 .thenApplyAsync(files -> files.stream().map(AgentPrompt.Attachment::from).toList())
                 .whenComplete((files, failure) -> ScreenManager.getInstance().execute(() -> finishFiles(generation, files, failure)));
     }
@@ -196,7 +196,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         }
         long generation = importGeneration;
         reading = true;
-        host.readFiles(files, AgentPrompt.MAX_BYTES, AgentPrompt.MAX_BYTES - payload.size())
+        host.readFiles(files, AgentPrompt.MAX_FILE_BYTES, AgentPrompt.MAX_BYTES - payload.size())
                 .thenApplyAsync(values -> values.stream().map(AgentPrompt.Attachment::from).toList())
                 .whenComplete((values, failure) -> ScreenManager.getInstance().execute(() -> finishFiles(generation, values, failure)));
         return true;

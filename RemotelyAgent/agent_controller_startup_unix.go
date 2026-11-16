@@ -27,11 +27,7 @@ func registerControllerStartup(root string, selected *controllerSelection, java 
 	if runtime.GOOS == "linux" {
 		kind = "systemd-user"
 		target = filepath.Join(home, ".config", "systemd", "user", name+".service")
-		parts := []string{controllerSystemdQuote(java)}
-		for _, argument := range arguments { parts = append(parts, controllerSystemdQuote(argument)) }
-		contents = []byte("[Unit]\nDescription=Remotely Controller\n\n[Service]\nType=exec\nExecStart="+strings.Join(parts," ")+"\nWorkingDirectory="+controllerSystemdQuote(directory)+"\nRestart=on-failure\nRestartSec=3\nKillMode=process\nTimeoutStopSec=210\n\n[Install]\nWantedBy=default.target\n")
-		contents = []byte(strings.Replace(string(contents),"\nRestart=","\nStandardOutput="+controllerSystemdQuote("append:"+controllerBrokerLog(runtimeDir))+"\nStandardError="+controllerSystemdQuote("append:"+controllerBrokerLog(runtimeDir))+"\nRestart=",1))
-		if libraries := controllerJavaLibraryPath(root,java); libraries != "" { contents = []byte(strings.Replace(string(contents),"\nRestart=","\nEnvironment="+controllerSystemdQuote("LD_LIBRARY_PATH="+libraries)+"\nRestart=",1)) }
+		contents = controllerSystemdStartup(java, arguments, directory, controllerBrokerLog(runtimeDir), controllerJavaLibraryPath(root, java))
 	} else if runtime.GOOS == "darwin" {
 		kind = "launch-agent"
 		target = filepath.Join(root,"startup",name+".plist")
@@ -81,12 +77,27 @@ func restoreControllerStartupFile(path string, previous *controllerStartupReceip
 	return cause
 }
 
+func controllerSystemdStartup(java string, arguments []string, directory, log, libraries string) []byte {
+	parts := []string{controllerSystemdCommandQuote(java)}
+	for _, argument := range arguments { parts = append(parts, controllerSystemdCommandQuote(argument)) }
+	contents := "[Unit]\nDescription=Remotely Controller\n\n[Service]\nType=exec\nExecStart="+strings.Join(parts," ")+"\nWorkingDirectory="+controllerSystemdPath(directory)+"\nStandardOutput=append:"+controllerSystemdPath(log)+"\nStandardError=append:"+controllerSystemdPath(log)+"\n"
+	if libraries != "" { contents += "Environment="+controllerSystemdQuote("LD_LIBRARY_PATH="+libraries)+"\n" }
+	return []byte(contents+"Restart=on-failure\nRestartSec=3\nKillMode=process\nTimeoutStopSec=210\n\n[Install]\nWantedBy=default.target\n")
+}
+
+func controllerSystemdPath(value string) string {
+	return strings.ReplaceAll(value, "%", "%%")
+}
+
 func controllerSystemdQuote(value string) string {
 	value = strings.ReplaceAll(value, "%", "%%")
-	value = strings.ReplaceAll(value, "$", "$$")
 	value = strings.ReplaceAll(value, "\\", "\\\\")
 	value = strings.ReplaceAll(value, "\"", "\\\"")
 	return "\""+value+"\""
+}
+
+func controllerSystemdCommandQuote(value string) string {
+	return controllerSystemdQuote(strings.ReplaceAll(value, "$", "$$"))
 }
 
 func controllerXMLText(value string) string {

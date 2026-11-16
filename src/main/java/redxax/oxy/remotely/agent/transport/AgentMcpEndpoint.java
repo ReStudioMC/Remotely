@@ -6,6 +6,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import redxax.oxy.remotely.agent.AgentPrompt;
 import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.agent.AgentException;
 import restudio.rescreen.logging.LogTypes;
@@ -13,6 +14,9 @@ import restudio.rescreen.logging.ReLog;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +25,7 @@ import java.util.function.BooleanSupplier;
 
 public final class AgentMcpEndpoint implements AutoCloseable {
     public static final int MAX_MESSAGE_BYTES = 1_048_576;
+    public static final int MAX_PROMPT_BYTES = 48 * 1024 * 1024;
     public static final int MAX_RESPONSE_BYTES = MAX_MESSAGE_BYTES - 8192;
     public static final int MAX_ACTIVE_REQUESTS = 32;
     public static final int MAX_DEPTH = 64;
@@ -422,15 +427,92 @@ public final class AgentMcpEndpoint implements AutoCloseable {
     }
 
     public static JsonObject parseClientFrame(String text) {
-        admitClientFrame(text);
+        if (!fitsLine(text, MAX_PROMPT_BYTES, false)) throw new Failure(-32600, "Protocol Frame Exceeds Byte Bounds", null);
+        new Admission(text, MAX_PROMPT_BYTES, MAX_PROMPT_BYTES).validate();
         JsonElement value = JsonParser.parseString(text);
         if (!value.isJsonObject()) throw new Failure(-32600, "Protocol Frame Must Be An Object", null);
-        return value.getAsJsonObject();
+        JsonObject message = value.getAsJsonObject();
+        validateClientMessage(message);
+        if (!prompt(message) && !fitsLine(text, MAX_MESSAGE_BYTES, false)) throw new Failure(-32600, "Protocol Frame Exceeds Byte Bounds", null);
+        return message;
     }
 
     public static void admitClientFrame(String text) {
-        if (!fitsLine(text, MAX_MESSAGE_BYTES, false)) throw new Failure(-32600, "Protocol Frame Exceeds Byte Bounds", null);
-        new Admission(text, MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES).validate();
+        parseClientFrame(text);
+    }
+
+    public static ClientFrame clientFrame(JsonObject message) {
+        JsonObject owned = message.deepCopy();
+        validateClientMessage(owned);
+        String text = owned.toString();
+        int maximum = prompt(owned) ? MAX_PROMPT_BYTES : MAX_MESSAGE_BYTES;
+        if (!fitsLine(text, maximum)) throw new Failure(-32600, "Protocol Frame Exceeds Byte Bounds", null);
+        return new ClientFrame(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static boolean prompt(JsonObject message) {
+        return message.get("method") instanceof JsonPrimitive method && method.isString() && method.getAsString().equals("session/prompt");
+    }
+
+    private static void validateClientMessage(JsonObject message) {
+        if (!prompt(message)) {
+            if (!fits(message, MAX_MESSAGE_BYTES)) throw new Failure(-32600, "Protocol Frame Exceeds Structural Bounds", null);
+            return;
+        }
+        if (!(message.get("params") instanceof JsonObject params) || !(params.get("prompt") instanceof JsonArray blocks)
+                || blocks.size() > AgentPrompt.MAX_ATTACHMENTS + 1) throw invalidPrompt();
+        JsonObject envelope = message.deepCopy();
+        JsonArray stripped = envelope.getAsJsonObject("params").getAsJsonArray("prompt");
+        long total = 0;
+        int files = 0;
+        int texts = 0;
+        for (int index = 0; index < blocks.size(); index++) {
+            if (!(blocks.get(index) instanceof JsonObject block) || !(block.get("type") instanceof JsonPrimitive type) || !type.isString()) throw invalidPrompt();
+            JsonObject admitted = stripped.get(index).getAsJsonObject();
+            String kind = type.getAsString();
+            if (kind.equals("text")) {
+                if (++texts > 1 || !(block.get("text") instanceof JsonPrimitive text) || !text.isString() || text.getAsString().length() > 131072) throw invalidPrompt();
+                continue;
+            }
+            JsonObject content;
+            String key;
+            if (kind.equals("image")) { content = block; key = "data"; }
+            else if (kind.equals("resource") && block.get("resource") instanceof JsonObject resource) { content = resource; key = "blob"; admitted = admitted.getAsJsonObject("resource"); }
+            else throw invalidPrompt();
+            if (++files > AgentPrompt.MAX_ATTACHMENTS || !(content.get(key) instanceof JsonPrimitive data) || !data.isString()
+                    || !(content.get("mimeType") instanceof JsonPrimitive mime) || !mime.isString()
+                    || !mime.getAsString().matches("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+")) throw invalidPrompt();
+            if (kind.equals("image") && !mime.getAsString().startsWith("image/")) throw invalidPrompt();
+            total += attachmentBytes(data.getAsString());
+            if (total > AgentPrompt.MAX_BYTES) throw invalidPrompt();
+            admitted.remove(key);
+        }
+        if (!fits(envelope, MAX_MESSAGE_BYTES)) throw invalidPrompt();
+    }
+
+    private static int attachmentBytes(String data) {
+        int length = data.length();
+        if (length == 0 || length % 4 != 0 || length > ((long) AgentPrompt.MAX_FILE_BYTES + 2) / 3 * 4) throw invalidPrompt();
+        int padding = data.charAt(length - 1) == '=' ? data.charAt(length - 2) == '=' ? 2 : 1 : 0;
+        int size = length / 4 * 3 - padding;
+        if (size <= 0 || size > AgentPrompt.MAX_FILE_BYTES) throw invalidPrompt();
+        for (int index = 0; index < length; index++) {
+            char symbol = data.charAt(index);
+            boolean valid = index >= length - padding ? symbol == '=' : symbol >= 'A' && symbol <= 'Z' || symbol >= 'a' && symbol <= 'z' || symbol >= '0' && symbol <= '9' || symbol == '+' || symbol == '/';
+            if (!valid) throw invalidPrompt();
+        }
+        return size;
+    }
+
+    private static Failure invalidPrompt() { return new Failure(-32600, "Agent Attachments Must Fit 20 MiB Per File And 32 MiB Per Message", null); }
+
+    public static final class ClientFrame {
+        private final byte[] bytes;
+
+        private ClientFrame(byte[] bytes) { this.bytes = bytes; }
+        public int size() { return bytes.length + 1; }
+        public String text() { return new String(bytes, StandardCharsets.UTF_8); }
+        public void writeTo(OutputStream output) throws IOException { output.write(bytes); output.write('\n'); }
     }
 
     public static void admitFrame(String text) {

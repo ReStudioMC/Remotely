@@ -41,10 +41,6 @@ func controllerDarwinProcessIdentity(pid int64) (controllerProcessIdentity, erro
 		return empty, errors.New("Controller Executable Path Is Missing")
 	}
 	executable := string(raw[4 : 4+executableEnd])
-	identity, err := controllerFileIdentity(executable)
-	if err != nil {
-		return empty, err
-	}
 	offset := 4 + executableEnd
 	for offset < len(raw) && raw[offset] == 0 {
 		offset++
@@ -62,7 +58,12 @@ func controllerDarwinProcessIdentity(pid int64) (controllerProcessIdentity, erro
 		offset += length + 1
 	}
 	start := fmt.Sprintf("%d:%d", process.Proc.P_starttime.Sec, process.Proc.P_starttime.Usec)
-	return controllerProcessArguments(pid, controllerCurrentAccountID(), start, executable, identity, arguments)
+	identity, err := controllerProcessArguments(pid, controllerCurrentAccountID(), start, executable, "", arguments)
+	if err != nil || identity.Kind == "" {
+		return identity, err
+	}
+	identity.ExecutableIdentity, err = controllerFileIdentity(executable)
+	return identity, err
 }
 
 func observeControllerProcess(pid int64) (controllerProcessWatch, error) {
@@ -152,11 +153,19 @@ func controllerProcessInventory() ([]controllerProcessIdentity, error) {
 	}
 	result := []controllerProcessIdentity{}
 	for _, process := range processes {
-		if process.Proc.P_pid <= 0 {
+		if process.Proc.P_pid <= 0 || process.Proc.P_stat == 5 {
 			continue
 		}
 		identity, err := controllerDarwinProcessIdentity(int64(process.Proc.P_pid))
 		if err != nil {
+			expected := controllerProcessIdentity{PID: int64(process.Proc.P_pid), Start: fmt.Sprintf("%d:%d", process.Proc.P_starttime.Sec, process.Proc.P_starttime.Usec)}
+			gone, probeErr := controllerOriginalProcessGone(expected)
+			if probeErr != nil {
+				return nil, probeErr
+			}
+			if gone {
+				continue
+			}
 			return nil, err
 		}
 		if identity.Kind != "" && identity.RuntimePath == "" {

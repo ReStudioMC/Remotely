@@ -215,7 +215,7 @@ final class DesktopAgentRelay implements AgentTransport.Relay {
 
     private AgentTransport.Admission narrow(AgentTransport.Admission captured, SocketChannel connected, Lifetime lifetime) {
         return new AgentTransport.Admission(captured.authority(),
-                () -> !closed && channel == connected && lifetime.open && captured.identity().getAsBoolean());
+                () -> !closed && channel == connected && lifetime.open && captured.identity().getAsBoolean(), captured::authority);
     }
 
     private static String denial(JsonElement id) {

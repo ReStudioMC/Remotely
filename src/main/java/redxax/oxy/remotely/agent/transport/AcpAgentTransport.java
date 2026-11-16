@@ -609,13 +609,6 @@ public final class AcpAgentTransport implements AgentTransport {
         AgentTransport.super.validatePrompt(prompt);
         Ready value = ready;
         if (value == null || closed || !current.getAsBoolean()) throw new IllegalStateException("Agent Is Not Connected");
-        JsonObject message = new JsonObject();
-        message.addProperty("jsonrpc", "2.0");
-        message.addProperty("id", "connection:-9223372036854775808");
-        message.addProperty("method", "session/prompt");
-        message.add("params", promptParams(prompt, value.sessionId()));
-        try { AgentMcpEndpoint.admitClientFrame(message.toString()); }
-        catch (RuntimeException invalid) { throw new IllegalArgumentException("Message And Files Exceed The Agent Message Limit. Remove A File Or Shorten The Message", invalid); }
     }
 
     private static JsonObject promptParams(AgentPrompt payload, String sessionId) {
@@ -717,7 +710,7 @@ public final class AcpAgentTransport implements AgentTransport {
             origin.dispatch().admit();
             origin.response().admit();
             Admission channel = base;
-            base = new Admission(origin.response().authority(), () -> origin.response().identity().getAsBoolean() && channel.current());
+            base = new Admission(origin.response().authority(), () -> origin.response().identity().getAsBoolean() && channel.current(), origin.response()::authority);
         }
         long promptId = ++promptSequence;
         prompting = true;
@@ -826,24 +819,25 @@ public final class AcpAgentTransport implements AgentTransport {
         if (!original.identity().getAsBoolean()) throw new IllegalStateException("The Agent Turn Context Changed. Send A New Message With The Current Selection");
         Admission channel = admission(controlEpoch, duplex);
         if (!channel.current()) throw new IllegalStateException("The Agent Connection Changed. Reconnect The Agent");
-        return new Admission(original.authority(), () -> original.current() && channel.current());
+        return new Admission(original.authority(), () -> original.current() && channel.current(), original::authority);
     }
 
     private Admission activeAdmission() {
         Admission original = promptAdmission;
         if (original == null || !original.current()) throw new Stale();
         Admission channel = admission(controlEpoch, duplex);
-        return new Admission(original.authority(), () -> original.current() && channel.current());
+        return new Admission(original.authority(), () -> original.current() && channel.current(), original::authority);
     }
 
     private Admission admission(long epoch, Duplex expected) {
         AuthorityFence.Stamp captured = authority == null ? null : authority.dispatchAuthority();
         if (captured == null) throw new IllegalStateException("Captured Agent Dispatch Authority Is Unavailable");
-        return new Admission(captured, () -> !closed && current.getAsBoolean() && controlEpoch == epoch && duplex == expected);
+        return new Admission(captured, () -> !closed && current.getAsBoolean() && controlEpoch == epoch && duplex == expected,
+                authority::dispatchAuthority);
     }
 
     private static Admission narrow(Admission admitted, BooleanSupplier identity) {
-        return new Admission(admitted.authority(), () -> admitted.identity().getAsBoolean() && identity.getAsBoolean());
+        return new Admission(admitted.authority(), () -> admitted.identity().getAsBoolean() && identity.getAsBoolean(), admitted::authority);
     }
 
     private Async<JsonObject> request(String method, JsonObject params, Duration timeout) {
@@ -1039,6 +1033,10 @@ public final class AcpAgentTransport implements AgentTransport {
                 JsonObject merged = admitted.raw.deepCopy();
                 merged.addProperty("sessionUpdate", type);
                 params.add("update", merged);
+                params.remove("_restudio_toolElapsedMillis");
+                if (admitted.started != null && terminalTool(merged)) {
+                    params.addProperty("_restudio_toolElapsedMillis", Math.max(1, (System.nanoTime() - admitted.started) / 1_000_000L));
+                }
             }
             cancelObsoletePermissions();
         }
@@ -1206,10 +1204,17 @@ public final class AcpAgentTransport implements AgentTransport {
             removed.current = false;
             toolCallWeight -= removed.weight;
         }
-        ToolCall admitted = new ToolCall(merged, payload, weight, activePrompt, complete);
+        Long started = previous != null ? previous.started : terminalTool(merged) ? null : Long.valueOf(System.nanoTime());
+        ToolCall admitted = new ToolCall(merged, payload, weight, activePrompt, complete, started);
         toolCalls.put(id, admitted);
         toolCallWeight += weight;
         return admitted;
+    }
+
+    private static boolean terminalTool(JsonObject update) {
+        JsonElement status = update.get("status");
+        return status instanceof JsonPrimitive value && value.isString()
+                && ("completed".equals(value.getAsString()) || "failed".equals(value.getAsString()));
     }
 
     private void cancelObsoletePermissions() {
@@ -1337,7 +1342,7 @@ public final class AcpAgentTransport implements AgentTransport {
             message = AgentMcpEndpoint.error(message.get("id"), new AgentMcpEndpoint.Failure(-33002, "ACP Response Exceeds Byte Budget", null));
         }
         try {
-            return value.send(message.toString(), prepared).whenComplete((ignored, failure) -> {
+            return value.send(message, prepared).whenComplete((ignored, failure) -> {
                 if (failure != null && !(failure instanceof Stale)) terminate(failure);
             });
         } catch (Throwable failure) {
@@ -1468,14 +1473,16 @@ public final class AcpAgentTransport implements AgentTransport {
         private final int weight;
         private final long promptId;
         private final boolean complete;
+        private final Long started;
         private volatile boolean current = true;
 
-        private ToolCall(JsonObject raw, AgentUpdate.Payload payload, int weight, long promptId, boolean complete) {
+        private ToolCall(JsonObject raw, AgentUpdate.Payload payload, int weight, long promptId, boolean complete, Long started) {
             this.raw = raw;
             this.payload = payload;
             this.weight = weight;
             this.promptId = promptId;
             this.complete = complete;
+            this.started = started;
         }
     }
 

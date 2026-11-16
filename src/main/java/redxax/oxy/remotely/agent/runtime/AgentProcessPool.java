@@ -140,6 +140,16 @@ final class AgentProcessPool implements AutoCloseable {
         JsonObject message;
         try { message = AgentMcpEndpoint.parseClientFrame(line); }
         catch (RuntimeException invalid) { return Async.failed(invalid); }
+        return send(channel, message, admission);
+    }
+
+    private Async<Void> send(Channel channel, JsonObject source, AgentTransport.Admission admission) {
+        if (!channel.live() || admission == null || !admission.current()) return Async.failed(new AgentTransport.Stale());
+        String selectedMethod = string(source, "method");
+        if (!selectedMethod.equals("session/prompt") && !AgentMcpEndpoint.fits(source, AgentMcpEndpoint.MAX_MESSAGE_BYTES)) {
+            return Async.failed(new IllegalArgumentException("ACP Message Exceeds Structural Bounds"));
+        }
+        JsonObject message = source.deepCopy();
         String method = string(message, "method");
         if ("initialize".equals(method)) return initialize(channel, message, admission);
         if (lifecycle(method)) {
@@ -232,13 +242,13 @@ final class AgentProcessPool implements AutoCloseable {
         }
         boolean shared = "initialize".equals(string(message, "method"));
         AgentTransport.Admission admitted = shared ? new AgentTransport.Admission(authority.capture(), () -> !closed)
-                : new AgentTransport.Admission(frame.admission().authority(), () -> !closed && !channel.closed && frame.admission().identity().getAsBoolean());
+                : new AgentTransport.Admission(frame.admission().authority(), () -> !closed && !channel.closed && frame.admission().identity().getAsBoolean(), frame.admission()::authority);
         String requestId = message.has("method") && message.has("id") ? message.get("id").getAsString() : "";
         if (destination == null) {
             frame.completion().fail(new AgentTransport.Stale());
             return frame.completion();
         }
-        destination.send(message.toString(), admitted).whenComplete((ignored, failure) -> {
+        destination.send(message, admitted).whenComplete((ignored, failure) -> {
             if (failure == null) frame.completion().complete(null);
             else {
                 synchronized (this) {
@@ -403,6 +413,7 @@ final class AgentProcessPool implements AutoCloseable {
         }
         @Override public Async<Void> send(String message) { return Async.failed(new AgentTransport.Stale()); }
         @Override public Async<Void> send(String message, AgentTransport.Admission admission) { return AgentProcessPool.this.send(this, message, admission); }
+        @Override public Async<Void> send(JsonObject message, AgentTransport.Admission admission) { return AgentProcessPool.this.send(this, message, admission); }
         private void deliver(JsonObject message) {
             Consumer<String> listener;
             synchronized (AgentProcessPool.this) { listener = closed ? null : receive; }

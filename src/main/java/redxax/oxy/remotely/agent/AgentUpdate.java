@@ -160,9 +160,13 @@ public record AgentUpdate(long sequence, long generation, String type, String te
             } else text = "Agent Content: " + string(block, "type");
         } else text = string(body, "title");
         AgentUpdate value = value(generation, type, text, string(body, "toolCallId"), string(body, "status"));
+        boolean tool = "tool_call".equals(type) || "tool_call_update".equals(type);
+        JsonElement duration = tool ? event.get("_restudio_toolElapsedMillis") : null;
+        long elapsed = duration instanceof JsonPrimitive number && number.isNumber() ? Math.max(0, number.getAsLong()) : 0;
         return new AgentUpdate(value.sequence(), generation, value.type(), value.text(), value.toolCallId(), value.status(), value.truncated() || projected, stream(type) && body.get("content").isJsonObject()
                 && "text".equals(string(body.getAsJsonObject("content"), "type"))
-                ? new Payload("", "", "", string(body, "messageId"), List.of(), List.of(), new NullValue(), new NullValue(), new NullValue(), 0) : payload(body));
+                ? new Payload("", "", "", string(body, "messageId"), List.of(), List.of(), new NullValue(), new NullValue(), new NullValue(), 0)
+                : payload(body, !tool), 0, elapsed);
     }
 
     static AgentUpdate result(long generation, JsonObject response, Throwable failure) {
@@ -172,7 +176,7 @@ public record AgentUpdate(long sequence, long generation, String type, String te
             return notice(generation, "Agent Prompt Result Truncated: Result Exceeds Size Or Structure Limits");
         }
         AgentUpdate value = value(generation, "prompt_result", "", "", string(response, "stopReason"));
-        return new AgentUpdate(0, generation, value.type(), value.text(), "", value.status(), false, payload(response));
+        return new AgentUpdate(0, generation, value.type(), value.text(), "", value.status(), false, payload(response, true));
     }
 
     static JsonObject requireResult(JsonObject response) {
@@ -225,7 +229,7 @@ public record AgentUpdate(long sequence, long generation, String type, String te
     public static Payload toolCall(JsonObject body) {
         if (body == null) throw new IllegalArgumentException("Agent Tool Call Is Missing");
         if (body.has(PROJECTION) || !fits(body, 0, new int[]{MAX_BYTES, MAX_NODES})) throw new OutputOverflow();
-        return payload(body);
+        return payload(body, true);
     }
 
     public static JsonObject display(JsonObject body) {
@@ -346,7 +350,7 @@ public record AgentUpdate(long sequence, long generation, String type, String te
         }
     }
 
-    private static Payload payload(JsonObject body) {
+    private static Payload payload(JsonObject body, boolean full) {
         List<Block> blocks = new ArrayList<>();
         JsonElement content = body.get("content");
         if (content != null && content.isJsonObject()) blocks.add(block(content.getAsJsonObject()));
@@ -365,7 +369,8 @@ public record AgentUpdate(long sequence, long generation, String type, String te
             }
         }
         return new Payload(string(body, "title"), string(body, "kind"), string(body, "name"), string(body, "messageId"),
-                blocks, locations, immutable(body.get("rawInput")), immutable(body.get("rawOutput")), immutable(body), body.toString().length());
+                blocks, locations, immutable(body.get("rawInput")), immutable(body.get("rawOutput")),
+                full ? immutable(body) : new NullValue(), body.toString().length());
     }
 
     private static Block block(JsonObject item) {
@@ -595,7 +600,7 @@ public record AgentUpdate(long sequence, long generation, String type, String te
         return new AgentUpdate(sequence, generation, type, text, string(value, "toolCallId"), string(value, "status"), value.get("truncated").getAsBoolean(), restored, turnId, elapsedMillis);
     }
 
-    private static JsonElement json(Value value) {
+    static JsonElement json(Value value) {
         if (value instanceof ObjectValue object) {
             JsonObject result = new JsonObject();
             object.fields().forEach((key, item) -> result.add(key, json(item)));

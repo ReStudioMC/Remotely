@@ -2,12 +2,12 @@ package redxax.oxy.remotely.host;
 
 import redxax.oxy.remotely.agent.transport.AgentMcpEndpoint;
 import redxax.oxy.remotely.agent.transport.AgentTransport;
+import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.process.ContainedProcess;
 import restudio.rescreen.platform.Async;
 
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -17,6 +17,8 @@ import java.util.function.Consumer;
 final class DesktopAgentDuplex implements AgentTransport.Duplex {
     private final ContainedProcess process;
     private final ArrayBlockingQueue<Write> writes = new ArrayBlockingQueue<>(16);
+    private static final int MAX_WRITE_BYTES = 64 * 1024 * 1024;
+    private long writeBytes;
     private boolean started;
     private volatile boolean closed;
     private Consumer<Throwable> onClosed;
@@ -51,18 +53,24 @@ final class DesktopAgentDuplex implements AgentTransport.Duplex {
 
     @Override
     public Async<Void> send(String message, AgentTransport.Admission admission) {
+        try { return send(AgentMcpEndpoint.clientFrame(AgentMcpEndpoint.parseClientFrame(message)), admission); }
+        catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
+    @Override
+    public Async<Void> send(AgentMcpEndpoint.ClientFrame message, AgentTransport.Admission admission) {
         if (admission == null || !admission.current()) return Async.failed(new AgentTransport.Stale());
-        if (!AgentMcpEndpoint.fitsLine(message, AgentMcpEndpoint.MAX_MESSAGE_BYTES)) {
-            return Async.failed(new IllegalArgumentException("ACP Message Exceeds Framing Bounds"));
-        }
-        byte[] bytes = (message + "\n").getBytes(StandardCharsets.UTF_8);
         Async<Void> result = Async.pending();
-        Write write = new Write(bytes, result, admission);
+        Write write = new Write(message, result, admission);
         result.onCancel(() -> write.cancelled = true);
+        AuthorityFence.Stamp selected;
+        try { selected = admission.authority(); }
+        catch (RuntimeException unavailable) { return Async.failed(unavailable); }
         synchronized (this) {
             if (closed || !started) return Async.failed(new IllegalStateException("Agent Process Is Unavailable"));
-            if (!admission.current()) return Async.failed(new AgentTransport.Stale());
-            if (!writes.offer(write)) return Async.failed(new IllegalStateException("ACP Write Queue Is Full"));
+            if (!selected.current()) return Async.failed(new AgentTransport.Stale());
+            if (writeBytes + message.size() > MAX_WRITE_BYTES || !writes.offer(write)) return Async.failed(new IllegalStateException("ACP Write Queue Is Full"));
+            writeBytes += message.size();
         }
         return result;
     }
@@ -75,25 +83,34 @@ final class DesktopAgentDuplex implements AgentTransport.Duplex {
                 active = writes.poll(1, TimeUnit.SECONDS);
                 if (active == null) continue;
                 Write frame = active;
-                AgentTransport.Admission dispatch = new AgentTransport.Admission(frame.admission.authority(),
-                        () -> !closed && !frame.cancelled && frame.admission.identity().getAsBoolean());
-                try { dispatch.admit(); }
+                try {
+                    AgentTransport.Admission dispatch = new AgentTransport.Admission(frame.admission.authority(),
+                            () -> !closed && !frame.cancelled && frame.admission.identity().getAsBoolean(), frame.admission::authority);
+                    dispatch.admit();
+                }
                 catch (AgentTransport.Stale stale) {
-                    frame.result.fail(stale);
+                    release(frame);
                     active = null;
+                    frame.result.fail(stale);
                     continue;
                 }
-                output.write(frame.bytes);
+                frame.message.writeTo(output);
                 output.flush();
-                active.result.complete(null);
+                release(frame);
                 active = null;
+                frame.result.complete(null);
             }
         } catch (Throwable ignored) {
         } finally {
-            if (active != null) active.result.fail(new IllegalStateException("ACP Writer Stopped"));
+            if (active != null) {
+                release(active);
+                active.result.fail(new IllegalStateException("ACP Writer Stopped"));
+            }
             stop(new IllegalStateException("ACP Writer Stopped"));
         }
     }
+
+    private synchronized void release(Write write) { writeBytes -= write.message.size(); }
 
     private void stop(Throwable failure) {
         List<Write> remaining = new ArrayList<>();
@@ -102,6 +119,7 @@ final class DesktopAgentDuplex implements AgentTransport.Duplex {
             if (closed) return;
             closed = true;
             writes.drainTo(remaining);
+            for (Write write : remaining) writeBytes -= write.message.size();
             listener = failure == null ? null : onClosed;
         }
         try { process.close(); }
@@ -117,13 +135,13 @@ final class DesktopAgentDuplex implements AgentTransport.Duplex {
     public void close() { stop(null); }
 
     private static final class Write {
-        private final byte[] bytes;
+        private final AgentMcpEndpoint.ClientFrame message;
         private final Async<Void> result;
         private final AgentTransport.Admission admission;
         private volatile boolean cancelled;
 
-        private Write(byte[] bytes, Async<Void> result, AgentTransport.Admission admission) {
-            this.bytes = bytes;
+        private Write(AgentMcpEndpoint.ClientFrame message, Async<Void> result, AgentTransport.Admission admission) {
+            this.message = message;
             this.result = result;
             this.admission = admission;
         }
