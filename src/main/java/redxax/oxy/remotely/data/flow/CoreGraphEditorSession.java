@@ -70,6 +70,7 @@ public final class CoreGraphEditorSession {
     private long baseRevision;
     private long mutationVersion;
     private long baselineMutationVersion;
+    private ContentHash baselineChecksum;
     private final ArrayList<State> history = new ArrayList<>();
     private int historyCursor;
 
@@ -168,7 +169,7 @@ public final class CoreGraphEditorSession {
         baselineGraph = graph;
         baselineSource = null;
         baseRevision = graph.revision();
-        history.add(new State(graph, null, mutationVersion));
+        resetHistory();
     }
 
     private CoreGraphEditorSession(FunctionSourceDocument baseline, ContentHash activeAuthoringChecksum,
@@ -187,7 +188,7 @@ public final class CoreGraphEditorSession {
         baselineSource = source;
         baselineGraph = null;
         baseRevision = source.graph().revision();
-        history.add(new State(null, source, mutationVersion));
+        resetHistory();
     }
 
     private CoreGraphEditorSession(AuthoringTemplatePayload payload, ContentHash activeAuthoringChecksum,
@@ -220,7 +221,7 @@ public final class CoreGraphEditorSession {
         this.editCapabilities = immutableCapabilities(editCapabilities);
         this.templateUnknown = immutableUnknown(payload.unknown());
         baseRevision = currentGraph().revision();
-        history.add(currentState());
+        resetHistory();
     }
 
     public static CoreGraphEditorSession fromTemplate(AuthoringTemplatePayload payload) {
@@ -398,7 +399,7 @@ public final class CoreGraphEditorSession {
     }
 
     public synchronized ContentHash checksum() {
-        return kind == Kind.GRAPH ? graph.checksum() : source.checksum();
+        return history.get(historyCursor).checksum();
     }
 
     public synchronized ContentHash canonicalChecksum() {
@@ -406,7 +407,7 @@ public final class CoreGraphEditorSession {
     }
 
     public synchronized boolean dirty() {
-        return mutationVersion != baselineMutationVersion;
+        return mutationVersion != baselineMutationVersion && !history.get(historyCursor).checksum().equals(baselineChecksum);
     }
 
     public synchronized boolean isDirty() {
@@ -1155,22 +1156,26 @@ public final class CoreGraphEditorSession {
     }
 
     private void resetHistory() {
+        State current = currentState();
         baselineMutationVersion = mutationVersion;
+        baselineChecksum = current.checksum();
         history.clear();
-        history.add(currentState());
+        history.add(current);
         historyCursor = 0;
     }
 
     private void resetHistory(State authoritative, State current) {
         long authoritativeVersion = Math.incrementExact(mutationVersion);
         baselineMutationVersion = authoritativeVersion;
+        baselineChecksum = authoritative.checksum();
         history.clear();
-        history.add(new State(authoritative.graph(), authoritative.source(), authoritativeVersion));
+        history.add(new State(authoritative.graph(), authoritative.source(), authoritativeVersion, authoritative.checksum()));
         if (!samePayload(authoritative, current)) {
             mutationVersion = Math.incrementExact(authoritativeVersion);
-            history.add(new State(current.graph(), current.source(), mutationVersion));
+            history.add(new State(current.graph(), current.source(), mutationVersion, current.checksum()));
         } else {
             mutationVersion = authoritativeVersion;
+            history.set(0, new State(current.graph(), current.source(), mutationVersion, current.checksum()));
         }
         historyCursor = history.size() - 1;
     }
@@ -1185,22 +1190,17 @@ public final class CoreGraphEditorSession {
     }
 
     private State currentState() {
-        return kind == Kind.GRAPH ? new State(graph, null, mutationVersion) : new State(null, source, mutationVersion);
+        if (!history.isEmpty()) {
+            State current = history.get(historyCursor);
+            if (current.graph() == graph && current.source() == source && current.mutationVersion() == mutationVersion) {
+                return current;
+            }
+        }
+        return new State(graph, source, mutationVersion);
     }
 
     private static boolean samePayload(State left, State right) {
-        if (left.graph() != null || right.graph() != null) {
-            if (left.graph() == null || right.graph() == null) {
-                return false;
-            }
-            return GraphDocumentCodec.INSTANCE.encode(left.graph()).canonicalText()
-                .equals(GraphDocumentCodec.INSTANCE.encode(right.graph()).canonicalText());
-        }
-        if (left.source() == null || right.source() == null) {
-            return false;
-        }
-        return FunctionSourceDocumentCodec.INSTANCE.encode(left.source()).canonicalText()
-            .equals(FunctionSourceDocumentCodec.INSTANCE.encode(right.source()).canonicalText());
+        return left.checksum().equals(right.checksum());
     }
 
     private GraphDocument currentGraph() {
@@ -1377,6 +1377,9 @@ public final class CoreGraphEditorSession {
         }
     }
 
-    private record State(GraphDocument graph, FunctionSourceDocument source, long mutationVersion) {
+    private record State(GraphDocument graph, FunctionSourceDocument source, long mutationVersion, ContentHash checksum) {
+        private State(GraphDocument graph, FunctionSourceDocument source, long mutationVersion) {
+            this(graph, source, mutationVersion, graph != null ? graph.checksum() : source.checksum());
+        }
     }
 }

@@ -446,6 +446,27 @@ final class CoreGraphEditorSessionTest {
     }
 
     @Test
+    void workspaceDiscardRestoresCleanContentThroughUndoAndRedo() {
+        GraphNode node = node("main", 0, 0, OpaqueData.empty());
+        GraphDocument baseline = graph(1, node, OpaqueData.empty());
+        CoreGraphEditorSession session = new CoreGraphEditorSession(baseline);
+        session.setNodePosition(node.instanceId(), 20, 30);
+        CoreWorkspaceDocument edited = new CoreWorkspaceDocument(session.graphDocument(), null);
+
+        assertTrue(session.applyWorkspaceEdit(CoreGraphEditorSession.prepareWorkspaceEdit(
+            edited, edited, new CoreWorkspaceDocument(baseline, null))));
+
+        assertEquals(baseline.canonicalJson(), session.graphDocument().canonicalJson());
+        assertFalse(session.dirty());
+        assertTrue(session.undo());
+        assertTrue(session.dirty());
+        assertTrue(session.redo());
+        assertFalse(session.dirty());
+        session.setNodePosition(node.instanceId(), 40, 50);
+        assertTrue(session.dirty());
+    }
+
+    @Test
     void preparedWorkspaceEditCannotOverwriteAnInterveningLocalEdit() {
         GraphNode node = node("main", 0, 0, OpaqueData.empty());
         GraphDocument baseline = graph(1, node, OpaqueData.empty());
