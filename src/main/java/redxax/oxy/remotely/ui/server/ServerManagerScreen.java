@@ -3237,6 +3237,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String account = accountKey(host.accountIdentity());
         String deletion = account + ":" + serverId(server);
         if (!deletingServers.add(deletion)) return Async.failed(new IllegalStateException("Server Deletion Is Already In Progress"));
+        Runnable closeDeletedTabs = host.captureDeletedServerTabs(server);
         Async<Void> result = Async.pending();
         playSound(Sound.DELETE);
         Notification notification = new Notification.Builder()
@@ -3259,6 +3260,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 result.fail(failure);
                 return;
             }
+            closeDeletedTabs.run();
             notification.update().message(permanent ? "Server Deleted" : "Moved To Trash").description(serverName(server)).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             boolean managed = isRestudioServer(server);
             if (managed) {

@@ -48,6 +48,7 @@ import restudio.rebase.restudio.api.ReStudioAdminClient;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.health.ServerHealth;
+import restudio.rebase.ui.session.FileTree;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -100,6 +101,25 @@ public interface ServerScreenHost {
         CollaborationGuestTarget guest = collaborationGuest(target);
         if (guest != null) return new StorageFiles(guest.files(), guest.files().initialPath());
         return new StorageFiles(RemoteFileSystemProvider.unavailable(), RemotePath.root());
+    }
+
+    default String serverTabKey(Object target) {
+        return CollaborationComposition.isGuest(target) ? "" : detailsTarget(target).id();
+    }
+
+    default Runnable captureDeletedServerTabs(ServerModels.ClientServerView server) {
+        String key = serverTabKey(server);
+        StorageFiles files = storageFiles(server);
+        FileTree tree = FileTree.capture(files.provider(), files.root());
+        AccountIdentity account = accountIdentity();
+        return () -> {
+            AccountIdentity current = accountIdentity();
+            if (account.authenticated() != current.authenticated() || !Objects.equals(account.subjectId(), current.subjectId())) return;
+            for (Screen screen : ScreenManager.getInstance().getOpenScreens()) {
+                if (screen instanceof ServerDetailsScreen details) details.closeDeletedServerTabs(this, key);
+                if (tree != null) tree.closeTabs(screen);
+            }
+        };
     }
 
     default RewindFeature rewindFeature(Object target) {

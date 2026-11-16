@@ -5263,7 +5263,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public StorageFiles storageFiles(Object target) {
         if (CollaborationComposition.isGuest(target)) return ServerScreenHost.super.storageFiles(target);
-        Instance instance = instance(target);
+        Instance instance = target instanceof ServerModels.ClientServerView server ? resolve(server) : instance(target);
         if (instance == null) return ServerScreenHost.super.storageFiles(target);
         String path = instance.getPath();
         RemotePath root = RemotePath.of(path == null || path.isBlank() ? "/" : path);
@@ -5274,6 +5274,23 @@ public final class DesktopServerHost implements ServerScreenHost {
                             .thenApply(StorageBreakdownIndex::fromStorageDirectory));
         }
         return new StorageFiles(FileExplorerProviders.forInstance(instance), root);
+    }
+
+    @Override
+    public String serverTabKey(Object target) {
+        if (CollaborationComposition.isGuest(target)) return "";
+        Instance instance = instance(target);
+        if (instance != null) {
+            String hostedId = restudioIdentifier(instance);
+            if (!hostedId.isBlank()) return "RESTUDIO:" + hostedId;
+            return desktopHostId(instance) + ":" + instance.getInstanceId();
+        }
+        if (target instanceof ServerModels.ClientServerView server) {
+            String id = restudioIdentifier(server);
+            if (id.isBlank()) return "";
+            return (isReStudioTarget(server) ? "RESTUDIO" : desktopHostId(server)) + ":" + id;
+        }
+        return ServerScreenHost.super.serverTabKey(target);
     }
 
     @Override
@@ -5505,6 +5522,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             unavailable(Action.DELETE_SERVER);
             return;
         }
+        Runnable closeDeletedTabs = captureDeletedServerTabs(server);
         Async<Void> deletion = isReStudioTarget(server) ? serverAction(server, "delete")
                 : JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance));
         deletion.whenComplete((ignored, failure) -> application().execute(() -> {
@@ -5512,6 +5530,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 application().notify("Server Delete Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
                 return;
             }
+            closeDeletedTabs.run();
             application().notify("Delete Server", "Server Deleted", ReSyncNotificationLevel.SUCCESS);
             client.openServerManager(current);
         }));

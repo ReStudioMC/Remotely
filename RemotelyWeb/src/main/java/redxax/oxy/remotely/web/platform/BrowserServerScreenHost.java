@@ -2799,6 +2799,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public void deleteServer(Screen current, ServerModels.ClientServerView server) {
         HostContext context = captureContext();
         if (!isCurrent(context)) return;
+        Runnable closeDeletedTabs = captureDeletedServerTabs(server);
         withCapability(server, "server.delete", () -> serverApi.deleteServer(serverId(server), server == null ? "" : server.name).whenComplete((ignored, failure) ->
                 execute(() -> {
                     if (!isCurrent(context)) return;
@@ -2808,6 +2809,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     }
                     ServerUiCapabilityProvider retiredCapabilities = capabilityProviders.remove(serverId(server));
                     if (retiredCapabilities != null) retiredCapabilities.invalidate();
+                    closeDeletedTabs.run();
                     application.notify("Server Deleted", "Server Deleted", ReSyncNotificationLevel.SUCCESS);
                     if (remotelyClient != null) remotelyClient.openServerManager(null);
                 })));

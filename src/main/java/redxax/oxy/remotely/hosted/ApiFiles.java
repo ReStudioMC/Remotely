@@ -199,6 +199,7 @@ public final class ApiFiles implements RemoteFileSystemProvider {
     @Override
     public String getMetadata(String key) {
         return switch (key) {
+            case "type" -> "RESTUDIO";
             case "serverName" -> server.name;
             case "virtualRoot" -> "/";
             case "serverId" -> serverId;

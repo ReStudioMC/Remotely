@@ -1771,12 +1771,21 @@ public final class ResourcePoolScreen extends ReScreen {
                     }
                     popup.hide();
                     deletingServers.add(serverId);
+                    ServerModels.ClientServerView target = new ServerModels.ClientServerView();
+                    target.identifier = serverId;
+                    target.name = name;
+                    target.backendType = "RESTUDIO";
+                    Runnable closeDeletedTabs = host().captureDeletedServerTabs(target);
                     Notification notice = operationNotice("Deleting Server", name);
                     remotelyClient.getApiClient().deleteServer(serverId, name).whenComplete((ignored, failure) ->
                             host().application().execute(() -> {
                                 deletingServers.remove(serverId);
-                                if (closed || !accountId.equals(controller.snapshot().accountId())) return;
+                                if (!accountId.equals(controller.snapshot().accountId()) || !accountId.equals(accountId())) {
+                                    notice.update().loading(false).autoSlideOut(true).commit();
+                                    return;
+                                }
                                 if (failure == null) {
+                                    closeDeletedTabs.run();
                                     notice.update().message("Server Deleted").description(name + " And Its Files Were Removed")
                                             .type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                                 } else {
@@ -1784,6 +1793,7 @@ public final class ResourcePoolScreen extends ReScreen {
                                             .description(ResourcePoolController.message(failure)).cause(failure).type(Notification.Type.ERROR)
                                             .loading(false).autoSlideOut(true).commit();
                                 }
+                                if (closed) return;
                                 controller.refresh();
                                 loadServerNames(accountId);
                             }));

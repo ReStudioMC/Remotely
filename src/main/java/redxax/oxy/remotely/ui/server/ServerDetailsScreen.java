@@ -93,7 +93,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private final RemotelyClient remotelyClient;
     private ServerScreenHost cachedServerHost;
     private final Object parent;
-    private final Object initialInstanceToOpen;
+    private Object initialInstanceToOpen;
     private String collaborationInitialView = "";
     private Object collaborationInitialTarget;
     private BooleanSupplier collaborationInitialCurrent = () -> true;
@@ -1916,7 +1916,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         syncTabStoreFromTabs();
         if (tabs().getTabs().isEmpty()) {
             screenHost().application().execute(() -> {
-                if (!closed && tabs().getTabs().isEmpty()) closeScreen();
+                if (closed || !tabs().getTabs().isEmpty()) return;
+                ScreenManager screens = ScreenManager.getInstance();
+                if (isDesktopWindow() || screens.isScreenActive(this)) closeScreen();
+                else screens.discardHistoryScreen(this);
             });
         }
         else {
@@ -2616,6 +2619,24 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     || development != null && (sameInstance(development.remote, instanceToClose) || sameInstance(development.local, instanceToClose)))) {
                 tabs().removeTab(i);
                 return;
+            }
+        }
+    }
+
+    void closeDeletedServerTabs(ServerScreenHost host, String key) {
+        if (closed || tabsManager == null || backgroundLifecycleOwner || key.isBlank() || screenHost() != host) return;
+        if (key.equals(host.serverTabKey(initialInstanceToOpen))) {
+            initialInstanceToOpen = null;
+            openDevelopmentOnStart = false;
+        }
+        List<TabsManager.Tab> open = tabs().getTabs();
+        for (int index = open.size() - 1; index >= 0; index--) {
+            TabContext context = tabContexts.get(open.get(index));
+            if (context == null) continue;
+            DevelopmentTabState development = developmentTabs.get(context);
+            if (key.equals(host.serverTabKey(context.instance)) || development != null
+                    && (key.equals(host.serverTabKey(development.remote)) || key.equals(host.serverTabKey(development.local)))) {
+                tabs().removeTabConfirmed(index);
             }
         }
     }
