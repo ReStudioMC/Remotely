@@ -101,7 +101,7 @@ public class StudioPanel {
         int bottomReserve = bottomReserve();
         int panelHeight = Math.max(120, screen.getHeight() - top - bottomReserve);
         state.width(currentWidth());
-        sidePanel.y(top).height(panelHeight).width(state.width());
+        sidePanel.y(top).height(panelHeight);
         return this;
     }
 

@@ -292,7 +292,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         toolbar.entranceAnimationEnabled = false;
         toolbar.setCollaborationEnabled(false);
         panel = screen.createSidePanel("assistant").right().collapsible("Regen").inputPriority(true)
-                .minWidth(MIN_WIDTH).width(MIN_WIDTH).maxWidthRatio(65).relativeWidth()
+                .minWidth(MIN_WIDTH).width(MIN_WIDTH).maxWidthRatio(65)
                 .toolbar(toolbar).padding(6).gap(0).scrolling(false).layout(new ManagedLayout() {
                     @Override public void layout(Container container) {
                         allocate(container);
