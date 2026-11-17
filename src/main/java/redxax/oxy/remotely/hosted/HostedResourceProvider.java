@@ -453,6 +453,7 @@ public class HostedResourceProvider implements ResourceContainerProvider {
         ResourceContainerItem resource = new ResourceContainerItem(null, type, filename, source.enabled());
         resource.path(path);
         resource.setFileHash(source.hash());
+        resource.setFileTimes(source.createdAt(), source.mtime());
         if (metadata == null) metadata = rememberedMetadata(path);
         if (metadata != null) {
             resource.setName(metadata.name() == null || metadata.name().isBlank() ? filename : metadata.name());

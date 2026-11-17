@@ -3840,6 +3840,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         result.title = BrowserJson.string(value, "title");
         result.iconUrl = first(value, "iconUrl", "icon_url");
         result.pageUrl = first(value, "pageUrl", "page_url");
+        result.createdAt = first(value, "createdAt", "created_at");
         result.modifiedAt = first(value, "modifiedAt", "modified_at");
         return result;
     }

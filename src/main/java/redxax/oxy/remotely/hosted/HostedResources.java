@@ -579,7 +579,7 @@ public class HostedResources implements ResourceBrowserContext {
         cache.preferredProvider = stamp;
         if (preferenceChanged) cache.indexedResources = cache.indexedResources.stream().map(entry ->
                 new ResourceIndexOrchestrator.ResolvedEntry(entry.directoryPath(), entry.fileName(), entry.size(), entry.mtime(), entry.enabled(),
-                        entry.hash(), entry.murmur2(), null)).toList();
+                        entry.hash(), entry.murmur2(), null, entry.createdAt())).toList();
         long generation = ++cache.resourceIndexGeneration;
         cancel(cache.canonicalResourceRequest);
         cancel(cache.resourceDirectoriesRequest);
@@ -655,12 +655,12 @@ public class HostedResources implements ResourceBrowserContext {
                     List<ResourceIndexOrchestrator.Entry> mapped = ResourceIndexEntries.fromFiles(directory, entries).stream()
                             .map(entry -> autoIdentification() || maintainingIndex ? ResourceIndexEntries.forIdentification(entry) : entry).map(entry -> {
                         ResourceIndexOrchestrator.ResolvedEntry physical = new ResourceIndexOrchestrator.ResolvedEntry(entry.directoryPath(), entry.fileName(),
-                                entry.size(), entry.mtime(), entry.enabled(), entry.hash(), entry.murmur2(), entry.metadata());
+                                entry.size(), entry.mtime(), entry.enabled(), entry.hash(), entry.murmur2(), entry.metadata(), entry.createdAt());
                         ResourceIndexOrchestrator.ResolvedEntry retained = retainMetadata(previous.get(physical.path()), physical);
                         ResourceIndexOrchestrator.ResolvedMetadata metadata = retained.metadata();
                         if (metadata != null && "Identification Failed".equals(metadata.status())) metadata = entry.metadata();
                         return new ResourceIndexOrchestrator.Entry(entry.directoryPath(), entry.fileName(), entry.size(), entry.mtime(), entry.enabled(),
-                                retained.hash(), retained.murmur2(), metadata);
+                                retained.hash(), retained.murmur2(), metadata, entry.createdAt());
                     }).toList();
                     cache.resourceDirectorySnapshots.put(directory, mapped);
                     recordResourceFailure(directory, null);
@@ -803,7 +803,7 @@ public class HostedResources implements ResourceBrowserContext {
         Async<Void> request = canonicalResourceInventory(true).thenCompose(inventory -> {
             if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
             List<ResourceIndexOrchestrator.Entry> files = inventory.entries().stream().map(entry -> new ResourceIndexOrchestrator.Entry(
-                    entry.directoryPath(), entry.fileName(), entry.size(), entry.mtime(), entry.enabled(), entry.hash(), entry.murmur2())).toList();
+                    entry.directoryPath(), entry.fileName(), entry.size(), entry.mtime(), entry.enabled(), entry.hash(), entry.murmur2(), null, entry.createdAt())).toList();
             return request(fence, () -> identifier.maintain(files, purge, remoteHost.scheduler())).thenCompose(ignored -> {
                 if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
                 return hydrateResources(cache.canonicalResourceResult, fence, cache, cache.resourceIndexGeneration).thenCompose(result ->
@@ -832,7 +832,8 @@ public class HostedResources implements ResourceBrowserContext {
                                                                   ResourceIndexOrchestrator.ResolvedEntry current) {
         if (current.metadata() != null && current.metadata().status() != null && !current.metadata().status().isBlank()) return current;
         if (previous == null || !previous.path().equals(current.path()) || previous.size() != current.size()
-                || previous.mtime() != current.mtime()) return current;
+                || previous.mtime() != current.mtime()
+                || previous.createdAt() > 0 && current.createdAt() > 0 && previous.createdAt() != current.createdAt()) return current;
         if (current.hash() != null && !current.hash().isBlank()
                 && !normalizeHash(current.hash()).equals(normalizeHash(previous.hash()))) return current;
         if (current.murmur2() != null && !current.murmur2().equals(previous.murmur2())) return current;
@@ -842,7 +843,7 @@ public class HostedResources implements ResourceBrowserContext {
         Long murmur2 = current.murmur2() == null ? previous.murmur2() : current.murmur2();
         ResourceIndexOrchestrator.ResolvedMetadata metadata = current.metadata() == null ? previous.metadata() : current.metadata();
         return new ResourceIndexOrchestrator.ResolvedEntry(current.directoryPath(), current.fileName(), current.size(),
-                current.mtime(), current.enabled(), hash, murmur2, metadata);
+                current.mtime(), current.enabled(), hash, murmur2, metadata, current.createdAt());
     }
 
     private String preferredProvider() {
@@ -2295,7 +2296,7 @@ public class HostedResources implements ResourceBrowserContext {
         cache.indexedResources = cache.indexedResources.stream().map(entry -> entry.equals(previous) ? updated : entry).toList();
         cache.resourceDirectorySnapshots.computeIfPresent(previous.directoryPath(), (directory, entries) -> entries.stream().map(entry ->
                 entry.fileName().equals(previous.fileName()) ? new ResourceIndexOrchestrator.Entry(entry.directoryPath(), filename,
-                        entry.size(), entry.mtime(), resource.isEnabled(), entry.hash(), entry.murmur2(), entry.metadata()) : entry).toList());
+                        entry.size(), entry.mtime(), resource.isEnabled(), entry.hash(), entry.murmur2(), entry.metadata(), entry.createdAt()) : entry).toList());
         Map<String, String> failures = cache.canonicalResourceResult == null ? Map.of() : cache.canonicalResourceResult.failures();
         cache.canonicalResourceResult = new ResourceIndexOrchestrator.Result(cache.indexedResources, failures);
         cache.canonicalResourceRequest = Async.completed(cache.canonicalResourceResult);
@@ -2311,7 +2312,7 @@ public class HostedResources implements ResourceBrowserContext {
         if (metadata != null && (!Objects.equals(metadata.provider(), resource.getProviderName())
                 || !Objects.equals(metadata.projectId(), resource.getProjectId()) || !Objects.equals(metadata.versionId(), resource.getVersionId()))) return null;
         return new ResourceIndexOrchestrator.ResolvedEntry(previous.directoryPath(), target.substring(target.lastIndexOf('/') + 1),
-                previous.size(), previous.mtime(), resource.isEnabled(), previous.hash(), previous.murmur2(), metadata);
+                previous.size(), previous.mtime(), resource.isEnabled(), previous.hash(), previous.murmur2(), metadata, previous.createdAt());
     }
 
     private static void clearDataCache(ResourceDataCache cache) {
