@@ -186,54 +186,46 @@ public class HostedResourceProvider implements ResourceContainerProvider {
     @Override
     public Async<Map<String, OnlineResourceVersion>> checkUpdates(List<ResourceContainerItem> resources,
                                                                   BiConsumer<Integer, Integer> progress) {
-        Map<String, OnlineResourceVersion> updates = new LinkedHashMap<>();
-        List<ResourceContainerItem> values = resources == null ? List.of() : resources;
-        for (int index = 0; index < values.size(); index++) {
-            ResourceContainerItem resource = values.get(index);
-            if (resource != null && resource.availableUpdate != null) {
-                updates.put(ResourceContainerItem.key(resource), resource.availableUpdate);
-            }
-            if (progress != null) progress.accept(index + 1, values.size());
-        }
-        return Async.completed(updates);
+        return checkUpdateResult(resources, progress).thenApply(UpdateCheck::updates);
+    }
+
+    @Override
+    public Async<UpdateCheck> checkUpdateResult(List<ResourceContainerItem> resources, BiConsumer<Integer, Integer> progress) {
+        List<ResourceContainerUpdate.Source> selected = resources == null ? List.of()
+                : resources.stream().filter(Objects::nonNull).map(ResourceContainerUpdate.Source::of).toList();
+        return resourceContext.checkUpdates(selected, progress);
     }
 
     @Override
     public Async<OnlineResourceVersion> checkUpdate(ResourceContainerItem resource) {
-        return Async.completed(resource == null ? null : resource.availableUpdate);
+        if (resource == null) return Async.completed(null);
+        ResourceContainerUpdate.Source source = ResourceContainerUpdate.Source.of(resource);
+        return resourceContext.checkUpdates(List.of(source), null).thenApply(result -> {
+            if (result.unchecked() > 0) throw new IllegalStateException(result.warning().isBlank() ? "The Resource Could Not Be Checked" : result.warning());
+            return result.updates().get(source.file().updateKey());
+        });
     }
 
     @Override
     public Async<Void> update(ResourceContainerItem resource, OnlineResourceVersion version,
                               BiConsumer<Long, Long> progress, Runnable refreshed, boolean backup) {
-        ResourceMarketplaceProvider.Card card = card(resource);
-        if (card == null || !resourceContext.supports(ResourceMarketplaceProvider.Action.UPDATE, card)) {
-            return failed("Resource Update Is Unavailable");
-        }
-        Async<Void> prepared = backup ? resourceContext.createResourceBackup("Pre-Update backup | " + resource.getName())
-                : Async.completed(null);
-        return prepared.thenCompose(ignored -> resourceContext.action(ResourceMarketplaceProvider.Action.UPDATE, card,
-                version == null ? null : ResourceMarketplaceProviderAdapter.version(version), refreshed));
+        if (resource == null) return failed("Resource Update Is Unavailable");
+        return updateAll(List.of(new ResourceContainerUpdate(resource, version)),
+                progress == null ? null : (status, percentage) -> progress.accept((long) percentage, 100L), refreshed, backup);
+    }
+
+    @Override
+    public Async<Void> update(ResourceContainerItem resource, OnlineResourceVersion version, BiConsumer<Long, Long> progress,
+                              Runnable refreshed, boolean backup, boolean repair, BiConsumer<String, Integer> status) {
+        if (repair) return failed("Dependency Repair During Updates Is Unavailable");
+        if (resource == null) return failed("Resource Update Is Unavailable");
+        return updateAll(List.of(new ResourceContainerUpdate(resource, version)), status, refreshed, backup);
     }
 
     @Override
     public Async<Void> updateAll(List<ResourceContainerUpdate> updates, BiConsumer<String, Integer> progress,
                                  Runnable refreshed, boolean backup) {
-        List<ResourceContainerUpdate> values = updates == null ? List.of() : updates;
-        if (values.isEmpty()) return Async.completed(null);
-        Async<Void> result = backup ? resourceContext.createResourceBackup("Pre-Update backup for " + values.size() + " resources")
-                : Async.completed(null);
-        for (int index = 0; index < values.size(); index++) {
-            ResourceContainerUpdate update = values.get(index);
-            int percentage = values.isEmpty() ? 100 : (index + 1) * 100 / values.size();
-            result = result.thenCompose(ignored -> update(update.resource, update.newVersion, null, null, false))
-                    .thenRun(() -> {
-                        if (progress != null) progress.accept("Updating " + update.resource.getName(), percentage);
-                    });
-        }
-        return result.thenRun(() -> {
-            if (refreshed != null) refreshed.run();
-        });
+        return resourceContext.updateRows(updates == null ? List.of() : List.copyOf(updates), backup, progress, refreshed);
     }
 
     @Override

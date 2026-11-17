@@ -4,10 +4,13 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
+import restudio.rebase.ui.screens.resources.ResourceContainerUpdate;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.feature.BackupCreation;
 import restudio.rebase.backend.feature.BackupOperations;
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.RemotelyCapabilityException;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.GalleryMediaProvider;
@@ -19,6 +22,9 @@ import restudio.rebase.resource.ResourceIndexEntries;
 import restudio.rebase.resource.ResourceIndexRequests;
 import restudio.rebase.resource.ResourceType;
 import restudio.rebase.resource.ResourceUpdatePolicy;
+import restudio.rebase.resource.ResourceUpdateBatch;
+import restudio.rebase.resource.ResourceReleaseSelection;
+import restudio.rebase.resource.UpdatePolicy;
 import restudio.rebase.resource.WorldArchiveInstaller;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
@@ -54,6 +60,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -63,6 +70,7 @@ public class HostedResources implements ResourceBrowserContext {
 
     private static final int RESOURCE_SEARCH_SCAN_PAGES = 2;
     private static final int HASH_BATCH_SIZE = 64;
+    private static final long HOSTED_UPDATE_HASH_LIMIT = 128L * 1024L * 1024L;
     private final ResourceMarketplaceProviderAdapter marketplace;
     private final HostedResourceApi api;
     private final ServerUiCapabilityProvider serverCapabilities;
@@ -77,8 +85,8 @@ public class HostedResources implements ResourceBrowserContext {
     private ResourceContainerProvider dependencyProvider;
     private final ResourceIdentifier identifier;
     private boolean maintainingIndex;
-    private Async<Void> indexMaintenance;
-    private Async<Void> resourceUpdate;
+    private Async<ResourceIndexOrchestrator.Result> indexMaintenance;
+    private volatile Async<Void> resourceUpdate;
     private boolean discoveringUpdates;
     private boolean updateDiscoveryCompleted;
     private boolean updateDiscoveryFailed;
@@ -87,7 +95,7 @@ public class HostedResources implements ResourceBrowserContext {
     private final List<Consumer<CanonicalResourceInventory>> canonicalInventoryListeners = new ArrayList<>();
     private final Map<String, HostedResourceApi.HostedModpackCapabilities> modpackCapabilities = new LinkedHashMap<>();
     private final ResourceTasks scheduler;
-    private final Set<Async<Void>> resourceBackups = new LinkedHashSet<>();
+    private final Set<Async<ServerModels.Backup>> resourceBackups = new LinkedHashSet<>();
     private final Set<Async<HostedResourceApi.HostedModpackJob>> modpackObservers = new LinkedHashSet<>();
     private final Set<Async<RemotePath>> worldObservers = new LinkedHashSet<>();
     private TaskScheduler.ScheduledTask pendingResourceNotification;
@@ -249,7 +257,8 @@ public class HostedResources implements ResourceBrowserContext {
         if (!ensureDataCache()) return false;
         return action != null && resource != null && switch (action) {
             case INSTALL -> creationModpack(resource) || installSupported(resource);
-            case UPDATE -> capabilitiesAvailable("files.read", "files.list", "files.pull", "files.delete") && hasUpdate(resource);
+            case UPDATE -> capabilitiesAvailable("files.read", "files.list", "files.pull", "files.rename", "files.delete")
+                    && canonicalResources(resource).size() == 1 && hasUpdate(resource);
             case DELETE -> capabilitiesAvailable("files.read", "files.list", "files.delete") && hasInstalled(resource);
             case CHANGE_MODPACK -> api != null && hasInstance() && ResourceType.MODPACK == ResourceType.getTypeFromString(resource.type());
             case OPEN, SELECT -> true;
@@ -504,7 +513,7 @@ public class HostedResources implements ResourceBrowserContext {
         discoveringUpdates = true;
         updateDiscoveryCompleted = false;
         updateDiscoveryFailed = false;
-        Async<Void> discovery = maintainIndex(false, false);
+        Async<Void> discovery = requireComplete(maintainIndex(false, false));
         OperationFence fence = captureFence();
         ResourceDataCache cache = dataCache;
         long generation = cache.resourceIndexGeneration;
@@ -543,6 +552,56 @@ public class HostedResources implements ResourceBrowserContext {
         for (ResourceType type : ResourceType.values()) if (Objects.equals(name, type.getDirectoryName())) return type;
         OnlineResourceVersion update = resource.metadata().availableUpdate();
         return update == null ? null : ResourceType.getTypeFromString(update.projectType);
+    }
+
+    Async<ResourceContainerProvider.UpdateCheck> checkUpdates(List<ResourceContainerUpdate.Source> selected,
+                                                               BiConsumer<Integer, Integer> progress) {
+        if (selected.isEmpty()) return Async.completed(new ResourceContainerProvider.UpdateCheck(Map.of(), 0, ""));
+        if (isQuickUpdateBusy()) return Async.failed(new IllegalStateException("A Resource Update Is Already Running"));
+        Async<ResourceIndexOrchestrator.Result> discovery = maintainIndex(false, false);
+        OperationFence fence = captureFence();
+        ResourceDataCache cache = dataCache;
+        long generation = cache.resourceIndexGeneration;
+        return view(discovery).thenApply(result -> {
+            if (!isInventoryCurrent(fence, cache, generation)) throw new Async.Cancellation();
+            Map<String, OnlineResourceVersion> updates = new LinkedHashMap<>();
+            Map<String, ResourceIndexOrchestrator.ResolvedEntry> entries = new LinkedHashMap<>();
+            result.resources().forEach(entry -> entries.put(entry.path(), entry));
+            int completed = 0;
+            int unchecked = 0;
+            for (ResourceContainerUpdate.Source source : selected) {
+                ResourceIndexOrchestrator.ResolvedEntry entry = entries.get(source.file().path());
+                ResourceIndexOrchestrator.ResolvedMetadata metadata = entry == null ? null : entry.metadata();
+                if (!matches(source, entry) || metadata == null || metadata.provider() == null || metadata.projectId() == null
+                        || metadata.versionId() == null) {
+                    unchecked++;
+                } else if (metadata.availableUpdate() != null) {
+                    updates.put(source.file().updateKey(), metadata.availableUpdate());
+                } else if (result.failures().containsKey("provider:" + resourceKey(metadata.provider(), metadata.projectId()))) {
+                    unchecked++;
+                }
+                if (progress != null) progress.accept(++completed, selected.size());
+            }
+            String warning = result.failures().values().stream().distinct().limit(3).reduce((left, right) -> left + "\n" + right).orElse("");
+            return new ResourceContainerProvider.UpdateCheck(updates, unchecked, warning);
+        });
+    }
+
+    private static boolean matches(ResourceContainerUpdate.Source source, ResourceIndexOrchestrator.ResolvedEntry entry) {
+        if (entry == null || !source.file().matches(entry.path(), installedType(entry), entry.enabled(), entry.hash())) return false;
+        ResourceIndexOrchestrator.ResolvedMetadata metadata = entry.metadata();
+        return source.matchesMetadata(metadata == null ? null : metadata.provider(), metadata == null ? null : metadata.projectId(),
+                metadata == null ? null : metadata.versionId());
+    }
+
+    private Async<List<OnlineResourceVersion>> compatibleReleases(ResourceMarketplaceProvider.Card resource, OperationFence fence, boolean refresh) {
+        ResourceType type = ResourceType.getTypeFromString(resource.type());
+        String game = minecraftVersion();
+        List<String> loaders = providerLoaderTokens(type);
+        List<String> games = game == null || game.isBlank() ? List.of() : List.of(game);
+        return request(fence, () -> refresh ? marketplace.refreshReleases(resource, loaders, games, type)
+                : marketplace.releases(resource, loaders, games, type))
+                .thenApply(releases -> releases.stream().filter(release -> ResourceCompatibilityTokens.matches(release, loaders, game, type)).toList());
     }
 
     @Override
@@ -790,24 +849,30 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     public Async<Void> maintainIndex(boolean purge) {
-        return maintainIndex(purge, true);
+        return requireComplete(maintainIndex(purge, true));
     }
 
-    private Async<Void> maintainIndex(boolean purge, boolean retire) {
+    private static Async<Void> requireComplete(Async<ResourceIndexOrchestrator.Result> request) {
+        return request.thenApply(result -> {
+            if (!result.failures().isEmpty()) throw new IllegalStateException(String.join("\n", result.failures().values()));
+            return null;
+        });
+    }
+
+    private Async<ResourceIndexOrchestrator.Result> maintainIndex(boolean purge, boolean retire) {
         if (!ensureDataCache()) return staleOperation();
         if (indexMaintenance != null && !indexMaintenance.isDone()) return indexMaintenance;
         clearInventoryCache(retire);
         maintainingIndex = true;
         OperationFence fence = captureFence();
         ResourceDataCache cache = dataCache;
-        Async<Void> request = canonicalResourceInventory(true).thenCompose(inventory -> {
+        Async<ResourceIndexOrchestrator.Result> request = canonicalResourceInventory(true).thenCompose(inventory -> {
             if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
             List<ResourceIndexOrchestrator.Entry> files = inventory.entries().stream().map(entry -> new ResourceIndexOrchestrator.Entry(
                     entry.directoryPath(), entry.fileName(), entry.size(), entry.mtime(), entry.enabled(), entry.hash(), entry.murmur2(), null, entry.createdAt())).toList();
             return request(fence, () -> identifier.maintain(files, purge, remoteHost.scheduler())).thenCompose(ignored -> {
                 if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
-                return hydrateResources(cache.canonicalResourceResult, fence, cache, cache.resourceIndexGeneration).thenCompose(result ->
-                        result.failures().isEmpty() ? Async.completed(null) : Async.failed(new IllegalStateException(String.join("\n", result.failures().values()))));
+                return hydrateResources(cache.canonicalResourceResult, fence, cache, cache.resourceIndexGeneration);
             });
         });
         indexMaintenance = request;
@@ -940,23 +1005,20 @@ public class HostedResources implements ResourceBrowserContext {
             ResourceIndexMatch match = entry.getValue();
             sequence = sequence.thenCompose(ignored -> resolveProject(match, fence)
                     .thenApply(result -> {
-                        if (!policy.equals(ResourceUpdatePolicy.from(configStore))) throw new Async.Cancellation();
+                        requireUpdatePolicy(fence);
                         ResourceMarketplaceProvider.Details detail = result.details().value();
-                        List<ResourceMarketplaceProvider.Version> available = result.versions().value();
+                        List<OnlineResourceVersion> available = result.versions().value();
                         ResourceMarketplaceProvider.Card card = detail == null ? null : detail.card();
                         String typeValue = card == null || card.type() == null || card.type().isBlank()
                                 ? match.version().projectType : card.type();
                         ResourceType type = ResourceType.getTypeFromString(typeValue);
-                        ResourceMarketplaceProvider.Version latest = available == null ? null : available.stream()
-                                .filter(candidate -> matchesServer(candidate, type) && policy.allows(candidate.channel()))
-                                .max(Comparator.comparing(HostedResources::publishedAt))
-                                .orElse(null);
                         for (String key : projectKeys.getOrDefault(projectKey, List.of())) {
                             ResourceIndexMatch exact = matches.get(key);
-                            Instant installedAt = IsoTimes.parse(exact.version().datePublished);
-                            OnlineResourceVersion update = latest == null || Objects.equals(latest.id(), exact.version().id)
-                                    || installedAt != null && !publishedAt(latest).isAfter(installedAt)
-                                    ? null : latestVersion(latest, exact.version());
+                            OnlineResourceVersion installed = exact.version();
+                            List<OnlineResourceVersion> releases = withInstalledRelease(available, installed.id, installed);
+                            if (releases != available) marketplace.retainRelease(releaseCard(exact, card), installed);
+                            OnlineResourceVersion update = ResourceReleaseSelection.latest(releases, installed.id,
+                                    exact.version().versionNumber, new UpdatePolicy(policy.includePrereleases()), type).orElse(null);
                             ResourceIndexOrchestrator.ResolvedMetadata metadata = new ResourceIndexOrchestrator.ResolvedMetadata(
                                     exact.provider(), exact.version().projectId, exact.version().id, exact.version().versionNumber,
                                     card == null ? exact.version().name : card.title(),
@@ -983,20 +1045,37 @@ public class HostedResources implements ResourceBrowserContext {
         }
         return details.handle((value, failure) -> new OperationResult<>(value, failure)).thenCompose(detailsResult -> {
             if (detailsResult.failure() instanceof Async.Cancellation) return Async.failed(detailsResult.failure());
-            Async<List<ResourceMarketplaceProvider.Version>> versions;
+            ResourceMarketplaceProvider.Details detail = detailsResult.value();
+            ResourceMarketplaceProvider.Card resource = releaseCard(match, detail == null ? null : detail.card());
+            Async<List<OnlineResourceVersion>> versions;
             try {
-                versions = Objects.requireNonNull(request(fence, () -> marketplace.versions(match.provider(), match.version().projectId)),
-                        "Resource Versions Request");
+                versions = compatibleReleases(resource, fence, maintainingIndex);
             } catch (Throwable failure) {
                 versions = Async.failed(failure);
             }
             return versions.handle((available, failure) -> new OperationResult<>(
-                            available == null ? List.<ResourceMarketplaceProvider.Version>of() : available, failure))
+                            available == null ? List.<OnlineResourceVersion>of() : available, failure))
                     .thenCompose(versionsResult -> {
                         if (versionsResult.failure() instanceof Async.Cancellation) return Async.failed(versionsResult.failure());
                         return Async.completed(new MetadataResult(detailsResult, versionsResult));
                     });
         });
+    }
+
+    private static ResourceMarketplaceProvider.Card releaseCard(ResourceIndexMatch match, ResourceMarketplaceProvider.Card card) {
+        if (card != null) return card;
+        OnlineResourceVersion installed = match.version();
+        return new ResourceMarketplaceProvider.Card(match.provider(), installed.projectId, installed.projectId, installed.projectType,
+                installed.name, "", List.of(), 0, 0, null, null, true, false);
+    }
+
+    private static List<OnlineResourceVersion> withInstalledRelease(List<OnlineResourceVersion> releases, String installedId,
+                                                                    OnlineResourceVersion exact) {
+        if (exact == null || ResourceReleaseSelection.installed(releases, installedId).isPresent()
+                || ResourceReleaseSelection.installed(List.of(exact), installedId).isEmpty()) return releases;
+        List<OnlineResourceVersion> choices = new ArrayList<>(releases);
+        choices.add(exact);
+        return choices;
     }
 
     private static String metadataFailure(MetadataResult result) {
@@ -1011,13 +1090,8 @@ public class HostedResources implements ResourceBrowserContext {
 
     private void mergeResourceFailures(Map<String, String> failures) {
         if (failures == null) return;
-        failures.forEach((key, value) -> {
-            if (key.startsWith("provider:")) consoleLog("[resources] " + key + ": " + value);
-            else dataCache.resourceFailureMessages.put(key, value);
-        });
+        dataCache.resourceFailureMessages.putAll(failures);
     }
-
-    private static void consoleLog(String message) { ReLog.logger(LogTypes.USER_INTERFACE).component("Hosted Resources").info(message); }
 
     public static void mergeProviderMatches(Map<String, ResourceIndexMatch> matches, String provider,
                                      Map<String, OnlineResourceVersion> values, boolean fingerprint) {
@@ -1028,17 +1102,6 @@ public class HostedResources implements ResourceBrowserContext {
                     : ResourceIndexOrchestrator.hashKey(normalizeHash(key));
             if (!normalized.isBlank()) matches.putIfAbsent(normalized, new ResourceIndexMatch(provider, version));
         });
-    }
-
-    private static OnlineResourceVersion latestVersion(ResourceMarketplaceProvider.Version latest,
-                                                       OnlineResourceVersion matched) {
-        OnlineResourceVersion result = new OnlineResourceVersion();
-        result.id = latest.id();
-        result.projectId = matched.projectId;
-        result.versionNumber = latest.number();
-        result.versionType = latest.channel();
-        result.datePublished = latest.publishedAt();
-        return result;
     }
 
     private static long modifiedAt(String value) {
@@ -1078,10 +1141,13 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     public Async<Void> createResourceBackup(String name) {
-        OperationFence fence = captureFence();
+        return createResourceBackup(name, captureFence(), null).thenApply(backup -> null);
+    }
+
+    private Async<ServerModels.Backup> createResourceBackup(String name, OperationFence fence, Consumer<String> progress) {
         return withCapabilities(() -> {
-            if (!isCurrent(fence)) return Async.failed(new Async.Cancellation());
-            Async<Void> backup = awaitResourceBackup(api, serverId, name, scheduler, () -> isCurrent(fence));
+            if (!isCurrent(fence)) return staleOperation();
+            Async<ServerModels.Backup> backup = awaitResourceBackup(api, serverId, name, scheduler, () -> isResourceCurrent(fence), progress);
             resourceBackups.add(backup);
             backup.whenComplete((ignored, failure) -> resourceBackups.remove(backup));
             return backup;
@@ -1089,143 +1155,15 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     public static Async<Void> awaitResourceBackup(RemotelyServerApi api, String serverId, String name,
-                                           TaskScheduler scheduler, BooleanSupplier current) {
-        return new ResourceBackup(api, new BackupOperations.CreateRequest(UUID.randomUUID().toString(), serverId, name,
-                List.of(), false), scheduler, current).start();
+                                                  TaskScheduler scheduler, BooleanSupplier current) {
+        return awaitResourceBackup(api, serverId, name, scheduler, current, null).thenApply(backup -> null);
     }
 
-    private static final class ResourceBackup {
-        private final RemotelyServerApi api;
-        private final BackupOperations.CreateRequest request;
-        private final TaskScheduler scheduler;
-        private final BooleanSupplier current;
-        private final Async<Void> result = Async.pending();
-        private TaskScheduler.ScheduledTask deadline;
-        private TaskScheduler.ScheduledTask retry;
-        private Async<?> active;
-        private String backupId;
-        private String waiting = "Backup Is Still Being Created";
-
-        private ResourceBackup(RemotelyServerApi api, BackupOperations.CreateRequest request,
-                               TaskScheduler scheduler, BooleanSupplier current) {
-            this.api = api;
-            this.request = request;
-            this.scheduler = scheduler;
-            this.current = current;
-        }
-
-        private Async<Void> start() {
-            result.whenComplete((ignored, failure) -> {
-                if (deadline != null) deadline.cancel();
-                if (retry != null) retry.cancel();
-                if (active != null && !active.isDone()) active.cancel();
-            });
-            try {
-                deadline = scheduler.schedule(() -> result.fail(new IllegalStateException(
-                        waiting + ". Updates Were Not Started. Check Backups Before Retrying")), Duration.ofMinutes(10));
-                create(false);
-            } catch (Throwable failure) {
-                result.fail(failure);
-            }
-            return result;
-        }
-
-        private boolean ready() {
-            if (result.isDone()) return false;
-            if (current.getAsBoolean()) return true;
-            result.cancel();
-            return false;
-        }
-
-        private void create(boolean observe) {
-            if (!ready()) return;
-            Async<BackupOperations.CreateResult> operation;
-            try {
-                operation = Objects.requireNonNull(observe ? api.observeCreate(request) : api.createBackup(request));
-            } catch (Throwable failure) {
-                recover(failure);
-                return;
-            }
-            active = operation;
-            operation.whenComplete((created, failure) -> {
-                if (!ready()) return;
-                if (failure != null) {
-                    recover(failure);
-                } else if (created == null || !request.requestId().equals(created.requestId())) {
-                    recover(new IllegalStateException("Backup Creation Response Could Not Be Verified"));
-                } else if (created.state() == BackupOperations.State.FAILED || created.state() == BackupOperations.State.UNRECORDED) {
-                    result.fail(new IllegalStateException(created.message().isBlank() ? "Backup Creation Failed" : created.message()));
-                } else if (created.backup() != null && created.backup().uuid != null && !created.backup().uuid.isBlank()) {
-                    backupId = created.backup().uuid;
-                    inspect(created.backup());
-                } else {
-                    waiting = created.message().isBlank() ? "Backup Creation Is Pending" : created.message();
-                    schedule();
-                }
-            });
-        }
-
-        private void observe() {
-            if (!ready()) return;
-            if (backupId == null) {
-                create(true);
-                return;
-            }
-            Async<List<ServerModels.Backup>> operation;
-            try {
-                operation = Objects.requireNonNull(api.getBackups(request.serverId()));
-            } catch (Throwable failure) {
-                recover(failure);
-                return;
-            }
-            active = operation;
-            operation.whenComplete((backups, failure) -> {
-                if (!ready()) return;
-                if (failure != null) {
-                    recover(failure);
-                    return;
-                }
-                ServerModels.Backup backup = backups == null ? null : backups.stream()
-                        .filter(value -> value != null && backupId.equals(value.uuid)).findFirst().orElse(null);
-                if (backup == null) {
-                    waiting = "Backup Completion Could Not Be Verified";
-                    schedule();
-                } else {
-                    inspect(backup);
-                }
-            });
-        }
-
-        private void inspect(ServerModels.Backup backup) {
-            if (!ready()) return;
-            if (backup.completedAt == null || backup.completedAt.isBlank()) {
-                waiting = "Backup Is Still Being Created";
-                schedule();
-            } else if (backup.isSuccessful) {
-                result.complete(null);
-            } else {
-                result.fail(new IllegalStateException("Backup Failed. Updates Were Not Started"));
-            }
-        }
-
-        private void recover(Throwable failure) {
-            if (!ready()) return;
-            if (failure instanceof Async.Cancellation) {
-                result.cancel();
-                return;
-            }
-            waiting = "Backup Status Is Unavailable: " + failureMessage(failure, "Observation Failed");
-            schedule();
-        }
-
-        private void schedule() {
-            if (!ready()) return;
-            try {
-                retry = scheduler.schedule(this::observe, Duration.ofSeconds(2));
-            } catch (Throwable failure) {
-                result.fail(failure);
-            }
-        }
+    private static Async<ServerModels.Backup> awaitResourceBackup(RemotelyServerApi api, String serverId, String name, TaskScheduler scheduler,
+                                                                  BooleanSupplier current, Consumer<String> progress) {
+        BackupOperations.CreateRequest request = new BackupOperations.CreateRequest(UUID.randomUUID().toString(), serverId, name, List.of(), false);
+        return BackupCreation.await(request, () -> api.createBackup(request), () -> api.observeCreate(request),
+                () -> api.getBackups(serverId), scheduler, current, progress);
     }
 
     public Async<Boolean> detachResource(String path) {
@@ -1760,36 +1698,422 @@ public class HostedResources implements ResourceBrowserContext {
         }
     }
 
-    private Async<Void> update(ResourceMarketplaceProvider.Card resource, ResourceMarketplaceProvider.Version selected,
-                               ResourceMarketplaceProvider.VersionFile selectedFile, Runnable refreshed, OperationFence fence) {
-        if (isQuickUpdateBusy()) return Async.failed(new IllegalStateException("A Resource Update Is Already Running"));
-        Async<Void> request = runUpdate(resource, selected, selectedFile, refreshed, fence);
-        resourceUpdate = request;
-        request.whenComplete((ignored, failure) -> {
-            if (resourceUpdate == request) resourceUpdate = null;
-        });
-        return request;
+    Async<Void> updateRows(List<ResourceContainerUpdate> rows, boolean backup, BiConsumer<String, Integer> progress, Runnable refreshed) {
+        if (rows.isEmpty()) return Async.completed(null);
+        OperationFence fence = captureFence();
+        List<HostedUpdate> updates = rows.stream().map(row -> new HostedUpdate(row.source(), null,
+                row.newVersion == null ? null : row.newVersion.id, null)).toList();
+        String name = "Pre-Update Backup For " + updates.size() + (updates.size() == 1 ? " Resource" : " Resources");
+        return update(updates, backup ? name : null, progress, refreshed, fence);
     }
 
-    private Async<Void> runUpdate(ResourceMarketplaceProvider.Card resource, ResourceMarketplaceProvider.Version selected,
-                                  ResourceMarketplaceProvider.VersionFile selectedFile, Runnable refreshed, OperationFence fence) {
-        if (!hasInstance() || !supportsResourceResolution(resource)) {
-            return Async.failed(new UnsupportedOperationException("Resource Update Is Unavailable"));
+    private Async<Void> update(ResourceMarketplaceProvider.Card resource, ResourceMarketplaceProvider.Version selected,
+                               ResourceMarketplaceProvider.VersionFile selectedFile, Runnable refreshed, OperationFence fence) {
+        return update(List.of(new HostedUpdate(null, resource, selected == null ? null : selected.id(), selectedFile)),
+                null, null, refreshed, fence);
+    }
+
+    private Async<Void> update(List<HostedUpdate> updates, String backupName, BiConsumer<String, Integer> progress,
+                               Runnable refreshed, OperationFence fence) {
+        Async<Void> result = Async.pending();
+        synchronized (this) {
+            if (isQuickUpdateBusy()) return Async.failed(new IllegalStateException("A Resource Update Is Already Running"));
+            resourceUpdate = result;
         }
-        return withCapabilities(() -> ensureInventory(fence).thenCompose(ignored -> {
-            List<ResourceIndexOrchestrator.ResolvedEntry> files = canonicalResources(resource);
-            if (files.isEmpty()) return Async.failed(new IllegalStateException("Installed Resource Is Unavailable"));
-            if (selected == null && !hasUpdate(resource)) {
-                return Async.failed(new IllegalStateException("No Compatible Resource Update Is Available"));
+        result.whenComplete((ignored, failure) -> {
+            synchronized (this) {
+                if (resourceUpdate == result) resourceUpdate = null;
             }
-            return updateVersion(resource, selected, fence).thenCompose(target -> resolveDownload(resource, target, selectedFile, fence)
-                    .thenCompose(download -> pullFile(download.url(), directory(files.getFirst()), download.filename(), fence)
-                            .thenCompose(done -> removeObsoleteFiles(files, download.filename(), fence))));
-        }).thenCompose(ignored -> refreshCanonicalInventory(fence)).thenApply(ignored -> {
-            if (!isCurrent(fence)) return null;
-            if (refreshed != null) refreshed.run();
+        });
+        Async<Void> request = Async.supply(() -> withCapabilities(() -> ensureInventory(fence).thenCompose(ignored -> {
+            List<PreparedUpdate> prepared = new ArrayList<>();
+            Map<String, Async<List<OnlineResourceVersion>>> releases = new LinkedHashMap<>();
+            Async<Void> preparation = Async.completed(null);
+            for (HostedUpdate update : updates) {
+                preparation = preparation.thenCompose(unused -> prepareUpdate(update, releases, fence).thenAccept(prepared::add));
+            }
+            return preparation.thenCompose(unused -> {
+                requireUpdatePolicy(fence);
+                Set<String> paths = new LinkedHashSet<>();
+                for (PreparedUpdate selection : prepared) {
+                    if (!paths.add(selection.path(selection.original()))
+                            || !selection.original().equals(selection.target()) && !paths.add(selection.path(selection.target()))) {
+                        return Async.failed(new IllegalStateException("Selected Resource Updates Share A File Path"));
+                    }
+                }
+                Async<ServerModels.Backup> backup = backupName == null ? Async.completed(null)
+                        : createResourceBackup(backupName, fence, status -> reportUpdate(progress, status, 0));
+                return backup.thenCompose(receipt -> applyUpdates(prepared, receipt, progress, fence));
+            });
+        }), "files.read", "files.list", "files.pull", "files.rename", "files.delete")).thenCompose(operation -> operation);
+        Async<Void> observed = request.handle((ignored, failure) -> failure).thenCompose(failure -> {
+            if (!isResourceCurrent(fence)) return failure == null ? staleOperation() : Async.failed(failure);
+            return refreshCanonicalInventory(fence).handle((ignored, refreshFailure) -> {
+                if (failure != null) {
+                    if (refreshFailure != null && failure != refreshFailure) failure.addSuppressed(refreshFailure);
+                    throw rethrow(failure);
+                }
+                if (isCurrent(fence)) {
+                    if (refreshFailure != null) {
+                        recordResourceFailure("/", refreshFailure);
+                        notifyResourceListeners(fence);
+                    }
+                    if (refreshed != null) refreshed.run();
+                }
+                return (Void) null;
+            });
+        });
+        observed.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return view(result);
+    }
+
+    private record HostedUpdate(ResourceContainerUpdate.Source source, ResourceMarketplaceProvider.Card resource,
+                                String selected, ResourceMarketplaceProvider.VersionFile file) { }
+
+    private record PreparedUpdate(String name, String directory, String original, String target, String hash, String url,
+                                  String expectedDownloadHash) {
+        private PreparedUpdate {
+            for (String part : directory.substring(1).split("/")) {
+                if (!part.isEmpty()) requireResourceFileName(part);
+            }
+            requireResourceFileName(original);
+            requireResourceFileName(target);
+            int longestName = Math.max(Math.max(original.length(), target.length()),
+                    ".remotely-update-00000000-0000-0000-0000-000000000000.previous".length());
+            if (directory.length() + longestName + 1 > 512) {
+                throw new IllegalStateException("The Resource Path Is Too Long For A Hosted Update");
+            }
+        }
+
+        private String path(String filename) {
+            return "/".equals(directory) ? directory + filename : directory + "/" + filename;
+        }
+    }
+
+    private Async<PreparedUpdate> prepareUpdate(HostedUpdate update, Map<String, Async<List<OnlineResourceVersion>>> projects, OperationFence fence) {
+        requireUpdatePolicy(fence);
+        List<ResourceIndexOrchestrator.ResolvedEntry> entries = update.source() == null ? canonicalResources(update.resource())
+                : dataCache.indexedResources.stream().filter(entry -> matches(update.source(), entry)).toList();
+        if (entries.size() != 1) return Async.failed(new IllegalStateException(entries.isEmpty()
+                ? "Installed Resource Changed. Refresh And Try Again" : "Select An Exact Installed File In Resources"));
+        ResourceIndexOrchestrator.ResolvedEntry installed = entries.getFirst();
+        if (installed.size() > HOSTED_UPDATE_HASH_LIMIT) {
+            return Async.failed(new IllegalStateException("The Installed Resource Exceeds The Hosted Update Verification Limit"));
+        }
+        ResourceIndexOrchestrator.ResolvedMetadata metadata = installed.metadata();
+        String hash = normalizeHash(installed.hash());
+        if (metadata == null || metadata.provider() == null || metadata.provider().isBlank() || metadata.projectId() == null
+                || metadata.projectId().isBlank() || metadata.versionId() == null || metadata.versionId().isBlank() || !hash.matches("[0-9a-f]{40}")) {
+            return Async.failed(new IllegalStateException("Refresh Resource Identification Before Updating This File"));
+        }
+        ResourceType type = installedType(installed);
+        if (type == null || type == ResourceType.MODPACK) return Async.failed(new IllegalStateException("Resource Update Is Unavailable"));
+        ResourceMarketplaceProvider.Card card = new ResourceMarketplaceProvider.Card(metadata.provider(), metadata.projectId(), metadata.projectId(),
+                type.getModrinthProjectType(), metadata.name(), metadata.description(), metadata.authors(), 0, 0, null, null, true, true);
+        String project = resourceKey(card) + ":" + type.name();
+        return projects.computeIfAbsent(project, ignored -> compatibleReleases(card, fence, true)).thenCompose(releases -> {
+            requireUpdatePolicy(fence);
+            List<OnlineResourceVersion> choices = releases;
+            if (update.selected() != null) {
+                OnlineResourceVersion baseline = ResourceReleaseSelection.installed(releases, metadata.versionId()).orElse(null);
+                choices = releases.stream().filter(release -> release == baseline || update.selected().equals(release.id)).toList();
+            }
+            return chooseUpdate(card, choices, metadata, type, fence);
+        }).thenCompose(next -> {
+            if (next == null || update.selected() != null && !update.selected().equals(next.id)) {
+                return Async.failed(new IllegalStateException("The Selected Update Has Changed. Check For Updates Again"));
+            }
+            return resolveDownload(card, ResourceMarketplaceProviderAdapter.version(next), update.file(), fence).thenApply(download -> {
+                String name = requireResourceFileName(download.filename());
+                String target = installed.enabled() || name.toLowerCase(Locale.ROOT).endsWith(".disabled") ? name : name + ".disabled";
+                if (installed.enabled() && target.toLowerCase(Locale.ROOT).endsWith(".disabled")) {
+                    throw new IllegalStateException("The Selected Release Has An Invalid Filename");
+                }
+                OnlineResourceVersion.VersionFile selected = next.files.stream().filter(file -> file != null && name.equals(file.filename))
+                        .findFirst().orElse(null);
+                if (selected != null && selected.size > HOSTED_UPDATE_HASH_LIMIT) {
+                    throw new IllegalStateException("The Selected Resource Exceeds The Hosted Update Verification Limit");
+                }
+                String expected = selected == null || selected.hashes == null ? "" : normalizeHash(selected.hashes.get("sha1"));
+                return new PreparedUpdate(first(metadata.name(), installed.fileName()), directory(installed),
+                        installed.fileName(), target, hash, download.url(), expected);
+            });
+        });
+    }
+
+    private Async<OnlineResourceVersion> chooseUpdate(ResourceMarketplaceProvider.Card card, List<OnlineResourceVersion> choices,
+                                                      ResourceIndexOrchestrator.ResolvedMetadata installed, ResourceType type, OperationFence fence) {
+        UpdatePolicy policy = new UpdatePolicy(fence.updatePolicy().includePrereleases());
+        String installedId = installed.versionId();
+        String installedNumber = installed.version();
+        OnlineResourceVersion next = ResourceReleaseSelection.latest(choices, installedId, installedNumber, policy, type).orElse(null);
+        if (next != null || ResourceReleaseSelection.installed(choices, installedId).isPresent()
+                || choices.stream().noneMatch(release -> ResourceReleaseSelection.newer(release, installedId, installedNumber, policy, type)
+                == ResourceReleaseSelection.Eligibility.BASELINE_REQUIRED)) return Async.completed(next);
+        return request(fence, () -> marketplace.resourceVersion(card, installedId)).thenApply(exact -> {
+            requireUpdatePolicy(fence);
+            return ResourceReleaseSelection.latest(withInstalledRelease(choices, installedId, exact), installedId, installedNumber,
+                    policy, type).orElse(null);
+        });
+    }
+
+    private void requireUpdatePolicy(OperationFence fence) {
+        if (!isResourceCurrent(fence) || !fence.updatePolicy().equals(ResourceUpdatePolicy.from(configStore))) throw new Async.Cancellation();
+    }
+
+    private static String requireResourceFileName(String name) {
+        if (name == null || name.isBlank() || name.length() > 255 || !name.equals(name.strip()) || name.equals(".") || name.equals("..")
+                || ".remotely-trash".equalsIgnoreCase(name) || name.contains("/") || name.contains("\\") || name.contains(":")
+                || name.chars().anyMatch(character -> character < 0x20 || character == 0x7f)) {
+            throw new IllegalStateException("The Selected Resource Filename Is Invalid");
+        }
+        return name;
+    }
+
+    private Async<Void> applyUpdates(List<PreparedUpdate> updates, ServerModels.Backup backup, BiConsumer<String, Integer> progress,
+                                     OperationFence fence) {
+        ResourceUpdateBatch batch = new ResourceUpdateBatch();
+        List<AppliedUpdate> applied = new ArrayList<>();
+        Async<Void> work = Async.completed(null);
+        for (int index = 0; index < updates.size(); index++) {
+            PreparedUpdate update = updates.get(index);
+            int percentage = index * 100 / updates.size();
+            work = work.thenCompose(ignored -> {
+                requireUpdatePolicy(fence);
+                reportUpdate(progress, "Updating " + update.name(), percentage);
+                return applyUpdate(update, fence).thenAccept(replacement -> {
+                    applied.add(replacement);
+                    batch.add(new ResourceUpdateBatch.Change(() -> rollbackUpdate(replacement, fence),
+                            () -> cleanupReplacement(replacement, fence)));
+                });
+            });
+        }
+        return work.handle((ignored, failure) -> failure).thenCompose(failure -> {
+            if (failure == null) {
+                Async<Void> verified = Async.completed(null);
+                for (AppliedUpdate replacement : applied) {
+                    verified = verified.thenCompose(ignored -> verifyReplacement(replacement, fence));
+                }
+                return verified.thenCompose(ignored -> batch.cleanup());
+            }
+            return batch.rollback().handle((ignored, rollbackFailure) -> {
+                if (rollbackFailure == null && (backup == null || isCancellation(failure))) throw rethrow(failure);
+                String recovery = rollbackFailure == null ? "" : "\nEarlier Update Recovery Needs Review: "
+                        + failureMessage(rollbackFailure, "Previous Files Were Kept");
+                String archive = backup == null ? "" : "\nPre-Update Backup: " + backup.name + " (" + backup.uuid + ")";
+                if (rollbackFailure != null && rollbackFailure != failure) failure.addSuppressed(rollbackFailure);
+                throw new IllegalStateException(failureMessage(failure, "Resource Update Failed") + recovery + archive, failure);
+            });
+        });
+    }
+
+    private record AppliedUpdate(PreparedUpdate update, String previous, String downloaded) { }
+
+    private Async<Void> rollbackUpdate(AppliedUpdate applied, OperationFence fence) {
+        PreparedUpdate update = applied.update();
+        PreparedUpdate undo = new PreparedUpdate(update.name(), update.directory(), update.target(), update.original(),
+                applied.downloaded(), null, update.hash());
+        String stage = ".remotely-update-" + UUID.randomUUID() + ".rollback";
+        return replaceUpdate(undo, applied.previous(), stage, update.hash(), true, fence)
+                .thenCompose(restored -> cleanupReplacement(restored, fence));
+    }
+
+    private Async<Void> verifyReplacement(AppliedUpdate applied, OperationFence fence) {
+        PreparedUpdate update = applied.update();
+        return replacementFiles(update, fence).thenCompose(files -> {
+            ServerModels.PteroFileObjectAttributes target = files.get(update.target());
+            if (target == null || !target.isFile || target.symlink
+                    || !update.original().equals(update.target()) && files.containsKey(update.original())) {
+                return Async.failed(new IllegalStateException("The Updated Resource Path Has Changed"));
+            }
+            return verifyHash(update, update.target(), applied.downloaded(), fence).thenApply(ignored -> (Void) null);
+        }).exceptionallyCompose(failure -> Async.failed(updateRecovery(update, applied.previous(), update.target(), failure)));
+    }
+
+    private Async<Void> cleanupReplacement(AppliedUpdate applied, OperationFence fence) {
+        PreparedUpdate update = applied.update();
+        return replacementFiles(update, fence).thenCompose(files -> {
+            ServerModels.PteroFileObjectAttributes previous = files.get(applied.previous());
+            if (previous == null) return Async.completed(null);
+            if (!previous.isFile || previous.symlink) {
+                return Async.failed(new IllegalStateException("The Update Recovery File Has Changed"));
+            }
+            return verifyHash(update, applied.previous(), update.hash(), fence)
+                    .thenCompose(ignored -> verifyReplacement(applied, fence))
+                    .thenCompose(ignored -> deleteFiles(update.directory(), List.of(applied.previous()), fence));
+        }).exceptionallyCompose(failure -> Async.failed(failure instanceof UpdateRecovery ? failure
+                : updateRecovery(update, applied.previous(), update.target(), failure)));
+    }
+
+    private Async<AppliedUpdate> applyUpdate(PreparedUpdate update, OperationFence fence) {
+        String id = ".remotely-update-" + UUID.randomUUID();
+        String incoming = id + ".incoming";
+        String previous = id + ".previous";
+        return replacementFiles(update, fence).thenCompose(files -> {
+            requireOriginal(update, files);
+            if ((!update.original().equals(update.target()) && files.containsKey(update.target()))
+                    || files.containsKey(incoming) || files.containsKey(previous)) {
+                return Async.failed(new IllegalStateException("A File Already Exists At The Update Destination: " + update.target()));
+            }
+            return verifyHash(update, update.original(), update.hash(), fence);
+        }).thenCompose(ignored -> pullFile(update.url(), update.directory(), incoming, fence)
+                .thenCompose(unused -> verifyHash(update, incoming, update.expectedDownloadHash(), fence))
+                .exceptionallyCompose(failure -> Async.failed(updateRecovery(update, previous, incoming, failure))))
+                .thenCompose(downloaded -> replaceUpdate(update, incoming, previous, downloaded, false, fence));
+    }
+
+    private Async<AppliedUpdate> replaceUpdate(PreparedUpdate update, String incoming, String previous, String downloaded,
+                                              boolean rollback, OperationFence fence) {
+        boolean[] unsettledRename = {false};
+        Async<Void> replace = replacementFiles(update, fence).thenCompose(files -> {
+            if (!rollback) requireUpdatePolicy(fence);
+            requireOriginal(update, files);
+            if (files.containsKey(previous) || !update.original().equals(update.target()) && files.containsKey(update.target())) {
+                return Async.failed(new IllegalStateException("The Update Destination Has Changed"));
+            }
+            return verifyHash(update, incoming, downloaded, fence).thenCompose(verified -> verifyHash(update, update.original(), update.hash(), fence));
+        }).thenCompose(ignored -> {
+            if (!rollback) requireUpdatePolicy(fence);
+            return renameUpdate(update, update.original(), previous, unsettledRename, fence);
+        }).thenCompose(ignored -> verifyHash(update, previous, update.hash(), fence))
+                .thenCompose(ignored -> replacementFiles(update, fence))
+                .thenCompose(files -> {
+                    if (files.containsKey(update.original()) || files.containsKey(update.target())) {
+                        return Async.failed(new IllegalStateException("The Update Destination Has Changed"));
+                    }
+                    return verifyHash(update, incoming, downloaded, fence);
+                }).thenCompose(ignored -> {
+                    if (!rollback) requireUpdatePolicy(fence);
+                    return renameUpdate(update, incoming, update.target(), unsettledRename, fence);
+                });
+        return replace.handle((ignored, failure) -> failure).thenCompose(failure -> {
+            if (unsettledRename[0]) return Async.failed(updateRecovery(update, previous, incoming, failure));
+            return settleUpdate(update, incoming, previous, downloaded, rollback, failure, fence);
+        });
+    }
+
+    private Async<AppliedUpdate> settleUpdate(PreparedUpdate update, String incoming, String previous, String downloaded,
+                                             boolean rollback, Throwable failure, OperationFence fence) {
+        if (!isResourceCurrent(fence)) return Async.failed(updateRecovery(update, previous, incoming, failure));
+        return replacementFiles(update, fence).thenCompose(files -> {
+            boolean original = files.containsKey(update.original());
+            boolean target = files.containsKey(update.target());
+            if (target && !files.containsKey(incoming) && files.containsKey(previous) && (update.original().equals(update.target()) || !original)) {
+                return verifyHash(update, update.target(), downloaded, fence)
+                        .thenCompose(verified -> verifyHash(update, previous, update.hash(), fence))
+                        .thenApply(verified -> new AppliedUpdate(update, previous, downloaded));
+            }
+            boolean incomingPresent = files.containsKey(incoming);
+            if (files.containsKey(previous) && !original && (!target || !update.original().equals(update.target()) && incomingPresent)) {
+                return verifyHash(update, previous, update.hash(), fence)
+                        .thenCompose(verified -> renameUpdate(update, previous, update.original(), fence))
+                        .thenCompose(ignored -> verifyHash(update, update.original(), update.hash(), fence))
+                        .thenCompose(verified -> !rollback && incomingPresent
+                                ? removeUpdateFile(update, incoming, downloaded, fence) : Async.completed(null))
+                        .thenCompose(ignored -> Async.<AppliedUpdate>failed(new UnchangedUpdate("Update Failed. The Original File Was Restored", failure)));
+            }
+            if (original && !files.containsKey(previous) && incomingPresent) {
+                return verifyHash(update, update.original(), update.hash(), fence)
+                        .thenCompose(verified -> rollback ? Async.completed(null) : removeUpdateFile(update, incoming, downloaded, fence))
+                        .thenCompose(ignored -> Async.<AppliedUpdate>failed(new UnchangedUpdate("Update Failed. The Original File Is Still Installed", failure)));
+            }
+            return Async.failed(updateRecovery(update, previous, incoming, failure));
+        }).exceptionallyCompose(problem -> {
+            if (problem instanceof UpdateRecovery || problem instanceof UnchangedUpdate) return Async.failed(problem);
+            if (failure != null && failure != problem) problem.addSuppressed(failure);
+            return Async.failed(updateRecovery(update, previous, incoming, problem));
+        });
+    }
+
+    private static final class UnchangedUpdate extends IllegalStateException {
+        private UnchangedUpdate(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    private static final class UpdateRecovery extends IllegalStateException {
+        private UpdateRecovery(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    private static UpdateRecovery updateRecovery(PreparedUpdate update, String previous, String incoming, Throwable cause) {
+        return new UpdateRecovery("Resource Update Needs Review Before Retrying: " + update.path(update.original())
+                + "\nRecovery Files: " + update.path(previous) + ", " + update.path(incoming), cause);
+    }
+
+    private Async<Map<String, ServerModels.PteroFileObjectAttributes>> replacementFiles(PreparedUpdate update, OperationFence fence) {
+        return request(fence, () -> api.listResourceFilesForUpdate(serverId, update.directory())).thenApply(files -> {
+            Map<String, ServerModels.PteroFileObjectAttributes> names = new LinkedHashMap<>();
+            for (ServerModels.PteroFileObjectAttributes file : files) {
+                if (file != null && file.name != null && names.putIfAbsent(file.name, file) != null) {
+                    throw new IllegalStateException("The Resource Folder Contains An Ambiguous Filename");
+                }
+            }
+            return names;
+        });
+    }
+
+    private static void requireOriginal(PreparedUpdate update, Map<String, ServerModels.PteroFileObjectAttributes> files) {
+        ServerModels.PteroFileObjectAttributes file = files.get(update.original());
+        if (file == null || !file.isFile || file.symlink) {
+            throw new IllegalStateException("The Installed Resource Has Changed. Refresh And Try Again");
+        }
+        if (file.size == null || file.size < 0 || file.size > HOSTED_UPDATE_HASH_LIMIT) {
+            throw new IllegalStateException("The Installed Resource Size Cannot Be Verified For A Hosted Update");
+        }
+    }
+
+    private Async<String> verifyHash(PreparedUpdate update, String filename, String expected, OperationFence fence) {
+        String path = update.path(filename);
+        return request(fence, () -> api.resolveResourceFileHashesForUpdate(serverId, List.of(path))).thenApply(files -> {
+            if (files == null || files.size() != 1 || files.getFirst() == null || !path.equals(files.getFirst().path)) {
+                throw new IllegalStateException("The Resource File Could Not Be Verified: " + path);
+            }
+            if ("size_limit".equals(files.getFirst().status)) {
+                throw new IllegalStateException("The Resource Exceeds The Hosted Update Verification Limit: " + path);
+            }
+            String hash = normalizeHash(files.getFirst().sha1);
+            if (!hash.matches("[0-9a-f]{40}") || !expected.isBlank() && !expected.equals(hash)) {
+                throw new IllegalStateException("The Resource File Has Changed Or Could Not Be Verified: " + path);
+            }
+            return hash;
+        });
+    }
+
+    private Async<Void> renameUpdate(PreparedUpdate update, String original, String target, boolean[] unsettledRename, OperationFence fence) {
+        unsettledRename[0] = true;
+        return renameUpdate(update, original, target, fence).handle((ignored, failure) -> {
+            if (failure == null || failure instanceof RemotelyCapabilityException rejection && "file_rename_no_effect".equals(rejection.code())) {
+                unsettledRename[0] = false;
+            }
+            if (failure != null) throw rethrow(failure);
             return null;
-        }), "files.read", "files.list", "files.pull", "files.delete");
+        });
+    }
+
+    private Async<Void> renameUpdate(PreparedUpdate update, String original, String target, OperationFence fence) {
+        ServerModels.PteroFileRenameItem rename = new ServerModels.PteroFileRenameItem();
+        rename.from = original;
+        rename.to = target;
+        return request(fence, () -> api.renameFiles(serverId, update.directory(), List.of(rename)));
+    }
+
+    private Async<Void> removeUpdateFile(PreparedUpdate update, String name, String hash, OperationFence fence) {
+        return replacementFiles(update, fence).thenCompose(files -> {
+            if (!files.containsKey(name)) return Async.completed(null);
+            if (!files.get(name).isFile || files.get(name).symlink) {
+                return Async.failed(new IllegalStateException("The Update Recovery File Has Changed: " + update.path(name)));
+            }
+            return verifyHash(update, name, hash, fence).thenCompose(ignored -> deleteFiles(update.directory(), List.of(name), fence));
+        });
+    }
+
+    private static void reportUpdate(BiConsumer<String, Integer> progress, String status, int percentage) {
+        if (progress != null) progress.accept(status, percentage);
     }
 
     private Async<ResourceMarketplaceProviderAdapter.Download> resolveDownload(ResourceMarketplaceProvider.Card resource,
@@ -1799,9 +2123,9 @@ public class HostedResources implements ResourceBrowserContext {
         return request(fence, () -> marketplace.resourceVersion(resource, version)).thenCompose(found -> {
             if (found == null || found.files == null) return Async.failed(new IllegalStateException("Resource Download Is Unavailable"));
             OnlineResourceVersion.VersionFile target = found.files.stream().filter(Objects::nonNull)
-                    .filter(candidate -> selectedFile.id() != null && !selectedFile.id().isBlank()
-                            && selectedFile.id().equals(candidate.id)
-                            || selectedFile.name() != null && selectedFile.name().equals(candidate.filename))
+                    .filter(candidate -> (selectedFile.id() == null || selectedFile.id().isBlank() || selectedFile.id().equals(candidate.id))
+                            && (selectedFile.name() == null || selectedFile.name().isBlank() || selectedFile.name().equals(candidate.filename))
+                            && (selectedFile.id() != null && !selectedFile.id().isBlank() || selectedFile.name() != null && !selectedFile.name().isBlank()))
                     .findFirst().orElse(null);
             if (target == null || target.filename == null || target.filename.isBlank()) {
                 return Async.failed(new IllegalStateException("Resource Download Is Unavailable"));
@@ -1845,27 +2169,6 @@ public class HostedResources implements ResourceBrowserContext {
         return versions(resource, fence).thenCompose(available -> available == null || available.isEmpty()
                 ? Async.failed(new IllegalStateException("No Compatible Resource Version Is Available"))
                 : Async.completed(available.stream().max(Comparator.comparing(HostedResources::publishedAt)).orElse(available.getFirst())));
-    }
-
-    private Async<ResourceMarketplaceProvider.Version> updateVersion(ResourceMarketplaceProvider.Card resource,
-                                                                     ResourceMarketplaceProvider.Version selected,
-                                                                     OperationFence fence) {
-        if (!isResourceCurrent(fence)) return staleOperation();
-        if (selected != null) return Async.completed(selected);
-        ResourceUpdatePolicy policy = ResourceUpdatePolicy.from(configStore);
-        return versions(resource, fence).thenCompose(available -> {
-            if (!policy.equals(ResourceUpdatePolicy.from(configStore))) return staleOperation();
-            return available.stream().filter(candidate -> policy.allows(candidate.channel()))
-                    .max(Comparator.comparing(HostedResources::publishedAt)).map(Async::completed)
-                    .orElseGet(() -> Async.failed(new IllegalStateException("No Compatible Resource Update Is Available")));
-        });
-    }
-
-    private Async<Void> removeObsoleteFiles(List<ResourceIndexOrchestrator.ResolvedEntry> files, String filename, OperationFence fence) {
-        List<String> obsolete = files.stream().filter(file -> !Objects.equals(file.fileName(), filename))
-                .map(ResourceIndexOrchestrator.ResolvedEntry::fileName).filter(name -> name != null && !name.isBlank()).distinct().toList();
-        if (obsolete.isEmpty()) return Async.completed(null);
-        return deleteFiles(directory(files.getFirst()), obsolete, fence);
     }
 
     private Async<Void> ensureInventory(OperationFence fence) {
@@ -2385,6 +2688,7 @@ public class HostedResources implements ResourceBrowserContext {
 
     private boolean ownsSharedRequest(Async<?> shared) {
         if (shared == null) return false;
+        if (shared == resourceUpdate) return true;
         ResourceDataCache cache = dataCache;
         if (cache.canonicalResourceRequest == shared || cache.resourceDirectoriesRequest == shared) return true;
         return cache.resourceDirectoryRequests.values().stream().anyMatch(value -> value == shared);
@@ -2520,7 +2824,7 @@ public class HostedResources implements ResourceBrowserContext {
         List<Async<?>> requests;
         synchronized (this) { requests = List.copyOf(resourceRequests); resourceRequests.clear(); }
         requests.forEach(HostedResources::cancel);
-        for (Async<Void> backup : List.copyOf(resourceBackups)) backup.cancel();
+        for (Async<ServerModels.Backup> backup : List.copyOf(resourceBackups)) backup.cancel();
         List<Async<HostedResourceApi.HostedModpackJob>> retired;
         synchronized (this) { retired = List.copyOf(modpackObservers); modpackObservers.clear(); }
         retired.forEach(result -> result.fail(new Async.Cancellation()));
@@ -2613,7 +2917,7 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     private record MetadataResult(OperationResult<ResourceMarketplaceProvider.Details> details,
-                                         OperationResult<List<ResourceMarketplaceProvider.Version>> versions) {
+                                         OperationResult<List<OnlineResourceVersion>> versions) {
     }
 
     public record ResourceFailure(String path, String message) {

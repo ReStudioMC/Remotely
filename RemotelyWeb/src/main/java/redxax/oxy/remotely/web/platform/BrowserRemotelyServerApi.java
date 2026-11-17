@@ -1194,6 +1194,13 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     }
 
     @Override
+    public Async<List<ServerModels.PteroFileObjectAttributes>> listResourceFilesForUpdate(String serverId, String directory) {
+        String endpoint = "/servers/" + path(serverId) + "/files?directory=" + query(directory == null ? "/" : directory);
+        return requestOnce("GET", endpoint, null, true, null)
+                .thenApply(response -> decodedList(response, BrowserRemotelyServerApi::fileEntry));
+    }
+
+    @Override
     public Async<List<ServerModels.ResourceFileHash>> resolveResourceFileHashes(String serverId, List<String> paths) {
         if (!sessionSource.get().demo()) return resourceHashes(serverId, paths);
         return demoPreview(serverId).thenCompose(preview -> {
@@ -1219,22 +1226,31 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     private Async<List<ServerModels.ResourceFileHash>> resourceHashes(String serverId, List<String> paths) {
         if (paths == null || paths.isEmpty()) return Async.completed(List.of());
-        return post("/servers/" + path(serverId) + "/files/hashes", Map.of("paths", paths), value -> {
-            List<ServerModels.ResourceFileHash> hashes = new ArrayList<>();
-            JsonElement files = value.get("files");
-            if (files != null && files.isJsonArray()) files.getAsJsonArray().forEach(element -> {
-                JsonObject file = element.getAsJsonObject();
-                ServerModels.ResourceFileHash hash = new ServerModels.ResourceFileHash();
-                hash.path = BrowserJson.string(file, "path");
-                hash.version = BrowserJson.string(file, "version");
-                hash.sha1 = BrowserJson.string(file, "sha1");
-                hash.murmur2 = BrowserJson.string(file, "murmur2");
-                hash.status = BrowserJson.string(file, "status");
-                hash.error = BrowserJson.string(file, "error");
-                hashes.add(hash);
-            });
-            return List.copyOf(hashes);
+        return post("/servers/" + path(serverId) + "/files/hashes", Map.of("paths", paths), BrowserRemotelyServerApi::decodedResourceHashes);
+    }
+
+    @Override
+    public Async<List<ServerModels.ResourceFileHash>> resolveResourceFileHashesForUpdate(String serverId, List<String> paths) {
+        if (paths == null || paths.isEmpty()) return Async.completed(List.of());
+        return requestOnce("POST", "/servers/" + path(serverId) + "/files/hashes", json(Map.of("paths", paths)), true, null)
+                .thenApply(response -> decodedResourceHashes(BrowserJson.object(response)));
+    }
+
+    private static List<ServerModels.ResourceFileHash> decodedResourceHashes(JsonObject value) {
+        List<ServerModels.ResourceFileHash> hashes = new ArrayList<>();
+        JsonElement files = value.get("files");
+        if (files != null && files.isJsonArray()) files.getAsJsonArray().forEach(element -> {
+            JsonObject file = element.getAsJsonObject();
+            ServerModels.ResourceFileHash hash = new ServerModels.ResourceFileHash();
+            hash.path = BrowserJson.string(file, "path");
+            hash.version = BrowserJson.string(file, "version");
+            hash.sha1 = BrowserJson.string(file, "sha1");
+            hash.murmur2 = BrowserJson.string(file, "murmur2");
+            hash.status = BrowserJson.string(file, "status");
+            hash.error = BrowserJson.string(file, "error");
+            hashes.add(hash);
         });
+        return List.copyOf(hashes);
     }
 
     Async<ReactorDemoPreview> demoPreview(String serverId) {
@@ -1344,9 +1360,15 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         if (files == null || files.isEmpty()) return Async.completed(null);
         Async<Void> result = Async.completed(null);
         for (ServerModels.PteroFileRenameItem file : files) {
-            result = result.thenCompose(ignored -> job("/servers/" + path(serverId) + "/files/rename", Map.of(
+            result = result.thenCompose(ignored -> post("/servers/" + path(serverId) + "/files/rename", Map.of(
                     "root", root == null ? "/" : root, "from", file == null || file.from == null ? "" : file.from,
-                    "to", file == null || file.to == null ? "" : file.to)));
+                    "to", file == null || file.to == null ? "" : file.to), BrowserRemotelyServerApi::capabilityJob)
+                    .thenCompose(job -> {
+                        if (job == null || job.id == null || job.id.isBlank() || !serverId.equals(job.serverId) || !"file.rename".equals(job.operation)) {
+                            return Async.failed(new IllegalStateException("File Rename Job Identity Could Not Be Verified"));
+                        }
+                        return await(job);
+                    }));
         }
         return result;
     }
@@ -2681,7 +2703,8 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
             return;
         }
         if ("FAILED".equals(job.status)) {
-            result.fail(new IllegalStateException(job.error == null || job.error.isBlank() ? "Capability job failed" : job.error));
+            String message = job.error == null || job.error.isBlank() ? "Capability job failed" : job.error;
+            result.fail(job.noEffectRename ? new RemotelyCapabilityException(409, "file_rename_no_effect", message) : new IllegalStateException(message));
             return;
         }
         if (clock.millis() >= deadline) {
@@ -4034,6 +4057,9 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         result.progress = nullableInteger(value, "progress");
         JsonObject proof = child(value, "result");
         result.archiveName = nullableString(proof, "name");
+        result.noEffectRename = "file.rename".equals(result.operation) && "FAILED".equals(result.status)
+                && "partial".equals(nullableString(proof, "outcome"))
+                && Long.valueOf(0).equals(nullableLong(proof, "affected")) && Long.valueOf(1).equals(nullableLong(proof, "requested"));
         if (proof != null && !proof.entrySet().isEmpty()) {
             result.result = new ServerModels.BackupRestoreResult();
             result.result.outcome = nullableString(proof, "outcome");
@@ -4429,13 +4455,15 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     }
 
     private <T> Async<List<T>> getList(String endpoint, BrowserJsonDecoder<T> decoder) {
-        return request("GET", endpoint, null).thenApply(response -> {
-            List<T> result = new ArrayList<>();
-            BrowserJson.array(response).forEach(element -> {
-                if (element != null && element.isJsonObject()) result.add(decode(element.getAsJsonObject(), decoder));
-            });
-            return List.copyOf(result);
+        return request("GET", endpoint, null).thenApply(response -> decodedList(response, decoder));
+    }
+
+    private static <T> List<T> decodedList(String response, BrowserJsonDecoder<T> decoder) {
+        List<T> result = new ArrayList<>();
+        BrowserJson.array(response).forEach(element -> {
+            if (element != null && element.isJsonObject()) result.add(decode(element.getAsJsonObject(), decoder));
         });
+        return List.copyOf(result);
     }
 
     private Async<Map<String, String>> getStringMap(String endpoint) {
