@@ -29,8 +29,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 public final class CollaborationGuests implements CollaborationGuestSessions, AutoCloseable {
+    private final Runnable appearanceChanged;
     private final Map<String, CollaborationGuestTarget> sessions = new LinkedHashMap<>();
     private final Map<String, ClientServerView> views = new LinkedHashMap<>();
     private final Map<String, Identity> identities = new LinkedHashMap<>();
@@ -43,6 +45,10 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
     private String subject = "";
     private record Identity(String owner, String source, String kind) {
         private static Identity of(Server server) { return new Identity(server.ownerId(), server.sourceId(), server.kind()); }
+    }
+
+    public CollaborationGuests(Runnable appearanceChanged) {
+        this.appearanceChanged = Objects.requireNonNull(appearanceChanged);
     }
 
     public void discover(String account, List<Server> servers) {
@@ -111,18 +117,20 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
         retired.forEach(CollaborationGuestTarget::close);
     }
 
-    public void loadAppearances(String account, List<Server> servers, Function<Server, Async<Appearance>> load, Runnable changed) {
+    public void loadAppearances(String account, List<Server> servers, Predicate<Server> hostedLocally,
+                                Function<Server, Async<Appearance>> load) {
         synchronized (sessions) {
             if (!subject.equals(account)) return;
             for (Server server : servers) {
                 Appearance published = server.appearance();
-                if (published == null || server.ownerId().equals(account) || connected(server.id())) continue;
+                if (published == null || connected(server.id())) continue;
                 Appearance retained = publishedAppearances.get(server.id());
                 if (retained != null && retained.revision().equals(published.revision())) continue;
                 AppearanceLoad previous = appearanceLoads.get(server.id());
                 if (previous != null && previous.revision().equals(published.revision()) && previous.retryAt() > System.currentTimeMillis()) continue;
                 ClientServerView view = views.get(server.id());
                 if (view == null) continue;
+                if (server.ownerId().equals(account) && hostedLocally.test(server)) continue;
                 AppearanceLoad request = new AppearanceLoad(published.revision(), Long.MAX_VALUE);
                 appearanceLoads.put(server.id(), request);
                 load.apply(server).whenComplete((appearance, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -137,7 +145,7 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
                         publishedAppearances.put(server.id(), appearance);
                         if (!connected(server.id())) apply(view, appearance);
                     }
-                    changed.run();
+                    appearanceChanged.run();
                 }));
             }
         }
@@ -184,15 +192,18 @@ public final class CollaborationGuests implements CollaborationGuestSessions, Au
     private void remember(String account, Server server, CollaborationGuestTarget target, Appearance value) {
         synchronized (sessions) {
             if (!subject.equals(account) || views.get(server.id()) != target.view() || !Identity.of(server).equals(identities.get(server.id()))) return;
-            if (value.equals(appearances.put(server.id(), value)) || store == null) return;
-            JsonObject record = new JsonObject();
-            record.addProperty("server", server.id());
-            record.addProperty("owner", server.ownerId());
-            record.addProperty("source", server.sourceId());
-            record.addProperty("kind", server.kind());
-            record.add("appearance", APPEARANCE.encode(value));
-            try { store.write(key(server.id()), JsonTreeParser.write(record)); } catch (RuntimeException ignored) { }
+            if (value.equals(appearances.put(server.id(), value))) return;
+            if (store != null) {
+                JsonObject record = new JsonObject();
+                record.addProperty("server", server.id());
+                record.addProperty("owner", server.ownerId());
+                record.addProperty("source", server.sourceId());
+                record.addProperty("kind", server.kind());
+                record.add("appearance", APPEARANCE.encode(value));
+                try { store.write(key(server.id()), JsonTreeParser.write(record)); } catch (RuntimeException ignored) { }
+            }
         }
+        appearanceChanged.run();
     }
 
     private static void apply(ClientServerView view, Appearance value) {

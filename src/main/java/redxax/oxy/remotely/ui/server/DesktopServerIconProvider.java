@@ -156,10 +156,10 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
 
     @Override
     public void loadIconIdAsync(Object server, Consumer<Identifier> onLoaded) {
-        Instance instance = asInstance(server);
         if (onLoaded == null) return;
+        Instance instance = asInstance(server);
         if (instance == null || cacheDir == null) {
-            ScreenManager.getInstance().execute(() -> onLoaded.accept(getDefaultIconId(instance)));
+            ScreenManager.getInstance().execute(() -> onLoaded.accept(getQuickIconId(server)));
             return;
         }
         IconSource source;

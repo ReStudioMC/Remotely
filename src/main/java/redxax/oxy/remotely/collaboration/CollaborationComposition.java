@@ -96,7 +96,7 @@ public final class CollaborationComposition implements AutoCloseable {
     private record ReSyncTarget(Object target, int generation, String authority) { }
     private final Map<String, CursorAttempt> cursorAttempts = new LinkedHashMap<>();
     private record CursorAttempt(String session, long retryAt) { }
-    private final CollaborationGuests guests = new CollaborationGuests();
+    private final CollaborationGuests guests = new CollaborationGuests(this::appearanceChanged);
     private final Supplier<String> accountAuthority;
     private final Supplier<String> accountSubject;
     private final List<Runnable> cleanup = new ArrayList<>();
@@ -476,12 +476,18 @@ public final class CollaborationComposition implements AutoCloseable {
         return !closed && cursors != null && cursors.overridesReSyncGraphCursor(source, session, graph);
     }
 
+    private void appearanceChanged() {
+        ServerCollaborationRuntime selected = runtime;
+        if (!closed && selected != null) selected.presentationChanged();
+    }
+
     private synchronized void notifyOwner(RemotelyClient client, Snapshot snapshot) {
         if (closed || !authority.equals(currentAuthority())) return;
         snapshot = ownerSnapshot(snapshot);
         List<Server> shared = snapshot.servers().stream().filter(server -> !reactor(server)).toList();
         guests.discover(accountSubject.get(), shared);
-        guests.loadAppearances(accountSubject.get(), shared, runtime::appearance, runtime::presentationChanged);
+        guests.loadAppearances(accountSubject.get(), shared, client.getHost().serverScreenHost(client)::collaborationHostedLocally,
+                runtime::appearance);
         Map<String, Server> listed = new LinkedHashMap<>();
         snapshot.servers().forEach(server -> listed.put(server.id(), server));
         directory = Map.copyOf(listed);

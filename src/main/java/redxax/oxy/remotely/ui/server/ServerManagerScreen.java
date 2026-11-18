@@ -1888,10 +1888,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void refreshServerIcon(DesktopIconWidget<ServerModels.ClientServerView> widget) {
         ServerModels.ClientServerView server = widget.getItem();
         Object target = iconTarget(server);
-        String key = getWidgetKey(server);
         long generation = callbackGeneration;
-        BooleanSupplier current = () -> generation == callbackGeneration && widget.getIconId() != null
-                && widget.getItem() != null && key.equals(getWidgetKey(widget.getItem()));
+        BooleanSupplier current = () -> {
+            ServerModels.ClientServerView selected = widget.getItem();
+            return generation == callbackGeneration && widget.getIconId() != null && selected != null
+                    && (selected == server || target != null && target == iconTarget(selected));
+        };
         Consumer<Identifier> loaded = icon -> {
             if (!current.getAsBoolean()) return;
             Identifier resolved = icon == null ? serverIcon : icon;
