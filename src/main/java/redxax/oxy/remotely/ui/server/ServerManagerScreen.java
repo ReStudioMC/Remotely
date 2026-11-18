@@ -216,6 +216,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> pendingServerViews = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> directInventory = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> visibleInventory = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, List<StatusCard>> sshStatusCards = new IdentityHashMap<>();
+    private List<StatusCard> observedCards = List.of();
+    private final List<AutoCloseable> stateSubscriptions = new ArrayList<>();
     private static final int SERVER_ICON_BATCH = 12;
     private static final long SERVER_ICON_BUDGET_NANOS = 2_000_000L;
     private final Map<TabsManager.Tab, ServerLoad> serverLoads = new IdentityHashMap<>();
@@ -1175,6 +1178,49 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
     }
 
+    private void updateStatusCard(StatusCard card, ServerScreenHost.ServerState state) {
+        if (card.widget.getItem() != card.target || !card.admit(state)) return;
+        contextMenuRequestGeneration++;
+        card.widget.accentType = getDesktopIconAccent(card.target, false);
+        card.widget.invalidatePaint();
+    }
+
+    private void observeStatusCards(TabsManager.Tab tab, List<StatusCard> cards) {
+        if (observedCards.equals(cards)) return;
+        observedCards = cards;
+        for (AutoCloseable subscription : stateSubscriptions) {
+            try { subscription.close(); }
+            catch (Exception ignored) { }
+        }
+        stateSubscriptions.clear();
+        ServerScreenHost host = serverHost();
+        for (StatusCard card : cards) {
+            stateSubscriptions.add(host.observeState(card.target, state -> ScreenManager.getInstance().execute(() -> {
+                if (observedCards == cards && tabs().getActiveTab() == tab) updateStatusCard(card, state);
+            })));
+            updateStatusCard(card, host.state(card.target));
+        }
+    }
+
+    private static final class StatusCard {
+        final ServerModels.ClientServerView target;
+        final DesktopIconWidget<ServerModels.ClientServerView> widget;
+        private ServerScreenHost.ServerState state;
+
+        StatusCard(ServerModels.ClientServerView target, DesktopIconWidget<ServerModels.ClientServerView> widget,
+                        ServerScreenHost.ServerState state) {
+            this.target = target;
+            this.widget = widget;
+            this.state = state;
+        }
+
+        boolean admit(ServerScreenHost.ServerState next) {
+            if (state == next) return false;
+            state = next;
+            return true;
+        }
+    }
+
     private void addHostTab(ServerScreenHost.HostView host) {
         DesktopBounds.Bounds contentBounds = desktopBounds().content();
         Container container = createContainer("desktop_remote_" + host.id(), contentBounds.x(), contentBounds.y(), contentBounds.width(), contentBounds.height());
@@ -1390,7 +1436,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
 
         List<AnimatedWidget> toKeep = new ArrayList<>();
+        boolean ssh = tabData instanceof ServerScreenHost.HostView host && "SSH".equalsIgnoreCase(host.type());
+        List<StatusCard> remoteCards = ssh ? new ArrayList<>() : List.of();
+        Map<ServerModels.ClientServerView, StatusCard> previousCards = new IdentityHashMap<>();
+        if (ssh) for (StatusCard card : sshStatusCards.getOrDefault(tab, List.of())) previousCards.put(card.target, card);
         for (ServerModels.ClientServerView server : instances) {
+            DesktopIconWidget<ServerModels.ClientServerView> widget;
             DesktopIconWidget<ServerModels.ClientServerView> existing = existingWidgets.get(getWidgetKey(server));
             if (existing != null) {
                 existing.setItem(server);
@@ -1398,10 +1449,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 existing.setHint(serverDisplayHint(server));
                 existing.accentType = getDesktopIconAccent(server, false);
                 refreshServerIcon(existing);
-                toKeep.add(existing);
+                widget = existing;
                 existingWidgets.remove(getWidgetKey(server));
             } else {
-                DesktopIconWidget<ServerModels.ClientServerView> widget = load.prepared.remove(getWidgetKey(server));
+                widget = load.prepared.remove(getWidgetKey(server));
                 if (widget == null) {
                     widget = createServerWidget(server, false);
                     load.created.add(widget);
@@ -1412,7 +1463,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     widget.accentType = getDesktopIconAccent(server, false);
                     refreshServerIcon(widget);
                 }
-                toKeep.add(widget);
+            }
+            toKeep.add(widget);
+            if (ssh) {
+                StatusCard previous = previousCards.get(server);
+                remoteCards.add(previous != null && previous.widget == widget ? previous : new StatusCard(server, widget, load.host.state(server)));
             }
         }
         toKeep = collapseServerGroups(toKeep, instances, context, existingGroups);
@@ -1438,6 +1493,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
+        if (ssh) {
+            sshStatusCards.put(tab, List.copyOf(remoteCards));
+            if (tab == tabs().getActiveTab()) observeStatusCards(tab, sshStatusCards.get(tab));
+        }
         if (tab == tabs().getActiveTab()) {
             updateNoServersOverlayVisibility(instances.isEmpty());
             if (tabData == null) {
@@ -1464,6 +1523,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         hostRefreshes.remove(tab);
         directInventory.remove(tab);
         visibleInventory.remove(tab);
+        sshStatusCards.remove(tab);
+        if (tab == tabs().getActiveTab()) observeStatusCards(null, List.of());
     }
 
     private static HostResult hostResult(ServerScreenHost host, List<ServerModels.ClientServerView> values,
@@ -1499,6 +1560,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void clearLoadedTabs() {
+        sshStatusCards.clear();
+        observeStatusCards(null, List.of());
         loadedTabs.clear();
         loadedHostVersions.clear();
         hostRows.clear();
@@ -1862,7 +1925,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 .lifecycleAction(LifecycleButtonWidget.Operation.START, () -> setServerPower(widget.getItem(), true))
                 .lifecycleAction(LifecycleButtonWidget.Operation.STOP, () -> setServerPower(widget.getItem(), false));
         widget.addTileAction(lifecycle.tileStyle(), () -> {
-            InstanceState state = switch (serverHost().state(widget.getItem())) {
+            ServerScreenHost.ServerState observed = serverHost().state(widget.getItem());
+            InstanceState state = switch (observed) {
                 case STARTING -> InstanceState.STARTING;
                 case RUNNING -> InstanceState.RUNNING;
                 case STOPPING -> InstanceState.STOPPING;
@@ -1872,8 +1936,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             };
             lifecycle.update(state);
             boolean pending = searchSources != null && searchSources.lifecyclePending(widget.getItem());
-            lifecycle.setBusy(pending ? "Preparing Server" : "");
-            lifecycle.setActive(!pending && state != InstanceState.STOPPING && state != InstanceState.INSTALLING);
+            boolean waiting = observed == ServerScreenHost.ServerState.UNKNOWN && "SSH".equalsIgnoreCase(widget.getItem().backendType);
+            lifecycle.setBusy(pending ? "Preparing Server" : waiting ? "Waiting For Server Status" : "");
+            lifecycle.setActive(!pending && !waiting && state != InstanceState.STOPPING && state != InstanceState.INSTALLING);
         });
         widget.addTileAction(() -> "File Explorer", () -> filesIcon,
                 () -> serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.FILE_EXPLORER).available(),
@@ -1995,6 +2060,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         ensureCurrentRestudioInventory();
         if (tabStamp(tab).equals(loadedTabs.get(tab))) restoreCurrentTab(tab);
+        observeStatusCards(tab, sshStatusCards.getOrDefault(tab, List.of()));
         loadServersForTab(tab);
     }
 
@@ -3988,7 +4054,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (displayedOnce && instanceRefresh.refresh()) refreshInventoryViews();
         displayedOnce = true;
         ensureCurrentRestudioInventory();
-        loadServersForTab(tabs().getActiveTab());
+        TabsManager.Tab tab = tabs().getActiveTab();
+        observeStatusCards(tab, sshStatusCards.getOrDefault(tab, List.of()));
+        loadServersForTab(tab);
     }
 
     @Override

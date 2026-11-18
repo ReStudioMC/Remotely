@@ -778,6 +778,11 @@ public interface ServerScreenHost {
     default void removeStateListener(Object target, Consumer<ServerState> listener) {
     }
 
+    default AutoCloseable observeState(Object target, Consumer<ServerState> listener) {
+        addStateListener(target, listener);
+        return () -> removeStateListener(target, listener);
+    }
+
     default void onServerTabSelected(Object target) {
     }
 

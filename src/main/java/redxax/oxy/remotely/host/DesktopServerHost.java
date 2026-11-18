@@ -166,6 +166,8 @@ import restudio.rebase.backend.RootedFileSystem;
 import restudio.rebase.storage.StorageBreakdownIndex;
 import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.backend.ExecutionProvider;
+import restudio.rebase.backend.ExecutionStatus;
+import restudio.rebase.backend.feature.ExecutionStatusFeature;
 import restudio.rebase.backend.impl.LocalTerminalFeature;
 import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.backend.crafty.CraftyClient;
@@ -366,6 +368,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
     private final Map<Runnable, Consumer<NetworkRuntimeSnapshot>> runtimeListeners = new IdentityHashMap<>();
     private final Map<Instance, Map<Consumer<ServerScreenHost.ServerState>, Consumer<InstanceState>>> stateListeners = new IdentityHashMap<>();
+    private final Map<Instance, ExecutionWatch> executionWatches = new IdentityHashMap<>();
     private final Map<Runnable, AuthStateListener> authStateListeners = new IdentityHashMap<>();
     private final Map<Runnable, ReStudio> authStateOwners = new IdentityHashMap<>();
     private final Map<String, Instance> restudioBridgeInstances = new ConcurrentHashMap<>();
@@ -565,6 +568,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         for (Runnable listener : List.copyOf(runtimeListeners.keySet())) removeRuntimeChangeListener(listener);
         stateListeners.forEach((instance, listeners) -> listeners.values().forEach(instance::removeStateListener));
         stateListeners.clear();
+        executionWatches.values().forEach(ExecutionWatch::close);
+        executionWatches.clear();
     }
 
     public void close() {
@@ -1302,9 +1307,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 case OFFLINE, REVOKED -> ServerScreenHost.ServerIconAccent.DANGER;
             };
         }
-        InstanceState state = instance.getState();
-        if (state == null) return ServerScreenHost.ServerIconAccent.DEFAULT;
-        return switch (state) {
+        return switch (state(instance)) {
             case RUNNING, STARTING, STOPPING -> ServerScreenHost.ServerIconAccent.NICE;
             case CRASHED -> ServerScreenHost.ServerIconAccent.DANGER;
             case INSTALLING -> ServerScreenHost.ServerIconAccent.DEFAULT;
@@ -1365,7 +1368,18 @@ public final class DesktopServerHost implements ServerScreenHost {
             instance = resolve(server);
         }
         if (instance == null) return ServerScreenHost.super.state(value);
+        InstanceOperation operation = instance.getOperation();
+        if (isSshInstance(instance) && (operation == null || !operation.isActive())) {
+            ExecutionStatusFeature execution = executionStatus(instance);
+            ExecutionStatus observed = execution == null ? null : execution.latest();
+            return observed == null ? ServerScreenHost.ServerState.UNKNOWN : parseState(observed.state());
+        }
         return parseState(instance.getState());
+    }
+
+    private static ExecutionStatusFeature executionStatus(Instance instance) {
+        ServerBackend backend = instance.currentBackend();
+        return backend == null ? null : backend.getFeature(ExecutionStatusFeature.class).orElse(null);
     }
 
     @Override
@@ -1797,12 +1811,18 @@ public final class DesktopServerHost implements ServerScreenHost {
     public void addStateListener(Object value, Consumer<ServerScreenHost.ServerState> listener) {
         Instance instance = instance(value);
         if (instance == null || listener == null) return;
-        Consumer<InstanceState> bridge = state -> listener.accept(parseState(state));
+        Consumer<InstanceState> bridge = state -> listener.accept(isSshInstance(instance) ? state(instance) : parseState(state));
         Map<Consumer<ServerScreenHost.ServerState>, Consumer<InstanceState>> listeners = stateListeners.computeIfAbsent(instance,
                 ignored -> new IdentityHashMap<>());
         Consumer<InstanceState> previous = listeners.put(listener, bridge);
         if (previous != null) instance.removeStateListener(previous);
         instance.addStateListener(bridge);
+        if (isSshInstance(instance) && !executionWatches.containsKey(instance)) {
+            ExecutionWatch watch = new ExecutionWatch(instance);
+            executionWatches.put(instance, watch);
+            instance.addBackendListener(watch.changed);
+            watch.bind();
+        }
     }
 
     @Override
@@ -1813,7 +1833,66 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (listeners == null) return;
         Consumer<InstanceState> bridge = listeners.remove(listener);
         if (bridge != null) instance.removeStateListener(bridge);
-        if (listeners.isEmpty()) stateListeners.remove(instance);
+        if (listeners.isEmpty()) {
+            stateListeners.remove(instance);
+            ExecutionWatch watch = executionWatches.remove(instance);
+            if (watch != null) watch.close();
+        }
+    }
+
+    @Override
+    public AutoCloseable observeState(Object target, Consumer<ServerScreenHost.ServerState> listener) {
+        Instance instance = instance(target);
+        if (instance == null && target instanceof ServerModels.ClientServerView server) instance = resolve(server);
+        return ServerScreenHost.super.observeState(instance == null ? target : instance, listener);
+    }
+
+    private final class ExecutionWatch {
+        private final Instance instance;
+        private final Runnable changed = () -> application().execute(this::bind);
+        private ExecutionStatusFeature source;
+        private AutoCloseable subscription;
+        private ExecutionStatus observed;
+
+        private ExecutionWatch(Instance instance) { this.instance = instance; }
+
+        private void bind() {
+            if (closed || executionWatches.get(instance) != this) return;
+            ExecutionStatusFeature next = executionStatus(instance);
+            if (source == next) return;
+            if (subscription != null) closeOwnerObservation(subscription);
+            source = next;
+            observed = null;
+            subscription = next == null ? null : next.observe(status -> application().execute(() -> publish(next, status)),
+                    failure -> application().execute(() -> publish(next, null)));
+            if (next == null || next.latest() == null) publish(next, null);
+        }
+
+        private void publish(ExecutionStatusFeature owner, ExecutionStatus status) {
+            if (closed || executionWatches.get(instance) != this || source != owner || executionStatus(instance) != owner) return;
+            if (status != null) {
+                if (!status.equals(owner.latest())) return;
+                ExecutionStatus previous = observed;
+                observed = status;
+                if (LifecycleManager.isStartPending(instance) && status.state() == InstanceState.STOPPED
+                        && (previous == null || previous.state() == InstanceState.STOPPED)) return;
+                InstanceState before = instance.getState();
+                instance.setState(status.state());
+                if (before != instance.getState()) return;
+            }
+            var listeners = stateListeners.get(instance);
+            if (listeners != null) {
+                ServerScreenHost.ServerState state = state(instance);
+                List.copyOf(listeners.keySet()).forEach(listener -> listener.accept(state));
+            }
+        }
+
+        private void close() {
+            instance.removeBackendListener(changed);
+            if (subscription != null) closeOwnerObservation(subscription);
+            subscription = null;
+            source = null;
+        }
     }
 
     @Override
@@ -6272,6 +6351,11 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null || instance.getBackendConfig() == null || instance.getBackendConfig().type == null) return true;
         String type = instance.getBackendConfig().type;
         return type.isBlank() || "LOCAL".equalsIgnoreCase(type);
+    }
+
+    public static boolean isSshInstance(Instance instance) {
+        BackendConfig config = instance == null ? null : instance.getBackendConfig();
+        return config != null && "SSH".equalsIgnoreCase(config.type);
     }
 
     private static ServerScreenHost.HostView toHostView(RemoteHost host) {
