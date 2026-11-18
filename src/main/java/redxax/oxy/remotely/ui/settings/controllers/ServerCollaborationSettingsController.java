@@ -185,8 +185,15 @@ public final class ServerCollaborationSettingsController {
                     policy.reviewRequired() || reviewRequired, active, "", null, value -> updateReview(server, session, value)));
         }
         if (preparation) {
-            rows.add(entry("prepare", "Set Up Server Sharing", "Approve Sharing With Your ReStudio Account Before Inviting People",
-                    null, !busy, "Prepare Sharing", () -> run("Prepare Sharing", runtime::prepare, true), null));
+            String approval = provider.sharingApproval();
+            if (approval.isBlank()) {
+                rows.add(entry("prepare", "Set Up Server Sharing", "Approve Sharing With Your ReStudio Account Before Inviting People",
+                        null, !busy, "Prepare Sharing", () -> run("Prepare Sharing", runtime::prepare, true), null));
+            } else {
+                ServerCollaborationSettingsProvider selected = provider;
+                rows.add(entry("prepare", "Start Sharing In Always Mode", approval, null, !busy,
+                        "Approve Server Sharing", () -> run("Approve Server Sharing", () -> approveSharing(selected), true), null));
+            }
         } else if (!ready) {
             rows.add(entry("state", binding != null && binding.busy() ? "Preparing ReCollab" : "Collaboration Unavailable",
                     binding == null ? "Open This Server With A Signed In Account To Prepare Sharing" : binding.error()));
@@ -324,6 +331,18 @@ public final class ServerCollaborationSettingsController {
 
     private void updatePolicy(Server server, Policy policy) {
         if (currentServer(server)) run("Update Sharing", () -> runtime.policy(server.id(), new PolicyRequest(server.revision(), policy)));
+    }
+
+    private Async<Session> approveSharing(ServerCollaborationSettingsProvider selected) {
+        return selected.runtime().prepare().thenCompose(ignored -> {
+            ServerCollaborationSettingsProvider prepared = selected.prepared() == null ? null : selected.prepared().get();
+            ServerCollaborationSettingsProvider target = prepared == null ? selected : prepared;
+            if (!target.active() || !selected.sourceId().equals(target.sourceId())) return Async.failed(new SecurityException("The Approved Sharing Source Changed"));
+            Async<Session> starting = target.runtime().enableAlways(target.sourceId());
+            return AsyncTools.withTimeout(starting, TaskSchedulers.current(), Duration.ofSeconds(30)).whenComplete((session, error) -> {
+                if (error != null) starting.cancel();
+            });
+        });
     }
 
     private void updateSharing(Server server, Sharing sharing) {
@@ -663,8 +682,8 @@ public final class ServerCollaborationSettingsController {
                     ScreenManager.getInstance().execute(() -> {
                         if (closed || operation != stamp || provider != selected || runtime != original || popupOwner.get() != owner || !selected.active()) return;
                         busy = false;
+                        if (approval && selected.prepared() != null) adopt(selected.prepared().get());
                         if (error != null) failure(title, error);
-                        else if (approval && selected.prepared() != null) adopt(selected.prepared().get());
                         snapshot = runtime.snapshot();
                         sourceBinding = binding(snapshot);
                         refresh();

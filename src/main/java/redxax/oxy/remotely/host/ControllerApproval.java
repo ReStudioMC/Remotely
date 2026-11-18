@@ -34,6 +34,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 final class ControllerApproval {
+    static final long APPROVAL_DAYS = 90;
     record Consent(String title, String description, String server, String access, Instant expires, String accountService) {}
     record Hosting(ControllerBinding original, ControllerBinding committed, Server server) {}
     private final ControllerProjection projection;
@@ -75,7 +76,7 @@ final class ControllerApproval {
         CompletableFuture<Server> restored = new CompletableFuture<>();
         CompletableFuture<Server> work = restoring(device.status(), restored).thenCompose(status -> {
             require(expected, account);
-            if (status.kind() == ControllerDeviceAccess.StatusKind.UNPAIRED) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Is Not Paired. Prepare Sharing To Continue"));
+            if (status.kind() == ControllerDeviceAccess.StatusKind.UNPAIRED) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Is Not Paired. Approve Server Sharing To Continue"));
             if (status.kind() == ControllerDeviceAccess.StatusKind.RECOVERY) return CompletableFuture.failedFuture(new IllegalStateException(status.detail()));
             return restoring(device.open(), restored).thenCompose(snapshot -> {
                 require(expected, account);
@@ -83,7 +84,7 @@ final class ControllerApproval {
                 return existing(expected, original, snapshot, restored);
             }).thenCompose(valid -> {
                 require(expected, account);
-                if (!valid) return CompletableFuture.failedFuture(new IllegalStateException("The Original Hosting Grant Is Missing. Prepare Sharing To Continue"));
+                if (!valid) return CompletableFuture.failedFuture(new IllegalStateException("The Original Hosting Grant Is Missing. Approve Server Sharing To Continue"));
                 return restoring(JvmAsyncBridge.toFuture(cloud.server(original.resourceId())), restored).thenApply(server -> {
                     require(expected, account);
                     if (!account.equals(server.ownerId()) || !original.resourceId().equals(server.id())
@@ -110,7 +111,7 @@ final class ControllerApproval {
         });
     }
 
-    synchronized CompletableFuture<Hosting> prepare(String name) {
+    synchronized CompletableFuture<Hosting> approveSharing(String name) {
         if (!active.getAsBoolean()) return CompletableFuture.failedFuture(new IllegalStateException("The Original Server Approval View Closed"));
         ControllerBinding expected = binding();
         CompletableFuture<Hosting> current = admitted.get(expected);
@@ -125,7 +126,7 @@ final class ControllerApproval {
         CompletableFuture<Hosting> result = new CompletableFuture<>();
         preparing = result;
         admitted.put(expected, result);
-        Function<Consent, CompletableFuture<Boolean>> approval = proposal -> {
+        Function<Consent, CompletableFuture<Boolean>> recoveryApproval = proposal -> {
             requirePreparation(result);
             CompletableFuture<Boolean> answer = consent.apply(proposal);
             result.whenComplete((value, failure) -> { if (result.isCancelled()) answer.cancel(false); });
@@ -145,12 +146,17 @@ final class ControllerApproval {
             return device.status().thenCompose(status -> {
                 requirePreparation(result);
                 require(expected, account);
-                if (status.kind() == ControllerDeviceAccess.StatusKind.UNPAIRED) return pair(expected, registered, name, approval).thenCompose(grant -> {
+                if (status.kind() == ControllerDeviceAccess.StatusKind.UNPAIRED) return pairHosting(expected, registered, result).thenCompose(grant -> {
                     requirePreparation(result);
                     return link(expected, registered, grant);
                 });
                 CompletableFuture<ControllerDeviceFeature.Snapshot> opened = status.kind() == ControllerDeviceAccess.StatusKind.RECOVERY
-                        ? recover(expected, account, "Preparing Sharing For " + name, approval) : device.open();
+                        ? recover(expected, account, "Preparing Sharing For " + name, recoveryApproval, (prior, plan) -> {
+                            requirePreparation(result);
+                            return account.equals(plan.ownerId()) && registered.resourceId().equals(prior.resourceId())
+                                    && registered.resourceId().equals(plan.resourceId()) && prior.peerId().equals(plan.replacementPeerId())
+                                    && prior.fingerprint().equals(plan.fingerprint()) && onlyHostingScope(prior.scopes()) && onlyHostingScope(plan.scopes());
+                        }) : device.open();
                 return opened.thenCompose(snapshot -> {
                     requirePreparation(result);
                     require(expected, account);
@@ -163,7 +169,7 @@ final class ControllerApproval {
                     }
                     return existing(expected, registered, snapshot).thenCompose(valid -> {
                         requirePreparation(result);
-                        return valid ? CompletableFuture.completedFuture(expected) : grant(expected, registered, name, approval, result);
+                        return valid ? CompletableFuture.completedFuture(expected) : grantHosting(expected, registered, snapshot.device(), result);
                     });
                 });
             }).thenApply(committed -> hosted(expected, registered, server, committed));
@@ -326,18 +332,23 @@ final class ControllerApproval {
         });
     }
 
-    private CompletableFuture<ControllerBinding> grant(ControllerBinding expected, ControllerAssociation registered, String name,
-                                                      Function<Consent, CompletableFuture<Boolean>> approval, CompletableFuture<Hosting> result) {
+    private CompletableFuture<ControllerBinding> grantHosting(ControllerBinding expected, ControllerAssociation registered,
+            ControllerDeviceAccess.Identity hostingDevice, CompletableFuture<Hosting> result) {
         require(expected, registered.ownerId());
         ControllerDeviceFeature.ScopeApproval scope = new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), "HOST_COLLABORATION", null, null);
-        return pairing.grant(device, registered, scope, expires(), plan -> approval.apply(proposal("Approve Server Sharing",
-                "Allow This Controller To Host Collaboration For This Server.", name, "Host Collaboration", plan.expiresAt())))
-                .thenCompose(granted -> { requirePreparation(result); return link(expected, registered, granted); });
+        return pairing.grant(device, registered, scope, expires(), plan -> {
+            requirePreparation(result);
+            require(expected, registered.ownerId());
+            if (!hostingDevice.deviceId().toString().equals(plan.deviceId()) || !hostingDevice.revision().equals(plan.deviceRevision())
+                    || !registered.resourceId().equals(plan.resourceId()) || !scope.grantId().equals(plan.id()) || !scope.scope().equals(plan.scope())
+                    || plan.connectionId() != null || plan.bindingId() != null) throw new SecurityException("The Requested Sharing Grant Changed");
+            return CompletableFuture.completedFuture(true);
+        }).thenCompose(granted -> { requirePreparation(result); return link(expected, registered, granted); });
     }
 
-    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String action,
-                                                                       Function<Consent, CompletableFuture<Boolean>> approval) {
-        return recover(expected, account, action, approval, (prior, plan) -> false);
+    private static boolean onlyHostingScope(List<ControllerDeviceFeature.ScopeApproval> scopes) {
+        return scopes.size() == 1 && "HOST_COLLABORATION".equals(scopes.getFirst().scope())
+                && scopes.getFirst().connectionId() == null && scopes.getFirst().bindingId() == null;
     }
 
     private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String action,
@@ -370,14 +381,19 @@ final class ControllerApproval {
         if (snapshot == null || !snapshot.device().ownerId().toString().equals(account)) throw new SecurityException("The Controller Belongs To Another Account");
     }
 
-    private CompletableFuture<ControllerOwnerPairing.Granted> pair(ControllerBinding expected, ControllerAssociation registered, String name,
-                                                                 Function<Consent, CompletableFuture<Boolean>> approval) {
+    private CompletableFuture<ControllerOwnerPairing.Granted> pairHosting(ControllerBinding expected, ControllerAssociation registered,
+            CompletableFuture<Hosting> result) {
         ControllerDeviceFeature.ScopeApproval scope = new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), "HOST_COLLABORATION", null, null);
-        Function<ControllerOwnerPairing.Plan, CompletableFuture<Boolean>> approve = plan -> approval.apply(proposal("Approve Server Sharing",
-                (plan.replacementPeerId() == null ? "Allow Background Sharing With Your ReStudio Account." : "Replace The Unfinished Approval And Allow Background Sharing With Your ReStudio Account."),
-                name, "Host Collaboration", plan.expiresAt()));
-        return pairDevice(expected, registered, List.of(scope), approve).thenApply(snapshot -> {
+        List<ControllerDeviceFeature.ScopeApproval> scopes = List.of(scope);
+        return pairDevice(expected, registered, scopes, plan -> {
+            requirePreparation(result);
             require(expected, registered.ownerId());
+            if (!registered.ownerId().equals(plan.ownerId()) || !registered.resourceId().equals(plan.resourceId())
+                    || !scopes.equals(plan.scopes()) || plan.replacementPeerId() != null) throw new SecurityException("The Requested Sharing Enrollment Changed");
+            return CompletableFuture.completedFuture(true);
+        }).thenApply(snapshot -> {
+            require(expected, registered.ownerId());
+            requireOwner(snapshot, registered.ownerId());
             ControllerDeviceFeature.Grant grant = snapshot.grants().stream().filter(value -> value.id().equals(scope.grantId()) && value.scope().equals(scope.scope())
                     && value.resourceId().equals(registered.resourceId())).findFirst().orElseThrow(() -> new SecurityException("The Approved Hosting Grant Is Missing"));
             return new ControllerOwnerPairing.Granted(snapshot.device(), grant);
@@ -407,16 +423,19 @@ final class ControllerApproval {
     }
 
     private Consent proposal(String title, String description, String server, String access, String expires) {
-        return new Consent(title, description, server, access, Instant.parse(expires),
-                device.environment() == ReStudioEnvironment.DEVELOPMENT ? "ReStudio Dev" : "ReStudio");
+        return new Consent(title, description, server, access, Instant.parse(expires), accountService(device.environment()));
     }
 
     ReStudioEnvironment environment() { return device.environment(); }
+
+    static String accountService(ReStudioEnvironment environment) {
+        return environment == ReStudioEnvironment.DEVELOPMENT ? "ReStudio Dev" : "ReStudio";
+    }
 
     private static String access(List<ControllerDeviceFeature.ScopeApproval> scopes) {
         return String.join(", ", scopes.stream().map(scope -> scope.scope().equals("HOST_COLLABORATION")
                 ? "Host Collaboration" : "Connect Through ReProxy (" + scope.connectionId() + ")").toList());
     }
 
-    private static Instant expires() { return Instant.now().plusSeconds(7776000).truncatedTo(ChronoUnit.MILLIS); }
+    private static Instant expires() { return Instant.now().plus(APPROVAL_DAYS, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS); }
 }

@@ -10,15 +10,16 @@ import java.util.function.Supplier;
 
 public record ServerCollaborationSettingsProvider(ServerCollaborationOwner runtime, String sourceId, String reason,
                                                   Function<Screen, Runnable> reviewRecovery, Supplier<ServerCollaborationSettingsProvider> prepared,
-                                                  BooleanSupplier current) {
+                                                  BooleanSupplier current, String sharingApproval) {
     public ServerCollaborationSettingsProvider {
         sourceId = sourceId == null ? "" : sourceId;
         reason = reason == null ? "" : reason;
+        sharingApproval = sharingApproval == null ? "" : sharingApproval;
         if (runtime != null && sourceId.isBlank()) throw new IllegalArgumentException("Server Identity Is Required");
     }
 
     public ServerCollaborationSettingsProvider(ServerCollaborationOwner runtime, String sourceId, String reason, Function<Screen, Runnable> reviewRecovery) {
-        this(runtime, sourceId, reason, reviewRecovery, null, null);
+        this(runtime, sourceId, reason, reviewRecovery, null, null, "");
     }
 
     public ServerCollaborationSettingsProvider(ServerCollaborationOwner runtime, String sourceId, String reason) {

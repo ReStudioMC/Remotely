@@ -916,11 +916,14 @@ public final class CollaborationComposition implements AutoCloseable {
                 : client.getHost().serverScreenHost(client).collaborationSettings(target == null ? server : target);
         ServerCollaborationOwner control;
         boolean available;
+        boolean local;
         synchronized (this) {
             control = ownerControl(server.sourceId());
             available = serverControlAvailable(control, server);
+            local = control == localOwner;
         }
-        ServerCollaborationSettingsProvider provider = available ? new ServerCollaborationSettingsProvider(control, server.sourceId(), "", connected.reviewRecovery())
+        ServerCollaborationSettingsProvider provider = available && connected.runtime() == control ? connected
+                : available && local ? new ServerCollaborationSettingsProvider(control, server.sourceId(), "", connected.reviewRecovery())
                 : ServerCollaborationSettingsProvider.unavailable(connected.reason().isBlank()
                 ? "Access Can Be Shared Here. Open This Server On Its Host To Connect Sharing Controls" : connected.reason());
         ServerCollaborationSettingsController controller = new ServerCollaborationSettingsController(() -> screen, provider,

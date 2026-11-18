@@ -991,7 +991,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private Async<ServerCollaborationOwner> prepareControllerOwner(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition,
                                                ControllerBinding original, String account, String subject, ControllerApproval approval) {
         if (!ownerCurrent(instance, target, access, composition, original, account)) return Async.failed(new SecurityException("The Original Server Sharing Source Changed"));
-        Async<ControllerApproval.Hosting> request = JvmAsyncBridge.fromFuture(approval.prepare(instance.getName()));
+        Async<ControllerApproval.Hosting> request = JvmAsyncBridge.fromFuture(approval.approveSharing(instance.getName()));
         Async<ServerCollaborationOwner> result = Async.pending();
         result.onCancel(request::cancel);
         request.whenComplete((receipt, failure) -> {
@@ -1022,6 +1022,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private ServerCollaborationSettingsProvider controllerSettings(Instance instance, ControllerUiAccess access, CollaborationComposition composition,
                                                                   ServerCollaborationOwner control, String source, String account) {
+        String service = ControllerApproval.accountService(ReStudio.getInstance().getEnvironment());
         return new ServerCollaborationSettingsProvider(control, source, "", screen -> {
             if (closed || !(screen instanceof ReScreen owner) || !account.equals(composition.accountAuthority().get())) {
                 throw new IllegalStateException("The Server Or Signed In Account Changed");
@@ -1041,7 +1042,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                     || current.composition() != composition || !current.account().equals(account) || !current.control().current()) return null;
             return controllerSettings(instance, access, composition, successor, source, account);
         }, () -> !closed && watchedCollaboration == composition && collaboration() == composition && account.equals(composition.accountAuthority().get())
-                && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access);
+                && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access,
+                ControllerApproval.APPROVAL_DAYS + "-Day Hosting Permission Through " + service);
     }
 
     private ControllerApproval controllerApproval(Instance instance, ControllerUiAccess access, CollaborationComposition composition, ServerCollaborationClient cloud) {
