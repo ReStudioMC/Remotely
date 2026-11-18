@@ -736,7 +736,7 @@ public final class StartSources implements AutoCloseable {
             scopes.add(new WorkspaceFileCatalog.Scope(scope, files.provider(), files.root(), binding.watcher(), binding.index()));
         }
         if (startFileIndex == null) {
-            WorkspaceFileCatalog index = new WorkspaceFileCatalog(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action));
+            WorkspaceFileCatalog index = new WorkspaceFileCatalog(FileExplorerProviders.scheduler(), action -> ScreenManager.getInstance().execute(action), false);
             startFileIndex = index;
             setStartSearchRefresh(StartEntry.Category.FILES, index::refresh);
             index.onChanged(snapshot -> {
@@ -747,7 +747,7 @@ public final class StartSources implements AutoCloseable {
             });
         }
         startFileIndex.setScopes(scopes);
-        if (!startScope.isBlank()) startFileIndex.prioritize(startScope);
+        searchStartFiles(pendingQuery == null ? startSearch : pendingQuery);
         startFileIndex.start();
     }
 
@@ -958,14 +958,17 @@ public final class StartSources implements AutoCloseable {
         setStartSearching(loading);
     }
 
+    private void searchStartFiles(StartMenuWidget.Search query) {
+        if (startFileIndex == null) return;
+        boolean files = query.active() && (query.category() == null || query.category() == StartEntry.Category.FILES);
+        String text = files ? query.query() : "";
+        if (query.fileScopeIds() == null) startFileIndex.searchSettled(text, query.scopeIds());
+        else startFileIndex.search(text, query.fileScopeIds());
+    }
+
     private void searchStart(StartMenuWidget.Search query) {
         startSearch = query;
-        if (startFileIndex != null) {
-            List<String> selected = query.fileScopeIds() == null ? query.scopeIds() : query.fileScopeIds();
-            startFileIndex.prioritize(selected);
-            boolean files = query.active() && (query.category() == null || query.category() == StartEntry.Category.FILES);
-            startFileIndex.search(files ? query.query() : "", selected);
-        }
+        searchStartFiles(query);
         if (startResourceSearch != null) startResourceSearch.search(query);
         if (startLogSearch != null) startLogSearch.search(query);
         if (startBackupSearch != null) startBackupSearch.search(query);
