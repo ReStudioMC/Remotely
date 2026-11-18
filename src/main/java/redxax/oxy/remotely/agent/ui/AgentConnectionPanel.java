@@ -55,8 +55,7 @@ final class AgentConnectionPanel {
     private final AgentForm connection = new AgentForm.Builder("Agent Authentication And Session").build();
     private final AgentForm permissions = new AgentForm.Builder("Agent Permission Requests").build();
     private final AgentForm integrations = new AgentForm.Builder("Connected Integrations").build();
-    private final SelectionRow model = new SelectionRow("model");
-    private final SelectionRow thinking = new SelectionRow("thinking");
+    private final AgentModelPicker modelPicker;
     private List<AgentControls.Command> commands = List.of();
     private AgentSession session;
     private long generation = -1;
@@ -93,18 +92,18 @@ final class AgentConnectionPanel {
 
     private final Consumer<AgentForm> present;
 
-    AgentConnectionPanel(Supplier<AgentService> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present, Runnable instructions) {
+    AgentConnectionPanel(Supplier<AgentService> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present, Runnable instructions, AgentModelPicker modelPicker) {
         this.present = present;
         this.services = services;
         this.refresh = refresh;
         this.compose = compose;
+        this.modelPicker = modelPicker;
         instructionsRow = row("instructions", action("Instructions", instructions));
         loginPanel.setRows(List.of());
         sendModeCard.entranceAnimationEnabled = false;
         sendModeCard.setEnableHoverColors(false);
         sendModeCard.setCursorHoverReactive(false);
         sendMode.setOverlayOnly(true);
-        thinking.dropdown.setVisible(false);
     }
 
     Map<String, List<AgentForm>> sections() {
@@ -156,11 +155,17 @@ final class AgentConnectionPanel {
         } finally { syncingSendMode = false; }
     }
 
-    boolean fastModeAvailable() { return fastConfig != null && fastConfig.available() && current(session, contextStamp, generation) && session.controls().revision() == revision; }
-    boolean fastMode() { return fastModeAvailable() && (fastConfig.type().equals("boolean") ? fastConfig.currentBoolean() : fastOn.equals(fastConfig.currentValue())); }
-    String fastModeLabel() { return fastMode() ? "Fast Mode · Increased Usage" : "Fast Mode"; }
+    enum FastMode { UNAVAILABLE, OFF, ON }
+
+    FastMode fastMode() {
+        if (fastConfig == null || !fastConfig.available() || !current(session, contextStamp, generation) || session.controls().revision() != revision) return FastMode.UNAVAILABLE;
+        boolean enabled = fastConfig.type().equals("boolean") ? fastConfig.currentBoolean() : fastOn.equals(fastConfig.currentValue());
+        return enabled ? FastMode.ON : FastMode.OFF;
+    }
+
     void toggleFastMode() {
-        if (!fastModeAvailable()) return;
+        FastMode mode = fastMode();
+        if (mode == FastMode.UNAVAILABLE) return;
         Config config = fastConfig;
         Binding binding = new Binding(session, contextStamp, generation, revision);
         if (config.type().equals("boolean")) {
@@ -169,7 +174,7 @@ final class AgentConnectionPanel {
                     preference(binding.owner().controls(), "config:" + config.id(), config.category(), config.type(), config.name(), config.options(), Boolean.toString(value)),
                     binding.owner().setBooleanConfig(binding.revision(), config.id(), value)));
         } else {
-            String value = fastMode() ? fastOff : fastOn;
+            String value = mode == FastMode.ON ? fastOff : fastOn;
             run(session, contextStamp, generation, revision, () -> remember(binding,
                     preference(binding.owner().controls(), "config:" + config.id(), config.category(), config.type(), config.name(), config.options(), value),
                     binding.owner().setConfig(binding.revision(), config.id(), value)));
@@ -205,20 +210,8 @@ final class AgentConnectionPanel {
 
     String attention() { return attention; }
     String attentionTab() { return attentionTab; }
-    DropDownWidget<Choice> modelSelector() { return model.dropdown; }
     List<AgentControls.Command> commands() {
         return current(session, contextStamp, generation) && session.controls().revision() == revision ? commands : List.of();
-    }
-    DropDownWidget<Choice> thinkingSelector() { return thinking.dropdown; }
-    boolean thinkingAvailable() { return thinking.dropdown.isVisible(); }
-    int thinkingWidth() {
-        Choice selected = thinking.dropdown.getSelectedItem();
-        return TextRenderer.cachedWidth(selected == null ? "Thinking" : selected.name()) + 24;
-    }
-
-    int modelWidth() {
-        Choice selected = model.dropdown.getSelectedItem();
-        return TextRenderer.cachedWidth(selected == null ? "Model" : selected.name()) + 24;
     }
 
     void activate(ReScreen screen) { this.screen = screen; active = true; revision = -1; tick(); }
@@ -231,7 +224,6 @@ final class AgentConnectionPanel {
         screen = null;
         session = null;
         commands = List.of();
-        thinking.dropdown.setVisible(false);
         fastConfig = null;
         revision = -1;
     }
@@ -265,6 +257,7 @@ final class AgentConnectionPanel {
         if (owner == session && generation == nextGeneration && revision == controls.revision() && Objects.equals(captured, contextStamp) && failure.equals(unavailableDetail)
                 && (captured == null || captured.authority().current())) return;
         closeAuthReview();
+        if (owner != session) modelPicker.dismiss();
         session = owner;
         generation = nextGeneration;
         revision = controls.revision();
@@ -303,26 +296,26 @@ final class AgentConnectionPanel {
         if (signingIn && controls.authMethods().isEmpty()) rows.add(message("auth-empty", "Sign In", "The Agent Has Not Offered A Sign-In Method"));
         boolean preparing = owner != null && owner.snapshot().state() == AgentSession.State.CONNECTING;
         Selector models = controls.models();
-        model.bind("Model", models.detail(), models.options(), models.current(), false, false, (models.available() || preparing) && captured != null, binding,
-                value -> choose(binding, preference(advertised, "model", "model", "select", "Model", models.options(), value.id()),
-                        () -> binding.owner().setModel(binding.revision(), value.id())), ignored -> Async.completed(null));
+        Config reasoning = controls.configs().stream().filter(config -> !config.type().equals("boolean") && reasoning(config)).findFirst().orElse(null);
+        AgentModelPicker.Options thinking = reasoning == null ? null : new AgentModelPicker.Options(reasoning.options(),
+                reasoning.currentValue(), (reasoning.available() || preparing && saved(reasoning)) && captured != null);
+        modelPicker.bind(new AgentModelPicker.Options(models.options(), models.current(), (models.available() || preparing) && captured != null),
+                value -> run(binding.owner(), binding.context(), binding.generation(), binding.revision(),
+                        () -> choose(binding, preference(advertised, "model", "model", "select", "Model", models.options(), value.id()),
+                                () -> binding.owner().setModel(binding.revision(), value.id()))),
+                thinking, reasoning == null ? null : value -> run(binding.owner(), binding.context(), binding.generation(), binding.revision(),
+                        () -> choose(binding, saved(reasoning) ? preference(advertised, "config:" + reasoning.id(), reasoning.category(), reasoning.type(), reasoning.name(), reasoning.options(), value.id()) : null,
+                                () -> binding.owner().setConfig(binding.revision(), reasoning.id(), value.id()))).thenRun(this::tick));
         Selector modes = controls.modes();
         Config modeConfig = controls.configs().stream().filter(config -> same(config, "mode", modes))
                 .max(Comparator.comparing(Config::available)).orElse(null);
         boolean configuredMode = modeConfig != null && (modeConfig.available() || !modes.available());
         if (!configuredMode && !modes.options().isEmpty()) rows.add(selection("mode", "Mode", modes, binding, false));
-        Config reasoning = controls.configs().stream().filter(config -> !config.type().equals("boolean") && reasoning(config)).findFirst().orElse(null);
-        thinking.dropdown.setVisible(reasoning != null);
-        if (reasoning != null) {
-            thinking.bind(reasoning.name(), reasoning.description(), reasoning.options(), reasoning.currentValue(), false, false,
-                    (reasoning.available() || preparing && saved(reasoning)) && captured != null, binding,
-                    value -> choose(binding, saved(reasoning) ? preference(advertised, "config:" + reasoning.id(), reasoning.category(), reasoning.type(), reasoning.name(), reasoning.options(), value.id()) : null,
-                            () -> binding.owner().setConfig(binding.revision(), reasoning.id(), value.id())), ignored -> Async.completed(null));
-        }
         for (Config config : controls.configs()) {
-            if (same(config, "model", models) || same(config, "mode", modes) && (!configuredMode || config != modeConfig)) continue;
+            if (config == reasoning || same(config, "model", models) || same(config, "mode", modes) && (!configuredMode || config != modeConfig)) continue;
             SelectionRow item = selections.computeIfAbsent("config:" + config.id(), SelectionRow::new);
-            item.bind(config.name(), config.description(), config.options(), config.currentValue(), config.currentBoolean(),
+            String detail = config == fastConfig && config.description().isBlank() ? "Uses More Of Your Provider Allowance" : config.description();
+            item.bind(config.name(), detail, config.options(), config.currentValue(), config.currentBoolean(),
                     config.type().equals("boolean"), (config.available() || preparing && saved(config)) && captured != null, binding,
                     value -> choose(binding, saved(config) ? preference(advertised, "config:" + config.id(), config.category(), config.type(), config.name(), config.options(), value.id()) : null,
                             () -> binding.owner().setConfig(binding.revision(), config.id(), value.id())),
@@ -689,22 +682,32 @@ final class AgentConnectionPanel {
         } catch (RuntimeException unavailable) { return false; }
     }
 
-    private void run(AgentSession owner, AgentContext captured, long expected, long controlsRevision, Supplier<Async<Void>> operation) {
+    private Async<Void> run(AgentSession owner, AgentContext captured, long expected, long controlsRevision, Supplier<Async<Void>> operation) {
         if (!current(owner, captured, expected) || owner.controls().revision() != controlsRevision) {
             new Notification("Agent Context Changed", "Review The Current Connection And Retry", Notification.Type.ERROR);
             revision = -1;
-            return;
+            return Async.failed(new IllegalStateException("Agent Context Changed"));
         }
         try {
             operation.get().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (!active || session != owner) return;
-                if (failure != null) Notification.error("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", failure);
+            Async<Void> result = Async.pending();
+                if (!active || session != owner || owner.snapshot().generation() != expected) {
+                    result.fail(new Async.Cancellation());
+                    return;
+                }
                 revision = -1;
             }));
+                if (failure == null) result.complete(null);
+                else {
+                    Notification.error("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", failure);
+                    result.fail(failure);
+                }
         } catch (RuntimeException failure) {
+            return result;
             Notification.error("Agent Control Failed", "The Agent Control Is No Longer Available", failure);
             revision = -1;
         }
+            return Async.failed(failure);
     }
 
     private static MountableButtonWidget card(String title, String detail) {

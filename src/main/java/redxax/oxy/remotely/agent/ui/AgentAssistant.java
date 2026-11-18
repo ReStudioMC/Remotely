@@ -140,6 +140,7 @@ public final class AgentAssistant implements AutoCloseable {
     public AgentAssistant prepared(BooleanSupplier value) { prepared = Objects.requireNonNull(value); return this; }
     boolean prepared() { return prepared.getAsBoolean(); }
     public AgentAssistant visible(boolean value) { visible = value; return this; }
+    boolean showRegenButtons() { return config.getShowRegenButtons(); }
     AgentEmbeds embeds() { return embeds; }
     RemotelyConfigStore config() { return config; }
     StartCatalog catalog() { return catalog; }

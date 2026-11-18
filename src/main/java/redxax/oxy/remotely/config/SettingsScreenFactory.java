@@ -24,6 +24,7 @@ import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.ui.settings.controllers.DevelopmentSettingsController;
 
+import restudio.rescreen.ui.settings.options.ConfigOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,6 +34,8 @@ import java.util.function.Supplier;
 
 public final class SettingsScreenFactory {
     private SettingsScreenFactory() {
+    public static final String SHOW_REGEN_BUTTONS = "Show Regen Buttons";
+
     }
 
     public static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers) {
@@ -41,10 +44,19 @@ public final class SettingsScreenFactory {
 
     public static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers, String initialTab) {
         Objects.requireNonNull(parent, "parent");
+        return createGlobalSettingsScreen(parent, config, providers, initialTab, false);
+    }
+
+    static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers, String initialTab, boolean regenAvailable) {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(providers, "providers");
         SettingsScreenRuntime runtime = Objects.requireNonNull(providers.runtime(), "providers.runtime");
-        AppearanceSettingsController appearance = new AppearanceSettingsController(config, providers.appearance());
+        List<ConfigOption<?>> visualOptions = regenAvailable ? List.of(ConfigOption.<Boolean>builder(SHOW_REGEN_BUTTONS)
+                .description("Show The Regen Button In Server Details, ReSync Studio, And The File Editor")
+                .bind(config::getShowRegenButtons, config::setShowRegenButtons)
+                .defaultValue(true)
+                .build()) : List.of();
+        AppearanceSettingsController appearance = new AppearanceSettingsController(config, providers.appearance(), visualOptions);
         ThemeController theme = new ThemeController(providers.theme());
         SoundSettingsController sounds = new SoundSettingsController(config);
         ServerClientSettingsController servers = new ServerClientSettingsController(config, providers.servers());

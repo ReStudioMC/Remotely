@@ -88,7 +88,6 @@ public final class AgentSettingsController {
     private final AnimatedButton connect = action("Connect", this::connect);
     private final AnimatedButton reconnect = action("Reconnect", () -> operate(() -> service().reconnect()));
     private final AnimatedButton disconnect = action("Disconnect", this::disconnect);
-    private final AnimatedButton newSession = action("New Session", () -> operate(() -> open(service())));
     private final DropDownWidget<AgentProfile.Access> accessMode;
     private final DropDownWidget<Scope> scope;
     private final AnimatedButton clearTools = action("Disable All", () -> operate(() -> {
@@ -132,6 +131,7 @@ public final class AgentSettingsController {
     private AgentService backgroundService;
     private AgentSession backgroundSession;
     private AgentProfile backgroundProfile;
+    private boolean backgroundOpened;
     private final Consumer<AgentSession.Snapshot> sessionListener = snapshot -> ScreenManager.getInstance().execute(() -> {
         if (!active || session == null || observedSession != session || !session.snapshot().equals(snapshot)) return;
         taskRows.values().forEach(TaskRow::validateDetails);
@@ -180,7 +180,7 @@ public final class AgentSettingsController {
         toolSummary.addMountedWidget(clearTools);
         connection.setRows(List.of(row("status", status), new PopupRow.Builder("Agent Access", accessMode).id("access-mode").build(), row("process-permissions", card("Agent Process Access",
                 "The Agent Uses Your Computer Account. Tool Consent Does Not Create An OS Sandbox")),
-                row("connection-actions", connect, disconnect), row("conversation-actions", reconnect, newSession)));
+                row("connection-actions", connect, disconnect, reconnect)));
         approvals.setRows(List.of(emptyApproval));
         tasks.setRows(List.of(emptyTask));
         access.setRows(List.of(row("search", toolSearch), note("access-empty", "Open An Agent Session To Configure Tools And Access", "")));
@@ -188,25 +188,31 @@ public final class AgentSettingsController {
         reconnect.setActive(false);
         disconnect.setActive(false);
         clearTools.setActive(false);
-        newSession.setActive(false);
-        newSession.setHint("Replace The Current Agent Session. Accepted Operations Can Continue On Their Targets");
         syncing = false;
     }
 
-    public void backgroundFromPanel() {
+    void backgroundFromPanel(String serverId) {
         AgentService owner = services.get();
         if (!active || owner == null) return;
         resumeOpen();
         if (pendingOpen != null || owner.historyState().state() != AgentService.HistoryState.READY
                 || owner.targets().admission() != AgentServerRegistry.Admission.READY) return;
         AgentSession current = owner.session();
-        if (current == null) return;
+        if (current == null) {
+            if (backgroundOpened || owner.conversationOwner() == null) return;
+            AgentProfile selected = owner.directory().snapshot().selectedProfile();
+            if (selected == null || owner.availability(selected).state() != AgentAvailability.State.READY) return;
+            backgroundOpened = true;
+            operate(() -> open(owner, serverId, null, selected));
+            return;
+        }
+        backgroundOpened = true;
         AgentSession.Snapshot captured = current.snapshot();
         AgentProfile saved = captured.profile();
-        if (owner.availability(saved).state() != AgentAvailability.State.READY) return;
         if (backgroundService == owner && backgroundSession == current && backgroundProfile != null
                 && backgroundProfile.id().equals(saved.id()) && backgroundProfile.agentId().equals(saved.agentId())
                 && backgroundProfile.launch().equals(saved.launch()) && backgroundProfile.integrations().equals(saved.integrations())) return;
+        if (owner.availability(saved).state() != AgentAvailability.State.READY) return;
         backgroundService = owner;
         backgroundSession = current;
         backgroundProfile = saved;
@@ -214,17 +220,12 @@ public final class AgentSettingsController {
                 && !captured.detail().equals("Disconnected By You")) operate(owner::reconnect);
     }
 
+    void panelHidden() {
+        backgroundOpened = false;
+    }
+
     public void connectFromPanel() { connect(); }
     public void connectFromPanel(String serverId) { connect(serverId); }
-    public void newConversationFromPanel(String serverId) {
-        operate(() -> open(service(), serverId));
-    }
-    public void newConversationFromPanel(AgentSession owner, AgentContext captured) {
-        newConversationFromPanel(owner, captured, "");
-    }
-    public void newConversationFromPanel(AgentSession owner, AgentContext captured, String serverId) {
-        operate(() -> { requireContext(owner, captured); open(service(), serverId); });
-    }
 
     List<PopupRow> approvalRows() {
         try {
@@ -433,8 +434,6 @@ public final class AgentSettingsController {
         connect.setActive(historyReady && hostReady && !connecting && !ready);
         reconnect.setActive(session != null && hostReady && !connecting && !ready && next.snapshot().state() != AgentSession.State.CLOSED);
         disconnect.setActive(session != null && (connecting || ready));
-        newSession.setActive(historyReady && !connecting);
-        newSession.setMessage("New Conversation");
         syncing = true;
         try {
             AgentProfile selected = session != null ? session.snapshot().profile() : service == null ? null : service.directory().snapshot().selectedProfile();
@@ -1171,22 +1170,19 @@ public final class AgentSettingsController {
             AgentSession current = owner.session();
             if (current != null && current.snapshot().state() != AgentSession.State.CLOSED) {
                 AgentProfile captured = current.snapshot().profile();
-                if (captured.id().equals(selected.id()) && captured.launch().equals(selected.launch()) && captured.integrations().equals(selected.integrations())) {
+                if (captured.id().equals(selected.id()) && captured.agentId().equals(selected.agentId())
+                        && captured.launch().equals(selected.launch()) && captured.integrations().equals(selected.integrations())) {
                     if (current.snapshot().state() == AgentSession.State.READY || current.snapshot().state() == AgentSession.State.CONNECTING) return;
                     owner.reconnect();
                     return;
                 }
             }
-            open(owner, serverId);
+            open(owner, serverId, current, selected);
         });
     }
 
-    private void open(AgentService owner) { open(owner, ""); }
-
-    private void open(AgentService owner, String serverId) {
+    private void open(AgentService owner, String serverId, AgentSession previous, AgentProfile profile) {
         if (owner.targets().admission() == AgentServerRegistry.Admission.FAILED) owner.targets().retryAdmission();
-        AgentProfile profile = Objects.requireNonNull(owner.directory().snapshot().selectedProfile(), "Choose An Agent");
-        AgentSession previous = owner.session();
         AgentAccess.Identity identity = owner.access().identity();
         AgentConsent.Principal principal = owner.access() instanceof AgentConsent consent ? consent.principal() : null;
         PendingOpen request = new PendingOpen(++openOperation, owner, previous, previous == null ? -1 : previous.snapshot().generation(),

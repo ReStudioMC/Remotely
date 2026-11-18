@@ -4,7 +4,6 @@ import redxax.oxy.remotely.agent.AgentProfile;
 import redxax.oxy.remotely.agent.AgentService;
 import redxax.oxy.remotely.agent.AgentSession;
 import redxax.oxy.remotely.agent.AgentUpdate;
-import restudio.rebase.agent.AgentContext;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -28,10 +27,8 @@ final class AgentThreads implements AutoCloseable {
     private static final int MAX_TITLE = 72;
     private final Supplier<AgentService> source;
     private final Runnable selected;
-    private final Runnable newThread;
     private final Map<String, Entry> entries = new LinkedHashMap<>();
-    private final MountableButtonWidget create;
-    private final PopupRow createRow;
+    private final List<PopupRow> empty = List.of(new PopupRow.Builder("No Conversations Yet").id("no-conversations").build());
     private AgentService service;
     private List<PopupRow> rows;
     private long revision;
@@ -43,17 +40,10 @@ final class AgentThreads implements AutoCloseable {
     private int deleteBottom;
     private boolean closed;
 
-    AgentThreads(Supplier<AgentService> source, Runnable selected, Runnable newThread) {
+    AgentThreads(Supplier<AgentService> source, Runnable selected) {
         this.source = Objects.requireNonNull(source, "source");
         this.selected = Objects.requireNonNull(selected, "selected");
-        this.newThread = Objects.requireNonNull(newThread, "newThread");
-        create = new MountableButtonWidget.Builder("New Conversation").onClick(this::create).entranceAnimation(false).build();
-        create.setAnimateLayout(false);
-        create.setAnimateElevation(false);
-        create.setCollaborationEnabled(false);
-        create.setActive(false);
-        createRow = new PopupRow.Builder("", create).id("new-conversation").build();
-        rows = List.of(createRow);
+        rows = empty;
     }
 
     List<PopupRow> rows() { return rows; }
@@ -92,40 +82,10 @@ final class AgentThreads implements AutoCloseable {
             return true;
         });
         visible.sort(Comparator.comparingInt((Entry entry) -> entry.ordinal).reversed());
-        List<PopupRow> nextRows = new ArrayList<>();
-        nextRows.add(createRow);
-        visible.forEach(entry -> nextRows.add(entry.row));
+        List<PopupRow> nextRows = visible.isEmpty() ? empty : visible.stream().map(entry -> entry.row).toList();
         if (!rows.equals(nextRows)) {
-            rows = List.copyOf(nextRows);
+            rows = nextRows;
             revision++;
-        }
-        boolean enabled = service != null && service.historyState().state() == AgentService.HistoryState.READY
-                && (current == null || sessions.contains(current) && context(current) != null);
-        if (create.active != enabled) {
-            create.setActive(enabled);
-            revision++;
-        }
-    }
-
-    private void create() {
-        AgentService captured = service;
-        if (closed || captured == null || source.get() != captured || captured.historyState().state() != AgentService.HistoryState.READY) return;
-        AgentSession owner = captured.session();
-        if (owner != null) {
-            if (!captured.sessions().contains(owner)) return;
-            AgentContext context = context(owner);
-            if (context == null || !context.authority().current()) return;
-        }
-        if (source.get() != captured || captured.session() != owner) return;
-        newThread.run();
-    }
-
-    private static AgentContext context(AgentSession owner) {
-        try {
-            AgentContext context = owner.context();
-            return context.authority().current() ? context : null;
-        } catch (RuntimeException unavailable) {
-            return null;
         }
     }
 
@@ -136,7 +96,6 @@ final class AgentThreads implements AutoCloseable {
         entries.values().forEach(Entry::retire);
         entries.clear();
         service = null;
-        create.setActive(false);
         rows = List.of();
         revision++;
     }

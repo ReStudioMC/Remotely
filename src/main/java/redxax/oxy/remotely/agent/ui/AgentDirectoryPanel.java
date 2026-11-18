@@ -686,7 +686,7 @@ final class AgentDirectoryPanel {
         profileStatus.setName(editing.agentId());
         profileStatus.setMessage(editing.agentId());
         profileStatus.setDescription("Save Your Changes Before Connecting");
-        profileStatus.setHint("Profile Revision: " + editing.revision() + " · Policy Changes Apply To Connected Conversations. Launch And Integration Changes Need A New Conversation");
+        profileStatus.setHint("Profile Revision: " + editing.revision() + " · Policy Changes Apply To Connected Conversations. Use Connect To Apply Launch And Integration Changes");
         editor.setRows(List.of(fixed("editor-status", () -> row("editor-status", profileStatus)),
                 message("editor-instructions-label", "Instructions", "Markdown Instructions Guide This Agent's Behavior Across Conversations. Up To 16,384 Characters"),
                 fixed("editor-instructions", () -> row("editor-instructions", instructions)),

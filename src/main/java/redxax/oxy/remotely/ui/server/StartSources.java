@@ -614,7 +614,8 @@ public final class StartSources implements AutoCloseable {
     }
 
     private CatalogBuild buildCatalog(CatalogStamp stamp, List<BuildServer> servers, Map<String, ServerRows> retained, long lifetime) {
-        List<StartEntry> entries = new ArrayList<>(ServerStartEntries.global(stamp.actions().contains(ServerScreenHost.Action.HOST_SETTINGS), stamp.tabs(),
+        List<StartEntry> entries = new ArrayList<>(ServerStartEntries.global(stamp.actions().contains(ServerScreenHost.Action.HOST_SETTINGS),
+                remotelyClient.getComposition().assistantVisible(), stamp.tabs(),
                 (tab, label) -> openStartSettings(tab, label, lifetime)));
         Map<String, ServerRows> rowsByKey = new LinkedHashMap<>();
         for (BuildServer input : servers) {

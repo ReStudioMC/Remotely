@@ -61,6 +61,8 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private static final Pattern MENTION = Pattern.compile("@\\{[^{}\\r\\n|]+\\|[^{}\\r\\n]+\\}");
     private final TextAreaWidget editor;
     private final Chips chips = new Chips();
+    private final Body body = new Body();
+    private final List<Widget> paintChildren = List.of(body);
     private AgentPrompt payload = AgentPrompt.EMPTY;
     private Consumer<AgentPrompt> attachmentsChanged = value -> {};
     private Object contextIdentity;
@@ -77,6 +79,11 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private Function<String, List<StartQueryWidget.Tag>> resolver = value -> List.of();
     private List<StartQueryWidget.Tag> tags = List.of();
     private List<Widget> children = List.of();
+    private List<Widget> draftChildren = List.of();
+    private List<Widget> pickerChildren = List.of();
+    private AgentModelPicker.Controls modelControls;
+    private boolean showingModel;
+    private boolean fittingDraft;
     private RowWidget footer;
     private RowWidget status;
     private Widget focusedChild;
@@ -170,10 +177,14 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         if (mediaChanged) chips.rebuild();
     }
     public void clearPrompt() { setPrompt(AgentPrompt.EMPTY); }
-    public void restoreQueuedPrompt(AgentPrompt value) { setPrompt(value); focusEditor(); }
+    public void restoreQueuedPrompt(AgentPrompt value) {
+        closeModelPicker(false);
+        setPrompt(value);
+        focusEditor();
+    }
 
     public void selectFiles() {
-        if (cleaned || !active || !visible || reading) return;
+        if (cleaned || !active || !visible || reading || pickingModel()) return;
         HostActionHandler host = ScreenManager.getInstance().hostActions();
         HostActionHandler.FileSelection selection = host.fileSelection();
         if (!selection.available()) { fileError(new IllegalStateException(selection.detail())); return; }
@@ -188,7 +199,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     @Override public boolean insertEditableFiles(List<?> files) {
         if (files == null || files.isEmpty()) return false;
         HostActionHandler host = ScreenManager.getInstance().hostActions();
-        if (cleaned || !active || !visible || reading) { host.releaseFiles(files); return true; }
+        if (cleaned || !active || !visible || reading || pickingModel()) { host.releaseFiles(files); return true; }
         if (files.size() + payload.attachments().size() > AgentPrompt.MAX_ATTACHMENTS) {
             host.releaseFiles(files);
             fileError(new IllegalArgumentException("Attach Up To Four Files"));
@@ -273,11 +284,60 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     public void focusOwner(Consumer<Widget> owner) { focusOwner = Objects.requireNonNull(owner); }
 
     public void focusEditor() {
-        if (!canBeFocused()) return;
+        if (!canBeFocused() || pickingModel()) return;
         focusRevision++;
         if (footer != null) footer.setFocused(false);
         focusedChild = editor;
         setFocused(true);
+    }
+
+    private boolean pickingModel() { return modelControls != null && modelControls.isVisible(); }
+    boolean showingModelPicker() { return showingModel; }
+
+    void openModelPicker(AgentModelPicker.Controls controls) {
+        if (!canBeFocused() || pickingModel()) return;
+        if (modelControls == null) {
+            modelControls = controls;
+            pickerChildren = List.of(controls);
+            rebuildChildren();
+        }
+        focusRevision++;
+        clearFocus();
+        modelControls.open();
+        focusedChild = modelControls;
+        setFocused(true);
+        switchBody(true);
+    }
+
+    void closeModelPicker(boolean restoreFocus) {
+        if (!pickingModel()) {
+            if (!restoreFocus && !body.isVisible()) showBody(false);
+            return;
+        }
+        modelControls.hide();
+        focusedChild = null;
+        if (restoreFocus) focusEditor();
+        else setFocused(false);
+        switchBody(restoreFocus);
+    }
+
+    private void switchBody(boolean animate) {
+        if (!animate || !Config.animationsEnabled || !isVisible()) {
+            showBody(false);
+        } else if (body.isVisible() && showingModel != pickingModel()) {
+            super.setHeight(getHeight());
+            body.hide();
+        }
+    }
+
+    private void showBody(boolean animate) {
+        boolean nextModel = pickingModel();
+        if (showingModel != nextModel) fittingDraft = !nextModel;
+        showingModel = nextModel;
+        placed = false;
+        body.show(animate);
+        layout();
+        if (showingModel) modelControls.revealCurrent();
     }
 
     public void setText(String value) {
@@ -289,6 +349,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     public void restoreQueuedPrompt(String value) {
+        closeModelPicker(false);
         setText(value);
         focusEditor();
     }
@@ -444,10 +505,21 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     public int minimumHeight() {
+        if (!body.isVisible()) return getHeight();
+        if (showingModel) return 64;
         return Math.max(64, PAD * 2 + chipsHeight() + editor.getLineHeight() + 10 + (footer == null ? 0 : 22) + statusHeight());
     }
 
     public int preferredHeight(int maximum) {
+        if (!body.isVisible()) return Math.min(Math.max(1, maximum), getHeight());
+        if (showingModel) {
+            int height = PAD * 2 + modelControls.preferredHeight(Math.max(1, getWidth() - PAD * 2));
+            return Math.min(Math.max(1, maximum), Math.max(64, height));
+        }
+        return draftPreferredHeight(maximum);
+    }
+
+    private int draftPreferredHeight(int maximum) {
         int lines = Math.clamp((editor.getTotalContentHeight() + editor.getLineHeight() - 1) / Math.max(1, editor.getLineHeight()), 1, 4);
         int height = Math.max(64, PAD * 2 + chipsHeight() + lines * editor.getLineHeight() + 10 + (footer == null ? 0 : 22) + statusHeight()) + completionList.preferredHeight();
         return Math.max(1, Math.min(Math.max(1, maximum), Math.max(64, height)));
@@ -489,17 +561,30 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         next.add(chips);
         if (footer != null) next.add(footer);
         if (status != null) next.add(status);
+        draftChildren = List.copyOf(next);
+        next.addAll(pickerChildren);
         children = List.copyOf(next);
     }
 
     private void layout() {
         if (editor == null) return;
+        body.setPosition(getX(), getY());
+        body.setSize(getWidth(), getHeight());
+        if (showingModel) {
+            modelControls.place(getX() + PAD, getY() + PAD, Math.max(1, getWidth() - PAD * 2), Math.max(1, getHeight() - PAD * 2));
+            return;
+        }
         long generation = ++placementGeneration;
         int x = getX();
-        int y = getY();
         int outerWidth = getWidth();
         int height = getHeight();
         int targetHeight = getTargetHeight();
+        if (fittingDraft) {
+            targetHeight = draftPreferredHeight(targetHeight);
+            height = Math.min(height, targetHeight);
+            fittingDraft = height != getHeight() || targetHeight != getHeight();
+        }
+        int y = getY() + getHeight() - height;
         int contentHeight = editor.getTotalContentHeight();
         int lineHeight = editor.getLineHeight();
         long metrics = TextRenderer.metricsRevision();
@@ -525,7 +610,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
                 && (currentStatus == null || statusLayout == currentStatus.layoutRevision() && statusPlacement == currentStatus.placementRevision())) return;
         placed = false;
         int width = Math.max(1, outerWidth - PAD * 2);
-        int top = getY() + PAD;
+        int top = y + PAD;
         chips.setPosition(getX() + PAD, top);
         if (generation != placementGeneration) return;
         chips.setWidth(width);
@@ -534,13 +619,13 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         if (generation != placementGeneration) return;
         top += chipsHeight();
         int footerHeight = (footer == null ? 0 : 22) + statusHeight();
-        int available = Math.max(1, getY() + getHeight() - PAD - footerHeight - top);
+        int available = Math.max(1, y + height - PAD - footerHeight - top);
         int lines = Math.clamp((contentHeight + lineHeight - 1) / Math.max(1, lineHeight), 1, 4);
         int editorHeight = lines * lineHeight + 10;
         int baseHeight = Math.max(64, PAD * 2 + chipsHeight() + editorHeight + footerHeight);
-        int suggestionHeight = Math.min(completionList.retainedHeight(), Math.max(0, getHeight() - baseHeight));
-        int targetAvailable = Math.max(1, getTargetHeight() - PAD * 2 - chipsHeight() - footerHeight);
-        int targetSuggestions = Math.min(completionList.preferredHeight(), Math.max(0, getTargetHeight() - baseHeight));
+        int suggestionHeight = Math.min(completionList.retainedHeight(), Math.max(0, height - baseHeight));
+        int targetAvailable = Math.max(1, targetHeight - PAD * 2 - chipsHeight() - footerHeight);
+        int targetSuggestions = Math.min(completionList.preferredHeight(), Math.max(0, targetHeight - baseHeight));
         completionList.setPosition(getX() + PAD, top);
         if (generation != placementGeneration) return;
         completionList.setWidth(width);
@@ -559,13 +644,13 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         editor.setScrollViewportHeight(Math.max(1, targetAvailable - targetSuggestions));
         if (generation != placementGeneration) return;
         if (status != null) {
-            status.setPosition(getX() + PAD, getY() + getHeight() - PAD - (footer == null ? 0 : 22) - 18);
+            status.setPosition(getX() + PAD, y + height - PAD - (footer == null ? 0 : 22) - 18);
             if (generation != placementGeneration) return;
             status.setWidth(width);
             if (generation != placementGeneration) return;
         }
         if (footer != null) {
-            footer.setPosition(getX() + PAD, getY() + getHeight() - PAD - 18);
+            footer.setPosition(getX() + PAD, y + height - PAD - 18);
             if (generation != placementGeneration) return;
             footer.setWidth(width);
             if (generation != placementGeneration) return;
@@ -602,15 +687,13 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-        layout();
         context.pushScissorState();
         try {
             context.enableScissor(getX(), getY(), getX() + getWidth(), getY() + getHeight());
-            if (chips.isVisible()) chips.render(context, mouseX, mouseY, 0);
-            editor.render(context, mouseX, mouseY, 0);
-            completionList.render(context, mouseX, mouseY, 0);
-            if (footer != null) footer.render(context, mouseX, mouseY, 0);
-            if (status != null && status.isVisible()) status.render(context, mouseX, mouseY, 0);
+            body.submitPrepared(context, mouseX, mouseY, 0f);
+            float fade = 1f - body.alpha();
+            if (fade > 0f && getWidth() > 2 && getHeight() > 2) context.fill(getX() + 1, getY() + 1, getX() + getWidth() - 1,
+                    getY() + getHeight() - 1, applyAlpha(bgColor, fade));
         } finally {
             context.popScissorState();
         }
@@ -620,7 +703,9 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         super.tick();
         if (cleaned) return;
         anchor();
+        if (!body.isVisible() && !body.exiting()) showBody(Config.animationsEnabled);
         layout();
+        if (pickingModel()) return;
         editor.tick();
         completionList.tick();
         if (footer != null) footer.tick();
@@ -630,9 +715,21 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     @Override public List<Widget> getChildWidgets() { return children; }
-    @Override public Widget getFocusedDescendant() { return !isFocused() ? null : focusedChild == footer && footer != null ? footer.getFocusedDescendant() : editor; }
+    private List<Widget> shownChildren() { return body.isVisible() ? bodyChildren() : List.of(); }
+    private List<Widget> bodyChildren() { return showingModel ? pickerChildren : draftChildren; }
+    @Override public List<Widget> getPaintChildren() { return paintChildren; }
+    @Override public List<Widget> getHoverChildren() { return shownChildren(); }
+    @Override public List<Widget> getOverlayChildren() { return shownChildren(); }
+    @Override public List<Widget> getCollaborationChildren() { return shownChildren(); }
+    @Override public Widget getFocusedDescendant() {
+        if (!isFocused()) return null;
+        if (pickingModel()) return modelControls.getFocusedDescendant();
+        return focusedChild == footer && footer != null ? footer.getFocusedDescendant() : editor;
+    }
     @Override public boolean canBeFocused() { return active && visible && !cleaned; }
-    @Override public boolean isFocused() { return canBeFocused() && super.isFocused() && editor != null && (editor.isFocused() || footer != null && footer.isFocused()); }
+    @Override public boolean isFocused() {
+        return canBeFocused() && super.isFocused() && (pickingModel() ? modelControls.isFocused() : editor != null && (editor.isFocused() || footer != null && footer.isFocused()));
+    }
     @Override public void setFocused(boolean value) {
         super.setFocused(value);
         if (focusOwner != null) focusOwner.accept(value ? this : null);
@@ -640,7 +737,8 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     @Override public boolean focusChanged(ReFocusEvent event) {
         boolean changed = super.focusChanged(event);
         if (event.focused() && editor != null) {
-            if (focusedChild == footer && footer != null) footer.setFocused(true);
+            if (pickingModel()) modelControls.setFocused(true);
+            else if (focusedChild == footer && footer != null) footer.setFocused(true);
             else {
                 focusedChild = editor;
                 editor.setFocused(true);
@@ -652,6 +750,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
         if (editor == null) return;
         editor.setFocused(false);
         if (footer != null) footer.setFocused(false);
+        if (modelControls != null) modelControls.setFocused(false);
         focusedChild = null;
     }
     private void anchor() {
@@ -679,8 +778,12 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     @Override public void snapLayout() { super.snapLayout(); anchor(); layout(); }
     @Override public void setSize(int width, int height) { setWidth(width); setHeight(height); }
     @Override public void setVisible(boolean value) {
+        boolean hidden = isVisible() && !value;
         super.setVisible(value);
-        if (!value && editor != null) setFocused(false);
+        if (!value && editor != null) {
+            setFocused(false);
+            if (hidden && !body.isVisible()) showBody(false);
+        }
     }
     @Override public void setActive(boolean value) {
         super.setActive(value);
@@ -709,23 +812,34 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
 
     @Override public boolean keyPressed(ReKeyEvent event) {
         if (!isFocused()) return false;
+        if (pickingModel()) return modelControls.keyPressed(event.retarget(modelControls));
         return focusedChild == footer && footer != null ? footer.keyPressed(event.retarget(footer)) : editor.keyPressed(event.retarget(editor));
     }
     @Override public boolean keyReleased(ReKeyEvent event) {
         if (!isFocused()) return false;
+        if (pickingModel()) return modelControls.keyReleased(event.retarget(modelControls));
         return focusedChild == footer && footer != null ? footer.keyReleased(event.retarget(footer)) : editor.keyReleased(event.retarget(editor));
     }
     @Override public boolean textInput(ReTextInputEvent event) {
         if (!isFocused()) return false;
+        if (pickingModel()) return modelControls.textInput(event.retarget(modelControls));
         return focusedChild == footer && footer != null ? footer.textInput(event.retarget(footer)) : editor.textInput(event.retarget(editor));
     }
     @Override public boolean mouseClicked(ReMouseEvent event) {
         if (!visible || !active || !isMouseOver(event.x(), event.y())) return false;
+        if (!body.isVisible()) return event.finish(true);
         layout();
-        if (chips.isVisible() && chips.mouseClicked(event.retarget(chips, event.x(), event.y()))) return event.finish(true);
-        if (status != null && status.isVisible() && status.mouseClicked(event.retarget(status, event.x(), event.y()))) { focusEditor(); return event.finish(true); }
+        ReMouseEvent local = body.local(event);
+        if (pickingModel()) {
+            if (!isFocused()) setFocused(true);
+            modelControls.mouseClicked(local.retarget(modelControls, local.x(), local.y()));
+            return event.finish(true);
+        }
+        if (chips.isVisible() && chips.mouseClicked(local.retarget(chips, local.x(), local.y()))) return event.finish(true);
+        if (status != null && status.isVisible() && status.mouseClicked(local.retarget(status, local.x(), local.y()))) { focusEditor(); return event.finish(true); }
         long beforeFocus = focusRevision;
-        if (footer != null && footer.mouseClicked(event.retarget(footer, event.x(), event.y()))) {
+        if (footer != null && footer.mouseClicked(local.retarget(footer, local.x(), local.y()))) {
+            if (pickingModel()) { footer.setFocused(false); return event.finish(true); }
             if (beforeFocus != focusRevision) {
                 footer.setFocused(false);
                 focusedChild = editor;
@@ -738,31 +852,41 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             footer.setFocused(true);
             return event.finish(true);
         }
-        if (completionList.mouseClicked(event.retarget(completionList, event.x(), event.y()))) return event.finish(true);
+        if (completionList.mouseClicked(local.retarget(completionList, local.x(), local.y()))) return event.finish(true);
         focusEditor();
-        return editor.mouseClicked(event.retarget(editor, event.x(), event.y())) || event.finish(true);
+        editor.mouseClicked(local.retarget(editor, local.x(), local.y()));
+        return event.finish(true);
     }
     @Override public boolean mouseReleased(ReMouseEvent event) {
+        if (!body.isVisible()) return false;
+        event = body.local(event);
+        if (pickingModel()) return modelControls.mouseReleased(event.retarget(modelControls, event.x(), event.y()));
         if (editor.mouseReleased(event.retarget(editor, event.x(), event.y()))) return true;
         return footer != null && footer.mouseReleased(event.retarget(footer, event.x(), event.y()));
     }
     @Override public boolean mouseDragged(ReMouseEvent event) {
+        if (!body.isVisible()) return false;
+        event = body.local(event);
+        if (pickingModel()) return modelControls.mouseDragged(event.retarget(modelControls, event.x(), event.y(), event.deltaX(), event.deltaY()));
         if (editor.isFocused() && editor.mouseDragged(event.retarget(editor, event.x(), event.y()))) return true;
         return footer != null && footer.mouseDragged(event.retarget(footer, event.x(), event.y()));
     }
     @Override public boolean mouseScrolled(ReScrollEvent event) {
         if (!visible || !active) return false;
-        if (completionList.mouseScrolled(event)) return true;
-        if (footer != null && footer.mouseScrolled(event)) return true;
-        if (status != null && status.isVisible() && status.mouseScrolled(event)) return true;
-        return editor.mouseScrolled(event);
+        if (!body.isVisible()) return event.finish(isMouseOver(event.x(), event.y()));
+        ReScrollEvent local = body.local(event);
+        if (pickingModel()) return event.finish(modelControls.mouseScrolled(local.retarget(modelControls, local.x(), local.y())));
+        return event.finish(completionList.mouseScrolled(local) || footer != null && footer.mouseScrolled(local)
+                || status != null && status.isVisible() && status.mouseScrolled(local) || editor.mouseScrolled(local) || local.isConsumed());
     }
     @Override public void mouseMoved(ReMouseEvent event) {
+        if (!body.isVisible() || pickingModel()) return;
+        event = body.local(event);
         editor.mouseMoved(event.retarget(editor, event.x(), event.y()));
         if (footer != null) footer.mouseMoved(event.retarget(footer, event.x(), event.y()));
     }
     @Override public void renderHintOverlay(IDrawContext context) {
-        for (Widget widget : children) if (widget instanceof AnimatedWidget animated && widget.isVisible()) animated.renderHintOverlay(context);
+        for (Widget widget : shownChildren()) if (widget instanceof AnimatedWidget animated && widget.isVisible()) animated.renderHintOverlay(context);
     }
     @Override public void cleanup() {
         if (cleaned) return;
@@ -784,6 +908,75 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
 
     private record ChipPlacement(IconButton chip, String label, long layout, long placement) {}
+
+    private final class Body extends AnimatedWidget {
+        private Body() {
+            super(0, 0, 280, 64, "");
+            transparent = true;
+            autoSetHovered = false;
+            setEnableHoverColors(false);
+            setAnimateLayout(false);
+            setAnimateElevation(false);
+            setCollaborationEnabled(false);
+            setEntranceAnimationType(EntranceAnimationType.CENTER_LIFT);
+            setAnimatePresence(true);
+            entranceAnimationStrength = .3f;
+            entranceAnimationSpeed = 1.45f;
+            entranceAnimationEnabled = false;
+        }
+
+        private void hide() {
+            if (!entranceAnimationEnabled) {
+                entranceAnimationEnabled = true;
+                startPresenceExit();
+            }
+            setVisible(false);
+        }
+
+        private void show(boolean animate) {
+            entranceAnimationEnabled = animate;
+            if (animate) restartEntranceAnimation();
+            setVisible(true);
+        }
+
+        private boolean exiting() { return paintsWhenHidden(); }
+        private float alpha() { return getEntranceAlpha(); }
+
+        private ReMouseEvent local(ReMouseEvent event) {
+            return event.retarget(AgentComposer.this, contentPointerX(event.x()), contentPointerY(event.y()));
+        }
+
+        private ReScrollEvent local(ReScrollEvent event) {
+            return event.retarget(AgentComposer.this, contentPointerX(event.x()), contentPointerY(event.y()));
+        }
+
+        @Override protected void prepareChildren(IDrawContext context, int mouseX, int mouseY, float delta) {
+            List<Widget> content = bodyChildren();
+            commitPaintChildren(content);
+            int x = isVisible() ? (int) Math.floor(contentPointerX(mouseX)) : -9999;
+            int y = isVisible() ? (int) Math.floor(contentPointerY(mouseY)) : -9999;
+            for (Widget child : content) {
+                child.advanceOwner(paintOwner(), this, context, x, y, delta);
+            }
+        }
+
+        @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+            context.pushImageOpacity(1f);
+            try {
+                if (showingModel) {
+                    modelControls.submitPrepared(context, mouseX, mouseY, 0f);
+                    return;
+                }
+                chips.submitPrepared(context, mouseX, mouseY, 0f);
+                editor.submitPrepared(context, mouseX, mouseY, 0f);
+                completionList.submitPrepared(context, mouseX, mouseY, 0f);
+                if (footer != null) footer.submitPrepared(context, mouseX, mouseY, 0f);
+                if (status != null) status.submitPrepared(context, mouseX, mouseY, 0f);
+            } finally {
+                context.popImageOpacity();
+            }
+        }
+    }
 
     private final class Chips extends AnimatedWidget implements WidgetComposite, WidgetCleanup {
         private final Map<Object, IconButton> buttons = new LinkedHashMap<>();

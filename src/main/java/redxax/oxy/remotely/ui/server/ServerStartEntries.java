@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.config.SettingsScreenFactory;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import redxax.oxy.remotely.settings.server.ServerSettingsPack;
 import redxax.oxy.remotely.settings.server.ServerSettingsDocument;
@@ -71,7 +72,7 @@ final class ServerStartEntries {
     private ServerStartEntries() {
     }
 
-    static List<StartEntry> global(boolean enabled, List<String> tabs, BiConsumer<String, String> open) {
+    static List<StartEntry> global(boolean enabled, boolean regenAvailable, List<String> tabs, BiConsumer<String, String> open) {
         if (!enabled) return List.of();
         List<StartEntry> entries = new ArrayList<>();
         entries.add(new StartEntry("settings:global", "Global Settings", "Customize Remotely", StartEntry.Category.SETTINGS,
@@ -84,6 +85,11 @@ final class ServerStartEntries {
             String tab = section.tab();
             for (String label : GLOBAL_OPTIONS.getOrDefault(tab, List.of())) entries.add(new StartEntry("settings:global:" + tab + ":" + label, label, "Global Settings / " + tab,
                     StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> open.accept(tab, label), List.of(tab, label)));
+        }
+        if (regenAvailable) {
+            String label = SettingsScreenFactory.SHOW_REGEN_BUTTONS;
+            entries.add(new StartEntry("settings:global:Appearance:" + label, label, "Global Settings / Appearance",
+                    StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> open.accept("Appearance", label), List.of("Appearance", "hide Regen")));
         }
         for (String tab : tabs) {
             entries.add(new StartEntry("settings:global:" + tab, tab, "Global Settings", StartEntry.Category.SETTINGS,

@@ -20,6 +20,8 @@ public interface RemotelyConfigStore extends RebaseConfigStore {
 
     default boolean getWallpaper() { return bool("remotely.wallpaper", false); }
     default void setWallpaper(boolean value) { set("remotely.wallpaper", String.valueOf(value)); save(); apply(); }
+    default boolean getShowRegenButtons() { return bool("remotely.showRegenButtons", true); }
+    default void setShowRegenButtons(boolean value) { set("remotely.showRegenButtons", String.valueOf(value)); }
     default boolean getCustomReverseProxy() { return bool("remotely.customReverseProxy", false); }
     default void setCustomReverseProxy(boolean value) { set("remotely.customReverseProxy", String.valueOf(value)); save(); apply(); }
     default String getProxyHost() { return get("remotely.proxyHost", "RedxAx.net"); }

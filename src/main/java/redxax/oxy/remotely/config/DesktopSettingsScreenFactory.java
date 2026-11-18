@@ -94,6 +94,6 @@ public final class DesktopSettingsScreenFactory {
                 new JvmLogSettingsProvider(),
                 null,
                 runtime);
-        return SettingsScreenFactory.createGlobalSettingsScreen(parent, config, providers, initialTab);
+        return SettingsScreenFactory.createGlobalSettingsScreen(parent, config, providers, initialTab, client != null && client.getComposition().assistantVisible());
     }
 }
