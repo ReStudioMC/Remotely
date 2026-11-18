@@ -87,7 +87,6 @@ import static restudio.rescreen.config.Config.desktopMode;
 
 public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider, DesktopWindowBehaviorProvider, ServerDevelopmentHost {
     private static final Identifier REPROXY_CONNECT = Identifier.icon("reverse.png");
-    private static final Identifier REPROXY_LOADING = Identifier.animatedIcon("loadingBlue");
 
     private final RemotelyClient remotelyClient;
     private ServerScreenHost cachedServerHost;
@@ -127,6 +126,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private boolean clearBrowserDetailStateOnRemove;
     private LifecycleButtonWidget startIconButton;
     private IconButton reProxyStartButton;
+    private IconButton reProxyStartProgress;
     private IconButton reProxyStopProgress;
     private TabContext proxyContext;
     private AutoCloseable proxyObservation;
@@ -888,10 +888,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (context != null) startReProxy(context);
         }).build();
         header().addLeft(reProxyStartButton);
-        reProxyStopProgress = new IconButton.Builder().identifier(Identifier.animatedIcon("loadingRed")).hint("Stopping ReProxy")
-                .size(18, 18).active(false).build();
-        reProxyStopProgress.setVisible(false);
-        header().addLeft(reProxyStopProgress);
+        reProxyStartProgress = addProxyProgress("loadingBlue", "Starting ReProxy");
+        reProxyStopProgress = addProxyProgress("loadingRed", "Stopping ReProxy");
         header().addLeft("closeReverse.png", () -> {
             TabContext context = getActiveContext();
             if (context != null) stopReProxy(context);
@@ -2123,22 +2121,22 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 && !session.isLocalTerminalMode() && knownServerView(context) != null) showProxy(context, session);
     }
 
+    private IconButton addProxyProgress(String icon, String hint) {
+        IconButton button = new IconButton.Builder().identifier(Identifier.animatedIcon(icon)).hint(hint).size(18, 18).active(false).build();
+        button.setVisible(false);
+        header().addLeft(button);
+        return button;
+    }
+
     private void applyProxyButtons(ProxyView view) {
         String key = view == null ? null : view.key();
         boolean available = key != null;
         boolean enabled = available && view.status().enabled();
         ProxyChange change = available ? proxyChanges.get(key) : null;
-        boolean starting = change == ProxyChange.START;
-        boolean stopping = change == ProxyChange.STOP;
-        boolean startVisible = available && !stopping && (starting || !enabled);
-        if (reProxyStartButton.visible != startVisible) {
-            reProxyStartButton.setVisible(startVisible);
-            reProxyStartButton.resetEntranceAnimation();
-        }
-        if (reProxyStopProgress.visible != stopping) reProxyStopProgress.setVisible(stopping);
+        header().setButtonVisible(reProxyStartButton, available && change == null && !enabled);
+        header().setButtonVisible(reProxyStartProgress, change == ProxyChange.START);
+        header().setButtonVisible(reProxyStopProgress, change == ProxyChange.STOP);
         header().setButtonVisible("closeReverse.png", available && change == null && enabled);
-        reProxyStartButton.setIcon(starting ? REPROXY_LOADING : REPROXY_CONNECT);
-        reProxyStartButton.setHint(starting ? "Starting ReProxy" : "Start ReProxy");
     }
 
     private void startReProxy(TabContext context) {
@@ -2154,14 +2152,19 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         applyProxyButtons(context.proxyView);
         Async<Void> data = addresses.refresh();
         data.whenComplete((ignored, failure) -> screenHost().application().execute(() -> {
-            proxyChanges.remove(key);
             if (closed || proxyContext != context || context.instance != target) {
+                proxyChanges.remove(key);
                 addresses.close();
                 return;
             }
-            applyProxyButtons(context.proxyView);
-            if (failure == null && !addresses.current().isBlank()) followReProxy(context, target, key, addresses.use(addresses.current(), true));
-            else ReProxyPicker.show(this, reProxyStartButton, addresses, data, true, request -> followReProxy(context, target, key, request));
+            String address = failure == null ? addresses.current() : "";
+            if (!address.isBlank()) {
+                followReProxy(context, target, key, addresses.use(address, true));
+            } else {
+                proxyChanges.remove(key);
+                applyProxyButtons(context.proxyView);
+                ReProxyPicker.show(this, reProxyStartButton, addresses, data, true, request -> followReProxy(context, target, key, request));
+            }
         }));
     }
 
