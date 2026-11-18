@@ -7426,9 +7426,12 @@ public class FlowManager {
                 } else bindCompletedCoreCreationSession(transaction);
             }
             refreshStudioWorkspace(transaction.key.serverId(), true);
+            String name = transaction.resourceType == null ? transaction.metadata.name()
+                : committedProjectResourceName(transaction.key.serverId(), transaction.resourceType, transaction.key.id())
+                    .orElse(transaction.metadata.name());
             ScreenManager.getInstance().execute(() -> new Notification(transaction.resourceType != null
                 ? transaction.resourceType.displayName() + " Created" : "Folder Created",
-                "ID: " + transaction.metadata.id(), Notification.Type.SUCCESS));
+                name, Notification.Type.SUCCESS));
             traceCreationVisibility(transaction, "create_projection_observed", "creation_settled");
             ReSyncFlowClient.traceLifecycle(transaction.key.serverId(), "create_settlement_complete", "serverId",
                 transaction.key.serverId(), "resourceKey", transaction.key.type() + ":" + transaction.key.id(),
@@ -15117,7 +15120,16 @@ public class FlowManager {
 
     public Optional<String> projectResourceName(String serverId, ReSyncResourceType type, String id) {
         if (serverId == null || serverId.isBlank() || type == null || id == null || id.isBlank()) return Optional.empty();
-        ProjectMetadataSnapshot.Resource resource = currentProjectMetadataSnapshot(serverId).resource(type.typeId(), id);
+        return projectResourceName(currentProjectMetadataSnapshot(serverId), type, id);
+    }
+
+    Optional<String> committedProjectResourceName(String serverId, ReSyncResourceType type, String id) {
+        ProjectMetadataSnapshot metadata = projectMetadataStore.getFromCache(serverId, serverId);
+        return metadata == null ? Optional.empty() : projectResourceName(metadata, type, id);
+    }
+
+    private Optional<String> projectResourceName(ProjectMetadataSnapshot metadata, ReSyncResourceType type, String id) {
+        ProjectMetadataSnapshot.Resource resource = metadata.resource(type.typeId(), id);
         return resource != null ? Optional.of(new ResourceNames.Entry(ResourceNames.key(type.typeId(), id),
             resource.displayName(), resource.path()).name()) : Optional.empty();
     }

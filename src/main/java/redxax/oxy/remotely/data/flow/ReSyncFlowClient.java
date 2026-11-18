@@ -7643,7 +7643,7 @@ public class ReSyncFlowClient {
                                                  ResourceSaveFence saveFence, boolean editorUpdated) {
         if (!currentResourceSaveFence(saveFence)) return false;
         ReSyncResourceType type = pending.type();
-        String id = pending.resource().id();
+        String id = document.resource().id();
         String mutationId = pending.mutationId().toString();
         FlowManager manager = client != null ? client.getFlowManager() : null;
         DesignerSaveNotifications.SaveTarget[] completed = {null};
@@ -14668,7 +14668,7 @@ public class ReSyncFlowClient {
         boolean showNotification = completedSave != null && !automaticNotificationSuppressed && shouldShowSaveNotification(type, id);
         if (showNotification) {
             executeCurrentServerUi(manager, token, () ->
-                new Notification(type.displayName() + " Saved", "ID: " + id, Notification.Type.SUCCESS)
+                new Notification(type.displayName() + " Saved", completedSave.description(), Notification.Type.SUCCESS)
             );
         }
 
@@ -20889,20 +20889,21 @@ public class ReSyncFlowClient {
         PendingCoreGraphRequest core, PendingTypedResourceRequest typed,
         ResourceDocument<Map<String, Object>> document, boolean editorUpdated, long saveGeneration, int generation) {
         ReSyncResourceType type = ReSyncResourceType.byTypeId(retained.resource().resourceType().value());
+        String id = document.resource().id();
         String trackerId = typed != null ? saveRequestId(typed) : core != null ? core.requestId().toString() : null;
         DesignerSaveNotifications.SaveTarget target = trackerId == null
-            ? DesignerSaveNotifications.completeMutation(serverId, type, retained.resource().id(), retained.mutationId().toString())
-            : DesignerSaveNotifications.complete(serverId, type, retained.resource().id(), trackerId, editorUpdated);
-        if (!editorUpdated || target == null || !target.shouldUpdateResourceState() || document == null) return;
+            ? DesignerSaveNotifications.completeMutation(serverId, type, id, retained.mutationId().toString())
+            : DesignerSaveNotifications.complete(serverId, type, id, trackerId, editorUpdated);
+        if (!editorUpdated || target == null || !target.shouldUpdateResourceState()) return;
         FlowManager manager = client != null ? client.getFlowManager() : null;
         FlowManager.ServerConnectionToken token = captureUiToken(manager);
         executeCurrentServerUi(manager, token, () -> {
             if (!isConnectionReadyGeneration(generation)
-                || authoritativeResourceRevision(type, retained.resource().id()) != document.revision()
-                || typed != null && manager.resourceSaveGeneration(serverId, type, retained.resource().id()) != saveGeneration) return;
-            GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), retained.resource().id());
+                || authoritativeResourceRevision(type, id) != document.revision()
+                || typed != null && manager.resourceSaveGeneration(serverId, type, id) != saveGeneration) return;
+            GraphEditorScreen.clearEditorErrorsForServer(serverId, type.typeId(), id);
             GraphEditorScreen studioScreen = GraphEditorScreen.getStudioScreen(serverId);
-            if (studioScreen != null) studioScreen.markStudioDocumentSaved(type.typeId(), retained.resource().id(),
+            if (studioScreen != null) studioScreen.markStudioDocumentSaved(type.typeId(), id,
                 target.sequence(), document.revision(), document.payloadHash().canonicalText(), document.mutationId().toString());
         });
     }

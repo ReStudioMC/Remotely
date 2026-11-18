@@ -268,30 +268,30 @@ public final class DesignerSaveNotifications {
     }
 
     public static SaveTarget complete(String serverId, ReSyncResourceType type, String id, String requestId) {
-        synchronized (pendingLock) {
-            if (!isTrackedRequest(serverId, type, id, requestId)) {
-                return null;
-            }
-            String pendingKey = pendingKeyByRequest.get(requestId);
-            return pendingKey == null ? null
-                : finishExact(pendingKey, type.displayName() + " Saved", "ID: " + id, Notification.Type.SUCCESS, null);
-        }
+        return complete(serverId, type, id, requestId, null);
     }
 
     public static SaveTarget complete(String serverId, ReSyncResourceType type, String id, String requestId,
                                       boolean currentAtFinish) {
+        return complete(serverId, type, id, requestId, Boolean.valueOf(currentAtFinish));
+    }
+
+    private static SaveTarget complete(String serverId, ReSyncResourceType type, String id, String requestId,
+                                       Boolean currentAtFinish) {
+        String name = committedName(serverId, type, id);
         synchronized (pendingLock) {
             if (!isTrackedRequest(serverId, type, id, requestId)) {
                 return null;
             }
             String pendingKey = pendingKeyByRequest.get(requestId);
             return pendingKey == null ? null
-                : finishExact(pendingKey, type.displayName() + " Saved", "ID: " + id, Notification.Type.SUCCESS, null,
+                : finishExact(pendingKey, type.displayName() + " Saved", name, Notification.Type.SUCCESS, null,
                     currentAtFinish);
         }
     }
 
     public static SaveTarget completeMutation(String serverId, ReSyncResourceType type, String id, String mutationId) {
+        String name = committedName(serverId, type, id);
         synchronized (pendingLock) {
             PendingSave pending = pendingForMutation(serverId, type, id, mutationId);
             String pendingKey = pendingKeyByMutation.get(mutationKey(serverId, type, id, mutationId));
@@ -299,8 +299,14 @@ public final class DesignerSaveNotifications {
                 return null;
             }
             return finishExact(pendingKey,
-                type.displayName() + " Saved", "ID: " + id, Notification.Type.SUCCESS, null);
+                type.displayName() + " Saved", name, Notification.Type.SUCCESS, null);
         }
+    }
+
+    private static String committedName(String serverId, ReSyncResourceType type, String id) {
+        FlowManager manager = FlowManager.getInstance();
+        return manager == null || !shouldTrack(serverId, type, id)
+            ? "" : manager.committedProjectResourceName(serverId, type, id).orElse("");
     }
 
     public static SaveTarget failResource(String serverId, ReSyncResourceType type, String id, String message) {
@@ -573,8 +579,7 @@ public final class DesignerSaveNotifications {
             pendingKeyByMutation.values().removeIf(finishedKey::equals);
             pending.finished = true;
             pending.finalTitle = title;
-            pending.finalDescription = pending.type == ReSyncResourceType.HOLOGRAM_DEFINITION && type == Notification.Type.SUCCESS
-                ? cleanName(pending.name, "Hologram") : description;
+            pending.finalDescription = type == Notification.Type.SUCCESS ? pending.savedDescription(description) : description;
             pending.finalType = type;
             pending.completion.complete(type == Notification.Type.SUCCESS);
             if (handledError != null && !handledError.isBlank()) {
@@ -582,7 +587,7 @@ public final class DesignerSaveNotifications {
             }
             trace(pending, "notification_settled", type == Notification.Type.SUCCESS ? "saved" : "failed");
             ScreenManager.getInstance().execute(pending::showFinished);
-            return new SaveTarget(pending.type, pending.id, shouldUpdateResourceState, pending.sequence);
+            return new SaveTarget(pending.type, pending.id, shouldUpdateResourceState, pending.sequence, pending.finalDescription);
         }
     }
 
@@ -744,7 +749,8 @@ public final class DesignerSaveNotifications {
         return value.length() <= 128 ? value : value.substring(0, 128);
     }
 
-    public record SaveTarget(ReSyncResourceType type, String id, boolean shouldUpdateResourceState, long sequence) {
+    public record SaveTarget(ReSyncResourceType type, String id, boolean shouldUpdateResourceState, long sequence,
+                             String description) {
     }
 
     public static final class SaveTicket {
@@ -823,6 +829,18 @@ public final class DesignerSaveNotifications {
         private long nextTimeoutToken() {
             updatedAt = System.currentTimeMillis();
             return ++timeoutToken;
+        }
+
+        private String savedDescription(String committedName) {
+            if (type == ReSyncResourceType.HOLOGRAM_DEFINITION) {
+                return cleanName(name, "Hologram");
+            }
+            String defaultLabel = ResourceNames.empty().label(type.typeId(), id);
+            if (!committedName.isBlank() && !committedName.equals(defaultLabel)) {
+                return committedName;
+            }
+            String fallback = cleanName(name, "");
+            return fallback.isBlank() || fallback.equals(id) || fallback.equals(defaultLabel) ? "ID: " + id : fallback;
         }
 
         private void showSaving() {
