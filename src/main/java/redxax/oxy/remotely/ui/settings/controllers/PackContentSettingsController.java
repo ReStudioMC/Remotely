@@ -41,7 +41,7 @@ public class PackContentSettingsController {
                 .options(Arrays.asList(GlyphPreviewMode.values()))
                 .display(GlyphPreviewMode::displayName)
                 .bind(configManager::getGlyphPreviewMode, configManager::setGlyphPreviewMode)
-                .defaultValue(GlyphPreviewMode.INLINE_HOVER)
+                .defaultValue(configManager.defaults().getGlyphPreviewMode())
                 .build());
         PackContentSettingsProvider.Availability refresh = provider.refreshAvailability();
         refreshButton = new AnimatedButton.Builder()

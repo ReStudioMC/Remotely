@@ -17,6 +17,30 @@ import java.util.Objects;
 import java.util.Properties;
 
 public final class AndroidConfig extends ConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
+    private static final RemotelyConfigStore DEFAULTS = new RemotelyDefaults() {
+        @Override public float getDefaultGuiScale() { return 4f; }
+    };
+
+    enum NotificationSetting {
+        KEEP_ALIVE("keepAlive", true),
+        LIVE_UPDATES("liveUpdates", true),
+        PLAYER_EVENTS("playerEvents", true),
+        PLAYER_COUNT("playerCount", true),
+        SERVER_STATE("serverState", true),
+        RESOURCE_USAGE("resourceUsage", true),
+        LOCK_SCREEN_DETAILS("lockScreenDetails", false);
+
+        private final String key;
+        private final boolean defaultValue;
+
+        NotificationSetting(String name, boolean defaultValue) {
+            this.key = "android.notifications." + name;
+            this.defaultValue = defaultValue;
+        }
+
+        boolean defaultValue() { return defaultValue; }
+    }
+
     public record NotificationOptions(boolean keepAlive, boolean liveUpdates, boolean playerEvents, boolean playerCount,
                                       boolean serverState, boolean resourceUsage, boolean lockScreenDetails) { }
 
@@ -39,9 +63,9 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
     public synchronized NotificationOptions notificationOptions() {
         if (notifications == null) {
             Properties current = snapshotProperties();
-            notifications = new NotificationOptions(notificationFlag(current, "keepAlive", true), notificationFlag(current, "liveUpdates", true),
-                    notificationFlag(current, "playerEvents", true), notificationFlag(current, "playerCount", true), notificationFlag(current, "serverState", true),
-                    notificationFlag(current, "resourceUsage", true), notificationFlag(current, "lockScreenDetails", false));
+            notifications = new NotificationOptions(notificationValue(current, NotificationSetting.KEEP_ALIVE), notificationValue(current, NotificationSetting.LIVE_UPDATES),
+                    notificationValue(current, NotificationSetting.PLAYER_EVENTS), notificationValue(current, NotificationSetting.PLAYER_COUNT), notificationValue(current, NotificationSetting.SERVER_STATE),
+                    notificationValue(current, NotificationSetting.RESOURCE_USAGE), notificationValue(current, NotificationSetting.LOCK_SCREEN_DETAILS));
         }
         return notifications;
     }
@@ -59,21 +83,33 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
         if (listener != null) listener.run();
     }
 
-    private boolean notificationFlag(Properties current, String name, boolean fallback) {
-        return Boolean.parseBoolean(current.getProperty("android.notifications." + name, String.valueOf(fallback)));
+    boolean notificationValue(NotificationSetting setting) {
+        return bool(setting.key, setting.defaultValue());
+    }
+
+    void setNotificationValue(NotificationSetting setting, boolean value) {
+        set(setting.key, String.valueOf(value));
+    }
+
+    private static boolean notificationValue(Properties snapshot, NotificationSetting setting) {
+        return Boolean.parseBoolean(snapshot.getProperty(setting.key, String.valueOf(setting.defaultValue())));
     }
 
     @Override
-    public boolean getDesktopMode() {
-        return Boolean.parseBoolean(get("ui.desktopMode", "true"));
+    public RemotelyConfigStore defaults() {
+        return DEFAULTS;
+    }
+
+    @Override
+    public float getDefaultGuiScale() {
+        return DEFAULTS.getDefaultGuiScale();
     }
 
     @Override
     public float getGuiScale() {
-        try {
-            float value = Float.parseFloat(get("ui.guiScale", "4.0"));
-            return Float.isFinite(value) ? Math.clamp(value, 1f, 4f) : 4f;
-        } catch (NumberFormatException invalid) { return 4f; }
+        float fallback = getDefaultGuiScale();
+        float value = decimal("ui.guiScale", fallback);
+        return Float.isFinite(value) ? Math.clamp(value, 1f, 4f) : fallback;
     }
 
     @Override

@@ -2,6 +2,7 @@ package redxax.oxy.remotely.config;
 
 import redxax.oxy.remotely.packcontent.GlyphPreviewMode;
 import restudio.rebase.config.RebaseConfigStore;
+import restudio.rescreen.config.ConfigStore;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -13,6 +14,24 @@ import java.util.List;
 
 public interface RemotelyConfigStore extends RebaseConfigStore {
     String RECENT_RESTUDIO_ITEMS_KEY = "remotely.recent.restudioItems";
+    DiscordTemplate DISCORD_MANAGER_DETAILS = new DiscordTemplate("discordRpc.manager.details", "In Remotely");
+    DiscordTemplate DISCORD_MANAGER_STATE = new DiscordTemplate("discordRpc.manager.state", "Managing Servers");
+    DiscordTemplate DISCORD_SERVER_DETAILS = new DiscordTemplate("discordRpc.server.details", "Viewing Server");
+    DiscordTemplate DISCORD_SERVER_STATE = new DiscordTemplate("discordRpc.server.state", "{server}");
+    DiscordTemplate DISCORD_RUNNING_DETAILS = new DiscordTemplate("discordRpc.running.details", "Managing Server");
+    DiscordTemplate DISCORD_RUNNING_STATE = new DiscordTemplate("discordRpc.running.state", "{players} Players | {server}");
+    DiscordTemplate DISCORD_RESYNC_DETAILS = new DiscordTemplate("discordRpc.resync.details", "Designing ReSync");
+    DiscordTemplate DISCORD_RESYNC_STATE = new DiscordTemplate("discordRpc.resync.state", "{server} | {studio}");
+
+    @Override default RemotelyConfigStore defaults() { return RemotelyDefaults.INSTANCE; }
+
+    class RemotelyDefaults extends ConfigStore.Defaults implements RemotelyConfigStore {
+        private static final RemotelyDefaults INSTANCE = new RemotelyDefaults();
+        protected RemotelyDefaults() {}
+
+        @Override public List<RemotelyGroup> getInstanceGroups(String context) { return List.of(); }
+        @Override public void setInstanceGroups(String context, List<RemotelyGroup> groups) { throw readOnly(); }
+    }
 
     default String readPendingNetwork(String key) { throw new UnsupportedOperationException("Pending Network Storage Is Unavailable"); }
     default void writePendingNetwork(String key, String body) { throw new UnsupportedOperationException("Pending Network Storage Is Unavailable"); }
@@ -63,7 +82,6 @@ public interface RemotelyConfigStore extends RebaseConfigStore {
     default void setReSyncKeyCode(int value) { set("remotely.resyncKeyCode", String.valueOf(value)); save(); apply(); }
     default int getReSyncKeyModifiers() { return integer("remotely.resyncKeyModifiers", 4); }
     default void setReSyncKeyModifiers(int value) { set("remotely.resyncKeyModifiers", String.valueOf(value)); save(); apply(); }
-    default float getConsoleScrollSpeed() { return decimal("ui.consoleScrollSpeed", 7.0f); }
     default void setConsoleScrollSpeed(float value) { set("ui.consoleScrollSpeed", String.valueOf(value)); save(); apply(); }
     default boolean getTerminalCodeSuggestions() { return bool("ui.terminalCodeSuggestions", false); }
     default void setTerminalCodeSuggestions(boolean value) { set("ui.terminalCodeSuggestions", String.valueOf(value)); save(); apply(); }

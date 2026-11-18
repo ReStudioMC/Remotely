@@ -68,14 +68,14 @@ public class ServerClientSettingsController {
         servers.addOption(ConfigOption.<Boolean>builder("Scan For Servers")
                 .description("Scan Your Remotely Instances.")
                 .bind(configManager::getScanServers, configManager::setScanServers)
-                .defaultValue(true)
+                .defaultValue(configManager.defaults().getScanServers())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.SCAN))
                 .build());
 
         ConfigOption<Boolean> customProxy = ConfigOption.<Boolean>builder("Use Custom Reverse Proxy")
                 .description("Enable connection via a custom reverse proxy server.")
                 .bind(configManager::getCustomReverseProxy, configManager::setCustomReverseProxy)
-                .defaultValue(false)
+                .defaultValue(configManager.defaults().getCustomReverseProxy())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.CUSTOM_PROXY))
                 .build();
         servers.addOption(customProxy);
@@ -83,14 +83,14 @@ public class ServerClientSettingsController {
         servers.addOption(ConfigOption.<String>builder("Reverse Proxy Host")
                 .description("The hostname of reverse proxy.")
                 .bind(configManager::getProxyHost, configManager::setProxyHost)
-                .defaultValue("RedxAx.net")
+                .defaultValue(configManager.defaults().getProxyHost())
                 .dependsOn(() -> customProxy.get() && provider.available(ServerClientSettingsProvider.PROXY_HOST))
                 .build());
 
         servers.addOption(ConfigOption.<String>builder("Reverse Proxy User")
                 .description("The username for reverse proxy connection.")
                 .bind(configManager::getProxyUser, configManager::setProxyUser)
-                .defaultValue("tunnel")
+                .defaultValue(configManager.defaults().getProxyUser())
                 .dependsOn(() -> customProxy.get() && provider.available(ServerClientSettingsProvider.PROXY_USER))
                 .build());
 
@@ -100,7 +100,7 @@ public class ServerClientSettingsController {
         terminal.addOption(ConfigOption.<Boolean>builder("Terminal Code Suggestions")
                 .description("Show Code Suggestions While Typing In A Terminal.")
                 .bind(configManager::getTerminalCodeSuggestions, configManager::setTerminalCodeSuggestions)
-                .defaultValue(false)
+                .defaultValue(configManager.defaults().getTerminalCodeSuggestions())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.TERMINAL_SUGGESTIONS))
                 .build());
         settings.add(terminal.build());
@@ -109,25 +109,25 @@ public class ServerClientSettingsController {
         quickServer.addOption(ConfigOption.<Boolean>builder("Precreate Quick Server")
                 .description("Prepare The World Server When Opening A World.")
                 .bind(configManager::getQuickServerPrecreate, configManager::setQuickServerPrecreate)
-                .defaultValue(false)
+                .defaultValue(configManager.defaults().getQuickServerPrecreate())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.QUICK_PRECREATE))
                 .build());
         quickServer.addOption(ConfigOption.<Boolean>builder("Keep Running")
                 .description("Keep Quick Servers Running After Minecraft Closes.")
                 .bind(configManager::getQuickServerKeepRunning, configManager::setQuickServerKeepRunning)
-                .defaultValue(false)
+                .defaultValue(configManager.defaults().getQuickServerKeepRunning())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.QUICK_KEEP_RUNNING))
                 .build());
         quickServer.addOption(ConfigOption.<Boolean>builder("Auto Restart")
                 .description("Restart Quick Servers After A Crash.")
                 .bind(configManager::getQuickServerAutoRestart, configManager::setQuickServerAutoRestart)
-                .defaultValue(false)
+                .defaultValue(configManager.defaults().getQuickServerAutoRestart())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.QUICK_AUTO_RESTART))
                 .build());
         quickServer.addOption(ConfigOption.<Boolean>builder("Mirror Mods")
                 .description("Copy Server Compatible Mods Into Quick Servers.")
                 .bind(configManager::getQuickServerMirrorMods, configManager::setQuickServerMirrorMods)
-                .defaultValue(true)
+                .defaultValue(configManager.defaults().getQuickServerMirrorMods())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.QUICK_MIRROR_MODS))
                 .build());
         quickSetting = quickServer.build();

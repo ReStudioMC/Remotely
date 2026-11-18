@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.discord;
 
 import redxax.oxy.remotely.config.RemotelyConfigStore;
+import restudio.rebase.config.RebaseConfigStore.DiscordTemplate;
 import restudio.rebase.settings.controllers.SettingsActionCapability;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.options.ConfigOption;
@@ -22,15 +23,6 @@ public class DiscordRpcSettingsController {
         ENABLED,
         DISABLED
     }
-
-    private static final String DEFAULT_MANAGER_DETAILS = "In Remotely";
-    private static final String DEFAULT_MANAGER_STATE = "Managing Servers";
-    private static final String DEFAULT_SERVER_DETAILS = "Viewing Server";
-    private static final String DEFAULT_SERVER_STATE = "{server}";
-    private static final String DEFAULT_RUNNING_DETAILS = "Managing Server";
-    private static final String DEFAULT_RUNNING_STATE = "{players} Players | {server}";
-    private static final String DEFAULT_RESYNC_DETAILS = "Designing ReSync";
-    private static final String DEFAULT_RESYNC_STATE = "{server} | {studio}";
 
     private final InstanceSettings instance;
     private final RemotelyConfigStore configManager;
@@ -59,30 +51,29 @@ public class DiscordRpcSettingsController {
         Setting.Builder builder = new Setting.Builder("Discord Rpc");
 
         if (global) {
+            RemotelyConfigStore defaults = configManager.defaults();
             builder.addOption(ConfigOption.<Boolean>builder("Enabled")
                     .description(description("Show activity in Discord."))
-                    .bind(() -> configManager.bool("discordRpc.enabled", true),
-                            val -> configManager.set("discordRpc.enabled", String.valueOf(val)))
-                    .defaultValue(true)
+                    .bind(configManager::isDiscordRpcEnabled, configManager::setDiscordRpcEnabled)
+                    .defaultValue(defaults.isDiscordRpcEnabled())
                     .dependsOn(capability::available)
                     .build());
 
             builder.addOption(ConfigOption.<Integer>builder("Idle Timeout Minutes")
                     .description(description("After inactivity, show Idle. Set 0 to disable."))
-                    .bind(() -> configManager.integer("discordRpc.idleTimeoutMinutes", 5),
-                            val -> configManager.set("discordRpc.idleTimeoutMinutes", String.valueOf(Math.max(0, val))))
-                    .defaultValue(5)
+                    .bind(configManager::getDiscordRpcIdleMinutes, configManager::setDiscordRpcIdleMinutes)
+                    .defaultValue(defaults.getDiscordRpcIdleMinutes())
                     .dependsOn(capability::available)
                     .build());
 
-            builder.addOption(textOption("Manager Details", "discordRpc.manager.details", DEFAULT_MANAGER_DETAILS));
-            builder.addOption(textOption("Manager State", "discordRpc.manager.state", DEFAULT_MANAGER_STATE));
-            builder.addOption(textOption("Server Details", "discordRpc.server.details", DEFAULT_SERVER_DETAILS));
-            builder.addOption(textOption("Server State", "discordRpc.server.state", DEFAULT_SERVER_STATE));
-            builder.addOption(textOption("Running Details", "discordRpc.running.details", DEFAULT_RUNNING_DETAILS));
-            builder.addOption(textOption("Running State", "discordRpc.running.state", DEFAULT_RUNNING_STATE));
-            builder.addOption(textOption("ReSync Details", "discordRpc.resync.details", DEFAULT_RESYNC_DETAILS));
-            builder.addOption(textOption("ReSync State", "discordRpc.resync.state", DEFAULT_RESYNC_STATE));
+            builder.addOption(textOption("Manager Details", RemotelyConfigStore.DISCORD_MANAGER_DETAILS));
+            builder.addOption(textOption("Manager State", RemotelyConfigStore.DISCORD_MANAGER_STATE));
+            builder.addOption(textOption("Server Details", RemotelyConfigStore.DISCORD_SERVER_DETAILS));
+            builder.addOption(textOption("Server State", RemotelyConfigStore.DISCORD_SERVER_STATE));
+            builder.addOption(textOption("Running Details", RemotelyConfigStore.DISCORD_RUNNING_DETAILS));
+            builder.addOption(textOption("Running State", RemotelyConfigStore.DISCORD_RUNNING_STATE));
+            builder.addOption(textOption("ReSync Details", RemotelyConfigStore.DISCORD_RESYNC_DETAILS));
+            builder.addOption(textOption("ReSync State", RemotelyConfigStore.DISCORD_RESYNC_STATE));
         } else {
             builder.addOption(ConfigOption.<EnabledMode>builder("Enabled")
                     .description(description("Global Default uses global settings."))
@@ -117,12 +108,11 @@ public class DiscordRpcSettingsController {
         return List.of(builder.build());
     }
 
-    private ConfigOption<String> textOption(String name, String key, String defaultValue) {
+    private ConfigOption<String> textOption(String name, DiscordTemplate template) {
         return ConfigOption.<String>builder(name)
                 .description(description("Tokens: {server} {version} {loader} {state} {view} {studio} {players} {uptime} {cpu} {ram}"))
-                .bind(() -> configManager.get(key, defaultValue),
-                        val -> configManager.set(key, val != null ? val : ""))
-                .defaultValue(defaultValue)
+                .bind(() -> template.get(configManager), value -> template.set(configManager, value))
+                .defaultValue(template.defaultValue())
                 .dependsOn(capability::available)
                 .build();
     }

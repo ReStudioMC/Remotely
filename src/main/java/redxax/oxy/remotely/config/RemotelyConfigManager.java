@@ -107,25 +107,25 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         consoleScrollSpeed = getConsoleScrollSpeed();
     }
 
-    public boolean getWallpaper() { return Boolean.parseBoolean(get("remotely.wallpaper", "false")); }
+    public boolean getWallpaper() { return RemotelyConfigStore.super.getWallpaper(); }
     public void setWallpaper(boolean value) { set("remotely.wallpaper", String.valueOf(value)); save(); apply(); }
 
-    public boolean getCustomReverseProxy() { return Boolean.parseBoolean(get("remotely.customReverseProxy", "false")); }
+    public boolean getCustomReverseProxy() { return RemotelyConfigStore.super.getCustomReverseProxy(); }
     public void setCustomReverseProxy(boolean value) { set("remotely.customReverseProxy", String.valueOf(value)); save(); apply(); }
 
-    public String getProxyHost() { return get("remotely.proxyHost", "RedxAx.net"); }
+    public String getProxyHost() { return RemotelyConfigStore.super.getProxyHost(); }
     public void setProxyHost(String value) { set("remotely.proxyHost", Objects.requireNonNull(value)); save(); apply(); }
 
-    public String getProxyUser() { return get("remotely.proxyUser", "tunnel"); }
+    public String getProxyUser() { return RemotelyConfigStore.super.getProxyUser(); }
     public void setProxyUser(String value) { set("remotely.proxyUser", Objects.requireNonNull(value)); save(); apply(); }
 
     public boolean isDev() { return Boolean.parseBoolean(get("remotely.isDev", "false")); }
     public void setDev(boolean value) { set("remotely.isDev", String.valueOf(value)); save(); apply(); }
 
-    public boolean getEnableDebugTools() { return Boolean.parseBoolean(get("remotely.enableDebugTools", "false")); }
+    public boolean getEnableDebugTools() { return RemotelyConfigStore.super.getEnableDebugTools(); }
     public void setEnableDebugTools(boolean value) { set("remotely.enableDebugTools", String.valueOf(value)); save(); apply(); }
 
-    public boolean getCollaborationColorOverrideEnabled() { return Boolean.parseBoolean(get("remotely.collaborationColorOverride", "false")); }
+    public boolean getCollaborationColorOverrideEnabled() { return RemotelyConfigStore.super.getCollaborationColorOverrideEnabled(); }
     public void setCollaborationColorOverrideEnabled(boolean value) { set("remotely.collaborationColorOverride", String.valueOf(value)); save(); }
 
     public int getCollaborationColor() {
@@ -151,22 +151,22 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
     public boolean getRedesignMainMenu() { return Boolean.parseBoolean(get("remotely.redesignMainMenu", "false")); }
     public void setRedesignMainMenu(boolean value) { set("remotely.redesignMainMenu", String.valueOf(value)); save(); apply(); }
 
-    public boolean getScanServers() { return Boolean.parseBoolean(get("remotely.scanServers", "true")); }
+    public boolean getScanServers() { return RemotelyConfigStore.super.getScanServers(); }
     public void setScanServers(boolean value) { set("remotely.scanServers", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerPrecreate() { return Boolean.parseBoolean(get("remotely.quickServer.precreate", "false")); }
+    public boolean getQuickServerPrecreate() { return RemotelyConfigStore.super.getQuickServerPrecreate(); }
     public void setQuickServerPrecreate(boolean value) { set("remotely.quickServer.precreate", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerKeepRunning() { return Boolean.parseBoolean(get("remotely.quickServer.keepRunning", "false")); }
+    public boolean getQuickServerKeepRunning() { return RemotelyConfigStore.super.getQuickServerKeepRunning(); }
     public void setQuickServerKeepRunning(boolean value) { set("remotely.quickServer.keepRunning", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerAutoRestart() { return Boolean.parseBoolean(get("remotely.quickServer.autoRestart", "false")); }
+    public boolean getQuickServerAutoRestart() { return RemotelyConfigStore.super.getQuickServerAutoRestart(); }
     public void setQuickServerAutoRestart(boolean value) { set("remotely.quickServer.autoRestart", String.valueOf(value)); save(); apply(); }
 
-    public boolean getQuickServerMirrorMods() { return Boolean.parseBoolean(get("remotely.quickServer.mirrorMods", "true")); }
+    public boolean getQuickServerMirrorMods() { return RemotelyConfigStore.super.getQuickServerMirrorMods(); }
     public void setQuickServerMirrorMods(boolean value) { set("remotely.quickServer.mirrorMods", String.valueOf(value)); save(); apply(); }
 
-    public boolean getObfuscate() { return Boolean.parseBoolean(get("remotely.showIp", "true")); }
+    public boolean getObfuscate() { return RemotelyConfigStore.super.getObfuscate(); }
     public void setObfuscate(boolean value) { set("remotely.showIp", String.valueOf(value)); save(); apply(); }
 
     public int getReSyncKeyCode() { return Integer.parseInt(get("remotely.resyncKeyCode", "71")); }
@@ -188,10 +188,9 @@ public class RemotelyConfigManager extends DesktopRebaseConfigManager implements
         if (changed[0]) save();
     }
 
-    public float getConsoleScrollSpeed() { return Float.parseFloat(get("ui.consoleScrollSpeed", "7.0")); }
     public void setConsoleScrollSpeed(float speed) { set("ui.consoleScrollSpeed", String.valueOf(speed)); save(); apply(); }
 
-    public GlyphPreviewMode getGlyphPreviewMode() { return GlyphPreviewMode.fromConfig(get("remotely.glyphPreviews", "Inline + Hover")); }
+    public GlyphPreviewMode getGlyphPreviewMode() { return RemotelyConfigStore.super.getGlyphPreviewMode(); }
     public void setGlyphPreviewMode(GlyphPreviewMode mode) { set("remotely.glyphPreviews", (mode != null ? mode : GlyphPreviewMode.INLINE_HOVER).displayName()); save(); apply(); }
 
     public List<String> getInstanceOrder(String context) {

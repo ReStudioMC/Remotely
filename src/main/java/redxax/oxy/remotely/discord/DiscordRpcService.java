@@ -8,6 +8,7 @@ import de.jcm.discordgamesdk.CreateParams;
 import de.jcm.discordgamesdk.LogLevel;
 import de.jcm.discordgamesdk.activity.Activity;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
+import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.ui.server.ServerIconManager;
 import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
@@ -35,22 +36,14 @@ public class DiscordRpcService extends RebaseDiscordRpcService implements Discor
                 "Remotely",
                 "remotely",
                 "remotely.discord.appId",
-                "discordRpc.manager.details",
-                "discordRpc.manager.state",
-                "In Remotely",
-                "Managing Servers",
-                "discordRpc.server.details",
-                "discordRpc.server.state",
-                "Viewing Server",
-                "{server}",
-                "discordRpc.running.details",
-                "discordRpc.running.state",
-                "Managing Server",
-                "{players} Players | {server}",
-                "discordRpc.resync.details",
-                "discordRpc.resync.state",
-                "Designing ReSync",
-                "{server} | {studio}"
+                RemotelyConfigStore.DISCORD_MANAGER_DETAILS,
+                RemotelyConfigStore.DISCORD_MANAGER_STATE,
+                RemotelyConfigStore.DISCORD_SERVER_DETAILS,
+                RemotelyConfigStore.DISCORD_SERVER_STATE,
+                RemotelyConfigStore.DISCORD_RUNNING_DETAILS,
+                RemotelyConfigStore.DISCORD_RUNNING_STATE,
+                RemotelyConfigStore.DISCORD_RESYNC_DETAILS,
+                RemotelyConfigStore.DISCORD_RESYNC_STATE
         ));
         this.instanceManager = instanceManager;
     }

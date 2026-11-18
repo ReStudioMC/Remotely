@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.android;
 
 import android.os.Build;
+import redxax.oxy.remotely.android.AndroidConfig.NotificationSetting;
 import redxax.oxy.remotely.config.GlobalSettingsProviders;
 import redxax.oxy.remotely.config.SettingsScreenFactory;
 import redxax.oxy.remotely.config.SettingsScreenRuntime;
@@ -85,18 +86,18 @@ final class AndroidSettings {
 
     private static List<Setting> connections(AndroidConfig config) {
         Setting.Builder background = new Setting.Builder("Background Connections");
-        notificationOption(background, config, "keepAlive", "Keep Connections Active",
-                "Help Keep Server Connections Active In The Background With An Ongoing Notification.", true);
-        notificationOption(background, config, "liveUpdates", "Live Updates",
-                "Request Live Updates On Android 16 Or Later. Your Device Controls Whether A Status Capsule Appears.", true);
+        notificationOption(background, config, NotificationSetting.KEEP_ALIVE, "Keep Connections Active",
+                "Help Keep Server Connections Active In The Background With An Ongoing Notification.");
+        notificationOption(background, config, NotificationSetting.LIVE_UPDATES, "Live Updates",
+                "Request Live Updates On Android 16 Or Later. Your Device Controls Whether A Status Capsule Appears.");
         Setting.Builder details = new Setting.Builder("Notification Details");
-        notificationOption(details, config, "playerEvents", "Player Events",
-                "Show Player Joins And Leaves In Notifications While Remotely Is In The Background.", true);
-        notificationOption(details, config, "playerCount", "Player Count", "Show The Current Player Count.", true);
-        notificationOption(details, config, "serverState", "Server State", "Show Whether Your Servers Are Running Or Stopped.", true);
-        notificationOption(details, config, "resourceUsage", "Resource Usage", "Show Available CPU And Memory Usage.", true);
-        notificationOption(details, config, "lockScreenDetails", "Lock Screen Details",
-                "Allow Server Names, Player Activity, And Usage Details On Your Lock Screen.", false);
+        notificationOption(details, config, NotificationSetting.PLAYER_EVENTS, "Player Events",
+                "Show Player Joins And Leaves In Notifications While Remotely Is In The Background.");
+        notificationOption(details, config, NotificationSetting.PLAYER_COUNT, "Player Count", "Show The Current Player Count.");
+        notificationOption(details, config, NotificationSetting.SERVER_STATE, "Server State", "Show Whether Your Servers Are Running Or Stopped.");
+        notificationOption(details, config, NotificationSetting.RESOURCE_USAGE, "Resource Usage", "Show Available CPU And Memory Usage.");
+        notificationOption(details, config, NotificationSetting.LOCK_SCREEN_DETAILS, "Lock Screen Details",
+                "Allow Server Names, Player Activity, And Usage Details On Your Lock Screen.");
         AndroidReScreenView view = (AndroidReScreenView) manager().runtime();
         AndroidNetworkUsage usage = ((RemotelyApplication) view.getContext().getApplicationContext()).networkUsage();
         return List.of(background.build(), details.build(), networkUsage(usage));
@@ -191,12 +192,10 @@ final class AndroidSettings {
         }
     }
 
-    private static void notificationOption(Setting.Builder section, AndroidConfig config, String name, String label,
-                                           String description, boolean fallback) {
-        String key = "android.notifications." + name;
+    private static void notificationOption(Setting.Builder section, AndroidConfig config, NotificationSetting setting, String label, String description) {
         section.addOption(ConfigOption.<Boolean>builder(label).description(description)
-                .bind(() -> Boolean.parseBoolean(config.get(key, String.valueOf(fallback))), value -> config.set(key, String.valueOf(value)))
-                .defaultValue(fallback).build());
+                .bind(() -> config.notificationValue(setting), value -> config.setNotificationValue(setting, value))
+                .defaultValue(setting.defaultValue()).build());
     }
 
     private static AppearanceSettingsProvider appearance() {
@@ -207,7 +206,6 @@ final class AndroidSettings {
             public String displayPanoramaVersion(String value) { return value == null ? "" : value; }
             public boolean showUnavailableControls() { return true; }
             public boolean guiScaleAvailable() { return true; }
-            public int defaultGuiScale() { return 4; }
             public boolean available(String control) { return DESKTOP_MODE.equals(control) && manager().runtime() instanceof AndroidReScreenView view && view.desktopModeAvailable(); }
         };
     }
@@ -281,6 +279,7 @@ final class AndroidSettings {
 
     private static MinecraftAssetsSettingsProvider assets(AndroidConfig config) {
         MinecraftAssetsSettingsProvider.Settings settings = new MinecraftAssetsSettingsProvider.Settings() {
+            public MinecraftAssetsSettingsProvider.Settings defaultAssetSettings() { return MinecraftAssetsSettingsProvider.Settings.fromConfig(config.defaults()); }
             public boolean enabled() { return config.isMinecraftAssetsEnabled(); }
             public void enabled(boolean value) { config.setMinecraftAssetsEnabled(value); MinecraftAssetsManager.notifyConfigurationChanged(); }
             public boolean managed() { return config.isMinecraftAssetsManagedEnabled(); }
@@ -365,6 +364,7 @@ final class AndroidSettings {
                 return community().isAuthenticated() && username != null && (username.equalsIgnoreCase("RedxAx") || username.equalsIgnoreCase("kingold"));
             }
             public boolean stagingEnabled() { return config.isUseStagingApi(); }
+            public boolean defaultStagingEnabled() { return config.defaults().isUseStagingApi(); }
             public void setStagingEnabled(boolean enabled) {
                 if (!stagingAvailable()) throw new SecurityException("Staging API Access Is Unavailable");
                 config.setUseStagingApi(enabled);

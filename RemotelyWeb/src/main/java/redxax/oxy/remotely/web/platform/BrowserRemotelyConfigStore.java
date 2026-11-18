@@ -12,6 +12,7 @@ import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.rewind.RewindOperations;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
+import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.settings.SettingsCapabilityProvider;
 import restudio.rebase.settings.controllers.MinecraftAssetsSettingsProvider;
 import restudio.rescreen.config.Config;
@@ -306,6 +307,11 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     }
 
     @Override
+    public DeveloperCapabilityProvider.Settings defaultLspSettings() {
+        return DeveloperCapabilityProviders.resolveSettings(defaults());
+    }
+
+    @Override
     public boolean lspEnabled() {
         return isLspEnabled();
     }
@@ -363,6 +369,11 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     @Override
     public void setLspShowProblemSummary(boolean enabled) {
         RemotelyConfigStore.super.setLspShowProblemSummary(enabled);
+    }
+
+    @Override
+    public MinecraftAssetsSettingsProvider.Settings defaultAssetSettings() {
+        return MinecraftAssetsSettingsProvider.Settings.fromConfig(defaults());
     }
 
     @Override

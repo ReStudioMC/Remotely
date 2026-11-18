@@ -33,7 +33,7 @@ public final class CollaborationSettingsController {
         builder.addOption(ConfigOption.<Boolean>builder("Custom Color")
             .description("Use your chosen color for cursors, activity, and messages. Turn this off to use your avatar color.")
             .bind(config::getCollaborationColorOverrideEnabled, config::setCollaborationColorOverrideEnabled)
-            .defaultValue(false)
+            .defaultValue(config.defaults().getCollaborationColorOverrideEnabled())
             .dependsOn(() -> provider.available(CollaborationSettingsProvider.CUSTOM_COLOR))
             .build());
 
