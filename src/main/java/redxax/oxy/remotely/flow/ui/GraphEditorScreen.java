@@ -285,6 +285,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private boolean graphRenderMutationPending;
     private final PaintFragment graphPaint = new PaintFragment();
     private List<FlowNodeWidget> preparedGraphNodes = List.of();
+    private final Map<FlowNodeWidget, Consumer<FlowNodeWidget>> exitingGraphNodes = new LinkedHashMap<>();
+    private FlowGraph exitingNodeGraph;
     private ReSyncStudioView preparedStudioView;
     private boolean preparedStartup;
     private boolean preparedGraph;
@@ -4605,8 +4607,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 FlowNodeWidget widget = createNodeWidget(entry.getKey(), entry.getValue());
                 WidgetCleanup.attach(widget);
                 addedWidgets.put(entry.getKey(), widget);
-                widget.morphFromBounds(widget.getX(), widget.getY(), Math.max(32, Math.round(widget.getWidth() * 0.45f)),
-                    Math.max(12, Math.round(widget.getHeight() * 0.35f)));
                 widgetCache.put(entry.getKey(), widget);
                 widgetNodeIds.put(widget, entry.getKey());
             }
@@ -4638,6 +4638,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             coreStructuralPreview = new CoreStructuralPreview(mutation, graph, addedNodes, removedNodes,
                 addedWidgets, removedWidgets, previousConnections, targets, coreStructuralPreview.selection(),
                 hiddenGroups, overlay, startedAtNanos);
+            removedWidgets.values().forEach(this::animateGraphNodeExit);
             selectedNodeIds.removeAll(removedIds);
             applyCommittedCoreSelection(mutation);
             ReSyncLifecycleDiagnostics.offer(serverId, "core_structure_preview_applied", "resourceKey",
@@ -4694,6 +4695,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
         }
         if (!retainWidgets) {
+            preview.removedWidgets().values().forEach(widget -> {
+                if (!widget.isVisible()) {
+                    exitingGraphNodes.remove(widget);
+                    widget.restoreGraphPresence();
+                }
+            });
+            preview.addedWidgets().values().forEach(this::animateGraphNodeExit);
             retireCoreWidgets(preview.addedWidgets().values());
             preview.addedNodes().keySet().forEach(editorDiagnostics::remove);
         }
@@ -8008,6 +8016,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             graph = prepared;
             stableWorkspaceCleanupPending = true;
         } else {
+            if (!NodeWidget.sameGraphDocument(graph, prepared)) clearGraphNodeExits();
             copyPreparedGraphState(graph, prepared);
         }
         resetGraphEditorState(clearHistory, true, preparedDocument);
@@ -8195,7 +8204,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 && refresh.obsoleteNodeIndex < refresh.obsoleteNodeIds.size()) {
                 FlowNodeWidget widget = removeCachedNodeWidget(refresh.obsoleteNodeIds.get(refresh.obsoleteNodeIndex++));
                 if (widget != null) {
-                    removeWorldWidget(widget);
+                    removeGraphNode(widget);
                 }
                 processed++;
             }
@@ -8413,6 +8422,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         diagnostics.add(diagnostic);
         editorDiagnostics.put(nodeId, List.copyOf(diagnostics));
         widget.setEditorDiagnostics(diagnostics);
+        if (!widgetCache.containsKey(nodeId)) widget.animateGraphEntrance();
         return widget;
     }
 
@@ -8482,7 +8492,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             RetiredWidgetBatch batch = retiredWidgetBatches.getFirst();
             while (remaining > 0 && batch.index < batch.widgets.size()) {
                 FlowNodeWidget widget = batch.widgets.get(batch.index);
-                cleanupCoreWidget(widget);
+                if (exitingGraphNodes.containsKey(widget)) exitingGraphNodes.put(widget, this::cleanupCoreWidget);
+                else cleanupCoreWidget(widget);
                 batch.index++;
                 retiredCoreWidgets.remove(widget);
                 remaining--;
@@ -8574,6 +8585,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             });
         }
         widget.setEditorDiagnostics(editorDiagnosticsForNode(nodeId));
+        if (!widgetCache.containsKey(nodeId)) widget.animateGraphEntrance();
         return widget;
     }
 
@@ -9671,6 +9683,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void detachCoreEditor() {
+        clearGraphNodeExits();
         coreVisualPreview = null;
         retirePreparedWidgets(catalogRefresh);
         catalogRefresh = null;
@@ -11274,7 +11287,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         for (String nodeId : selected) {
             FlowNodeWidget widget = removeCachedNodeWidget(nodeId);
             if (widget != null) {
-                removeWorldWidget(widget);
+                removeGraphNode(widget);
             }
             graph.getNodes().remove(nodeId);
         }
@@ -11817,7 +11830,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         resourceMorph = null;
         preparedGraphNodes = List.of();
         preparedStudioView = null;
-        runCleanup(this::closeItemComponentEditor, this::closeLifecycle, this::cleanupCoreWidgetTopology, super::removed);
+        runCleanup(this::closeItemComponentEditor, this::closeLifecycle, this::cleanupCoreWidgetTopology, this::clearGraphNodeExits, super::removed);
     }
 
     private void cleanupCoreWidgetTopology() {
@@ -16017,6 +16030,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         preparedStudioView = null;
         preparedGraphDelta = delta;
         syncWorkspace(mouseX, mouseY, delta);
+        if (exitingNodeGraph != null && !NodeWidget.sameGraphDocument(exitingNodeGraph, graph)) clearGraphNodeExits();
         applyResourceMorph();
         if (delegatedWorkspaceAwareness == null) {
             prepareWorkspaceCollaborationView();
@@ -16113,6 +16127,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         renderWires(worldContext, renderBounds, visibleNodes);
         renderDebugWireOverlay(worldContext);
         long wiresFinishedAtNanos = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
+        renderGraphNodeExits(worldContext, renderBounds, delta);
 
         FlowDebugController debug = debugController();
         GraphRenderIndex pinIndex = visibleGraphRenderIndex();
@@ -16158,13 +16173,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             int previousY = flowNodeWidget.getY();
             int previousWidth = flowNodeWidget.getWidth();
             int previousHeight = flowNodeWidget.getHeight();
-            worldContext.getMatrices().push();
-            try {
-                PaintFragment.drawNative(worldContext, new PaintFragment.NativeDraw.Layer(false, null, null));
-                flowNodeWidget.render(worldContext, worldMouseX, worldMouseY, delta);
-            } finally {
-                worldContext.getMatrices().pop();
-            }
+            renderGraphNode(worldContext, flowNodeWidget, worldMouseX, worldMouseY, delta);
             queueGraphRenderGeometryIfBoundsChanged(graphRenderGeometryDirtyNodeIds, nodeId, previousX, previousY,
                 previousWidth, previousHeight, flowNodeWidget.getX(), flowNodeWidget.getY(), flowNodeWidget.getWidth(),
                 flowNodeWidget.getHeight());
@@ -16183,6 +16192,82 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         traceSlowGraphFrame(frameStartedAtNanos, workspaceFinishedAtNanos, visibilityStartedAtNanos,
             visibilityFinishedAtNanos, wiresFinishedAtNanos, nodesFinishedAtNanos, System.nanoTime(), visibleNodes.size(),
             graphRenderGeometryDirtyCount);
+    }
+
+    private void renderGraphNode(IDrawContext context, FlowNodeWidget widget, int x, int y, float delta) {
+        context.getMatrices().push();
+        try {
+            PaintFragment.drawNative(context, new PaintFragment.NativeDraw.Layer(false, null, null));
+            widget.render(context, x, y, delta);
+        } finally {
+            context.getMatrices().pop();
+        }
+    }
+
+    private boolean animateGraphNodeExit(FlowNodeWidget widget) {
+        if (!widget.belongsToGraph(graph) || widget.paintOwner() != this || !widgetBounds(widget).intersects(graphViewportBounds())
+            || !widget.beginGraphExit()) return false;
+        if (exitingNodeGraph != null && !NodeWidget.sameGraphDocument(exitingNodeGraph, graph)) clearGraphNodeExits();
+        exitingNodeGraph = graph;
+        releaseWidgetInput(widget);
+        if (focusedNode == widget) focusedNode = null;
+        if (focusedNodeChildOwner == widget) clearFocusedNodeChild();
+        if (pointerOwnerNode == widget) revokePointerOwner();
+        if (nodeDropdown != null && nodeDropdown.owner() == widget) dismissNodeDropdown();
+        if (draggedWidget == widget) {
+            draggedWidget = null;
+            movingSelectedNodes = false;
+            selectedDragStartPositions.clear();
+            selectedNodeMove.clear();
+        }
+        if (dragPinWidget == widget || Objects.equals(dragState.sourceNodeId, widget.getNodeId())) {
+            dragPinWidget = null;
+            dragState.isDragging = false;
+            dragState.sourceNodeId = null;
+            dragState.sourcePin = null;
+        }
+        exitingGraphNodes.put(widget, null);
+        invalidateCollaborationPointer();
+        FrameSchedule.animate();
+        return true;
+    }
+
+    private void removeGraphNode(FlowNodeWidget widget) {
+        if (animateGraphNodeExit(widget)) {
+            worldWidgets.remove(widget);
+            exitingGraphNodes.put(widget, node -> WidgetCleanup.cleanup(node));
+        } else {
+            removeWorldWidget(widget);
+        }
+    }
+
+    private void renderGraphNodeExits(IDrawContext context, WorldBounds bounds, float delta) {
+        if (exitingGraphNodes.isEmpty()) return;
+        var exits = exitingGraphNodes.entrySet().iterator();
+        while (exits.hasNext()) {
+            var exit = exits.next();
+            FlowNodeWidget widget = exit.getKey();
+            widget.advance();
+            if (!widget.isPresenceAnimatingOut()) {
+                Consumer<FlowNodeWidget> cleanup = exit.getValue();
+                exits.remove();
+                finishGraphNodeExit(widget, cleanup);
+            } else if (widgetBounds(widget).intersects(bounds)) {
+                renderGraphNode(context, widget, Integer.MIN_VALUE, Integer.MIN_VALUE, delta);
+            }
+        }
+        if (exitingGraphNodes.isEmpty()) exitingNodeGraph = null;
+    }
+
+    private void clearGraphNodeExits() {
+        exitingGraphNodes.forEach(this::finishGraphNodeExit);
+        exitingGraphNodes.clear();
+        exitingNodeGraph = null;
+    }
+
+    private void finishGraphNodeExit(FlowNodeWidget widget, Consumer<FlowNodeWidget> cleanup) {
+        WidgetCleanup.releasePaint(widget);
+        if (cleanup != null) cleanup.accept(widget);
     }
 
     private void traceSlowGraphFrame(long frameStartedAtNanos, long workspaceFinishedAtNanos,
@@ -16768,6 +16853,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         graphRenderContinuityIndex = null;
         graphRenderContinuityTopology = null;
         coreVisualPreview = null;
+        for (FlowNodeWidget widget : retiredWidgets) {
+            if (!graph.getNodes().containsKey(widget.getNodeId())) animateGraphNodeExit(widget);
+        }
         retireCoreWidgets(retiredWidgets);
         graphRenderFailureVersion = -1L;
         graphRenderFailureGraph = null;
@@ -16957,14 +17045,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private List<FlowNodeWidget> visibleGraphNodes(WorldBounds bounds) {
         GraphRenderIndex index = visibleGraphRenderIndex();
         if (index == null) {
-            return graphRenderFallbackValues(widgetCache.values(), widget -> widgetBounds(widget).intersects(bounds),
+            return graphRenderFallbackValues(widgetCache.values(), widget -> widget.isVisible() && widgetBounds(widget).intersects(bounds),
                 graphRenderPriorityNodes(null), GRAPH_RENDER_FALLBACK_BOUNDS_SCAN_LIMIT, GRAPH_RENDER_FALLBACK_NODE_LIMIT);
         }
         Set<FlowNodeWidget> visible = Collections.newSetFromMap(new IdentityHashMap<>());
         collectSpatialEntries(index.nodeCells, bounds, visible);
         visible.removeIf(widget -> {
             WorldBounds nodeBounds = index.nodeBounds.get(widget);
-            return nodeBounds == null || !nodeBounds.intersects(bounds);
+            return !widget.isVisible() || nodeBounds == null || !nodeBounds.intersects(bounds);
         });
         visible.addAll(graphRenderPriorityNodes(index));
         List<FlowNodeWidget> ordered = new ArrayList<>(visible);
@@ -16993,8 +17081,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                                                       Collection<FlowNodeWidget> priority) {
         GraphRenderIndex index = visibleGraphRenderIndex();
         if (index != null) {
-            return corePreviewNodes(graphRenderNodeCandidates(index.nodeCells, index.nodeBounds, index.nodeOrder, bounds, topmost,
-                priority), bounds, topmost);
+            List<FlowNodeWidget> candidates = graphRenderNodeCandidates(index.nodeCells, index.nodeBounds, index.nodeOrder, bounds, topmost, priority);
+            candidates.removeIf(widget -> !widget.isVisible());
+            return corePreviewNodes(candidates, bounds, topmost);
         }
         List<? extends Widget> widgets = graphNodeWidgets();
         if (!topmost && widgets.size() > GRAPH_RENDER_FALLBACK_BOUNDS_SCAN_LIMIT) {
@@ -17008,7 +17097,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         for (int position = widgets.size() - 1; position >= 0
             && inspected++ < GRAPH_RENDER_FALLBACK_BOUNDS_SCAN_LIMIT; position--) {
             Widget widget = widgets.get(position);
-            if (widget instanceof FlowNodeWidget nodeWidget && widgetBounds(nodeWidget).intersects(bounds)) {
+            if (widget instanceof FlowNodeWidget nodeWidget && nodeWidget.isVisible() && widgetBounds(nodeWidget).intersects(bounds)) {
                 matches.add(nodeWidget);
             }
         }
@@ -19179,7 +19268,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         selectedNodeIds.remove(nodeId);
         FlowNodeWidget widget = removeCachedNodeWidget(nodeId);
         if (widget != null) {
-            removeWorldWidget(widget);
+            removeGraphNode(widget);
         }
         if (graph.getNodes() != null) {
             graph.getNodes().remove(nodeId);

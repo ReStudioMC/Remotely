@@ -603,6 +603,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         this.selectable = true;
         this.animateElevation = false;
         this.entranceAnimationEnabled = false;
+        setEntranceAnimationType(EntranceAnimationType.CENTER_LIFT);
         this.onClose = onClose;
         this.onMutation = onMutation;
         this.nodeValueMutationHandler = nodeValueMutationHandler;
@@ -1061,6 +1062,39 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     @Override
     public void cleanup() {
         close();
+    }
+
+    void animateGraphEntrance() {
+        entranceAnimationEnabled = true;
+        restartEntranceAnimation();
+    }
+
+    boolean beginGraphExit() {
+        if (!animationsEnabled || !isVisible() || getEntranceAlpha() <= 0f) return false;
+        if (entranceAnimationEnabled) {
+            setAnimatePresence(true);
+        } else {
+            entranceAnimationEnabled = true;
+            startPresenceExit();
+        }
+        setVisible(false);
+        close();
+        return isPresenceAnimatingOut();
+    }
+
+    void restoreGraphPresence() {
+        setVisible(true);
+        setAnimatePresence(false);
+    }
+
+    boolean belongsToGraph(FlowGraph current) {
+        return sameGraphDocument(graph, current);
+    }
+
+    static boolean sameGraphDocument(FlowGraph first, FlowGraph second) {
+        return first == second || first != null && second != null && first.getId() != null && !first.getId().isBlank()
+            && first.getId().equals(second.getId()) && first.isFunction() == second.isFunction()
+            && Objects.equals(first.getResourceType(), second.getResourceType());
     }
 
     private static NodeDefinition resolveDefinition(String serverId, String nodeType) {
@@ -3982,6 +4016,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     @Override
     protected void prepareContent(int mouseX, int mouseY) {
         super.prepareContent(mouseX, mouseY);
+        if (!isVisible()) return;
         refreshResourceLabels();
         ensureChildLayout();
         beginPinHintFrame();
@@ -4001,6 +4036,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     @Override
     protected void advanceContent(int mouseX, int mouseY) {
         super.advanceContent(mouseX, mouseY);
+        if (!isVisible()) return;
         advancePinHover(inputHoverColors, hoveredInput);
         advancePinHover(outputHoverColors, hoveredOutput);
         if (resourceMorph) {
@@ -4039,7 +4075,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             }
             if (addBranchButton != null && addBranchButton.visible) prepareNodeChild(addBranchButton, context, mouseX, mouseY);
             for (AnimatedButton widget : addInputButtons.values()) {
-                if (widget.visible) prepareNodeChild(widget, context, mouseX, mouseY - Math.round(currentElevationOffset));
+                if (widget.visible) prepareNodeChild(widget, context, mouseX, mouseY);
             }
         } finally {
             context.disableScissor();
@@ -4048,16 +4084,17 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private void prepareNodeChild(Widget widget, IDrawContext context, int mouseX, int mouseY) {
-        widget.advanceOwner(paintOwner(), this, context, mouseX, mouseY, 0f);
+        advanceAttached(widget, this, context, mouseX, mouseY, 0f);
         trackHintOverlayCandidate(widget);
     }
 
     @Override
     protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
-        int headerBg = ThemeManager.getColor(ThemeColor.inClickableBackground);
-        int headerText = ThemeManager.getColor(ThemeColor.text);
-        int labelText = ThemeManager.getColor(ThemeColor.textDark);
-        int borderColor = ThemeManager.getColor(ThemeColor.innerBorder);
+        float alpha = getEntranceAlpha();
+        int headerBg = applyAlpha(ThemeManager.getColor(ThemeColor.inClickableBackground), alpha);
+        int headerText = applyAlpha(ThemeManager.getColor(ThemeColor.text), alpha);
+        int labelText = applyAlpha(ThemeManager.getColor(ThemeColor.textDark), alpha);
+        int borderColor = applyAlpha(ThemeManager.getColor(ThemeColor.innerBorder), alpha);
 
         Render.drawLayeredInnerBorder(ctx, getX(), getY(), getWidth(), TITLE_HEIGHT, headerBg, borderColor);
         ctx.fill(getX(), getY() + TITLE_HEIGHT, getWidth() + getX(), getY() + TITLE_HEIGHT + 1, this.borderColor);
@@ -4089,11 +4126,11 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             return;
         }
 
-        drawPassthroughGuides(ctx);
+        drawPassthroughGuides(ctx, alpha);
 
         for (InputPinLayout layout : inputPinLayouts) {
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()),
-                connectedInputs.contains(pinId(layout.pin())), inputHoverColors);
+                connectedInputs.contains(pinId(layout.pin())), inputHoverColors, alpha);
             ctx.drawText(layout.label(), layout.textX(), layout.textY(),
                 pinLabelColor(layout.pin(), layout.textX(), layout.textY(), labelText, headerText), shadow);
         }
@@ -4104,7 +4141,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                     pinLabelColor(layout.pin(), layout.labelX(), layout.textY(), labelText, headerText), shadow);
             }
             drawPinButton(ctx, layout.pinX(), layout.pinY(), layout.color(), pinId(layout.pin()),
-                connectedOutputs.contains(pinId(layout.pin())), outputHoverColors);
+                connectedOutputs.contains(pinId(layout.pin())), outputHoverColors, alpha);
         }
 
         for (int i = visibleInputs.size() - 1; i >= 0; i--) {
@@ -4324,7 +4361,9 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         invalidateChildLayout();
     }
 
-    private void drawPassthroughGuides(IDrawContext ctx) {
+    private void drawPassthroughGuides(IDrawContext ctx, float alpha) {
+        int background = applyAlpha(ThemeManager.getColor(ThemeColor.inClickableBackground), alpha);
+        int border = applyAlpha(ThemeManager.getColor(ThemeColor.innerBorder), alpha);
         for (NodeDefinition.PinDefinition output : visibleOutputs) {
             if (!isPassthroughOutputPin(pinId(output))) {
                 continue;
@@ -4340,20 +4379,19 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             int x2 = outputBounds.x();
             int y2 = outputBounds.y() + PIN_BUTTON_SIZE / 2;
             int midX = getX() + getWidth() / 2;
-            int fill = getPinColor(output.getDataType());
-            int border = ThemeManager.getColor(ThemeColor.innerBorder);
-            drawDashedGuide(ctx, x1, y1, midX, y1, fill, border);
-            drawDashedGuide(ctx, midX, y1, midX, y2, fill, border);
-            drawDashedGuide(ctx, midX, y2, x2, y2, fill, border);
+            int fill = applyAlpha(getPinColor(output.getDataType()), alpha);
+            drawDashedGuide(ctx, x1, y1, midX, y1, fill, background, border);
+            drawDashedGuide(ctx, midX, y1, midX, y2, fill, background, border);
+            drawDashedGuide(ctx, midX, y2, x2, y2, fill, background, border);
         }
     }
 
-    private void drawDashedGuide(IDrawContext ctx, int x1, int y1, int x2, int y2, int fill, int border) {
+    private void drawDashedGuide(IDrawContext ctx, int x1, int y1, int x2, int y2, int fill, int background, int border) {
         if (x1 == x2) {
             int minY = Math.min(y1, y2);
             int maxY = Math.max(y1, y2);
             for (int y = minY; y <= maxY; y += PASSTHROUGH_DASH_SIZE + PASSTHROUGH_DASH_GAP) {
-                drawPassthroughDash(ctx, x1, y, fill, border);
+                drawPassthroughDash(ctx, x1, y, fill, background, border);
             }
             return;
         }
@@ -4361,16 +4399,16 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
             int minX = Math.min(x1, x2);
             int maxX = Math.max(x1, x2);
             for (int x = minX; x <= maxX; x += PASSTHROUGH_DASH_SIZE + PASSTHROUGH_DASH_GAP) {
-                drawPassthroughDash(ctx, x, y1, fill, border);
+                drawPassthroughDash(ctx, x, y1, fill, background, border);
             }
         }
     }
 
-    private void drawPassthroughDash(IDrawContext ctx, int centerX, int centerY, int fill, int border) {
+    private void drawPassthroughDash(IDrawContext ctx, int centerX, int centerY, int fill, int background, int border) {
         int half = PASSTHROUGH_DASH_SIZE / 2;
         int x = centerX - half;
         int y = centerY - half;
-        Render.drawLayeredInnerBorder(ctx, x, y, PASSTHROUGH_DASH_SIZE, PASSTHROUGH_DASH_SIZE, ThemeManager.getColor(ThemeColor.inClickableBackground), border);
+        Render.drawLayeredInnerBorder(ctx, x, y, PASSTHROUGH_DASH_SIZE, PASSTHROUGH_DASH_SIZE, background, border);
         ctx.fill(x + 2, y + 2, x + PASSTHROUGH_DASH_SIZE - 2, y + PASSTHROUGH_DASH_SIZE - 2, fill);
     }
 
@@ -4938,7 +4976,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
     @Override
     public void tick() {
-        if (!deferredInputValues.isEmpty()) {
+        if (isVisible() && !deferredInputValues.isEmpty()) {
             deferredInputValues.removeIf(pin -> reconcileInputValue(findInputDefinition(pin)));
         }
         super.tick();
@@ -5023,18 +5061,18 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private void drawPinButton(IDrawContext ctx, int x, int y, int color, String diagnosticField, boolean connected,
-                               Map<String, PinHover> hoverColors) {
-        int background = ThemeManager.getColor(ThemeColor.inClickableBackground);
+                               Map<String, PinHover> hoverColors, float alpha) {
+        int background = applyAlpha(ThemeManager.getColor(ThemeColor.inClickableBackground), alpha);
         PinHover transition = hoverColors.get(diagnosticField);
-        int border = transition != null ? transition.value : ThemeManager.getColor(ThemeColor.innerBorder);
+        int border = applyAlpha(transition != null ? transition.value : ThemeManager.getColor(ThemeColor.innerBorder), alpha);
         Render.drawLayeredInnerBorder(ctx, x, y, PIN_BUTTON_SIZE, PIN_BUTTON_SIZE, background, border);
         int inset = 2;
-        ctx.fill(x + inset, y + inset, x + PIN_BUTTON_SIZE - inset, y + PIN_BUTTON_SIZE - inset, color);
+        ctx.fill(x + inset, y + inset, x + PIN_BUTTON_SIZE - inset, y + PIN_BUTTON_SIZE - inset, applyAlpha(color, alpha));
         if (!connected) {
             ctx.fill(x + inset + 1, y + inset + 1, x + PIN_BUTTON_SIZE - inset - 1,
                 y + PIN_BUTTON_SIZE - inset - 1, background);
         }
-        int diagnosticBorder = diagnosticPinBorder(diagnosticField);
+        int diagnosticBorder = applyAlpha(diagnosticPinBorder(diagnosticField), alpha);
         if (diagnosticBorder != 0) {
             ctx.fill(x - 2, y - 2, x + PIN_BUTTON_SIZE + 2, y - 1, diagnosticBorder);
             ctx.fill(x - 2, y + PIN_BUTTON_SIZE + 1, x + PIN_BUTTON_SIZE + 2, y + PIN_BUTTON_SIZE + 2, diagnosticBorder);
