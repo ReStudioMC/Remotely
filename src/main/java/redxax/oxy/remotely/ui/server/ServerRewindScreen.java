@@ -12,6 +12,8 @@ import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.language.EditorLanguageRegistry;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffPlugin;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffSyntaxHighlighter;
+import restudio.rescreen.platform.input.ReKey;
+import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -639,6 +641,14 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             this.tab = tab;
             selected = (String) tab.getData();
         }
+    }
+
+    @Override
+    public boolean keyPressed(ReKeyEvent event) {
+        if (super.keyPressed(event)) return true;
+        if (event.key() != ReKey.ESCAPE) return false;
+        if (!event.repeat()) close();
+        return event.finish(true);
     }
 
     @Override
