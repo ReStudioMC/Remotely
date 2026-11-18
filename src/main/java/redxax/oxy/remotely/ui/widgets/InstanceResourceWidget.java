@@ -7,7 +7,7 @@ import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import restudio.rebase.ui.screens.resources.ResourceEnablePopup;
 import restudio.rebase.ui.screens.resources.ResourceUpdatePopup;
-import restudio.rebase.ui.widgets.resources.ResourceWidget;
+import restudio.rebase.ui.screens.resources.InstalledResourceWidget;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -23,7 +23,7 @@ import java.util.Objects;
 
 import static restudio.rescreen.util.SoundUtils.playSound;
 
-public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem> {
+public class InstanceResourceWidget extends InstalledResourceWidget {
     private static final Identifier CONNECT_ICON = Identifier.icon("reverse.png");
     private static final Identifier DISCONNECT_ICON = Identifier.icon("closeReverse.png");
     private static final Identifier LOADING_ICON = Identifier.animatedIcon("loadingBlue");
@@ -40,9 +40,6 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     private ResourceContainerItem.FileIdentity toggleFile;
     private final Runnable refreshCallback;
     private final ReScreen parentScreen;
-    private boolean iconAttempted;
-    private Identifier resolvedIcon;
-    private long iconGeneration;
 
     public InstanceResourceWidget(ReScreen parentScreen, ResourceContainerProvider provider, ResourceContainerItem resource, Runnable refreshCallback) {
         this(parentScreen, provider, resource, refreshCallback, new Adapter(provider));
@@ -50,7 +47,7 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
 
     private InstanceResourceWidget(ReScreen parentScreen, ResourceContainerProvider provider, ResourceContainerItem resource,
                                    Runnable refreshCallback, Adapter adapter) {
-        super(resource, adapter);
+        super(provider, resource, adapter);
         adapter.owner = this;
         this.parentScreen = parentScreen;
         this.provider = provider;
@@ -64,7 +61,6 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
                 .build();
         mountedWidgets.add(mountedWidgets.indexOf(toggleButton), forwardButton);
         refreshForwarding();
-        ensureImage();
     }
 
     private void refreshForwarding() {
@@ -158,24 +154,11 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
     }
 
     @Override
-    public void refresh() {
-        super.refresh();
-        ensureImage();
-    }
-
-    @Override
     public void setResource(ResourceContainerItem resource) {
         if (toggleRequest != null && !toggleRequest.isDone() && !toggleFile.matchesFile(resource)
                 && !this.resource.continuesToggle(toggleFile, resource)) {
             toggleRequest.cancel();
             toggleRequest = null;
-        }
-        if (cleanedUp || !resource.sameIconSource(this.resource)) {
-            iconGeneration++;
-            iconAttempted = false;
-            resolvedIcon = null;
-        } else if (resolvedIcon != null) {
-            resource.setIconId(resolvedIcon);
         }
         cleanedUp = false;
         forwardGeneration++;
@@ -183,7 +166,6 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
         forwardWaitingHint = "";
         forwardState = null;
         super.setResource(resource);
-        ensureImage();
     }
 
     @Override
@@ -191,29 +173,8 @@ public class InstanceResourceWidget extends ResourceWidget<ResourceContainerItem
         if (toggleRequest != null) toggleRequest.cancel();
         toggleRequest = null;
         cleanedUp = true;
-        iconGeneration++;
-        iconAttempted = false;
-        resolvedIcon = null;
         forwardGeneration++;
         super.cleanup();
-    }
-
-    private void ensureImage() {
-        if (cleanedUp || iconAttempted) return;
-        String source = resource.getIconUrl();
-        if ((source == null || source.isBlank()) && resource.getIconId() != null) return;
-        iconAttempted = true;
-        long generation = ++iconGeneration;
-        provider.resolveIcon(resource, icon -> ScreenManager.getInstance().execute(() -> {
-            if (cleanedUp || generation != iconGeneration) return;
-            if (icon == null) {
-                iconAttempted = false;
-                return;
-            }
-            resolvedIcon = icon;
-            resource.setIconId(icon);
-            refresh();
-        }));
     }
 
     private void showUpdateDialog() {
