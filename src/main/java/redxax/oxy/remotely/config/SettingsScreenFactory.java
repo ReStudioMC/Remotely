@@ -19,6 +19,7 @@ import restudio.rebase.settings.controllers.ReStudioAccountSettingsController;
 import restudio.rebase.settings.controllers.SoundSettingsController;
 import restudio.rebase.settings.controllers.ThemeController;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
+import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
@@ -33,9 +34,9 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 public final class SettingsScreenFactory {
-    private SettingsScreenFactory() {
     public static final String SHOW_REGEN_BUTTONS = "Show Regen Buttons";
 
+    private SettingsScreenFactory() {
     }
 
     public static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers) {
@@ -90,7 +91,7 @@ public final class SettingsScreenFactory {
         settingsByTab.put("ReProxy", reProxy::getSettings);
         settingsByTab.put("Discord", discord::getSettings);
         settingsByTab.put("Pack Content", packContent::getSettings);
-        settingsByTab.put("Java", java::getSettings);
+        settingsByTab.put("Java", () -> runtime.javaSettings(java::getSettings));
         settingsByTab.put("LSP", lsp::getSettings);
         settingsByTab.put("Minecraft Assets", minecraftAssets::getSettings);
         settingsByTab.put("File Explorer", explorer::getSettings);
@@ -131,6 +132,7 @@ public final class SettingsScreenFactory {
             {
                 enableLegacyPaintCaching();
                 backups.settingsOwner(() -> this);
+                java.settingsOwner(this);
             }
 
             public String getDesktopAppId() { return "global-settings"; }
@@ -148,6 +150,14 @@ public final class SettingsScreenFactory {
                     runtime.opened();
                     runtime.displayed(this);
                 }
+            }
+
+            @Override
+            public void setActiveContainer(Container container) {
+                super.setActiveContainer(container);
+                if (!active[0]) return;
+                var tab = tabs().getActiveTab();
+                if (tab != null && tab.getContainer() == container) runtime.categorySelected(this, tab.getName());
             }
 
             @Override

@@ -118,6 +118,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final Runnable controllerChanges = this::controllerProjectionChanged;
     private volatile boolean controllerStarted;
     private CompletableFuture<Void> controllerStartup;
+    private JavaManager.LocalRoute javaInventoryOwner;
+    private CompletableFuture<Void> javaInventoryRefresh;
     private CompletableFuture<Void> controllerConnection;
     private CompletableFuture<Void> controllerInventory;
     private ControllerBinding controllerProfile;
@@ -269,6 +271,41 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                 else controllerRetryDelay = 0;
             }
         });
+    }
+
+    public synchronized CompletableFuture<Void> readyJavaRuntimes() {
+        try {
+            requireServicesOpen();
+            if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+            if (!controllerConnected()) start();
+            CompletableFuture<Void> connection = controllerConnection == null ? controllerStartup : controllerConnection;
+            return connection.thenComposeAsync(ignored -> prepareJavaRuntimes());
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    public synchronized boolean javaRuntimesReady() {
+        if (javaInventoryRefresh == null || !javaInventoryRefresh.isDone() || javaInventoryRefresh.isCompletedExceptionally() || !controllerConnected()) return false;
+        try { return javaInventoryOwner.equals(controller.javaRoutes().local()); }
+        catch (ControllerProjection.Unavailable changed) { return false; }
+    }
+
+    private synchronized CompletableFuture<Void> prepareJavaRuntimes() {
+        if (!controllerConnected()) return CompletableFuture.failedFuture(new IllegalStateException("The Local Controller Is Unavailable"));
+        JavaManager.LocalRoute owner = controller.javaRoutes().local();
+        if (!owner.equals(javaInventoryOwner) || javaInventoryRefresh == null || javaInventoryRefresh.isCompletedExceptionally()) {
+            javaInventoryOwner = owner;
+            javaInventoryRefresh = javaManager.ensureRuntimes().thenComposeAsync(ignored -> {
+                synchronized (this) {
+                    if (!controllerConnected() || !owner.equals(controller.javaRoutes().local())) {
+                        return CompletableFuture.failedFuture(new IllegalStateException("Java Ownership Changed"));
+                    }
+                    return javaManager.getRuntimes().isEmpty() ? javaManager.refreshRuntimes() : CompletableFuture.completedFuture(null);
+                }
+            });
+        }
+        return javaInventoryRefresh.copy();
     }
 
     public synchronized boolean controllerConnected() {
