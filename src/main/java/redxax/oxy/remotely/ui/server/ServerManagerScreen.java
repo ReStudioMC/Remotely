@@ -1419,21 +1419,23 @@ public class ServerManagerScreen extends DesktopShellScreen {
         toKeep = DesktopLayout.retainOrder(targetContainer.getWidgets(), toKeep, this::desktopWidgetKey);
 
         boolean isPteroTab = tabData instanceof ServerScreenHost.HostView host && host.panel();
+        boolean collaboration = "RECOLLAB_MARKER".equals(tabData);
         if (!isPteroTab && createButton == null) {
             createButton = createServerWidget(null, true);
-            if ("RECOLLAB_MARKER".equals(tabData)) {
+            if (collaboration) {
                 createButton.setMessage("Manage");
                 createButton.setGeneratedIcon(Identifier.icon("ReCollab.png"));
             }
             load.created.add(createButton);
         }
         if (!isPteroTab) {
-            toKeep.add(createButton);
+            if (collaboration) toKeep.add(createButton);
+            else toKeep.addFirst(createButton);
         }
 
         String gridContext = "remotely:" + browserHostKey(tabData);
         if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
-        toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep);
+        toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
         if (tab == tabs().getActiveTab()) {
