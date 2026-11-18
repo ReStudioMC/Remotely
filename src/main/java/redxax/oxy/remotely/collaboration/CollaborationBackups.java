@@ -158,11 +158,17 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
     }
 
     @Override public Async<Void> restore(BackupInfo backup) {
+        return restore(backup, ignored -> { });
+    }
+
+    @Override public Async<Void> restore(BackupInfo backup, Consumer<Progress> progress) {
         if (guest.controllerAvailable()) {
             String id = UUID.randomUUID().toString();
             return guest.controller().ready().thenCompose(ignored -> guest.backups().restore(id, backup.getBackupId()))
-                    .thenCompose(operation -> committed(operation, id, null, null)).whenComplete((ignored, failure) -> refresh());
+                    .thenCompose(operation -> committed(operation, id, null, null, current -> progress.accept(new Progress(current.id(), current.progress(), current.detail()))))
+                    .whenComplete((ignored, failure) -> refresh());
         }
+        progress.accept(new Progress("", 0, "Restoring Backup On The Host"));
         return guest.request("backup.restore", "/", arguments(backup)).thenAccept(ignored -> {}).whenComplete((ignored, failure) -> refresh());
     }
 
@@ -241,10 +247,17 @@ final class CollaborationBackups extends BackupSettingsProvider.Unavailable {
     }
 
     private Async<Void> committed(ControllerOperation operation, String id, Consumer<String> status, BiConsumer<Long, Long> progress) {
+        return committed(operation, id, status, progress, null);
+    }
+
+    private Async<Void> committed(ControllerOperation operation, String id, Consumer<String> status, BiConsumer<Long, Long> progress,
+                                  Consumer<ControllerOperation> observer) {
         ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), id);
+        if (observer != null) observer.accept(operation);
         return guest.operations().await(operation, request, value -> {
             if (status != null) status.accept(value.detail());
             if (progress != null) progress.accept((long) value.progress(), 1000L);
+            if (observer != null) observer.accept(value);
         }).thenCompose(value -> value.state() == ControllerOperation.State.SUCCEEDED ? Async.completed(null)
                 : Async.failed(new IllegalStateException(value.detail().isBlank() ? "Backup Operation " + value.state() : value.detail())));
     }
