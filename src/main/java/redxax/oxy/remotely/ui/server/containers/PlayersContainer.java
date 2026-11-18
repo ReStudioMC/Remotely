@@ -331,26 +331,26 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         }
         if (players.isEmpty()) return;
         ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(host)
-            .addHeaderButton(new SquareButtonWidget.Builder().imagePath("delete.png").hint("Kick Selected").accentType(ThemeManager.getAccent("danger"))
+            .addHeaderButton(new IconButton.Builder().imagePath("delete.png").hint("Kick Selected").accentType(ThemeManager.getAccent("danger"))
                     .onClick(() -> kickSelected(players)).active(controller.canExecutePlayerAction("kick") && players.stream().anyMatch(UnifiedPlayer::isOnline)).build())
-            .addHeaderButton(new SquareButtonWidget.Builder().imagePath("close.png").hint("Ban Selected")
+            .addHeaderButton(new IconButton.Builder().imagePath("close.png").hint("Ban Selected")
                     .onClick(() -> showBanMultiPopup(players)).active(controller.canExecutePlayerAction("ban")).build())
-            .addHeaderButton(new SquareButtonWidget.Builder().imagePath("heart.png").hint("Unban Selected")
+            .addHeaderButton(new IconButton.Builder().imagePath("heart.png").hint("Unban Selected")
                     .onClick(() -> unbanSelected(players)).active(controller.canExecutePlayerAction("unban")).build())
-            .addHeaderButton(new SquareButtonWidget.Builder().imagePath("op.png").hint("Toggle Op Selected")
+            .addHeaderButton(new IconButton.Builder().imagePath("op.png").hint("Toggle Op Selected")
                     .onClick(() -> toggleOpSelected(players)).active(controller.canExecutePlayerAction("op")).build());
 
         if (controller.isWhitelistEnabled()) {
-            builder.addHeaderButton(new SquareButtonWidget.Builder().imagePath("start.png").hint("Whitelist Selected")
+            builder.addHeaderButton(new IconButton.Builder().imagePath("start.png").hint("Whitelist Selected")
                     .onClick(() -> controller.setWhitelisted(players, true)).active(controller.canExecutePlayerAction("whitelist")).build());
-            builder.addHeaderButton(new SquareButtonWidget.Builder().imagePath("stop.png").hint("Unwhitelist Selected")
+            builder.addHeaderButton(new IconButton.Builder().imagePath("stop.png").hint("Unwhitelist Selected")
                     .onClick(() -> controller.setWhitelisted(players, false)).active(controller.canExecutePlayerAction("unwhitelist")).build());
         }
 
         List<PlayerAction> actions = controller.getPlayerActions();
         if (actions != null) {
             for (PlayerAction action : actions) {
-                builder.addHeaderButton(new SquareButtonWidget.Builder().imagePath(action.icon).hint(action.name)
+                builder.addHeaderButton(new IconButton.Builder().imagePath(action.icon).hint(action.name)
                         .onClick(() -> showCustomActionMultiPopup(action, players)).active(controller.canExecutePlayerAction("command")).build());
             }
         }
