@@ -175,7 +175,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
         });
         header().size(28).addRight("close.png", this::close, "Close");
         addHeaderAction("reload.png", Action.REFRESH, "Refresh History");
-        addHeaderAction("settings.png", Action.SETTINGS, "Tracking Settings");
+        addHeaderAction("settings.png", Action.SETTINGS, "Configuration");
         addHeaderAction("add.png", Action.CAPTURE, "Save Point");
         header().build();
         history = container("rewind-history", historySearch);

@@ -15,6 +15,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
@@ -79,7 +80,7 @@ public final class ServerRewindController implements AutoCloseable {
     private List<Detail> gaps = List.of();
     private RewindView view;
     private PopupWidget policySetting;
-    private MountableButtonWidget policySave;
+    private AnimatedButton policySave;
     private MountableButtonWidget allowanceLabel;
     private boolean policyExactBytes;
     private PopupWidget detailPopup;
@@ -452,14 +453,15 @@ public final class ServerRewindController implements AutoCloseable {
         shownDetails = List.copyOf(new LinkedHashSet<>(details));
         detailPage = boundedPage(detailPage, shownDetails.size());
         updateDetails();
+        boolean editable = canChangePolicy();
         if (policySetting != null) {
-            policySave.setActive(canChangePolicy());
-            for (AnimatedWidget input : List.of(dependencies, includes, excludes, retention, checkpoints, allowance)) input.setActive(canChangePolicy());
+            policySave.setActive(editable);
+            for (AnimatedWidget input : List.of(dependencies, includes, excludes, retention, checkpoints, allowance)) input.setActive(editable);
         }
         Map<Action, Control> nextControls = new EnumMap<>(Action.class);
         nextControls.put(Action.MENU, new Control("More", authorityCurrent(), true));
-        nextControls.put(Action.ENABLE, new Control(tracking ? "Disable Rewind" : "Enable Rewind", canChangePolicy(), true));
-        nextControls.put(Action.SETTINGS, new Control("Tracking Settings", status != null && authorityCurrent(), true));
+        nextControls.put(Action.ENABLE, new Control(tracking ? "Disable Rewind" : "Enable Rewind", editable, true));
+        nextControls.put(Action.SETTINGS, new Control("Configuration", status != null && authorityCurrent(), true));
         nextControls.put(Action.CAPTURE, new Control("Save Point", available() && guardClear() && serverPendingId().isBlank() && tracking, true));
         nextControls.put(Action.REFRESH, new Control(busy ? "Working" : "Refresh History", authorityCurrent() && !busy, true));
         nextControls.put(Action.ALL, new Control("Review All Tracked Files", available() && entry != null, true));
@@ -582,7 +584,7 @@ public final class ServerRewindController implements AutoCloseable {
     private void act(Action action) {
         switch (action) {
             case ENABLE -> { if (status != null) setEnabled(!status.policy().enabled()); }
-            case SETTINGS -> showTracking();
+            case SETTINGS -> showConfiguration();
             case REFRESH -> load();
             case CAPTURE -> capture();
             case ALL -> {
@@ -808,18 +810,16 @@ public final class ServerRewindController implements AutoCloseable {
             retention = input("", 8);
             checkpoints = input("", 8);
             allowance = input("", 40);
-            policySetting = new PopupWidget.Builder("Tracking Settings").size(560, 400).setResizable(true).build();
-            row(policySetting, "Worlds Stay Excluded", "Records Configs, Scripts And Selected Data. World Saves Are Not Recorded");
-            control(policySetting, "Include Paths", "Files Or Folders Inside The Server Folder, Separated By Commas", includes);
-            control(policySetting, "Exclude Paths", "Files Or Folders To Skip, Even When Included Above", excludes);
+            policySetting = new PopupWidget.Builder("Configuration").size(560, 300).setResizable(true)
+                    .addTitleAction("Save", this::savePolicy, PopupWidget.TitleActionRole.PRIMARY).build();
+            policySave = policySetting.getTitleActions().getFirst();
+            control(policySetting, "Include Paths", "Comma-Separated Server Paths", includes);
+            control(policySetting, "Exclude Paths", "Skip Paths Even If Included", excludes);
             control(policySetting, "History Days", "Days To Keep Saved Changes", retention);
             control(policySetting, "Checkpoint Hours", "Hours Between Saved Recovery Checkpoints", checkpoints);
             allowanceLabel = new MountableButtonWidget.Builder("Allowance MiB").description("Maximum History Storage").addWidget(allowance).build();
             policySetting.addRow("", allowanceLabel);
             control(policySetting, "Keep Dependency Files", "Keep JARs For Offline Recovery", dependencies);
-            row(policySetting, "Also Skipped", "Logs, Caches And Generated Files");
-            row(policySetting, "Databases", "Use A Database Backup To Keep Related Data Consistent");
-            policySave = action(policySetting, "Save Settings", "", () -> savePolicy(policyExactBytes), true);
         }
         dependencies.setValue(policy.retainDependencies());
         includes.setText(ruleText(policy.includes()));
@@ -832,7 +832,7 @@ public final class ServerRewindController implements AutoCloseable {
         allowanceLabel.setName(policyExactBytes ? "Allowance Bytes" : "Allowance MiB");
     }
 
-    private void showTracking() {
+    private void showConfiguration() {
         if (status == null || !authorityCurrent()) return;
         if (policySetting == null) makePolicy(status.policy());
         showPopup(policySetting);
@@ -986,19 +986,19 @@ public final class ServerRewindController implements AutoCloseable {
         return bytes.setScale(unit == 0 ? 0 : 1, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString() + " " + units[unit];
     }
 
-    private void savePolicy(boolean exactBytes) {
+    private void savePolicy() {
         if (!canChangePolicy()) return;
         RewindModels.Policy draft;
         try {
             int days = positive(retention.getText(), "History Days");
             int hours = positive(checkpoints.getText(), "Checkpoint Hours");
             BigInteger bytes = new BigInteger(allowance.getText().strip());
-            if (!exactBytes) bytes = bytes.multiply(MIB);
+            if (!policyExactBytes) bytes = bytes.multiply(MIB);
             if (bytes.signum() <= 0) throw new IllegalArgumentException("Allowance Must Be A Positive Whole Number");
             draft = new RewindModels.Policy(status.policy().enabled(), rules(includes.getText()), rules(excludes.getText()), days, hours,
                     bytes.toString(), dependencies.getValue());
         } catch (RuntimeException failure) {
-            new Notification.Builder().message("Check Tracking Settings").description(message(failure)).type(Notification.Type.WARN).cause(failure).build();
+            new Notification.Builder().message("Check Rewind Configuration").description(message(failure)).type(Notification.Type.WARN).cause(failure).build();
             return;
         }
         applyPolicy(draft);
@@ -1021,10 +1021,10 @@ public final class ServerRewindController implements AutoCloseable {
             admit(value);
             if (!value.policy().equals(draft) || !stored.equals(draft)
                     && (value.policyRevision().isBlank() || policyRevision.equals(value.policyRevision()))) {
-                throw new IllegalStateException(value.reason().isBlank() ? "Tracking Settings Were Not Confirmed. Refresh History To Check Whether They Were Saved" : value.reason());
+                throw new IllegalStateException(value.reason().isBlank() ? "Rewind Configuration Could Not Be Confirmed. Refresh History To Check" : value.reason());
             }
             if (stored.equals(value.policy())) makePolicy(value.policy());
-            outcome = stored.enabled() == value.policy().enabled() ? "Tracking Settings Saved"
+            outcome = stored.enabled() == value.policy().enabled() ? "Rewind Configuration Saved"
                     : value.policy().enabled() ? "Rewind Enabled" : "Rewind Disabled";
         });
     }
@@ -1222,19 +1222,8 @@ public final class ServerRewindController implements AutoCloseable {
         return new TextInputWidget.Builder().maxLength(Math.max(limit, text.length())).text(text).size(limit <= 40 ? 88 : 240, 22).build();
     }
 
-    private static void row(PopupWidget setting, String name, String description) {
-        setting.addRow("", new MountableButtonWidget.Builder(name).description(description).build());
-    }
-
     private static void control(PopupWidget setting, String name, String description, AnimatedWidget widget) {
         setting.addRow("", new MountableButtonWidget.Builder(name).description(description).addWidget(widget).build());
-    }
-
-    private static MountableButtonWidget action(PopupWidget setting, String name, String description, Runnable click, boolean active) {
-        MountableButtonWidget widget = new MountableButtonWidget.Builder(name).description(description).onClick(click).build();
-        widget.setActive(active);
-        setting.addRow("", widget);
-        return widget;
     }
 
     private static int positive(String value, String label) {
