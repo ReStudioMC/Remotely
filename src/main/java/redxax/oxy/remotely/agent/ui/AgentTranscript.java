@@ -1540,7 +1540,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
             faceIcon = Identifier.icon(face.icon());
             toggle.hint(face.hint());
             if (!face.player().isBlank()) {
-                if (head == null) head = new PlayerHead(ScreenManager.getInstance().imageAssets(), 32);
+                if (head == null) head = new PlayerHead();
                 head.update(face.player(), null);
             }
         }

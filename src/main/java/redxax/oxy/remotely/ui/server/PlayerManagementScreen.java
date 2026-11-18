@@ -414,7 +414,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             rosterStatus.get(current.getUuid()).setLabelParts(List.of(new IconButton.LabelPart(current.isOnline() ? "Online" : "Offline", true)));
             row.setAccent(!serverSelected && current.getUuid().equals(player.getUuid()) ? ThemeManager.getDefaultAccent() : null);
             row.setSelected(!serverSelected && current.getUuid().equals(player.getUuid()));
-            PlayerHead head = faces.computeIfAbsent(current.getUuid(), id -> new PlayerHead(ScreenManager.getInstance().imageAssets(), 32));
+            PlayerHead head = faces.computeIfAbsent(current.getUuid(), id -> new PlayerHead());
             head.update(current.getName(), current.getUuid());
             Identifier face = head.image();
             if (!Objects.equals(row.getIconId(), face)) row.setIcon(face);
@@ -895,7 +895,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (resident != null && !player.getUuid().equals(id)) return resident.image();
         UnifiedPlayer current = player.getUuid().equals(id) ? player : players.stream().filter(value -> value.getUuid().equals(id)).findFirst().orElse(null);
         if (current == null) return Identifier.icon("steve.png");
-        PlayerHead head = faces.computeIfAbsent(id, ignored -> new PlayerHead(ScreenManager.getInstance().imageAssets(), 32));
+        PlayerHead head = faces.computeIfAbsent(id, ignored -> new PlayerHead());
         head.update(current.getName(), id);
         return head.image();
     }

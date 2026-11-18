@@ -378,7 +378,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         String playerId = embed.attribute("uuid").isBlank() ? embed.attribute("id") : embed.attribute("uuid");
         UUID uuid = uuid(playerId);
         if (!playerId.isBlank() && uuid == null) return AgentDomainEmbeds.unavailable(embed, "The Player UUID Is Invalid");
-        PlayerHead head = new PlayerHead(ScreenManager.getInstance().imageAssets(), 32);
+        PlayerHead head = new PlayerHead();
         head.update(wanted, uuid);
         MountableButtonWidget waiting = AgentEmbeds.card(wanted.isBlank() ? "Player" : wanted, "steve.png", "Loading Player");
         slot.show(waiting);

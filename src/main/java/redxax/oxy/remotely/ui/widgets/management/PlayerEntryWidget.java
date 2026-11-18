@@ -49,7 +49,7 @@ public class PlayerEntryWidget extends MountableButtonWidget {
         setCursorHoverReactive(true);
         this.player = player;
         this.controller = controller;
-        this.head = new PlayerHead(ScreenManager.getInstance().imageAssets(), 64);
+        this.head = new PlayerHead();
         this.head.update(player.getName(), player.getUuid());
         setIcon(Identifier.icon("steve.png"));
         this.ClickableWhenInactive = true;
