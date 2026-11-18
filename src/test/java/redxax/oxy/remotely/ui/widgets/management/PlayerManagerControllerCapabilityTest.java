@@ -7,6 +7,7 @@ import restudio.rebase.backend.player.PlayerSnapshot;
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
+import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.platform.TaskScheduler;
 import redxax.oxy.remotely.util.TaskSchedulers;
@@ -25,10 +26,15 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import com.google.gson.JsonParser;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlayerManagerControllerCapabilityTest {
@@ -96,6 +102,50 @@ class PlayerManagerControllerCapabilityTest {
         assertEquals("Player Snapshot Timed Out", controller.getLoadFailure());
     }
 
+    @Test
+    void loadsSavedPlayersWithoutLivePresenceOrAddresses() {
+        UUID playerId = UUID.randomUUID();
+        PlayerSnapshot stopped = new PlayerSnapshot("test", "", "0", "0", 0, 0,
+                new PlayerSnapshot.Availability(PlayerSnapshot.Status.STALE, "Player Presence Is Unavailable"),
+                false, List.of(), PlayerHistory.Coverage.unknown(), Set.of());
+        Async<PlayerPolicies.Snapshot> saved = Async.pending();
+        MutablePlayerCapabilities capabilities = new MutablePlayerCapabilities() {
+            @Override public boolean residentPlayers(Object server) { return true; }
+            @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return Async.completed(stopped); }
+            @Override public Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) { return saved; }
+            @Override public boolean playerIpPoliciesAvailable(Object server) { return true; }
+            @Override public Async<PlayerPolicies.IpSnapshot> playerIpPolicies(Object server, PlayerPolicies.Query query) {
+                PlayerPolicies.IpBan ban = new PlayerPolicies.IpBan("192.0.2.1", new PlayerPolicies.Ban("", "", "", ""));
+                PlayerPolicies.Address address = new PlayerPolicies.Address(playerId, "Saved_Player", "192.0.2.1", 0);
+                return Async.completed(new PlayerPolicies.IpSnapshot(stopped.stamp(), "ip:unavailable", 0,
+                        List.of(ban), List.of(address), "", "Live Player Addresses Are Unavailable"));
+            }
+        };
+        capabilities.supported = true;
+        PlayerManagerController controller = PlayerManagerController.getOrCreate(server("saved-roster"), capabilities);
+        List<PlayerManagerController.PlayerListSnapshot> snapshots = new ArrayList<>();
+        Consumer<PlayerManagerController.PlayerListSnapshot> listener = snapshots::add;
+        controller.addPlayerListener(listener);
+        try {
+            await(() -> !ScreenManager.getInstance().hasPendingTasks());
+            assertEquals(PlayerManagerController.LoadState.LOADING, controller.getLoadState());
+
+            saved.complete(new PlayerPolicies.Snapshot(stopped.stamp(), "saved", 0, false,
+                    List.of(new PlayerPolicies.Entry(playerId, "Saved_Player", true, false, null)), "", ""));
+            await(() -> controller.getLoadState() == PlayerManagerController.LoadState.LOADED
+                    && !snapshots.isEmpty() && !snapshots.getLast().players().isEmpty());
+
+            PlayerManagerController.PlayerListSnapshot roster = snapshots.getLast();
+            assertEquals(List.of(playerId), roster.players().stream().map(UnifiedPlayer::getUuid).toList());
+            assertFalse(roster.presenceKnown());
+            assertEquals(PlayerSnapshot.Presence.UNKNOWN, roster.players().getFirst().presence());
+            assertNull(roster.players().getFirst().getIp().getValue());
+            assertFalse(controller.canExecutePlayerAction("kick"));
+        } finally {
+            controller.removePlayerListener(listener);
+        }
+    }
+
     private static ServerModels.ClientServerView server(String id) {
         ServerModels.ClientServerView server = new ServerModels.ClientServerView();
         server.identifier = id;
@@ -151,7 +201,17 @@ class PlayerManagerControllerCapabilityTest {
         assertEquals(List.of("whitelist", "whitelist"), capabilities.actions);
     }
 
-    private static final class MutablePlayerCapabilities implements ServerUiCapabilityProvider {
+    private static void await(BooleanSupplier ready) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!ready.getAsBoolean() && System.nanoTime() < deadline) {
+            ScreenManager.getInstance().processTasks();
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+        assertTrue(ready.getAsBoolean(), "Player capability work did not settle");
+    }
+
+    private static class MutablePlayerCapabilities implements ServerUiCapabilityProvider {
+        private final List<String> namespace = List.of("player-capability-test", UUID.randomUUID().toString());
         private final List<Runnable> listeners = new ArrayList<>();
         private boolean supported;
         private RuntimeException failure;
@@ -161,6 +221,10 @@ class PlayerManagerControllerCapabilityTest {
         private final List<String> actions = new ArrayList<>();
         private final Map<String, String> files = new LinkedHashMap<>();
         private boolean stopped;
+
+        @Override public ObservationKey observationKey(Object server) {
+            return new ObservationKey(namespace, ((ServerModels.ClientServerView) server).identifier);
+        }
 
         @Override public boolean serverRunning(Object server) { return !stopped; }
         @Override public boolean serverStopped(Object server) { return stopped; }

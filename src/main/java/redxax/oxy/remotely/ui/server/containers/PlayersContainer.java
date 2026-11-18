@@ -156,12 +156,6 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     public void fullRefresh() {
-        viewToken++;
-        viewDirty = false;
-        view = new View(List.of(), Map.of(), List.of());
-        requestedSnapshot = null;
-        clearWidgets();
-        updateWidgetPositions();
         if (controller != null) controller.fullRefresh();
     }
 
@@ -238,7 +232,12 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
             List<AnimatedWidget> widgets = plan.players().stream().map(player -> (AnimatedWidget) plan.rows().get(player.getUuid())).toList();
             return new View(plan.players(), Map.copyOf(plan.rows()), widgets);
         }).whenComplete((next, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (!current(ticket, binding, owner, base) || failure != null) {
+            if (!current(ticket, binding, owner, base)) {
+                discard(plan.created(), 0);
+                return;
+            }
+            if (failure != null) {
+                requestedSnapshot = null;
                 discard(plan.created(), 0);
                 return;
             }
