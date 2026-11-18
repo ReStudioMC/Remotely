@@ -221,6 +221,7 @@ import restudio.rebase.resource.ResourceType;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.resource.marketplace.JvmResourceMarketplaceAdapter;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
+import restudio.rebase.resource.marketplace.ResourceOverviewProvider.VersionDefaults;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.resources.ResourceContainer;
 import restudio.rebase.ui.screens.resources.DesktopResourceContainerProvider;
@@ -4549,7 +4550,10 @@ public final class DesktopServerHost implements ServerScreenHost {
                 return selected.getBackend().getFeature(ControllerUiAccess.class)
                         .orElseThrow(() -> new SecurityException("Controller Source Is Unavailable"));
             }, controllerMarketplace(), selected::getVersionId, selected::getServerSoftwareType, pluginForwarding(instance),
-                    ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.resources." + instance.getInstanceId()), Rebase.get().getConfigManager());
+                    ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.resources." + instance.getInstanceId()), Rebase.get().getConfigManager(), type -> {
+                        ResourceType targetType = type == ResourceType.MOD && selected.shouldInstallModsAsPlugins() ? ResourceType.PLUGIN : type;
+                        return new VersionDefaults(selected.getMinecraftVersion(), selected.getProviderLoaderTokens(targetType));
+                    });
             controllerResources.put(instance, ui);
         }
         controllerResourceAccess.put(instance, access);

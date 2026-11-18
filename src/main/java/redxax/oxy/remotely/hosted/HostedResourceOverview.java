@@ -131,6 +131,11 @@ public class HostedResourceOverview implements ResourceOverviewProvider {
         return request(() -> marketplace.releases(card, loaders, gameVersions, type));
     }
 
+    @Override public VersionDefaults versionDefaults() {
+        return new VersionDefaults(context.isProxyServer() ? null : context.versionId(),
+                context.providerLoaderTokens(type == ResourceType.MODPACK ? ResourceType.MOD : type));
+    }
+
     @Override
     public Async<List<VersionUtil.McVersion>> gameVersionCatalog() {
         return request(source::getGameVersionCatalogAsync);
