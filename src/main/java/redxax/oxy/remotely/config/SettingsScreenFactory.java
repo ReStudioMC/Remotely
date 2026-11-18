@@ -116,7 +116,10 @@ public final class SettingsScreenFactory {
             config.apply();
             runtime.afterApply();
         }, cleanup, "Membership".equals(initialTab) ? "Account" : initialTab) {
-            { enableLegacyPaintCaching(); }
+            {
+                enableLegacyPaintCaching();
+                backups.settingsOwner(() -> this);
+            }
 
             public String getDesktopAppId() { return "global-settings"; }
             public String getDesktopAppTitle() { return "Settings"; }

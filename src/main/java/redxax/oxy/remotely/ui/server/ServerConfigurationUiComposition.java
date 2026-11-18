@@ -175,6 +175,7 @@ public final class ServerConfigurationUiComposition {
         if (!state.resourcePoolCreation()) settings.put("Java", java::getSettings);
         if (state.editMode()) {
             ServerBackupSettingsController backup = new ServerBackupSettingsController(screen, platform.backupProvider());
+            if (screen instanceof ServerConfigurationScreen configuration) backup.settingsOwner(configuration::settingsOwner);
             settings.put("Backups", backup::getSettings);
             cleanup.add(backup::cleanup);
             ServerScheduleSettingsController schedules = new ServerScheduleSettingsController(screen, platform.scheduleProvider());
