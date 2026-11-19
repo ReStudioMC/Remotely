@@ -100,12 +100,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private Object instance;
     private final Map<TabsManager.Tab, TabContext> tabContexts = new HashMap<>();
     private ViewSwitcherWidget viewSwitcher;
-    private ViewSwitcherWidget collaborationSwitcher;
-    private final List<CollaborationBadge> collaborationViewBadges = new ArrayList<>();
     private BiFunction<Object, String, List<Presence>> collaborationLookup;
     private Function<Identity, Identifier> collaborationAvatars;
     private Consumer<Presence> collaborationFollow;
-    private boolean resetAnimForView;
     private boolean initializing;
     private boolean presentationDirty;
     private boolean importBlocked;
@@ -463,6 +460,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 terminalTargetGenerations.remove(removed);
                 viewIds.values().removeIf(id -> id.equals(removed));
             }
+            removeViewSwitcher(context);
             tabContexts.remove(entry.getKey());
             int tabIndex = tabs().getTabs().indexOf(entry.getKey());
             if (tabIndex >= 0) tabs().removeTabRaw(tabIndex);
@@ -484,6 +482,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         serverHealthRepairRequests.invalidate();
         hideServerHealthPopup();
         destroyAllSessions();
+        tabContexts.values().forEach(this::removeViewSwitcher);
         tabContexts.clear();
         contextInfos.clear();
         developmentTabs.clear();
@@ -597,7 +596,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         closeProxyObservation();
         proxySuspended = false;
         initializing = true;
-        resetAnimForView = true;
         cancelNewTerminalTargetRequest();
         if (terminalFilterRequest != null) terminalFilterRequest.cancel();
         terminalFilterRequest = null;
@@ -648,11 +646,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             statusScheduler.cancel();
             statusScheduler = null;
         }
-        if (viewSwitcher != null) {
-            viewSwitcher.cleanup();
-            viewSwitcher = null;
-        }
         for (TabContext context : new ArrayList<>(tabContexts.values())) {
+            removeViewSwitcher(context);
             if (context instanceof ServerTabStatusContext statusContext) statusContext.invalidateMetricsRequest();
             if (context.capabilityProvider != null && context.capabilityListener != null) {
                 context.capabilityProvider.removeCapabilityListener(context.capabilityListener);
@@ -703,7 +698,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (context != null) {
             if (!context.views.isEmpty()) onViewChanged(context, context.views.get(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1)));
         }
-        resetAnimForView = false;
     }
 
     private void finishTabRestore() {
@@ -1235,7 +1229,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         if (development.localActive == local) {
                             contextInfos.put(side.getKey(), initialized);
                             if (side.getKey() != receiving) {
-                                side.getKey().views.clear();
+                                side.getKey().clearViews();
                                 side.getKey().views.addAll(views);
                             }
                             owner = side.getKey();
@@ -1278,7 +1272,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         TerminalSession info = lease.session();
         if (contextInfos.get(ctx) != info) {
             for (ViewEntry view : ctx.views) view.loadedToolbarWidgets().forEach(widget -> widget.setVisible(false));
-            ctx.views.clear();
+            ctx.clearViews();
         }
         info.setHost(screenHost());
         try { lease.observation().bind(screenHost(), remotelyClient.getApiClient(), admission, lease); }
@@ -1480,10 +1474,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (session != null && session.getResourceContainer() != null) session.getResourceContainer().setSelectorsVisible(false);
         for (ViewEntry view : context.views) view.loadedToolbarWidgets().forEach(widget -> widget.setVisible(false));
         if (getActiveContext() == context && viewSwitcher != null) {
-            viewSwitcher.cleanup();
+            viewSwitcher.setVisible(false);
             viewSwitcher = null;
         }
-        context.views.clear();
+        context.clearViews();
         context.addView(placeholder.widget, "terminal.png", "Terminal", null);
     }
 
@@ -1651,8 +1645,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
         if (instance != null) screenHost().removeStateListener(instance, stateListener);
         long binding = ++stateGeneration;
-        if (viewSwitcher != null) {
-            viewSwitcher.cleanup();
+        if (viewSwitcher != null && viewSwitcher != context.viewSwitcher) {
+            viewSwitcher.setVisible(false);
             viewSwitcher = null;
         }
 
@@ -1687,24 +1681,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             screenHost().setViewContext(info.getLocalTerminalId());
         }
 
-        if (context.views.size() > 1) {
-            viewSwitcher = new ViewSwitcherWidget(this, context.mainContainer);
-            for (ViewEntry view : context.views) {
-                viewSwitcher.register(view.icon(), view.hint(), () -> view.isLoaded() ? view.widget() : context.mainContainer);
-            }
-            viewSwitcher.setOnChange(index -> onViewSwitched(context, index));
-            viewSwitcher.build();
-            viewSwitcher.getWidget().entranceAnimationEnabled = !tabs().previousTabs.contains(tab) || resetAnimForView;
-            viewSwitcher.getWidget().recreateButtons();
-            refreshCollaborationViews();
-            int index = Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1);
-            if (index == 0) onViewSwitched(context, index);
-            else viewSwitcher.setActiveIndex(index);
-        } else if (!context.views.isEmpty()) {
-            onViewSwitched(context, 0);
-        } else {
+        showViewSwitcher(context);
+        if (context.views.isEmpty()) {
             onViewChanged(context, null);
             updatePositions();
+        } else {
+            onViewSwitched(context, context.selectedViewIndex);
         }
 
         setSavedTabIndex(tabs().getActiveTabIndex());
@@ -1717,6 +1699,37 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         persistBrowserViewContext(context);
         persistTerminalState();
+    }
+
+    private void showViewSwitcher(TabContext context) {
+        if (context.views.size() < 2) {
+            if (viewSwitcher != null) viewSwitcher.setVisible(false);
+            viewSwitcher = null;
+            return;
+        }
+        if (context.viewSwitcher == null) {
+            context.viewSwitcher = new ViewSwitcherWidget(this, context.mainContainer);
+            context.viewSwitcher.setOnChange(selected -> onViewSwitched(context, selected));
+        }
+        viewSwitcher = context.viewSwitcher;
+        if (!context.switcherViews.equals(context.views)) {
+            context.switcherViews = List.copyOf(context.views);
+            viewSwitcher.replaceViews(context.switcherViews.stream()
+                    .map(view -> new ViewSwitcherWidget.View(view.icon(), view.hint(), () -> view.isLoaded() ? view.widget() : context.mainContainer))
+                    .toList());
+        }
+        if (viewSwitcher.getWidget() == null) viewSwitcher.build();
+        viewSwitcher.getWidget().setCurrentIndex(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1));
+        viewSwitcher.setVisible(true);
+        refreshCollaborationViews();
+    }
+
+    private void removeViewSwitcher(TabContext context) {
+        if (context.viewSwitcher == null) return;
+        if (viewSwitcher == context.viewSwitcher) viewSwitcher = null;
+        context.viewSwitcher.cleanup();
+        context.viewSwitcher = null;
+        context.switcherViews = List.of();
     }
 
     private void refreshResourcePool() {
@@ -1868,6 +1881,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void onTabClosed(TabsManager.Tab tab){
         TabContext context = tabContexts.remove(tab);
         if (context == null) return;
+        removeViewSwitcher(context);
         if (proxyContext == context) closeProxyObservation();
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class)
                 .with("view", Objects.toString(contextViewIds.get(context), "")).with("guest", CollaborationComposition.isGuest(context.instance))
@@ -2515,7 +2529,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         state.localActive = local;
         context.instance = local ? state.local : state.remote;
         context.id = state.remote;
-        context.views.clear();
+        context.clearViews();
         context.views.addAll(local ? state.localViews : state.remoteViews);
         context.selectedViewIndex = Math.clamp(local ? state.localView : state.remoteView, 0, Math.max(0, context.views.size() - 1));
         contextInfos.put(context, local ? state.localSession : state.remoteSession);
@@ -3578,21 +3592,22 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void refreshCollaborationViews() {
         if (viewSwitcher == null || viewSwitcher.getWidget() == null || tabsManager == null) return;
         TabContext context = getActiveContext();
-        if (context == null) return;
-        if (collaborationSwitcher != viewSwitcher) {
-            collaborationSwitcher = viewSwitcher;
-            collaborationViewBadges.clear();
-            for (int index = 0; index < context.views.size(); index++) collaborationViewBadges.add(new CollaborationBadge());
-        }
-        int width = viewSwitcher.getWidget().getWidth();
+        if (context == null || context.viewSwitcher != viewSwitcher) return;
+        var switcher = viewSwitcher.getWidget();
+        int width = switcher.getWidth();
         for (int index = 0; index < context.views.size(); index++) {
-            CollaborationBadge badge = collaborationViewBadges.get(index);
+            CollaborationBadge badge;
+            if (switcher.getAccessory(index) instanceof CollaborationBadge existing) {
+                badge = existing;
+            } else {
+                badge = new CollaborationBadge();
+                switcher.setAccessory(index, badge);
+            }
             List<Presence> presence = collaborationLookup == null ? List.of() : collaborationLookup.apply(context.instance, viewName(context.views.get(index)));
             badge.update(presence, collaborationAvatars, collaborationFollow);
-            viewSwitcher.getWidget().setAccessory(index, badge);
         }
-        viewSwitcher.getWidget().setWidth(context.views.size() * 19 + viewSwitcher.getWidget().getAccessoryWidth());
-        if (width != viewSwitcher.getWidget().getWidth()) updatePositions();
+        switcher.setWidth(context.views.size() * 19 + switcher.getAccessoryWidth());
+        if (width != switcher.getWidth()) updatePositions();
     }
 
     private String viewName(ViewEntry activeView) {
@@ -4343,6 +4358,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private boolean retryTerminalAdmission;
         private Container mainContainer;
         private final List<ViewEntry> views = new ArrayList<>();
+        private ViewSwitcherWidget viewSwitcher;
+        private List<ViewEntry> switcherViews = List.of();
         private int selectedViewIndex;
         private ServerScreenHost.ServerMetrics metrics;
         private ServerUiCapabilityProvider capabilityProvider;
@@ -4364,6 +4381,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
         private void addView(AnimatedWidget widget, String icon, String hint, List<AnimatedWidget> toolbarWidgets) {
             views.add(new ViewEntry(widget, icon, hint, toolbarWidgets));
+        }
+
+        private void clearViews() {
+            views.clear();
+            switcherViews = List.of();
+            if (viewSwitcher != null) viewSwitcher.clearViewBindings();
         }
     }
 
@@ -4759,6 +4782,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (assistantPanel != null) { assistantPanel.close(); assistantPanel = null; }
         closed = true;
         closeProxyObservation();
+        tabContexts.values().forEach(this::removeViewSwitcher);
         if (cachedServerHost == null) {
             super.removed();
             return;
@@ -4781,10 +4805,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (restoreRequest != null) restoreRequest.cancel();
         if (terminalFilterRequest != null) terminalFilterRequest.cancel();
         terminalFilterRequest = null;
-        if (viewSwitcher != null) {
-            viewSwitcher.cleanup();
-            viewSwitcher = null;
-        }
         hideServerHealthPopup();
         if (networkSummaryPopup != null) {
             networkSummaryPopup.hide();
