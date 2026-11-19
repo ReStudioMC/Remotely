@@ -617,6 +617,7 @@ public final class RemotelyBrowserComposition {
         private final boolean randomMinecraftPanorama = Config.randomMinecraftPanorama;
         private final boolean desktopMode = Config.desktopMode;
         private final Boolean desktopModeOverride = Config.getDesktopModeOverride();
+        private final Config.WindowOpening windowOpening = Config.windowOpening;
         private final Identifier windowsBackgroundId = Config.windowsBackgroundId;
         private final int windowsBackgroundWidth = Config.windowsBackgroundWidth;
         private final int windowsBackgroundHeight = Config.windowsBackgroundHeight;
@@ -666,6 +667,7 @@ public final class RemotelyBrowserComposition {
             Config.randomMinecraftPanorama = randomMinecraftPanorama;
             Config.setDesktopModeOverride(desktopModeOverride);
             Config.desktopMode = desktopMode;
+            Config.windowOpening = windowOpening;
             Config.windowsBackgroundId = windowsBackgroundId;
             Config.windowsBackgroundWidth = windowsBackgroundWidth;
             Config.windowsBackgroundHeight = windowsBackgroundHeight;

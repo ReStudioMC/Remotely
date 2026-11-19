@@ -52,12 +52,12 @@ public final class SettingsScreenFactory {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(providers, "providers");
         SettingsScreenRuntime runtime = Objects.requireNonNull(providers.runtime(), "providers.runtime");
-        List<ConfigOption<?>> visualOptions = regenAvailable ? List.of(ConfigOption.<Boolean>builder(SHOW_REGEN_BUTTONS)
+        List<ConfigOption<?>> miscellaneousOptions = regenAvailable ? List.of(ConfigOption.<Boolean>builder(SHOW_REGEN_BUTTONS)
                 .description("Show The Regen Button In Server Details, ReSync Studio, And The File Editor")
                 .bind(config::getShowRegenButtons, config::setShowRegenButtons)
                 .defaultValue(true)
                 .build()) : List.of();
-        AppearanceSettingsController appearance = new AppearanceSettingsController(config, providers.appearance(), visualOptions);
+        AppearanceSettingsController appearance = new AppearanceSettingsController(config, providers.appearance(), miscellaneousOptions);
         ThemeController theme = new ThemeController(providers.theme());
         SoundSettingsController sounds = new SoundSettingsController(config);
         ServerClientSettingsController servers = new ServerClientSettingsController(config, providers.servers());
