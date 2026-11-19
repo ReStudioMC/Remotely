@@ -34,7 +34,6 @@ import restudio.rebase.settings.controllers.ResourceSettingsProvider;
 import restudio.rebase.settings.controllers.SettingsActionCapability;
 import restudio.rebase.settings.controllers.ThemeSettingsProvider;
 import restudio.rescreen.logging.ConsolePolicy;
-import restudio.rescreen.logging.LogEvent;
 import restudio.rescreen.logging.LogType;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
@@ -375,7 +374,8 @@ final class AndroidSettings {
     private static LogSettingsProvider logs(AndroidConfig config) {
         return new LogSettingsProvider() {
             public List<LogType> types() { return ReLog.registeredTypes(); }
-            public List<LogEvent> recent(int limit) { return ReLog.recent(limit); }
+            public long recentRevision() { return ReLog.recentRevision(); }
+            public ReLog.RecentSnapshot recentSnapshot(int limit) { return ReLog.recentSnapshot(limit); }
             public ConsolePolicy consolePolicy(LogType type) { return ReLog.consolePolicy(type); }
             public void consolePolicy(LogType type, ConsolePolicy policy) { ReLog.setConsolePolicy(type, policy); }
             public void copy(String text) { manager().clipboardHandler().setClipboard(text); }

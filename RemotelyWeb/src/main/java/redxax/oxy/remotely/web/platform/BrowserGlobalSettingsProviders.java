@@ -38,7 +38,6 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.logging.ConsolePolicy;
-import restudio.rescreen.logging.LogEvent;
 import restudio.rescreen.logging.LogType;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.theme.ThemeColor;
@@ -160,7 +159,8 @@ final class BrowserGlobalSettingsProviders {
     private static LogSettingsProvider browserLogSettings(BrowserRemotelyConfigStore config) {
         return new LogSettingsProvider() {
             public List<LogType> types() { return ReLog.registeredTypes(); }
-            public List<LogEvent> recent(int limit) { return ReLog.recent(limit); }
+            public long recentRevision() { return ReLog.recentRevision(); }
+            public ReLog.RecentSnapshot recentSnapshot(int limit) { return ReLog.recentSnapshot(limit); }
             public ConsolePolicy consolePolicy(LogType type) {
                 if (type == null) return ConsolePolicy.OFF;
                 try {
