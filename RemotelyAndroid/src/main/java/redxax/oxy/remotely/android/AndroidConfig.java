@@ -113,9 +113,20 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
     }
 
     @Override
+    public boolean supportsStagingApi() {
+        return true;
+    }
+
+    @Override
     public void setUseStagingApi(boolean enabled) {
         commit("useStagingApi", get("useStagingApi", null), String.valueOf(enabled));
-        ReStudio.getInstance().setUseStagingApi(enabled);
+        ReStudio.getInstance().setUseStagingApi(isStagingApiActive());
+    }
+
+    @Override
+    public void apply() {
+        super.apply();
+        ReStudio.getInstance().setUseStagingApi(isStagingApiActive());
     }
 
     @Override

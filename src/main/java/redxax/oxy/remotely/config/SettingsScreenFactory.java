@@ -14,6 +14,7 @@ import restudio.rebase.settings.controllers.LogSettingsController;
 import restudio.rebase.settings.controllers.LspSettingsController;
 import restudio.rebase.settings.controllers.MinecraftAssetsSettingsController;
 import restudio.rebase.settings.controllers.PresetSettingsController;
+import restudio.rebase.settings.controllers.RebaseDevelopmentSettingsController;
 import restudio.rebase.settings.controllers.ResourceSettingsController;
 import restudio.rebase.settings.controllers.ReStudioAccountSettingsController;
 import restudio.rebase.settings.controllers.SoundSettingsController;
@@ -23,9 +24,8 @@ import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
-import restudio.rescreen.ui.settings.controllers.DevelopmentSettingsController;
-
 import restudio.rescreen.ui.settings.options.ConfigOption;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,7 +77,7 @@ public final class SettingsScreenFactory {
         ReStudioAccountSettingsController account = new ReStudioAccountSettingsController(providers.account());
         CollaborationSettingsController collaboration = new CollaborationSettingsController(config, providers.collaboration());
         LogSettingsController logs = new LogSettingsController(providers.logs());
-        DevelopmentSettingsController development = new DevelopmentSettingsController(config);
+        RebaseDevelopmentSettingsController development = new RebaseDevelopmentSettingsController(config);
         Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>();
         settingsByTab.put("Appearance", appearance::getSettings);
         settingsByTab.put("Theme", () -> {
@@ -106,11 +106,7 @@ public final class SettingsScreenFactory {
         settingsByTab.put("About", account::getAboutSettings);
         if (providers.connections() != null) settingsByTab.put("Connections", providers.connections());
         settingsByTab.put("Logs", logs::getSettings);
-        settingsByTab.put("Development", () -> {
-            List<Setting> settings = new ArrayList<>(development.getSettings());
-            settings.addAll(account.getDeveloperSettings());
-            return settings;
-        });
+        settingsByTab.put("Development", development::getSettings);
         boolean[] active = {false};
         Runnable cleanup = () -> {
             if (active[0]) {

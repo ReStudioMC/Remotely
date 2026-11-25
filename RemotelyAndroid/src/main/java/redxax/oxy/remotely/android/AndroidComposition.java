@@ -68,7 +68,7 @@ public final class AndroidComposition {
         ((AndroidImages) view.imageAssets()).transport(application.http());
         AndroidConfig config = new AndroidConfig(directory);
         ReStudio studio = ReStudio.getInstance();
-        studio.setUseStagingApi(config.isUseStagingApi());
+        studio.setUseStagingApi(config.isStagingApiActive());
         studio.init(directory, "remotely-app", view::execute);
         CodeCompletionRegistry.installDefaults();
         DesktopTaskIdentities.install();
