@@ -49,7 +49,7 @@ public class RemotelyClient {
     private final ServerUiCapabilityProvider serverUiCapabilityProvider;
     private final PanelServerProvider panelServerProvider;
     private final RemoteHostConnectionProvider remoteHostConnectionProvider;
-    private int activeHostIndex = 0;
+    private String activeHostTab = "local";
     public static String os;
     public static ITextRenderer tr;
     private final List<Object> multiTerminalTabs = BrowserSafeState.list();
@@ -550,12 +550,12 @@ public class RemotelyClient {
         return failure;
     }
 
-    public void saveTabIndex(int activeTabIndex) {
-        activeHostIndex = activeTabIndex;
+    public void saveHostTab(String key) {
+        activeHostTab = key;
     }
 
-    public int getSavedTabIndex() {
-        return activeHostIndex;
+    public String getSavedHostTab() {
+        return activeHostTab;
     }
 
     public RemotelyViewStateStore.State getBrowserViewState() {

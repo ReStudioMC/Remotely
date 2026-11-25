@@ -89,6 +89,17 @@ public interface RemotelyConfigStore extends RebaseConfigStore {
     default void setGlyphPreviewMode(GlyphPreviewMode value) { set("remotely.glyphPreviews", (value == null ? GlyphPreviewMode.INLINE_HOVER : value).displayName()); save(); apply(); }
     default List<String> getInstanceOrder(String context) { return values(get("remotely.order." + context, "")); }
     default void setInstanceOrder(String context, List<String> order) { set("remotely.order." + context, String.join(",", order)); save(); }
+    default List<String> getServerManagerTabOrder() {
+        List<String> order = values(get("remotely.serverManagerTabOrder", ""));
+        if (!order.isEmpty()) return order;
+
+        List<String> legacy = values(get("remotely.remoteHostTabOrder", ""));
+        if (legacy.isEmpty()) return List.of();
+        order.add("local");
+        for (String id : legacy) order.add("remote:" + id);
+        return order;
+    }
+    default void setServerManagerTabOrder(List<String> order) { set("remotely.serverManagerTabOrder", String.join(",", order)); save(); }
     List<RemotelyGroup> getInstanceGroups(String context);
     void setInstanceGroups(String context, List<RemotelyGroup> groups);
     default List<String> getHiddenRestudioServers() { return values(get("remotely.hidden.restudio", "")); }

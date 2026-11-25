@@ -190,6 +190,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private long lastPersistentLocalProcessPollMs;
     private volatile boolean persistentLocalProcessPollInFlight;
     private static final long PERSISTENT_LOCAL_PROCESS_POLL_MS = 2000;
+    private List<String> hostTabOrder = List.of();
     private final Runnable instanceChangeListener = this::queueStartSourceRefresh;
     private final Runnable networkChangeListener = this::queueServerRefresh;
     private final Runnable runtimeChangeListener = this::queueServerRefresh;
@@ -300,7 +301,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return remotelyClient.getComposition().environment() == RemotelyComposition.Environment.BROWSER;
     }
 
-    private String browserHostKey(Object data) {
+    private static String hostTabKey(Object data) {
         if (data instanceof ServerScreenHost.HostView host) {
             return "remote:" + host.id();
         }
@@ -315,17 +316,19 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (!browserRuntime() || !serverHost().authenticated()) {
             return;
         }
-        String savedKey = remotelyClient.getBrowserViewState().hostKey();
-        if (savedKey.isBlank()) {
-            return;
-        }
+        selectHostTab(remotelyClient.getBrowserViewState().hostKey());
+    }
+
+    private boolean selectHostTab(String key) {
+        if (key.isBlank()) return false;
         for (int index = 0; index < tabs().getTabs().size(); index++) {
             TabsManager.Tab tab = tabs().getTabs().get(index);
-            if (savedKey.equals(browserHostKey(tab.getData()))) {
+            if (key.equals(hostTabKey(tab.getData()))) {
                 tabs().setActiveTab(index);
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     private boolean isActiveScreen() {
@@ -475,14 +478,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         TabsManager.Builder tabsBuilder = tabs().builder()
             .rightToLeft(true)
             .allowAdd(true)
-            .allowRename(false).allowReorder(false).allowClose(false)
+            .allowReorder(true)
+            .allowRename(false).allowDetach(false).allowClose(false)
             .onPlusButtonClicked(() -> runManagerAction(ServerScreenHost.Action.REMOTE_HOST,
                     () -> serverHost().openRemoteHost(this)))
             .onTabSelected(this::onHostTabSelected)
+            .onTabsReordered(this::saveHostTabOrder)
             .onTabClosed(this::closeServerTab)
             .onTabContextMenu(this::onHostTabContextMenu);
         layoutDesktopTabs(tabsBuilder);
-        tabsBuilder.build();
+        tabsBuilder.animateTabLayout(true).build();
         updateManagerActionControls();
 
         DesktopBounds.Bounds contentBounds = desktopBounds().content();
@@ -881,6 +886,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void populateHostTabs() {
+        RemotelyConfigStore config = remotelyClient.getComposition().configManager();
+        if (config != null) hostTabOrder = List.copyOf(new LinkedHashSet<>(config.getServerManagerTabOrder()));
         if (reactorOnlyServerManager()) {
             maybeAddReStudioTab();
             addCollaborationTab();
@@ -892,8 +899,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             loadServersForAllTabs();
             return;
         }
-        TabsManager.Tab local = tabs().addTab("Local", activeContainer);
-        local.setData(null);
+        TabsManager.Tab local = addHostTab("Local", activeContainer, null);
         loadServersForTab(local);
         long generation = callbackGeneration;
         serverHost().remoteHosts().whenComplete((hosts, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -902,14 +908,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             if (failure == null && hosts != null) {
                 for (ServerScreenHost.HostView host : hosts) {
-                    DesktopBounds.Bounds contentBounds = desktopBounds().content();
-                    Container c = createContainer("desktop_remote_" + host.id(), contentBounds.x(), contentBounds.y(), contentBounds.width(), contentBounds.height());
-                    DesktopLayout remoteLayout = new DesktopLayout();
-                    remoteLayout.setOnReorder(() -> saveServerOrder(c, host));
-                    configureNetworkDrop(remoteLayout);
-                    c.layout(remoteLayout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
-                    TabsManager.Tab hostTab = tabs().addTab(host.name(), c);
-                    hostTab.setData(host);
+                    TabsManager.Tab hostTab = createRemoteHostTab(host);
                     loadServersForTab(hostTab);
                     Object refresh = beginHostRefresh(hostTab);
                     serverHost().refreshRemoteInstance(host).whenComplete((ignored, refreshFailure) ->
@@ -923,12 +922,50 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             maybeAddReStudioTab();
             addCollaborationTab();
-            int savedIndex = remotelyClient.getSavedTabIndex();
-            tabs().setActiveTab(Math.min(savedIndex, tabs().getTabs().size() - 1));
+            restoreHostTab();
             for (TabsManager.Tab tab : tabs().getTabs()) {
                 if ("RESTUDIO_MARKER".equals(tab.getData()) || "RECOLLAB_MARKER".equals(tab.getData())) loadServersForTab(tab);
             }
         }));
+    }
+
+    private TabsManager.Tab addHostTab(String name, Container container, Object data) {
+        int position = hostTabPosition(hostTabKey(data));
+        List<TabsManager.Tab> current = tabs().getTabs();
+        int index = 0;
+        while (index < current.size() && hostTabPosition(hostTabKey(current.get(index).getData())) <= position) index++;
+        TabsManager.Tab tab = tabs().addTab(index, name, container, null);
+        tab.setData(data);
+        return tab;
+    }
+
+    private int hostTabPosition(String key) {
+        int savedPosition = hostTabOrder.indexOf(key);
+        if (savedPosition >= 0) return savedPosition;
+        return hostTabOrder.size() + switch (key) {
+            case "local" -> 0;
+            case "restudio" -> 2;
+            case "recollab" -> 3;
+            default -> 1;
+        };
+    }
+
+    private void saveHostTabOrder(List<TabsManager.Tab> tabOrder) {
+        Set<String> visible = new LinkedHashSet<>();
+        for (TabsManager.Tab tab : tabOrder) {
+            visible.add(hostTabKey(tab.getData()));
+        }
+        Iterator<String> reordered = visible.iterator();
+        List<String> order = new ArrayList<>();
+        for (String key : hostTabOrder) order.add(visible.contains(key) ? reordered.next() : key);
+        reordered.forEachRemaining(order::add);
+        persistHostTabOrder(order);
+    }
+
+    private void persistHostTabOrder(List<String> order) {
+        hostTabOrder = List.copyOf(order);
+        RemotelyConfigStore config = remotelyClient.getComposition().configManager();
+        if (config != null) config.setServerManagerTabOrder(hostTabOrder);
     }
 
     private void addCollaborationTab() {
@@ -938,7 +975,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         DesktopLayout layout = new DesktopLayout();
         layout.setOnReorder(() -> saveServerOrder(container, null));
         container.layout(layout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
-        tabs().addTab("ReCollab", container).setData("RECOLLAB_MARKER");
+        addHostTab("ReCollab", container, "RECOLLAB_MARKER");
         updatePositions();
     }
 
@@ -965,19 +1002,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         DesktopLayout remoteLayout = new DesktopLayout();
         configureNetworkDrop(remoteLayout);
         container.layout(remoteLayout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
-        tabs().addTab("Reactors", container).setData("RESTUDIO_MARKER");
+        addHostTab("Reactors", container, "RESTUDIO_MARKER");
         if (reactorOnlyServerManager()) {
             setActiveContainer(container);
             restoreBrowserHostTab();
         }
         updatePositions();
-        if (!reactorOnlyServerManager()) {
-            int savedIndex = remotelyClient.getSavedTabIndex();
-            if (savedIndex < tabs().getTabs().size()) {
-                tabs().setActiveTab(savedIndex);
-            }
-        }
-
         if (authenticated()) {
             fetchReStudioServers();
         }
@@ -1222,15 +1252,19 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void addHostTab(ServerScreenHost.HostView host) {
+        TabsManager.Tab tab = createRemoteHostTab(host);
+        tabs().setActiveTab(tabs().getTabs().indexOf(tab));
+        loadServersForTab(tab);
+    }
+
+    private TabsManager.Tab createRemoteHostTab(ServerScreenHost.HostView host) {
         DesktopBounds.Bounds contentBounds = desktopBounds().content();
         Container container = createContainer("desktop_remote_" + host.id(), contentBounds.x(), contentBounds.y(), contentBounds.width(), contentBounds.height());
         DesktopLayout layout = new DesktopLayout();
         layout.setOnReorder(() -> saveServerOrder(container, host));
         configureNetworkDrop(layout);
         container.layout(layout).backgroundDrawing(false).enableSelecting(true).disableScissorRegion(true);
-        tabs().addTab(host.name(), container).setData(host);
-        tabs().setActiveTab(tabs().getTabs().size() - 1);
-        loadServersForTab(tabs().getActiveTab());
+        return addHostTab(host.name(), container, host);
     }
 
     private void loadServersForTab(TabsManager.Tab tab) {
@@ -1488,7 +1522,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             else toKeep.addFirst(createButton);
         }
 
-        String gridContext = "remotely:" + browserHostKey(tabData);
+        String gridContext = "remotely:" + hostTabKey(tabData);
         if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
         contextMenuRequestGeneration++;
@@ -2036,6 +2070,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return message == null || message.isBlank() ? "Unknown Error" : message;
     }
 
+    private void restoreHostTab() {
+        if (!selectHostTab(remotelyClient.getSavedHostTab())) selectHostTab("local");
+    }
+
     private void onHostTabSelected(TabsManager.Tab tab) {
         startSources().changed();
         currentServerViews = List.of();
@@ -2043,9 +2081,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         startInventoryApi = null;
         contextMenuRequestGeneration++;
         int selectionToken = ++remoteHostSelectionToken;
-        remotelyClient.saveTabIndex(tabs().getActiveTabIndex());
+        String key = hostTabKey(tab.getData());
+        remotelyClient.saveHostTab(key);
         if (browserRuntime()) {
-            remotelyClient.saveBrowserHostKey(browserHostKey(tab.getData()));
+            remotelyClient.saveBrowserHostKey(key);
         }
         applyDesktopContentBounds();
         setActiveContainer(tab.getContainer());
@@ -2970,7 +3009,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     StartSources.Inventory startInventory() {
         Object tab = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
-        return new StartSources.Inventory(startInventoryAuthority, startInventoryApi, browserHostKey(tab), tab instanceof ServerScreenHost.HostView host ? host : null, currentServerViews);
+        return new StartSources.Inventory(startInventoryAuthority, startInventoryApi, hostTabKey(tab), tab instanceof ServerScreenHost.HostView host ? host : null, currentServerViews);
     }
 
     @Override
@@ -3910,10 +3949,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (tabIndex >= 0) {
                 boolean wasActive = tabs().getActiveTab() == editTab;
                 tabs().removeTab(tabIndex);
-                if (wasActive) {
-                    tabs().setActiveTab(0);
-                }
+                if (wasActive) selectHostTab("local");
             }
+            List<String> order = new ArrayList<>(hostTabOrder);
+            if (order.remove(hostTabKey(host))) persistHostTabOrder(order);
             if (formGeneration == remoteHostFormGeneration) closeRemoteHostPopup();
         }));
     }
@@ -4013,7 +4052,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             serverHost().removeAuthStateListener(authStateListener);
             authStateListenerRegistered = false;
         }
-        remotelyClient.saveTabIndex(tabs().getActiveTabIndex());
+        TabsManager.Tab activeTab = tabs().getActiveTab();
+        if (activeTab != null) remotelyClient.saveHostTab(hostTabKey(activeTab.getData()));
         if (taskbarHelper != null) {
             taskbarHelper.detach();
         }
