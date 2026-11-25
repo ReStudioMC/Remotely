@@ -88,14 +88,6 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-    if controllerBootstrapOnly == "1" {
-        switch os.Args[1] {
-        case "controller-install", "controller-plan", "controller-java", "controller-launch", "controller-discover", "controller-startup", "controller-legacy":
-        default:
-            fmt.Fprintln(os.Stderr, "Controller Bootstrap Accepts Install Operations Only")
-            os.Exit(2)
-        }
-    }
 	switch os.Args[1] {
 	case "controller-install":
 		cmdControllerInstall(os.Args[2:])
@@ -111,39 +103,47 @@ func main() {
 		cmdControllerDiscover(os.Args[2:])
 	case "controller-startup":
 		cmdControllerStartup(os.Args[2:])
-	case "--version", "version":
-		fmt.Println(agentVersion)
-	case "index":
-		cmdIndex(os.Args[2:])
-	case "fetch":
-		cmdFetch(os.Args[2:])
-	case "modpack-install":
-		cmdModpackInstall(os.Args[2:])
-	case "extract-curseforge-manifest":
-		cmdExtractCurseforgeManifest(os.Args[2:])
-	case "check-zip-type":
-		cmdCheckZipType(os.Args[2:])
-	case "flatten-zip":
-		cmdFlattenZip(os.Args[2:])
-	case "lifecycle-start":
-		cmdLifecycleStart(os.Args[2:])
-	case "lifecycle-stop":
-		cmdLifecycleStop(os.Args[2:])
-	case "lifecycle-send":
-		cmdLifecycleSend(os.Args[2:])
-	case "lifecycle-status":
-		cmdLifecycleStatus(os.Args[2:])
-	case "lifecycle-console":
-		cmdLifecycleConsole(os.Args[2:])
-	case "lifecycle-supervise":
-		cmdLifecycleSupervise(os.Args[2:])
-	case "serve":
-		cmdServe(os.Args[2:])
-	case "relay":
-		cmdRelay(os.Args[2:])
 	default:
-		usage()
-		os.Exit(2)
+		if controllerBootstrap || controllerBootstrapOnly == "1" {
+			fmt.Fprintln(os.Stderr, "Controller Bootstrap Accepts Install Operations Only")
+			os.Exit(2)
+			return
+		}
+		switch os.Args[1] {
+		case "--version", "version":
+			fmt.Println(agentVersion)
+		case "index":
+			cmdIndex(os.Args[2:])
+		case "fetch":
+			cmdFetch(os.Args[2:])
+		case "modpack-install":
+			cmdModpackInstall(os.Args[2:])
+		case "extract-curseforge-manifest":
+			cmdExtractCurseforgeManifest(os.Args[2:])
+		case "check-zip-type":
+			cmdCheckZipType(os.Args[2:])
+		case "flatten-zip":
+			cmdFlattenZip(os.Args[2:])
+		case "lifecycle-start":
+			cmdLifecycleStart(os.Args[2:])
+		case "lifecycle-stop":
+			cmdLifecycleStop(os.Args[2:])
+		case "lifecycle-send":
+			cmdLifecycleSend(os.Args[2:])
+		case "lifecycle-status":
+			cmdLifecycleStatus(os.Args[2:])
+		case "lifecycle-console":
+			cmdLifecycleConsole(os.Args[2:])
+		case "lifecycle-supervise":
+			cmdLifecycleSupervise(os.Args[2:])
+		case "serve":
+			cmdServe(os.Args[2:])
+		case "relay":
+			cmdRelay(os.Args[2:])
+		default:
+			usage()
+			os.Exit(2)
+		}
 	}
 }
 

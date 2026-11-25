@@ -74,6 +74,10 @@ func controllerFileLock(path string) (func(), error) {
 	return controllerFileLockWait(path, true)
 }
 
+func controllerFileLockBusy(err error) bool {
+	return errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN)
+}
+
 func controllerFileLockWait(path string, wait bool) (func(), error) {
 	if err := controllerTrustedAncestors(filepath.Dir(path)); err != nil { return nil, err }
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
@@ -102,6 +106,10 @@ func replaceControllerFile(source, destination string) error {
 	return syncControllerDirectory(filepath.Dir(destination))
 }
 
+
+func moveControllerPayload(source, destination string) error {
+	return os.Rename(source, destination)
+}
 
 func controllerPayloadMode(path string, executable, initialize bool) error {
 	mode := os.FileMode(0600)

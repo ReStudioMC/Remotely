@@ -24,6 +24,7 @@ const controllerManifestLimit = 4 * 1024 * 1024
 const controllerPayloadLimit int64 = 2 * 1024 * 1024 * 1024
 
 type controllerManifest struct {
+	javaSource             controllerJavaSource
 	runtimeFiles           []controllerRuntimeFile
 	runtimeIdentity        string
 	SchemaVersion          int    `json:"schemaVersion"`
@@ -167,7 +168,7 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if err != nil {
 		return nil, err
 	}
-	if filepath.Clean(payloadPath) != filepath.Join(upload, "payload.zip") {
+	if filepath.Clean(payloadPath) != filepath.Join(upload, "payload."+manifest.Payload.Format) {
 		return nil, errors.New("Controller Payload Upload Path Is Invalid")
 	}
 	unlock, err := controllerFileLock(filepath.Join(root, "install.lock"))
@@ -199,15 +200,21 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if err := controllerProtectNewPath(stage, true); err != nil {
 		return nil, err
 	}
-	resident, err := verifyControllerRuntime(root, manifest)
-	if err != nil {
-		return nil, err
-	}
-	if err := extractControllerPayload(stage, payloadPath, manifest, resident); err != nil {
-		return nil, err
-	}
-	if err := admitControllerRuntime(root, stage, manifest); err != nil {
-		return nil, err
+	if manifest.Payload.Format == "jar" {
+		if err := stageControllerFile(stage, payloadPath, manifest.Payload.Files[0]); err != nil {
+			return nil, err
+		}
+	} else {
+		resident, err := verifyControllerRuntime(root, manifest)
+		if err != nil {
+			return nil, err
+		}
+		if err := extractControllerPayload(stage, payloadPath, manifest, resident); err != nil {
+			return nil, err
+		}
+		if err := admitControllerRuntime(root, stage, manifest); err != nil {
+			return nil, err
+		}
 	}
 	if err := writeControllerFile(filepath.Join(stage, "manifest.json"), raw, 0600); err != nil {
 		return nil, err
@@ -268,14 +275,28 @@ func validateControllerManifest(manifest *controllerManifest) error {
 	if manifest.ProtocolVersion < 1 || manifest.MinimumProtocolVersion < 1 || manifest.MinimumProtocolVersion > manifest.ProtocolVersion {
 		return errors.New("Controller Protocol Is Invalid")
 	}
-	if manifest.Payload.Format != "zip" || manifest.Payload.Bytes < 1 || manifest.Payload.Bytes > controllerPayloadLimit || !controllerDigest(manifest.Payload.SHA256) {
+	if (manifest.Payload.Format != "zip" && manifest.Payload.Format != "jar") || manifest.Payload.Bytes < 1 || manifest.Payload.Bytes > controllerPayloadLimit || !controllerDigest(manifest.Payload.SHA256) {
 		return errors.New("Controller Payload Is Invalid")
 	}
 	java := "runtime/bin/java"
 	if runtime.GOOS == "windows" {
 		java += ".exe"
 	}
-	if manifest.Java.Major != 21 || manifest.Java.Executable != java && (manifest.Target.OS != "windows" || manifest.Java.Executable != "runtime/bin/javaw.exe") || !controllerDigest(manifest.Java.ArchiveSHA256) || strings.TrimSpace(manifest.Java.Provenance) == "" {
+	if manifest.Java.Major != 21 || !controllerDigest(manifest.Java.ArchiveSHA256) || strings.TrimSpace(manifest.Java.Provenance) == "" {
+		return errors.New("Controller Java Runtime Is Invalid")
+	}
+	if manifest.Payload.Format == "jar" {
+		if manifest.Java.Executable != "" || len(manifest.Payload.Files) != 1 || len(manifest.Launch.Classpath) != 1 || manifest.Launch.Classpath[0] != "controller.jar" {
+			return errors.New("Portable Controller Package Is Invalid")
+		}
+		file := manifest.Payload.Files[0]
+		if file.Path != "controller.jar" || file.Executable || file.Bytes != manifest.Payload.Bytes || file.SHA256 != manifest.Payload.SHA256 {
+			return errors.New("Portable Controller JAR Identity Changed")
+		}
+		if err := validateControllerJavaSource(manifest); err != nil {
+			return err
+		}
+	} else if manifest.Java.Executable != java && (manifest.Target.OS != "windows" || manifest.Java.Executable != "runtime/bin/javaw.exe") {
 		return errors.New("Controller Java Runtime Is Invalid")
 	}
 	if manifest.Bootstrap.Format != "raw" || !controllerDigest(manifest.Bootstrap.SHA256) || manifest.Bootstrap.Bytes < 1 || manifest.Bootstrap.Bytes > 128*1024*1024 {
@@ -310,8 +331,10 @@ func validateControllerManifest(manifest *controllerManifest) error {
 			return errors.New("Controller Expanded Package Is Too Large")
 		}
 	}
-	if file, found := files[strings.ToLower(java)]; !found || !file.Executable {
-		return errors.New("Controller Java Executable Is Missing")
+	if manifest.Payload.Format == "zip" {
+		if file, found := files[strings.ToLower(java)]; !found || !file.Executable {
+			return errors.New("Controller Java Executable Is Missing")
+		}
 	}
 	for _, entry := range manifest.Launch.Classpath {
 		file, found := files[strings.ToLower(entry)]

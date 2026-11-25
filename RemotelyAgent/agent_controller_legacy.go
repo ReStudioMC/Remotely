@@ -119,6 +119,14 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		return nil, err
 	}
 	admitted()
+	if mode == "retire" && evidence == root {
+		if !controllerDigest(expected) || expires <= time.Now().UnixMilli() || expires > time.Now().Add(5*time.Minute).UnixMilli() {
+			return nil, errors.New("Explicit Legacy Retirement Approval Expired Or Changed")
+		}
+		if err := prepareControllerReleaseJava(root, digest); err != nil {
+			return nil, err
+		}
+	}
 	gate, err := controllerAccountLock(account)
 	if err != nil {
 		return nil, err

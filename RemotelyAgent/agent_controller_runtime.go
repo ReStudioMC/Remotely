@@ -49,6 +49,7 @@ func controllerRuntimePath(root string, manifest *controllerManifest) string {
 }
 
 func verifyControllerRuntime(root string, manifest *controllerManifest) (bool,error) {
+	if manifest.Payload.Format == "jar" { return true,nil }
 	defer controllerPhase("runtime.verify")()
 	cache := controllerRuntimePath(root, manifest)
 	if _, err := os.Lstat(cache); os.IsNotExist(err) { return false,nil } else if err != nil { return false,err }
@@ -179,18 +180,7 @@ func installControllerFiles(manifestPath, digest, source string) (map[string]str
 	for _, file := range manifest.Payload.Files {
 		if strings.HasPrefix(file.Path,"runtime/") { continue }
 		from := filepath.Join(source,filepath.FromSlash(file.Path))
-		if err := controllerSecurePath(from,false); err != nil { return nil,err }
-		if err := verifyControllerFile(from,file.SHA256,file.Bytes); err != nil { return nil,err }
-		to := filepath.Join(stage,filepath.FromSlash(file.Path))
-		if err := controllerCreateStartupParents(to); err != nil { return nil,err }
-		if err := os.Rename(from,to); err != nil { return nil,err }
-		if err := controllerPayloadMode(to,file.Executable,true); err != nil { return nil,err }
-		output, err := os.OpenFile(to,os.O_RDWR,0)
-		if err != nil { return nil,err }
-		syncErr := output.Sync()
-		closeErr := output.Close()
-		if syncErr != nil { return nil,syncErr }
-		if closeErr != nil { return nil,closeErr }
+		if err := stageControllerFile(stage, from, file); err != nil { return nil,err }
 	}
 	if err := writeControllerFile(filepath.Join(stage,"manifest.json"),raw,0600); err != nil { return nil,err }
 	if err := verifyControllerRelease(stage,manifest,raw); err != nil { return nil,err }
@@ -199,4 +189,28 @@ func installControllerFiles(manifestPath, digest, source string) (map[string]str
 	if err := syncControllerDirectory(releases); err != nil { return nil,err }
 	if err := publishControllerBootstrap(root,manifest); err != nil { return nil,err }
 	return map[string]string{"state":"INSTALLED","manifestSha256":digest,"releaseId":manifest.ReleaseID,"buildId":manifest.BuildID},nil
+}
+
+func stageControllerFile(stage, source string, file controllerPayloadFile) error {
+	if err := controllerSecurePath(source, false); err != nil {
+		return err
+	}
+	if err := verifyControllerFile(source, file.SHA256, file.Bytes); err != nil {
+		return err
+	}
+	target := filepath.Join(stage, filepath.FromSlash(file.Path))
+	if err := controllerCreateStartupParents(target); err != nil {
+		return err
+	}
+	if err := moveControllerPayload(source, target); err != nil {
+		return err
+	}
+	if err := controllerPayloadMode(target, file.Executable, true); err != nil {
+		return err
+	}
+	output, err := os.OpenFile(target, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(output.Sync(), output.Close())
 }

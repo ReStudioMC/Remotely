@@ -162,6 +162,18 @@ func launchInstalledController(digest, selectedJava, selectedJavaDigest string, 
 }
 
 func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
+	result, err := launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes)
+	var missing *controllerJavaRequired
+	if !errors.As(err, &missing) {
+		return result, err
+	}
+	if err := missing.provision(); err != nil {
+		return nil, err
+	}
+	return launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes)
+}
+
+func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
 	if !controllerDigest(digest) {
 		return nil, errors.New("Installed Controller Identity Is Required")
 	}
@@ -530,6 +542,38 @@ func controllerReleaseJava(release string, manifest *controllerManifest, previou
 		selected, digest, size = previous.JavaPath, previous.JavaSHA256, previous.JavaBytes
 	}
 	root := filepath.Dir(filepath.Dir(release))
+	if manifest.Payload.Format == "jar" {
+		if selected == controllerPinnedJavaPath(controllerJavaHome(root, manifest)) {
+			java, actualDigest, bytes, err := verifyControllerPinnedJava(root, manifest)
+			if err != nil {
+				var missing *controllerJavaRequired
+				if errors.As(err, &missing) {
+					return "", "", 0, errors.New("Selected Controller Java Is Missing. Preserve Owner Recovery")
+				}
+				return "", "", 0, err
+			}
+			if digest != actualDigest || size != bytes {
+				return "", "", 0, errors.New("Selected Controller Java Identity Changed")
+			}
+			return java, actualDigest, bytes, nil
+		}
+		if selected != "" {
+			if previous != nil && previous.JavaMode == "PRIVATE" && previous.JavaPath == selected && previous.JavaSHA256 == digest && previous.JavaBytes == size && controllerLegacyJavaHome(root, selected) != "" {
+				if err := controllerPayloadMode(selected, true, false); err != nil {
+					return "", "", 0, err
+				}
+				return selected, digest, size, verifyControllerFile(selected, digest, size)
+			}
+			return verifyExistingControllerJava(selected, digest, size)
+		}
+		if java, digest, size := findControllerHostJava(manifest.javaSource.JavaModules); java != "" {
+			return java, digest, size, nil
+		}
+		if previous != nil && previous.JavaMode == "PRIVATE" && reuseControllerLegacyJava(root, previous, manifest.javaSource.JavaModules) {
+			return previous.JavaPath, previous.JavaSHA256, previous.JavaBytes, nil
+		}
+		return verifyControllerPinnedJava(root, manifest)
+	}
 	privatePath := filepath.Join(controllerRuntimePath(root, manifest), filepath.FromSlash(strings.TrimPrefix(manifest.Java.Executable, "runtime/")))
 	if selected == "" || selected == privatePath {
 		selected = privatePath
@@ -546,7 +590,11 @@ func controllerReleaseJava(release string, manifest *controllerManifest, previou
 }
 
 func verifyExistingControllerJava(selected, digest string, size int64) (string, string, int64, error) {
-	if !filepath.IsAbs(selected) || !controllerDigest(digest) || size < 1 || size > 134217728 {
+	return verifyControllerJava(selected, digest, size, nil, nil)
+}
+
+func verifyControllerJava(selected, digest string, size int64, environment, modules []string) (string, string, int64, error) {
+	if !filepath.IsAbs(selected) || !controllerDigest(digest) || size < 1 || size > controllerJavaExecutableLimit {
 		return "", "", 0, errors.New("Explicit Controller Java Identity Is Invalid")
 	}
 	canonical, err := filepath.EvalSymlinks(selected)
@@ -565,7 +613,12 @@ func verifyExistingControllerJava(selected, digest string, size int64) (string, 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, canonical, "-version")
+	arguments := []string{"-version"}
+	if len(modules) != 0 {
+		arguments = []string{"--add-modules", strings.Join(modules, ","), "-version"}
+	}
+	command := exec.CommandContext(ctx, canonical, arguments...)
+	command.Env = environment
 	var output controllerOutput
 	command.Stdout = &output
 	command.Stderr = &output

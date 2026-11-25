@@ -188,6 +188,10 @@ func controllerFileLock(path string) (func(), error) {
 	return controllerFileLockWait(path, true)
 }
 
+func controllerFileLockBusy(err error) bool {
+	return errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}
+
 func controllerFileLockWait(path string, wait bool) (func(), error) {
 	if err := controllerTrustedAncestors(filepath.Dir(path)); err != nil {
 		return nil, err
@@ -201,6 +205,10 @@ func syncControllerDirectory(path string) error {
 
 func replaceControllerFile(source, destination string) error {
 	return windows.MoveFileEx(windows.StringToUTF16Ptr(source), windows.StringToUTF16Ptr(destination), windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+func moveControllerPayload(source, destination string) error {
+	return windows.MoveFileEx(windows.StringToUTF16Ptr(source), windows.StringToUTF16Ptr(destination), windows.MOVEFILE_COPY_ALLOWED|windows.MOVEFILE_WRITE_THROUGH)
 }
 
 func controllerPayloadMode(path string, executable, initialize bool) error {
