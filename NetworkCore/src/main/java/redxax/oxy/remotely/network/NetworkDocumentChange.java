@@ -28,7 +28,7 @@ public record NetworkDocumentChange(NetworkConfigDocumentKey key, int applyOrder
     }
 
     public boolean changed() {
-        return !originalHash().equals(desiredHash());
+        return !original.content().equals(desired);
     }
 
     public NetworkJobDocument document() {

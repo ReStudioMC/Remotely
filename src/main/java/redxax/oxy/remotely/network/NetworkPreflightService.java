@@ -76,9 +76,18 @@ public class NetworkPreflightService {
         asynchronous.add(configuration);
         asynchronous.addAll(memberChecks);
         asynchronous.add(entry);
-        return Async.allOf(asynchronous.toArray(Async[]::new)).thenApply(unused -> {
+        Async<List<NetworkPreflightCheck>> ports = Async.supply(() -> NetworkPortChecks.occupied(
+                NetworkPortChecks.endpoints(network, instancesById), true)).thenCompose(check -> check).handle((conflicts, failure) -> {
+            if (failure != null) {
+                return List.of(NetworkPreflightCheck.failed("host-ports", network.networkId(), "Host Ports Available", rootMessage(failure)));
+            }
+            return conflicts.stream().map(endpoint -> NetworkPreflightCheck.failed("host-port-" + endpoint.instance().getInstanceId() + "-" + endpoint.binding().port(),
+                    endpoint.instance().getInstanceId(), "Host Port Available", endpoint.conflict())).toList();
+        });
+        return Async.allOf(asynchronous.toArray(Async[]::new)).thenCompose(unused -> ports).thenApply(portChecks -> {
             List<NetworkPreflightCheck> checks = new ArrayList<>(immediate);
             asynchronous.forEach(future -> checks.add(future.join()));
+            checks.addAll(portChecks);
             return List.copyOf(checks);
         });
     }

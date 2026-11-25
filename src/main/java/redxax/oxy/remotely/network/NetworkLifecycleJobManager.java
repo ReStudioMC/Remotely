@@ -1,11 +1,5 @@
 package redxax.oxy.remotely.network;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonSerializer;
 import redxax.oxy.remotely.util.TaskSchedulers;
 
 import redxax.oxy.remotely.util.AsyncTools;
@@ -20,13 +14,11 @@ import restudio.resync.network.NetworkNodeStatus;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -34,10 +26,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
-import restudio.rescreen.platform.Sha256;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
 
@@ -45,11 +35,6 @@ import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import java.util.function.Supplier;
 
 public class NetworkLifecycleJobManager {
-    private static final Gson GSON = new GsonBuilder().registerTypeHierarchyAdapter(Set.class, (JsonSerializer<Set<?>>) (values, type, context) -> {
-        JsonArray result = new JsonArray();
-        values.stream().map(context::serialize).map(NetworkLifecycleJobManager::ordered).sorted(Comparator.comparing(JsonElement::toString)).forEach(result::add);
-        return result;
-    }).create();
     private static final Duration START_TIMEOUT = Duration.ofMinutes(5);
     private static final Duration STOP_TIMEOUT = Duration.ofMinutes(4);
     private static final Duration DRAIN_TIMEOUT = Duration.ofMinutes(5);
@@ -118,7 +103,7 @@ public class NetworkLifecycleJobManager {
             NetworkLifecycleJob identity = finalizationIdentity(current);
             FinalizationStamp admitted = finalizations.get(current.jobId());
             if (admitted == null || !admitted.job().equals(identity) || !admitted.state().equals(state)) {
-                String stamp = "1:" + HexFormat.of().formatHex(Sha256.digest(GSON.toJson(ordered(GSON.toJsonTree(List.of(identity, state)))).getBytes(StandardCharsets.UTF_8)));
+                String stamp = NetworkJobManager.finalizationStamp(identity, state);
                 admitted = new FinalizationStamp(identity, state, stamp);
                 finalizations.put(current.jobId(), admitted);
             }
@@ -172,20 +157,6 @@ public class NetworkLifecycleJobManager {
 
     private NetworkLifecycleJob finalizationIdentity(NetworkLifecycleJob job) {
         return job.metadataFinalization().isBlank() ? job : job.withMetadataFinalization("");
-    }
-
-    private static JsonElement ordered(JsonElement value) {
-        if (value.isJsonObject()) {
-            JsonObject result = new JsonObject();
-            new TreeMap<>(value.getAsJsonObject().asMap()).forEach((key, child) -> result.add(key, ordered(child)));
-            return result;
-        }
-        if (value.isJsonArray()) {
-            for (int index = 0; index < value.getAsJsonArray().size(); index++) {
-                value.getAsJsonArray().set(index, ordered(value.getAsJsonArray().get(index)));
-            }
-        }
-        return value;
     }
 
     public Async<NetworkLifecycleJob> execute(NetworkDefinition network, Collection<Instance> instances, NetworkLifecycleOperation operation, String initiator) {
@@ -362,31 +333,32 @@ public class NetworkLifecycleJobManager {
         NetworkMember proxy = network.proxyMember();
         Async<Void> hub = network.runtime().enabled() && member != null && !member.isProxy() && proxy != null
             ? awaitRuntimeHealth(network, proxy, System.currentTimeMillis() + HEALTH_TIMEOUT.toMillis()) : Async.completed(null);
-        Async<Void> eula = member != null && member.isManaged() && !member.isProxy() ? acceptEula(instance) : Async.completed(null);
-        return hub.thenCompose(ignored -> eula).thenCompose(unused -> status(instance)).thenCompose(observed -> {
+        return hub.thenCompose(unused -> status(instance)).thenCompose(observed -> {
             if (observed.ready()) {
                 return Async.completed(new StepOutcome(true, instance.getName() + " is already ready"));
             }
-            Async<?> request;
-            String startOperationId = LifecycleManager.requestStart(instance);
-            instance.setState(InstanceState.STARTING);
-            if (isLocal(instance)) {
-                request = AsyncTools.run(TaskSchedulers.current(), () -> {
-                    try {
-                        LocalServerControllerClient.start(instance);
-                    } catch (IOException exception) {
-                        throw new IllegalStateException(exception);
-                    }
-                });
-            } else {
-                request = JvmAsyncBridge.fromFuture(InstanceApi.of(instance).console().startServer());
+            Async<Void> ports = stopped(observed.state())
+                    ? NetworkPortChecks.requireAvailable(network, Map.of(instance.getInstanceId(), instance), false) : Async.completed(null);
+            return ports.thenCompose(unused -> member != null && member.isManaged() && !member.isProxy() ? acceptEula(instance) : Async.completed(null))
+                    .thenCompose(unused -> startProcess(instance));
+        });
+    }
+
+    private Async<StepOutcome> startProcess(Instance instance) {
+        String startOperationId = LifecycleManager.requestStart(instance);
+        instance.setState(InstanceState.STARTING);
+        Async<?> request = isLocal(instance) ? AsyncTools.run(TaskSchedulers.current(), () -> {
+            try {
+                LocalServerControllerClient.start(instance);
+            } catch (IOException exception) {
+                throw new IllegalStateException(exception);
             }
-            long deadline = System.currentTimeMillis() + START_TIMEOUT.toMillis();
-            return request.thenCompose(unused -> await(instance, true, deadline, startOperationId)).thenApply(status -> new StepOutcome(false, instance.getName() + " is ready")).whenComplete((ignored, error) -> {
-                if (error != null) {
-                    LifecycleManager.fail(instance, startOperationId, InstanceState.CRASHED, rootMessage(error));
-                }
-            });
+        }) : JvmAsyncBridge.fromFuture(InstanceApi.of(instance).console().startServer());
+        long deadline = System.currentTimeMillis() + START_TIMEOUT.toMillis();
+        return request.thenCompose(unused -> await(instance, true, deadline, startOperationId)).thenApply(status -> new StepOutcome(false, instance.getName() + " is ready")).whenComplete((ignored, error) -> {
+            if (error != null) {
+                LifecycleManager.fail(instance, startOperationId, InstanceState.CRASHED, rootMessage(error));
+            }
         });
     }
 

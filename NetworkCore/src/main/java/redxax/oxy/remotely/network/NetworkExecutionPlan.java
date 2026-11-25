@@ -37,12 +37,20 @@ public final class NetworkExecutionPlan {
     }
 
     public List<NetworkDocumentChange> compile(NetworkPreparedPlan prepared, NetworkDefinition network) {
+        return compilation(prepared, network).changes();
+    }
+
+    private NetworkPreparedPlan.Compilation compilation(NetworkPreparedPlan prepared, NetworkDefinition network) {
         Objects.requireNonNull(prepared, "prepared");
         Objects.requireNonNull(network, "network");
         NetworkReconciliationPlan plan = Objects.requireNonNull(prepared.plan(), "prepared.plan");
         if (!plan.networkId().equals(network.networkId()) || plan.networkRevision() != network.revision()) {
             throw new IllegalStateException("Network changed after this plan was created");
         }
+        return prepared.compiled(network.proxyInstanceId(), () -> compileDocuments(prepared, plan, network.proxyInstanceId()));
+    }
+
+    private List<NetworkDocumentChange> compileDocuments(NetworkPreparedPlan prepared, NetworkReconciliationPlan plan, String proxyId) {
         Map<NetworkConfigDocumentKey, List<NetworkConfigMutation>> grouped = group(plan.changes());
         if (!prepared.documents().keySet().containsAll(grouped.keySet())) {
             throw new IllegalArgumentException("Network plan was not prepared with every changed document");
@@ -55,7 +63,7 @@ public final class NetworkExecutionPlan {
             }
             List<NetworkConfigMutation> documentMutations = grouped.getOrDefault(key, List.of());
             return new PendingChange(key, snapshot, mutations.apply(snapshot.content(), documentMutations), documentMutations,
-                    network.proxyInstanceId().equals(key.instanceId()));
+                    proxyId.equals(key.instanceId()));
         }).sorted(order(plan.strategy())).toList();
         List<NetworkDocumentChange> changes = new ArrayList<>(pending.size());
         for (int index = 0; index < pending.size(); index++) {
@@ -66,7 +74,7 @@ public final class NetworkExecutionPlan {
     }
 
     public List<NetworkJobDocument> describe(NetworkPreparedPlan prepared, NetworkDefinition network) {
-        return compile(prepared, network).stream().map(NetworkDocumentChange::document).toList();
+        return compilation(prepared, network).documents();
     }
 
     public static List<NetworkJobDocument> recover(List<NetworkJobDocument> stored, List<NetworkJobDocument> current) {

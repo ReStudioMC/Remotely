@@ -2,9 +2,12 @@ package redxax.oxy.remotely.network;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import restudio.rebase.backend.BackendFactory;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.backend.RootedFileSystem.Unchanged;
 import restudio.rebase.backend.impl.LocalBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.loaders.ModLoader;
@@ -230,8 +233,9 @@ class NetworkConfigurationTransactionTest {
         assertTrue(transaction.describe(verified, network, List.of(proxy, backend)).stream().noneMatch(NetworkJobDocument::changed));
     }
 
-    @Test
-    void restoresAttemptedDocumentWhenWriteSucceedsButResponseFails(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void distinguishesLostWriteAcknowledgementFromConcurrentEdits(boolean concurrentEdit, @TempDir Path directory) throws Exception {
         Path backendDirectory = Files.createDirectories(directory.resolve("backend"));
         Path target = backendDirectory.resolve("server.properties");
         String original = "motd=Original\n";
@@ -242,11 +246,15 @@ class NetworkConfigurationTransactionTest {
             private final FileSystemProvider fileSystem = (FileSystemProvider) Proxy.newProxyInstance(FileSystemProvider.class.getClassLoader(),
                     new Class<?>[]{FileSystemProvider.class}, (proxy, method, arguments) -> {
                         try {
-                            Object result = method.invoke(delegate, arguments);
-                            if (method.getName().equals("writeAtomic") && target.equals(arguments[0]) && failResponse.compareAndSet(true, false)) {
-                                return ((CompletableFuture<?>) result).thenCompose(unused -> CompletableFuture.failedFuture(new IOException("Write acknowledgement lost")));
+                            if (method.getName().equals("writeConditional") && target.equals(arguments[0]) && failResponse.compareAndSet(true, false)) {
+                                if (concurrentEdit) {
+                                    Files.writeString(target, (String) arguments[3]);
+                                    return CompletableFuture.failedFuture(new Unchanged("File changed before save", null));
+                                }
+                                return ((CompletableFuture<?>) method.invoke(delegate, arguments))
+                                        .thenCompose(unused -> CompletableFuture.failedFuture(new IOException("Write acknowledgement lost")));
                             }
-                            return result;
+                            return method.invoke(delegate, arguments);
                         } catch (InvocationTargetException exception) {
                             throw exception.getCause();
                         }
@@ -273,7 +281,7 @@ class NetworkConfigurationTransactionTest {
 
         assertFalse(result.applied());
         assertTrue(result.rolledBack());
-        assertEquals(original, Files.readString(target));
+        assertEquals(concurrentEdit ? "motd=Changed\n" : original, Files.readString(target));
     }
 
     private Instance instance(String name, Path directory, ModLoader loader) {

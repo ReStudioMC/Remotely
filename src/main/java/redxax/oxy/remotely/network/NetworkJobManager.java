@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.TreeMap;
 import java.util.Set;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -34,7 +36,9 @@ public class NetworkJobManager {
         values.stream().map(context::serialize).map(NetworkJobManager::ordered).sorted(Comparator.comparing(JsonElement::toString)).forEach(result::add);
         return result;
     }).create();
+    private static final Gson NULLABLE_GSON = GSON.newBuilder().serializeNulls().create();
     private static final String FINALIZATION = "metadataFinalizationV1";
+    private static final Pattern COMPLETED_FINALIZATION = Pattern.compile("1:[0-9a-f]{64}");
     private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
     private long epoch;
     private final NetworkJobRepository repository;
@@ -77,6 +81,14 @@ public class NetworkJobManager {
         return getJobs().stream().filter(job -> job.networkId().equals(networkId)).toList();
     }
 
+    static boolean completedFinalization(NetworkJob job) {
+        return completedFinalization(job.context().get(FINALIZATION));
+    }
+
+    private static boolean completedFinalization(String receipt) {
+        return receipt != null && COMPLETED_FINALIZATION.matcher(receipt).matches();
+    }
+
     public synchronized Optional<NetworkJob> getJob(String jobId) {
         return Optional.ofNullable(jobs.get(jobId));
     }
@@ -84,7 +96,7 @@ public class NetworkJobManager {
     public record FinalizationMember(String instanceId, String path, String storage, String backend, Map<String, String> credentials,
                                      String networkId, String nodeId, long revision, boolean temporary, boolean available) {
         public FinalizationMember {
-            credentials = credentials == null ? Map.of() : Map.copyOf(credentials);
+            credentials = credentials == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(credentials));
         }
     }
 
@@ -107,8 +119,7 @@ public class NetworkJobManager {
             NetworkJob identity = finalizationIdentity(current);
             FinalizationStamp admitted = finalizations.get(current.jobId());
             if (admitted == null || !admitted.job().equals(identity) || !admitted.state().equals(state)) {
-                JsonElement value = GSON.toJsonTree(List.of(identity, state));
-                String stamp = "1:" + HexFormat.of().formatHex(Sha256.digest(GSON.toJson(ordered(value)).getBytes(StandardCharsets.UTF_8)));
+                String stamp = finalizationStamp(identity, state);
                 admitted = new FinalizationStamp(identity, state, stamp);
                 finalizations.put(current.jobId(), admitted);
             }
@@ -172,6 +183,12 @@ public class NetworkJobManager {
     private NetworkJob withContext(NetworkJob job, Map<String, String> context) {
         return new NetworkJob(job.schemaVersion(), job.jobId(), job.networkId(), job.networkRevision(), job.type(), job.status(),
                 job.initiator(), job.createdAt(), job.updatedAt(), job.attempt(), job.message(), context, job.documents(), job.issues());
+    }
+
+    static String finalizationStamp(Object identity, FinalizationState state) {
+        Gson gson = state.members().stream().anyMatch(member -> member.credentials().values().stream().anyMatch(Objects::isNull)) ? NULLABLE_GSON : GSON;
+        JsonElement value = gson.toJsonTree(List.of(identity, state));
+        return "1:" + HexFormat.of().formatHex(Sha256.digest(gson.toJson(ordered(value)).getBytes(StandardCharsets.UTF_8)));
     }
 
     private static JsonElement ordered(JsonElement value) {
@@ -377,7 +394,7 @@ public class NetworkJobManager {
             persist(ready);
         }
         NetworkTransactionListener listener = listener(job.jobId());
-        return transaction.apply(prepared, network, instances, listener, ready.documents()).thenApply(result -> finishApply(job.jobId(), result));
+        return transaction.apply(prepared, network, instances, listener, recovery ? ready.documents() : List.of()).thenApply(result -> finishApply(job.jobId(), result));
     }
 
     private synchronized NetworkJob finishApply(String jobId, NetworkApplyResult result) {

@@ -347,35 +347,39 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         Set<String> selectedIds = new LinkedHashSet<>();
         selectedIds.add(request.proxyInstanceId());
         request.backends().stream().filter(member -> member.management() == NetworkMemberManagement.MANAGED).map(NetworkCreationMember::instanceId).forEach(selectedIds::add);
-        return resolveProviderAllocations(instancesForIds(snapshot, selectedIds)).thenCompose(allocations -> prepareCreationResolved(request, snapshot, externalReservations, allocations));
+        List<PortReservation> reservations = externalReservations == null ? List.of() : List.copyOf(externalReservations);
+        return resolveProviderAllocations(instancesForIds(snapshot, selectedIds)).thenCompose(allocations -> prepareCreationResolved(request, snapshot, reservations, allocations));
     }
 
-    private synchronized Async<NetworkCreationPreparedPlan> prepareCreationResolved(NetworkCreationRequest request, Collection<Instance> instances, Collection<PortReservation> externalReservations, Map<String, NetworkProviderAllocation> providerAllocations) {
+    private Async<NetworkCreationPreparedPlan> prepareCreationResolved(NetworkCreationRequest request, Collection<Instance> instances,
+                                                                        List<PortReservation> externalReservations, Map<String, NetworkProviderAllocation> providerAllocations) {
         NetworkSecretStore.Secret secret = secretStore.createForwardingSecret();
-        NetworkDefinition candidate;
-        try {
-            candidate = buildCreationCandidate(request, instances, externalReservations, secret.reference(), providerAllocations);
-        } catch (RuntimeException exception) {
-            secretStore.deleteForwardingSecret(secret.reference());
-            return Async.failed(exception);
-        }
+        Map<String, Instance> indexed = indexInstances(instances);
+        return NetworkPortChecks.allocate(externalReservations,
+                reservations -> buildCreationCandidate(request, instances, reservations, secret.reference(), providerAllocations),
+                candidate -> NetworkPortChecks.endpoints(candidate, indexed))
+                .thenCompose(candidate -> prepareCreationCandidate(candidate, instances, externalReservations))
+                .whenComplete((prepared, failure) -> {
+                    if (failure != null) secretStore.deleteForwardingSecret(secret.reference());
+                });
+    }
+
+    private synchronized Async<NetworkCreationPreparedPlan> prepareCreationCandidate(NetworkDefinition candidate, Collection<Instance> instances,
+                                                                                      Collection<PortReservation> externalReservations) {
         try {
             NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discoverObserved(candidate, instances, externalReservations)), secretStore);
             if (!plan.canApply()) {
-                secretStore.deleteForwardingSecret(secret.reference());
                 secretStore.deleteEnrollmentTokens(candidate);
                 return Async.failed(new IllegalStateException(plan.issues().stream().filter(NetworkValidationIssue::blocksPersistence).map(NetworkValidationIssue::message).findFirst().orElse("Network creation is blocked")));
             }
             return configurationTransaction.prepare(plan, instances).handle((prepared, throwable) -> {
                 if (throwable != null) {
-                    secretStore.deleteForwardingSecret(secret.reference());
                     secretStore.deleteEnrollmentTokens(candidate);
                     throw new IllegalStateException(throwable);
                 }
                 return new NetworkCreationPreparedPlan(candidate, prepared);
             });
         } catch (RuntimeException exception) {
-            secretStore.deleteForwardingSecret(secret.reference());
             secretStore.deleteEnrollmentTokens(candidate);
             return Async.failed(exception);
         }
@@ -428,14 +432,20 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         validateProviderAllocations(candidate, instances, providerAllocations);
         validateGlobalMembership(List.of(candidate), candidate.networkId());
-        Map<String, String> context = new LinkedHashMap<>(Map.of(
-            "network", GSON.toJson(candidate),
-            "secretReference", candidate.forwarding().secretReference(),
-            "creationMetadataPending", "true",
-            "bindings", GSON.toJson(captureCreationBindings(candidate, instances))
-        ));
-        if (address != null) context.put("reproxyCreation", GSON.toJson(address));
-        return withMutationLock(candidate.networkId(), () -> jobManager.executePrepared(candidate, creationPrepared.prepared(), instances, NetworkJobType.QUICK_CREATE, initiator, context).thenCompose(job -> {
+        return withMutationLock(candidate.networkId(), () -> NetworkPortChecks.requireAvailable(candidate, indexInstances(instances), false)
+                .thenCompose(unused -> {
+                    synchronized (this) {
+                        if (closed || !admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
+                        if (networks.containsKey(candidate.networkId())) return Async.failed(new IllegalStateException("Network Already Exists"));
+                        validateGlobalMembership(List.of(candidate), candidate.networkId());
+                        Map<String, String> context = new LinkedHashMap<>(Map.of(
+                                "network", GSON.toJson(candidate), "secretReference", candidate.forwarding().secretReference(),
+                                "creationMetadataPending", "true", "bindings", GSON.toJson(captureCreationBindings(candidate, instances))
+                        ));
+                        if (address != null) context.put("reproxyCreation", GSON.toJson(address));
+                        return jobManager.executePrepared(candidate, creationPrepared.prepared(), instances, NetworkJobType.QUICK_CREATE, initiator, context);
+                    }
+                }).thenCompose(job -> {
             if (job.status() != NetworkJobStatus.SUCCEEDED && !(job.status() == NetworkJobStatus.RUNNING
                     && "true".equals(job.context().get("creationConfigurationApplied")))) {
                 return Async.completed(job);
@@ -777,22 +787,22 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (proxy == null) {
             return Async.failed(new IllegalStateException("Proxy is unavailable"));
         }
-        NetworkDefinition candidate;
-        try {
+        return withMutationLock(current.networkId(), () -> {
             List<PortReservation> reservations = portAllocator.discover(getNetworks(), instances, List.of());
-            candidate = buildReSyncCandidate(current, requested, proxy, reservations);
-            NetworkValidator.requireValid(candidate);
-        } catch (RuntimeException exception) {
-            return Async.failed(exception);
-        }
-        NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discoverObserved(candidate, instances, List.of())), secretStore);
-        Map<String, String> context = Map.of("candidate", GSON.toJson(candidate), "baseRevision", String.valueOf(current.revision()));
-        return withMutationLock(current.networkId(), () -> jobManager.execute(candidate, plan, instances, NetworkJobType.ADOPT, initiator, context).thenCompose(job -> {
-            if (job.status() != NetworkJobStatus.SUCCEEDED) {
-                return Async.completed(job);
-            }
-            return finalizeReSync(job, instances).thenApply(unused -> job);
-        }));
+            return NetworkPortChecks.allocate(reservations, occupied -> {
+                NetworkDefinition candidate = buildReSyncCandidate(current, requested, proxy, occupied);
+                NetworkValidator.requireValid(candidate);
+                return candidate;
+            }, candidate -> current.runtime().enabled() ? List.of() : NetworkPortChecks.endpoints(candidate, Map.of(proxy.getInstanceId(), proxy))
+                    .stream().filter(NetworkPortChecks.Endpoint::hub).toList()).thenCompose(candidate -> {
+                NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discoverObserved(candidate, instances, List.of())), secretStore);
+                Map<String, String> context = Map.of("candidate", GSON.toJson(candidate), "baseRevision", String.valueOf(current.revision()));
+                return jobManager.execute(candidate, plan, instances, NetworkJobType.ADOPT, initiator, context).thenCompose(job -> {
+                    if (job.status() != NetworkJobStatus.SUCCEEDED) return Async.completed(job);
+                    return finalizeReSync(job, instances).thenApply(unused -> job);
+                });
+            });
+        });
     }
 
     private Async<Void> reconcileItemStateTransition(NetworkDefinition current, NetworkDefinition candidate) {
@@ -825,29 +835,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     public Async<NetworkJob> attachSafely(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, String initiator) {
         List<Instance> instanceSnapshot = instances == null ? List.of() : List.copyOf(instances);
-        List<PortReservation> reservationSnapshot = externalReservations == null ? List.of() : List.copyOf(externalReservations);
-        return AsyncTools.supply(runtimeScheduler, () -> ensureForwardingSecret(network, instanceSnapshot))
-            .thenCompose(future -> future)
-            .thenCompose(unused -> providerAllocationService.resolve(instance))
-            .thenCompose(allocation -> attachSafelyResolved(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instanceSnapshot, reservationSnapshot, initiator, allocation));
-    }
-
-    private synchronized Async<NetworkJob> attachSafelyResolved(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, String initiator, NetworkProviderAllocation providerAllocation) {
-        ResolvedAttach resolved;
-        try {
-            resolved = resolveAttach(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instances, externalReservations, providerAllocation);
-        } catch (RuntimeException exception) {
-            return Async.failed(exception);
-        }
-        return withMutationLock(resolved.base().networkId(), () -> {
-            NetworkDiscoveryResult discovery = discoverObserved(resolved.candidate(), instances, externalReservations);
-            NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discovery), secretStore);
-            return configurationTransaction.prepare(plan, instances).thenCompose(prepared -> {
-                NetworkMemberRestorePoint restorePoint = captureRestorePoint(resolved.member(), prepared);
-                Map<String, String> context = attachContext(resolved.candidate(), resolved.member(), resolved.routingGroupId(), restorePoint);
-                return jobManager.executePrepared(resolved.candidate(), prepared, instances, NetworkJobType.ATTACH, initiator, context).thenCompose(job -> finishAttach(job, instances, restorePoint));
-            });
-        });
+        return prepareAttach(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort,
+                capacity, resyncEnabled, instanceSnapshot, externalReservations)
+                .thenCompose(prepared -> runPreparedAttach(prepared, instanceSnapshot, initiator));
     }
 
     public Async<NetworkAttachPreparedPlan> prepareAttach(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations) {
@@ -874,13 +864,16 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             .thenAccept(secret -> secretStore.restoreForwardingSecret(network.forwarding().secretReference(), secret));
     }
 
-    private synchronized Async<NetworkAttachPreparedPlan> prepareAttachResolved(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, NetworkProviderAllocation providerAllocation) {
-        ResolvedAttach resolved;
-        try {
-            resolved = resolveAttach(network, instance, requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instances, externalReservations, providerAllocation);
-        } catch (RuntimeException exception) {
-            return Async.failed(exception);
-        }
+    private Async<NetworkAttachPreparedPlan> prepareAttachResolved(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, List<PortReservation> externalReservations, NetworkProviderAllocation providerAllocation) {
+        Map<String, Instance> indexed = indexInstances(instances);
+        return NetworkPortChecks.allocate(externalReservations, reservations -> resolveAttach(network, instance,
+                requestedRouteName, role, routingGroupId, address, preferredPort, capacity, resyncEnabled, instances, reservations, providerAllocation),
+                resolved -> attachPortEndpoints(resolved.base(), resolved.candidate(), resolved.member(), indexed))
+                .thenCompose(resolved -> prepareAttachCandidate(resolved, instances, externalReservations));
+    }
+
+    private synchronized Async<NetworkAttachPreparedPlan> prepareAttachCandidate(ResolvedAttach resolved, Collection<Instance> instances,
+                                                                                 Collection<PortReservation> externalReservations) {
         NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discoverObserved(resolved.candidate(), instances, externalReservations)), secretStore);
         if (!plan.canApply()) {
             return Async.failed(new IllegalStateException(plan.issues().stream().filter(NetworkValidationIssue::blocksPersistence).map(NetworkValidationIssue::message).findFirst().orElse("Server attach is blocked")));
@@ -938,12 +931,23 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (!errors.isEmpty()) {
             return Async.failed(new IllegalStateException(errors.getFirst().message()));
         }
-        NetworkMemberRestorePoint restorePoint = attachPrepared.member().isManaged() ? captureRestorePoint(attachPrepared.member(), attachPrepared.prepared()) : null;
-        Map<String, String> context = attachContext(candidate, attachPrepared.member(), attachPrepared.routingGroupId(), restorePoint);
-        return withMutationLock(current.networkId(), () -> jobManager.executePrepared(candidate, attachPrepared.prepared(), instances, NetworkJobType.ATTACH, initiator, context).thenCompose(job -> finishAttach(job, instances, restorePoint)));
+        return withMutationLock(current.networkId(), () -> NetworkPortChecks.requireAvailable(
+                attachPortEndpoints(current, candidate, attachPrepared.member(), instancesById), false).thenCompose(unused -> {
+            NetworkMemberRestorePoint restorePoint = attachPrepared.member().isManaged() ? captureRestorePoint(attachPrepared.member(), attachPrepared.prepared()) : null;
+            Map<String, String> context = attachContext(candidate, attachPrepared.member(), attachPrepared.routingGroupId(), restorePoint);
+            return jobManager.executePrepared(candidate, attachPrepared.prepared(), instances, NetworkJobType.ATTACH, initiator, context)
+                    .thenCompose(job -> finishAttach(job, instances, restorePoint));
+        }));
     }
 
-    private ResolvedAttach resolveAttach(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, NetworkProviderAllocation providerAllocation) {
+    private static List<NetworkPortChecks.Endpoint> attachPortEndpoints(NetworkDefinition current, NetworkDefinition candidate,
+                                                                       NetworkMember added, Map<String, Instance> instances) {
+        return NetworkPortChecks.endpoints(candidate, instances).stream().filter(endpoint ->
+                endpoint.instance().getInstanceId().equals(added.instanceId()) || endpoint.hub() && !current.runtime().enabled())
+                .toList();
+    }
+
+    private synchronized ResolvedAttach resolveAttach(NetworkDefinition network, Instance instance, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int preferredPort, int capacity, boolean resyncEnabled, Collection<Instance> instances, Collection<PortReservation> externalReservations, NetworkProviderAllocation providerAllocation) {
         Objects.requireNonNull(network, "Network is required");
         Objects.requireNonNull(instance, "Instance is required");
         NetworkDefinition current = networks.get(network.networkId());
@@ -1048,7 +1052,16 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                         if (closed) return Async.failed(new IllegalStateException("Network Manager Is Closed"));
                         completed = jobManager.completeBestEffort(job, cleanupMessage);
                     }
-                    return finalizeDissolve(completed, instances).thenApply(ignored -> jobManager.getJob(completed.jobId()).orElseThrow());
+                    return Async.completed(null).thenCompose(ignored -> finalizeDissolve(completed, instances)).handle((ignored, failure) -> {
+                        if (failure == null) return Async.completed(jobManager.getJob(completed.jobId()).orElseThrow());
+                        synchronized (this) {
+                            if (!closed && loadError.isBlank() && jobManager.getLoadError().isBlank() && !networks.containsKey(completed.networkId())
+                                    && !NetworkJobManager.completedFinalization(completed) && jobManager.getJob(completed.jobId()).filter(completed::equals).isPresent()) {
+                                return Async.<NetworkJob>failed(new NetworkDissolvePending(failure));
+                            }
+                        }
+                        return Async.<NetworkJob>failed(failure);
+                    }).thenCompose(result -> result);
                 });
             });
         });
@@ -1232,7 +1245,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             return Async.failed(new IllegalStateException(blocking.getFirst().message()));
         }
         Map<String, Instance> instancesById = indexInstances(instances);
-        return ensureRuntimePlugins(current, instancesById).thenCompose(unused -> configurationTransaction.prepare(plan, instances)).thenCompose(prepared -> {
+        return NetworkPortChecks.requireAvailable(current, instancesById, true)
+                .thenCompose(unused -> ensureRuntimePlugins(current, instancesById))
+                .thenCompose(unused -> configurationTransaction.prepare(plan, instances)).thenCompose(prepared -> {
             List<NetworkJobDocument> changes = configurationTransaction.describe(prepared, current, instances).stream().filter(NetworkJobDocument::changed).toList();
             if (changes.isEmpty()) {
                 return Async.completed(null);
@@ -1593,7 +1608,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         validateProviderAllocations(candidate, instances, providerAllocations);
         return withMutationLock(candidate.networkId(), () -> {
             NetworkReconciliationPlan plan = desiredStatePlanner.plan(DesktopNetworkPlanInput.from(discoverObserved(candidate, instances, externalReservations)), secretStore);
-            return jobManager.resume(jobId, candidate, plan, instances).thenCompose(updated -> updated.status() == NetworkJobStatus.SUCCEEDED
+            return NetworkPortChecks.requireAvailable(candidate, indexInstances(instances), true)
+                    .thenCompose(unused -> jobManager.resume(jobId, candidate, plan, instances)).thenCompose(updated -> updated.status() == NetworkJobStatus.SUCCEEDED
                     || updated.status() == NetworkJobStatus.RUNNING && "true".equals(updated.context().get("creationConfigurationApplied"))
                     ? finishCreation(updated, instances, null) : Async.completed(updated));
         });
@@ -2649,7 +2665,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
     }
 
-    private NetworkDefinition buildCreationCandidate(NetworkCreationRequest request, Collection<Instance> instances, Collection<PortReservation> externalReservations, String secretReference, Map<String, NetworkProviderAllocation> providerAllocations) {
+    private synchronized NetworkDefinition buildCreationCandidate(NetworkCreationRequest request, Collection<Instance> instances, Collection<PortReservation> externalReservations, String secretReference, Map<String, NetworkProviderAllocation> providerAllocations) {
         if (request.name().isBlank()) {
             throw new IllegalArgumentException("Network Name Is Required");
         }

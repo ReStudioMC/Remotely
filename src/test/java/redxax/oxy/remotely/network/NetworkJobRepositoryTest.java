@@ -9,6 +9,7 @@ import restudio.rescreen.platform.TaskScheduler;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +66,29 @@ class NetworkJobRepositoryTest {
         assertEquals(NetworkJobType.ROTATE_SECRET, loaded.type());
         assertEquals("new-reference", loaded.context().get("newSecretReference"));
         assertFalse(Files.readString(repository.getDirectory().resolve(job.jobId() + ".json")).contains("generated-secret-value"));
+    }
+
+    @Test
+    void persistsExactSshFinalizationIdentityWithUnsetCredentials() {
+        NetworkDefinition network = NetworkValidatorTest.validNetwork();
+        NetworkReconciliationPlan plan = new NetworkReconciliationPlan("", network.networkId(), network.revision(), 0, List.of(), List.of());
+        NetworkJob job = NetworkJob.create(plan, NetworkJobType.DELETE, "Test", Map.of("operation", "dissolve"))
+                .withStatus(NetworkJobStatus.SUCCEEDED, "Completed");
+        new NetworkJobRepository(directory).save(job);
+        NetworkJobManager manager = new NetworkJobManager(directory, new NetworkConfigurationTransaction());
+
+        Map<String, String> credentials = new LinkedHashMap<>(Map.of("host", "example.invalid"));
+        credentials.put("password", null);
+        var member = new NetworkJobManager.FinalizationMember("server", "/server", "REMOTE", "SSH", credentials, "", "", 0, false, true);
+        var state = new NetworkJobManager.FinalizationState(null, List.of(member));
+        manager.completeFinalization(manager.prepareFinalization(job, state));
+        credentials.remove("password");
+
+        NetworkJobManager reopened = new NetworkJobManager(directory, new NetworkConfigurationTransaction());
+        var changed = new NetworkJobManager.FinalizationMember("server", "/server", "REMOTE", "SSH", credentials, "", "", 0, false, true);
+        assertTrue(member.credentials().containsKey("password"));
+        assertTrue(reopened.prepareFinalization(job, state).completed());
+        assertFalse(reopened.prepareFinalization(job, new NetworkJobManager.FinalizationState(null, List.of(changed))).completed());
     }
 
     @Test

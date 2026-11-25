@@ -118,7 +118,7 @@ public class NetworkDesiredStatePlanner {
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "network.id", "", network.networkId(), false, true, "Set ReSync Hub Network");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "network.node-id", "", network.proxyMember().nodeId(), false, true, "Set ReSync Hub Node");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "network.display-name", "", network.name() + " Proxy", false, true, "Set ReSync Hub Name");
-        add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.bind-host", "", runtime.security() == NetworkTransportSecurity.LOOPBACK ? runtime.hubAddress() : runtime.hubAddress().contains(":") ? "::" : "0.0.0.0", false, true, "Set ReSync Hub Bind");
+        add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.bind-host", "", hubBind(runtime), false, true, "Set ReSync Hub Bind");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.port", "", String.valueOf(runtime.hubPort()), false, true, "Set ReSync Hub Port");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.database", "", "network/network.db", false, true, "Set ReSync Hub Database");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.maximum-frame-bytes", "", "1048576", false, true, "Set ReSync Frame Limit");
@@ -197,15 +197,26 @@ public class NetworkDesiredStatePlanner {
         }
     }
 
+    static String backendBind(NetworkMember proxy, NetworkMember backend, String current) {
+        if (NetworkRuntimePolicy.sharesLoopback(proxy, backend)) return "127.0.0.1";
+        return current.equals("127.0.0.1") || current.equals("::1") || current.equalsIgnoreCase("localhost") ? "" : current;
+    }
+
+    static String hubBind(NetworkRuntimePolicy runtime) {
+        return runtime.security() == NetworkTransportSecurity.LOOPBACK ? runtime.hubAddress()
+                : runtime.hubAddress().contains(":") ? "::" : "0.0.0.0";
+    }
+
     private void planBackend(NetworkDefinition network, NetworkServerDescriptor backend, NetworkMember member, NetworkMember proxyMember, String forwardingSecret, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
         boolean runtimeEnabled = network.runtime().enabled() && member.resyncEnabled();
         add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-port", backend.property("server-port", "25565"), String.valueOf(member.port()), false, true, "Set Backend Port");
         add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "online-mode", backend.property("online-mode", "true"), "false", false, true, "Delegate Authentication To Proxy");
         String bind = backend.property("server-ip", "");
+        String desiredBind = backendBind(proxyMember, member, bind);
         if (NetworkRuntimePolicy.sharesLoopback(proxyMember, member)) {
-            add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-ip", bind, "127.0.0.1", false, true, "Restrict Backend To Loopback");
-        } else if (bind.equals("127.0.0.1") || bind.equals("::1") || bind.equalsIgnoreCase("localhost")) {
-            add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-ip", bind, "", false, true, "Repair Backend Address For Proxy Access");
+            add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-ip", bind, desiredBind, false, true, "Restrict Backend To Loopback");
+        } else if (!bind.equals(desiredBind)) {
+            add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-ip", bind, desiredBind, false, true, "Repair Backend Address For Proxy Access");
         }
         if (network.forwarding().mode() == ForwardingMode.MODERN) {
             planModernForwarding(network, backend, forwardingSecret, mutations, issues);
