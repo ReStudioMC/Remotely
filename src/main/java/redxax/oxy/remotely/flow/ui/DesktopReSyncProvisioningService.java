@@ -9,6 +9,8 @@ import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.feature.NetworkTransferFeature;
+import restudio.rebase.content.jvm.DesktopContentNetwork;
+import restudio.rebase.content.jvm.VerifiedTransfer;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.resource.InstanceResource;
@@ -20,6 +22,7 @@ import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.util.Executors;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -42,20 +45,24 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.jar.JarFile;
+import java.util.zip.ZipException;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 public final class DesktopReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
     private static final String RESYNC_RELEASE_METADATA_URL = "https://restudiomc.net/api/releases/resync/latest?platform=universal";
+    private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
     private static final HttpClient RESYNC_HTTP_CLIENT = HttpClient.newHttpClient();
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
     private final Duration publicationTimeout;
+    private final DesktopContentNetwork content = new DesktopContentNetwork();
     private final SecureRandom secureRandom = new SecureRandom();
     private final Object releaseLock = new Object();
     private ReSyncRelease latestReSyncRelease;
@@ -68,6 +75,11 @@ public final class DesktopReSyncProvisioningService {
 
     private static final class Installation {
         private CompletableFuture<Void> pending;
+    }
+
+    private static final class InvalidJar extends IOException {
+        private InvalidJar(String message) { super(message); }
+        private InvalidJar(String message, Throwable cause) { super(message, cause); }
     }
 
     enum StartupStatus {
@@ -649,8 +661,14 @@ public final class DesktopReSyncProvisioningService {
             Path stage = plugins.resolve(".resync-install-" + UUID.randomUUID());
             ensureDirectory(files, stage);
             Path candidate = stage.resolve("ReSync.jar");
-            transfer.downloadFile("https://restudiomc.net/api/releases/" + release.id() + "/file", candidate, null).get(90, TimeUnit.SECONDS);
-            verifyReSyncJar(instance, files, candidate, checksum);
+            String url = "https://restudiomc.net/api/releases/" + release.id() + "/file";
+            BackendConfig backend = instance.getBackendConfig();
+            if (backend != null && "SSH".equalsIgnoreCase(backend.type) && files instanceof FileSystemProvider.FencedUploads uploads) {
+                stageVerifiedSsh(uploads, stage, url, checksum);
+            } else {
+                awaitTransfer(transfer.downloadFile(url, candidate, null), 90, "ReSync Release Download");
+                verifyReSyncJar(instance, files, candidate, checksum);
+            }
             Path target = plugins.resolve("ReSync.jar");
             InstanceResource installed = findReSyncResource(instance);
             Path original = installed == null || installed.getPath() == null ? target : installed.getPath();
@@ -682,6 +700,62 @@ public final class DesktopReSyncProvisioningService {
                 catch (Exception recovery) { failure.addSuppressed(recovery); }
                 throw failure;
             }
+        }
+    }
+
+    private void stageVerifiedSsh(FileSystemProvider.FencedUploads uploads, Path stage, String url, String checksum) throws Exception {
+        Path jar = Files.createTempDirectory("resync-install-").resolve("ReSync.jar");
+        CompletableFuture<?> active = null;
+        try {
+            CompletableFuture<VerifiedTransfer> download = content.downloadVerified(url, jar, null, null, (bytes, total) -> {
+                if (bytes > MAX_JAR_BYTES) throw new IllegalStateException("ReSync Jar Size Is Invalid");
+            });
+            active = download;
+            VerifiedTransfer verified;
+            try {
+                verified = awaitTransfer(download, 90, "ReSync Release Download");
+            } finally {
+                if (!download.isDone()) content.cancelDownload(download);
+            }
+            if (verified.bytes().length() < 1 || verified.bytes().length() > MAX_JAR_BYTES) throw new IOException("ReSync Jar Size Is Invalid");
+            if (!checksum.equals(verified.bytes().digest("sha256"))) throw new IOException("ReSync Checksum Verification Failed");
+            requireUniversalJar(jar);
+            AtomicBoolean revoked = new AtomicBoolean();
+            CompletableFuture<Void> upload = uploads.upload(List.of(jar), stage, null, () -> {
+                if (revoked.get()) throw new Async.Cancellation();
+                try {
+                    if (!verified.stamp().equals(VerifiedTransfer.witness(jar))) throw new IOException("Verified ReSync Jar Changed");
+                } catch (IOException failure) {
+                    throw new IllegalStateException(failure.getMessage(), failure);
+                }
+            });
+            active = upload;
+            try {
+                awaitTransfer(upload, 120, "ReSync Upload");
+            } finally {
+                if (!upload.isDone()) {
+                    revoked.set(true);
+                    deleteTemporaryJar(jar);
+                }
+            }
+        } finally {
+            if (active == null) deleteTemporaryJar(jar);
+            else active.whenComplete((ignored, failure) -> deleteTemporaryJar(jar));
+        }
+    }
+
+    private <T> T awaitTransfer(CompletableFuture<T> operation, int seconds, String action) throws Exception {
+        try {
+            return operation.get(seconds, TimeUnit.SECONDS);
+        } catch (TimeoutException failure) {
+            throw new IOException(action + " Timed Out", failure);
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+            String message = safeText(cause.getMessage());
+            throw new IOException(action + " Failed" + (message.isBlank() ? "" : ": " + message), cause);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw failure;
         }
     }
 
@@ -718,7 +792,7 @@ public final class DesktopReSyncProvisioningService {
             try {
                 verifyReSyncJar(instance, files, target, journal.getProperty("checksum", ""));
                 admitted = true;
-            } catch (Exception failure) {
+            } catch (InvalidJar failure) {
                 if (!backupExists && !Boolean.TRUE.equals(files.exists(stage.resolve("ReSync.jar")).get(10, TimeUnit.SECONDS))) throw failure;
             }
         }
@@ -732,15 +806,18 @@ public final class DesktopReSyncProvisioningService {
 
     private void verifyReSyncJar(Instance instance, FileSystemProvider files, Path path, String expected) throws Exception {
         if (!expected.matches("[a-f0-9]{64}")) throw new IOException("Release Checksum Is Missing");
-        Path temporary = null;
+        Path local = path;
+        CompletableFuture<Void> download = null;
+        boolean remote = instance.getBackendConfig() == null || !"LOCAL".equalsIgnoreCase(instance.getBackendConfig().type);
+        if (remote) local = Files.createTempDirectory("resync-verify-").resolve(path.getFileName());
         try {
-            Path local = path;
-            if (instance.getBackendConfig() == null || !"LOCAL".equalsIgnoreCase(instance.getBackendConfig().type)) {
-                temporary = Files.createTempDirectory("resync-verify-");
-                files.download(List.of(path), temporary).get(90, TimeUnit.SECONDS);
-                local = temporary.resolve(path.getFileName());
+            if (remote) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+                download = files.download(List.of(path), local.getParent(), null, () -> System.nanoTime() - deadline >= 0);
+                awaitTransfer(download, 90, "ReSync Verification Download");
             }
-            if (Files.size(local) < 1 || Files.size(local) > 256L * 1024 * 1024) throw new IOException("ReSync Jar Size Is Invalid");
+            long bytes = Files.size(local);
+            if (bytes < 1 || bytes > MAX_JAR_BYTES) throw new InvalidJar("ReSync Jar Size Is Invalid");
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream input = Files.newInputStream(local)) {
                 byte[] buffer = new byte[64 * 1024];
@@ -749,17 +826,32 @@ public final class DesktopReSyncProvisioningService {
             }
             StringBuilder actual = new StringBuilder(64);
             for (byte value : digest.digest()) actual.append(String.format(Locale.ROOT, "%02x", value));
-            if (!expected.contentEquals(actual)) throw new IOException("ReSync Checksum Verification Failed");
-            try (JarFile jar = new JarFile(local.toFile())) {
-                if (jar.getJarEntry("plugin.yml") == null || jar.getJarEntry("velocity-plugin.json") == null) {
-                    throw new IOException("ReSync Universal Jar Is Required");
-                }
-            }
+            if (!expected.contentEquals(actual)) throw new InvalidJar("ReSync Checksum Verification Failed");
+            requireUniversalJar(local);
         } finally {
-            if (temporary != null) {
-                Files.deleteIfExists(temporary.resolve(path.getFileName()));
-                Files.deleteIfExists(temporary);
+            if (remote) {
+                Path temporaryJar = local;
+                if (download == null) deleteTemporaryJar(temporaryJar);
+                else download.whenComplete((ignored, failure) -> deleteTemporaryJar(temporaryJar));
             }
+        }
+    }
+
+    private void requireUniversalJar(Path path) throws IOException {
+        try (JarFile jar = new JarFile(path.toFile())) {
+            if (jar.getJarEntry("plugin.yml") == null || jar.getJarEntry("velocity-plugin.json") == null) {
+                throw new InvalidJar("ReSync Universal Jar Is Required");
+            }
+        } catch (ZipException failure) {
+            throw new InvalidJar("ReSync Jar Could Not Be Opened", failure);
+        }
+    }
+
+    private void deleteTemporaryJar(Path jar) {
+        try {
+            Files.deleteIfExists(jar);
+            Files.deleteIfExists(jar.getParent());
+        } catch (IOException ignored) {
         }
     }
 
