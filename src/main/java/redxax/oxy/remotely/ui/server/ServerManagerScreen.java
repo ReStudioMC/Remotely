@@ -27,6 +27,7 @@ import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.network.NetworkDefinition;
+import redxax.oxy.remotely.network.NetworkDissolvePending;
 import redxax.oxy.remotely.network.NetworkGroupAttachmentTransaction;
 import redxax.oxy.remotely.network.NetworkManager;
 import redxax.oxy.remotely.network.NetworkMember;
@@ -2610,7 +2611,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             ServerScreenHost.AccountIdentity current = host.accountIdentity();
             boolean owned = host == serverHost() && remotelyClient.getApiClient() == api && account.authenticated() == current.authenticated()
                     && (!account.authenticated() || compatibleAccountHydration(account, current));
-            if (owned && throwable == null) invalidateNetwork(network.id());
+            if (owned && (throwable == null || throwable instanceof NetworkDissolvePending)) invalidateNetwork(network.id());
             if (generation == callbackGeneration) networkOperationInFlight = false;
             if (!isCurrentCallback(generation)) {
                 return;
@@ -2619,13 +2620,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 notification.update().message("Account Changed").description("Refresh Your Servers To Check The Network").type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                 return;
             }
-            if (throwable != null) {
+            if (throwable instanceof NetworkDissolvePending pending) {
+                notification.update().message("Network Removed").description(pending.getMessage()).cause(pending).type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
+            } else if (throwable != null) {
                 String message = throwable instanceof HostedNetworkClient.OperationFailure ? "Dissolve Failed" : "Dissolve Not Confirmed";
                 notification.update().message(message).description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refreshNetworks();
                 return;
+            } else {
+                notification.update().message("Network Dissolved").description("Servers Restored As Standalone").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
-            notification.update().message("Network Dissolved").description("Servers Restored As Standalone").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             loadServersForAllTabs();
             refreshNetworks();
         }));

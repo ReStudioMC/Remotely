@@ -10,6 +10,7 @@ import redxax.oxy.remotely.util.TextLines;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkEditorConnection;
 import redxax.oxy.remotely.network.NetworkDiscoveryResult;
+import redxax.oxy.remotely.network.NetworkDissolvePending;
 import redxax.oxy.remotely.network.NetworkJob;
 import redxax.oxy.remotely.network.NetworkJobStatus;
 import redxax.oxy.remotely.network.NetworkJobType;
@@ -148,6 +149,7 @@ public class NetworkOverviewScreen extends ReScreen {
     private String serverSearchQuery = "";
     private LifecycleButtonWidget networkPowerButton;
     private boolean applyingNetworkChange;
+    private boolean dissolving;
     private boolean contentReady;
     private long refreshGeneration;
     private boolean sharedChat;
@@ -2060,28 +2062,33 @@ public class NetworkOverviewScreen extends ReScreen {
             return;
         }
         if (!requireNetworkCapability("dissolve")) return;
+        dissolving = true;
+        refreshGeneration++;
         setApplyingNetworkChange(true);
         dissolvePopup.hide();
         Notification notification = operationNotification("Dissolving Network", network.name());
         BooleanSupplier current = provider.mutationAdmission();
         provider.dissolve(networkId).whenComplete((job, throwable) -> ScreenManager.getInstance().execute(() -> {
+            dissolving = false;
             setApplyingNetworkChange(false);
             if (!current.getAsBoolean()) {
                 notification.update().message("Account Changed").description("Refresh Your Servers To Check The Network").type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                 return;
             }
-            if (throwable != null) {
+            if (throwable instanceof NetworkDissolvePending pending) {
+                notification.update().message("Network Removed").description(pending.getMessage()).cause(pending).type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
+            } else if (throwable != null) {
                 String message = throwable instanceof HostedNetworkClient.OperationFailure ? "Dissolve Failed" : "Dissolve Not Confirmed";
                 notification.update().message(message).description(rootMessage(throwable)).cause(throwable).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
-                refresh();
+                refresh(false);
                 return;
-            }
-            if (job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
+            } else if (job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
                 notification.update().message("Network Needs Attention").description(job == null ? "Dissolve job did not finish" : job.message()).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
-                refresh();
+                refresh(false);
                 return;
+            } else {
+                notification.update().message("Network Dissolved").description(network.name()).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
-            notification.update().message("Network Dissolved").description(network.name()).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             ScreenManager.getInstance().goBack(this, parent);
             if (parent instanceof ServerManagerScreen manager) manager.refreshNetworks(provider.inventoryNetworkId(networkId));
         }));
@@ -2405,9 +2412,14 @@ public class NetworkOverviewScreen extends ReScreen {
     }
 
     private void refresh() {
+        refresh(true);
+    }
+
+    private void refresh(boolean reportFailure) {
+        if (dissolving || !networkChangeListenerRegistered) return;
         if (!provider.available()) {
             if (!contentReady) showNetworkStatus("Network Unavailable", "Select To Retry", true);
-            else new Notification("Network Unavailable", Notification.Type.ERROR);
+            else if (reportFailure) new Notification("Network Unavailable", Notification.Type.ERROR);
             return;
         }
         if (!contentReady) showNetworkStatus("Loading Network", "Loading Servers And Settings", false);
@@ -2417,9 +2429,11 @@ public class NetworkOverviewScreen extends ReScreen {
                 return;
             }
             if (throwable != null || state == null || state.network() == null || !networkId.equals(state.network().networkId())) {
-                String message = throwable == null ? "Network Data Is Unavailable" : rootMessage(throwable);
-                if (!contentReady) showNetworkStatus("Network Unavailable", message + ". Select To Retry", true);
-                else Notification.error("Network Refresh Failed", message, throwable);
+                if (!contentReady || reportFailure) {
+                    String message = throwable == null ? "Network Data Is Unavailable" : rootMessage(throwable);
+                    if (!contentReady) showNetworkStatus("Network Unavailable", message + ". Select To Retry", true);
+                    else Notification.error("Network Refresh Failed", message, throwable);
+                }
                 return;
             }
             applyNetworkState(state);
@@ -2498,7 +2512,7 @@ public class NetworkOverviewScreen extends ReScreen {
         if (state != null && state.network() != null && networkId.equals(state.network().networkId())) {
             long generation = serverStateGeneration;
             ScreenManager.getInstance().execute(() -> {
-                if (!networkChangeListenerRegistered || generation != serverStateGeneration) return;
+                if (dissolving || !networkChangeListenerRegistered || generation != serverStateGeneration) return;
                 if (contentReady && state.network().revision() < network.revision()) return;
                 refreshGeneration++;
                 applyNetworkState(state);
