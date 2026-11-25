@@ -1132,6 +1132,7 @@ private fun shouldDropNestedJarEntry(jar: File, name: String): Boolean {
 
 private fun isRebaseEmbeddedTerminalLibrary(name: String): Boolean {
     return name.startsWith("com/pty4j/")
+            || name.startsWith("resources/com/pty4j/native/")
             || name.startsWith("com/jediterm/")
             || name.startsWith("org/jetbrains/jediterm/")
 }
