@@ -892,8 +892,12 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             if (closed || requestGeneration != generation || !creating || !Objects.equals(account, accountKey())) return;
             notification.update().message(progressTitle(status)).description(progressDescription(networkName, status)).commit();
         });
+        Consumer<ServerScreenHost.InstallationProgress> standaloneProgress = status -> ScreenManager.getInstance().execute(() -> {
+            if (closed || requestGeneration != generation || !creating || !Objects.equals(account, accountKey())) return;
+            notification.update().message(status.message()).description(networkName).progress(status.percent(), 100).commit();
+        });
         try {
-            request = hosted == null ? host.createNetwork(plan, progress) : host.resumeHostedNetwork(progress);
+            request = hosted == null ? host.createNetwork(plan, progress, standaloneProgress) : host.resumeHostedNetwork(progress);
         } catch (RuntimeException error) {
             request = Async.failed(error);
         }
@@ -908,9 +912,12 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 return;
             }
             HostedNetworkClient.OperationFailure operation = operationFailure(error);
-            ServerScreenHost.NetworkCreationFailure localFailure = creationFailure(error);
+            ServerScreenHost.NetworkCreationFailure localFailure = ServerScreenHost.NetworkCreationFailure.find(error);
             if (error == null) {
                 notification.update().message("Network Created").description(networkName).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
+            } else if (localFailure != null) {
+                notification.update().message("Network Created With A Warning").description(localFailure.getMessage()).cause(error)
+                    .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
             } else {
                 notification.update().message(operation == null ? hostedCreation ? "Network Progress Unavailable" : "Network Creation Failed" : "Network Needs Recovery")
                     .description(rootMessage(error)).cause(error).type(operation == null ? Notification.Type.ERROR : Notification.Type.WARN)
@@ -933,8 +940,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 if (localFailure != null) {
                     recoveryNetworkId = localFailure.networkId();
                     createdHosted = false;
-                } else if (operation == null) fail(rootMessage(error), error);
-                else {
+                } else if (operation != null) {
                     recoveryNetworkId = host.hostedNetworkViewId(operation.status().networkId());
                     createdHosted = true;
                 }
@@ -985,7 +991,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     }
 
     private void openCreatedNetwork(String proxyId) {
-        if (createdHosted) {
+        if (createdHosted || proxyId.equals(recoveryNetworkId)) {
             host.openNetworkSettings(parent, proxyId);
             return;
         }
@@ -1267,13 +1273,6 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private static HostedNetworkClient.OperationFailure operationFailure(Throwable error) {
         for (Throwable current = error; current != null; current = current.getCause()) {
             if (current instanceof HostedNetworkClient.OperationFailure operation) return operation;
-        }
-        return null;
-    }
-
-    private static ServerScreenHost.NetworkCreationFailure creationFailure(Throwable error) {
-        for (Throwable current = error; current != null; current = current.getCause()) {
-            if (current instanceof ServerScreenHost.NetworkCreationFailure failure) return failure;
         }
         return null;
     }

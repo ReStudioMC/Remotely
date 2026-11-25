@@ -3595,12 +3595,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             List<Instance> instances = Rebase.get().getInstanceManager().getAllInstances().stream().filter(Objects::nonNull).toList();
             Map<String, Instance> instancesById = instances.stream().collect(Collectors.toMap(Instance::getInstanceId, instance -> instance,
                 (first, ignored) -> first, LinkedHashMap::new));
-            Set<String> names = instances.stream()
-                .map(Instance::getName)
-                .filter(Objects::nonNull)
-                .map(name -> name.trim().toLowerCase(Locale.ROOT))
-                .collect(Collectors.toCollection(LinkedHashSet::new));
             Set<Path> paths = new LinkedHashSet<>();
+            Map<String, Set<String>> remoteFolders = new LinkedHashMap<>();
             for (NetworkCreationPlan.Server server : plan.servers()) {
                 if (server.existing()) {
                     Instance existing = instancesById.get(server.existingId());
@@ -3633,13 +3629,16 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (template == null) return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
                 if (server.proxy() && !isVelocityProxy(template)) return Async.failed(new IllegalArgumentException("The Proxy Must Use Velocity"));
                 if (!server.proxy() && template.isProxyServer()) return Async.failed(new IllegalArgumentException("Backends Must Use Minecraft Server Software"));
-                String name = template.getName() == null ? "" : template.getName().trim();
-                if (name.isBlank()) return Async.failed(new IllegalArgumentException("Every New Server Needs A Name"));
-                if (!validServerName(name)) return Async.failed(new IllegalArgumentException("Server Names Cannot Contain File Path Characters"));
-                if (!names.add(name.toLowerCase(Locale.ROOT))) return Async.failed(new IllegalArgumentException("Server Names Must Be Unique"));
+                String name = template.getName();
+                if (name == null || name.isBlank()) return Async.failed(new IllegalArgumentException("Every New Server Needs A Name"));
+                if (!ControllerProducts.validInstanceLeaf(name)) return Async.failed(new IllegalArgumentException("Server Name Is Not A Valid Folder Name"));
                 if (server.host() != null) {
-                    if (server.host().panel() || !"SSH".equalsIgnoreCase(server.host().type()) || findHost(server.host()) == null) {
+                    RemoteHost target = findHost(server.host());
+                    if (server.host().panel() || !"SSH".equalsIgnoreCase(server.host().type()) || target == null) {
                         return Async.failed(new IllegalArgumentException("Choose A Connected SSH Host Or Import An Existing Panel Server"));
+                    }
+                    if (!remoteFolders.computeIfAbsent(target.hostId, ignored -> new LinkedHashSet<>()).add(name)) {
+                        return Async.failed(new IllegalArgumentException("Two New Servers Use The Same Folder On " + server.host().name() + " (" + name + ")"));
                     }
                     continue;
                 }
@@ -3650,7 +3649,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     return Async.failed(new IllegalArgumentException("Server Name Must Describe One Folder"));
                 }
                 if (!paths.add(target)) {
-                    return Async.failed(new IllegalArgumentException("New Servers Must Use Different Folders"));
+                    return Async.failed(new IllegalArgumentException("Two New Servers Use The Same Folder (" + target + ")"));
                 }
             }
             return Async.completed(null);
@@ -3797,6 +3796,13 @@ public final class DesktopServerHost implements ServerScreenHost {
     public Async<Void> createNetwork(String name, String proxyId, int entryPort, List<NetworkCreationMember> members,
                                      boolean installReSync, boolean firewallVerified, AddressSpec reProxyAddress, String requestId,
                                      BooleanSupplier admitted) {
+        return createNetwork(name, proxyId, entryPort, members, installReSync, firewallVerified, reProxyAddress, requestId, admitted, null);
+    }
+
+    @Override
+    public Async<Void> createNetwork(String name, String proxyId, int entryPort, List<NetworkCreationMember> members,
+                                     boolean installReSync, boolean firewallVerified, AddressSpec reProxyAddress, String requestId,
+                                     BooleanSupplier admitted, Consumer<InstallationProgress> progress) {
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
         if (manager == null) return Async.failed(new IllegalStateException("Network Manager Is Unavailable"));
         List<Instance> instances = Rebase.get().getInstanceManager().getAllInstances();
@@ -3842,10 +3848,14 @@ public final class DesktopServerHost implements ServerScreenHost {
                         .exceptionallyCompose(failure -> reProxyAddress != null && prepared.candidate().equals(manager.getNetwork(prepared.candidate().networkId()).orElse(null))
                                 ? Async.failed(new NetworkCreationFailure(prepared.candidate().networkId(), failure)) : Async.failed(failure))
                         .whenComplete((job, failure) -> manager.discardPreparedCreation(prepared)))
-                .thenCompose(job -> completeNetworkCreation(manager, instances, job))
-                .thenCompose(ignored -> reSyncTargets.isEmpty() ? Async.completed(null)
-                        : installReSync(reSyncTargets.stream().distinct().toList()).exceptionallyCompose(failure ->
-                                Async.failed(new IllegalStateException("Network Created. ReSync Installation Needs Recovery", failure))));
+                .thenCompose(job -> completeNetworkCreation(manager, instances, job).thenCompose(ignored -> {
+                    if (reSyncTargets.isEmpty()) return Async.completed(null);
+                    if (progress != null) progress.accept(new InstallationProgress("Installing ReSync", -1));
+                    return Async.supply(() -> installReSync(reSyncTargets.stream().distinct().toList()))
+                            .thenCompose(installation -> installation)
+                            .exceptionallyCompose(failure -> Async.failed(new NetworkCreationFailure(job.networkId(),
+                                    "Network Created. ReSync Installation Needs Recovery", failure)));
+                }));
     }
 
     @Override
@@ -4003,10 +4013,6 @@ public final class DesktopServerHost implements ServerScreenHost {
     private Path networkCreationRoot(NetworkCreationPlan.Server server) {
         String location = server == null ? "" : server.location();
         return Path.of(location == null || location.isBlank() ? defaultInstanceLocation() : location).toAbsolutePath().normalize();
-    }
-
-    private static boolean validServerName(String name) {
-        return !name.equals(".") && !name.equals("..") && name.chars().noneMatch(character -> character < 32 || "<>:\"/\\|?*".indexOf(character) >= 0);
     }
 
     private static Async<Void> renameNetwork(DesktopNetworkManager manager, NetworkDefinition network, String requestedName, List<Instance> instances) {
@@ -6366,12 +6372,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private static RemoteHost findHost(ServerScreenHost.HostView view) {
-        if (view == null) {
-            return null;
-        }
+        if (view == null || view.id().isBlank()) return null;
         try {
-            return Rebase.get().getInstanceManager().getRemoteHosts().stream().filter(Objects::nonNull)
-                    .filter(host -> Objects.equals(view.id(), host.hostId) || Objects.equals(view.name(), host.name)).findFirst().orElse(null);
+            return findHostById(Rebase.get().getInstanceManager(), view.id());
         } catch (RuntimeException exception) {
             return null;
         }

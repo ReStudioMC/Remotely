@@ -1244,6 +1244,12 @@ public interface ServerScreenHost {
         return createNetwork(name, proxyId, entryPort, backends, installReSync, firewallVerified, reProxyAddress, requestId);
     }
 
+    default Async<Void> createNetwork(String name, String proxyId, int entryPort, List<NetworkCreationMember> backends,
+                                     boolean installReSync, boolean firewallVerified, AddressSpec reProxyAddress, String requestId,
+                                     BooleanSupplier admitted, Consumer<InstallationProgress> progress) {
+        return createNetwork(name, proxyId, entryPort, backends, installReSync, firewallVerified, reProxyAddress, requestId, admitted);
+    }
+
     default BooleanSupplier networkCreationAdmission(NetworkCreationPlan plan) {
         return () -> true;
     }
@@ -1252,12 +1258,23 @@ public interface ServerScreenHost {
         private final String networkId;
 
         public NetworkCreationFailure(String networkId, Throwable cause) {
-            super("Network Created. Its Address Needs Recovery. Open The Network To Continue", cause);
+            this(networkId, "Network Created. Its Address Needs Recovery. Open The Network To Continue", cause);
+        }
+
+        public NetworkCreationFailure(String networkId, String message, Throwable cause) {
+            super(message, cause);
             this.networkId = Objects.requireNonNull(networkId, "Network Identity Is Required");
         }
 
         public String networkId() {
             return networkId;
+        }
+
+        public static NetworkCreationFailure find(Throwable error) {
+            for (Throwable current = error; current != null; current = current.getCause()) {
+                if (current instanceof NetworkCreationFailure failure) return failure;
+            }
+            return null;
         }
     }
 
@@ -1310,9 +1327,19 @@ public interface ServerScreenHost {
         return plan.hosted() ? createHostedNetwork(plan, progress) : createNetwork(plan);
     }
 
+    default Async<String> createNetwork(NetworkCreationPlan plan, Consumer<NetworkOperationStatus> hostedProgress,
+                                        Consumer<InstallationProgress> standaloneProgress) {
+        Objects.requireNonNull(plan, "Network Creation Plan Is Required");
+        return plan.hosted() ? createNetwork(plan, hostedProgress) : createStandaloneNetwork(plan, standaloneProgress);
+    }
+
     default Async<String> createNetwork(NetworkCreationPlan plan) {
         Objects.requireNonNull(plan, "Network creation plan is required");
-        if (plan.hosted()) return createHostedNetwork(plan);
+        return plan.hosted() ? createHostedNetwork(plan) : createStandaloneNetwork(plan, null);
+    }
+
+    private Async<String> createStandaloneNetwork(NetworkCreationPlan plan, Consumer<InstallationProgress> progress) {
+        reportNetworkProgress(progress, "Checking Network", -1);
         if (plan.reProxyAddress() != null && !reProxyCreationAvailability(
                 plan.servers().stream().filter(NetworkCreationPlan.Server::proxy).findFirst().map(NetworkCreationPlan.Server::host).orElse(null)).available()) {
             return Async.failed(new UnsupportedOperationException("Choose A Local Proxy To Create A ReProxy Address"));
@@ -1352,11 +1379,17 @@ public interface ServerScreenHost {
             if (server.existing()) continue;
             creation = creation.thenCompose(ignored -> {
                 if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
-                return createNetworkServer(server).thenCompose(value -> {
+                String name = progress == null ? null : configurationTarget(server.template()).name();
+                String member = name == null || name.isBlank() ? server.proxy() ? "Proxy" : "Backend" : name;
+                reportNetworkProgress(progress, "Creating " + member, -1);
+                Consumer<InstallationProgress> installing = progress == null ? null : step ->
+                        reportNetworkProgress(progress, member + " • " + step.message(), step.percent());
+                return createNetworkServer(server, installing).thenCompose(value -> {
                     if (value == null) return Async.failed(new IllegalStateException("Created Server Is Unavailable"));
                     resolved.put(server, value);
                     try {
                         if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
+                        reportNetworkProgress(progress, "Preparing " + member, -1);
                         return Objects.requireNonNull(finishCreatedNetworkServer(server, value), "Server configuration save result is required");
                     } catch (RuntimeException error) {
                         return Async.failed(error);
@@ -1366,16 +1399,28 @@ public interface ServerScreenHost {
         }
         Async<String> transaction = creation.thenCompose(ignored -> {
             if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            reportNetworkProgress(progress, "Configuring Network", -1);
             String proxyId = networkServerId(proxies.getFirst(), resolved);
             List<NetworkCreationMember> members = backends.stream().map(server -> new NetworkCreationMember(
                 networkServerId(server, resolved), server.route(), server.role(), server.address(), server.preferredPort(), server.capacity(),
                 server.reSync(), server.management())).toList();
+            Consumer<InstallationProgress> publishing = progress == null ? null : step ->
+                    reportNetworkProgress(progress, step.message(), step.percent());
             return createNetwork(plan.name(), proxyId, plan.entryPort(), members, proxies.getFirst().reSync(), plan.firewallVerified(),
-                    plan.reProxyAddress(), plan.requestId().toString(), admitted)
+                    plan.reProxyAddress(), plan.requestId().toString(), admitted, publishing)
                 .thenApply(completed -> proxyId);
         });
-        return transaction.exceptionallyCompose(failure -> failure instanceof NetworkCreationFailure ? Async.failed(failure)
-                : rollbackNetworkServers(resolved, failure).thenCompose(ignored -> Async.failed(failure)));
+        return transaction.exceptionallyCompose(failure -> {
+            if (NetworkCreationFailure.find(failure) != null) return Async.failed(failure);
+            if (!resolved.isEmpty()) reportNetworkProgress(progress, "Restoring Network", -1);
+            return rollbackNetworkServers(resolved, failure).thenCompose(ignored -> Async.failed(failure));
+        });
+    }
+
+    private static void reportNetworkProgress(Consumer<InstallationProgress> progress, String message, int percent) {
+        if (progress == null) return;
+        try { progress.accept(new InstallationProgress(message, percent)); }
+        catch (RuntimeException ignored) { }
     }
 
     default Async<Void> validateNetworkCreationPlan(NetworkCreationPlan plan) {
@@ -1396,6 +1441,10 @@ public interface ServerScreenHost {
             .thenCompose(value -> prepareCreatedNetworkServer(value).thenApply(ignored -> value))
             .exceptionallyCompose(failure -> rollbackPartialNetworkServer(server, failure)
             .thenCompose(ignored -> Async.failed(failure)));
+    }
+
+    default Async<Object> createNetworkServer(NetworkCreationPlan.Server server, Consumer<InstallationProgress> progress) {
+        return createNetworkServer(server);
     }
 
     default Async<Void> prepareCreatedNetworkServer(Object server) {

@@ -141,6 +141,18 @@ class NetworkCreationFlowTest {
     }
 
     @Test
+    void preservesCreatedMembersWhenSetupFailsAfterCommit() {
+        Fixture fixture = new Fixture();
+        fixture.networkFailure = new ServerScreenHost.NetworkCreationFailure("network", "Network Created. ReSync Installation Needs Recovery",
+                new IllegalStateException("ReSync Installation Failed"));
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> fixture.host.createNetwork(fixture.plan(false)).join());
+
+        assertEquals("network", ServerScreenHost.NetworkCreationFailure.find(failure).networkId());
+        assertEquals(List.of("create:proxy", "save:proxy", "create:backend", "save:backend", "network:proxy:backend"), fixture.events);
+    }
+
+    @Test
     void saveFailureAlsoRemovesTheServerThatCouldNotBeConfigured() {
         Fixture fixture = new Fixture();
         fixture.failSave = "backend";
