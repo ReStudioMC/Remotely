@@ -6,31 +6,23 @@ import restudio.rebase.backend.RemoteFileSystemProvider.TransferTask;
 import restudio.rebase.backend.TransferSink;
 import restudio.rebase.backend.TransferSource;
 import restudio.rebase.backend.impl.ReStudioBackend;
+import restudio.rebase.content.jvm.TreeArchive;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmFileAccess;
 import restudio.rebase.resource.ServerImportSource.ArchiveUnavailable;
 import restudio.rescreen.platform.Async;
 
-import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.Locale;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.zip.Deflater;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 final class ReactorImportArchive implements ImportArchive {
-    private static final Set<String> COMPRESSED = Set.of("jar", "zip", "gz", "bz2", "xz", "zst", "7z", "rar", "lz4", "png", "jpg", "jpeg", "webp", "ogg", "mp3", "mp4");
-    private static final int BUFFER_BYTES = 64 * 1024;
     private final Function<RemoteFileSystemProvider, ReStudioBackend> resolveBackend;
     private final long sourceBytes;
     private final Supplier<Async<Void>> beforeUpload;
@@ -38,15 +30,8 @@ final class ReactorImportArchive implements ImportArchive {
     private final UUID attempt = UUID.randomUUID();
     private Path stage;
     private Path file;
-    private ZipOutputStream zip;
+    private TreeArchive.Writer archive;
     private volatile RemoteFileSystemProvider destination;
-
-    private static final class ArchiveOutput extends ZipOutputStream {
-        private ArchiveOutput(OutputStream output) {
-            super(new BufferedOutputStream(output, BUFFER_BYTES));
-            buf = new byte[BUFFER_BYTES];
-        }
-    }
 
     ReactorImportArchive(Function<RemoteFileSystemProvider, ReStudioBackend> resolveBackend, long sourceBytes, Supplier<Async<Void>> beforeUpload, Runnable extracting) {
         this.resolveBackend = resolveBackend;
@@ -63,20 +48,15 @@ final class ReactorImportArchive implements ImportArchive {
     @Override
     public Async<TransferSink> entry(String relative, long bytes) {
         return JvmAsyncBridge.fromFuture(JvmFileAccess.work(() -> {
-            if (zip == null) open();
-            int dot = relative.lastIndexOf('.');
-            boolean compressed = dot >= 0 && COMPRESSED.contains(relative.substring(dot + 1).toLowerCase(Locale.ROOT));
-            zip.setLevel(compressed ? Deflater.NO_COMPRESSION : Deflater.BEST_SPEED);
-            ZipEntry entry = new ZipEntry(relative);
-            entry.setSize(bytes);
-            zip.putNextEntry(entry);
+            if (archive == null) open();
+            OutputStream output = archive.entry(relative, bytes);
             return new TransferSink() {
                 @Override public String name() { return relative; }
 
                 @Override
                 public Async<Void> write(TransferSource.Chunk chunk) {
                     return JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
-                        if (chunk.size() > 0) zip.write(chunk.bytes());
+                        if (chunk.size() > 0) output.write(chunk.bytes());
                         return null;
                     }));
                 }
@@ -84,7 +64,7 @@ final class ReactorImportArchive implements ImportArchive {
                 @Override
                 public Async<Void> close() {
                     return JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
-                        zip.closeEntry();
+                        output.close();
                         return null;
                     }));
                 }
@@ -103,7 +83,7 @@ final class ReactorImportArchive implements ImportArchive {
                 throw new ArchiveUnavailable("This Device Has Insufficient Room To Prepare An Import Archive");
             }
             file = stage.resolve("server.zip");
-            zip = new ArchiveOutput(Files.newOutputStream(file, StandardOpenOption.CREATE_NEW));
+            archive = TreeArchive.open(file);
         } catch (IOException failure) {
             throw new ArchiveUnavailable("This Device Could Not Prepare An Import Archive", failure);
         }
@@ -118,7 +98,7 @@ final class ReactorImportArchive implements ImportArchive {
         };
         Async<Void> result = JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
             check.run();
-            finishZip();
+            if (archive != null) archive.finish();
             return null;
         })).thenCompose(ignored -> {
             check.run();
@@ -133,17 +113,12 @@ final class ReactorImportArchive implements ImportArchive {
         return new TransferTask(result, () -> cancelled.set(true));
     }
 
-    private void finishZip() throws IOException {
-        if (zip == null) return;
-        ZipOutputStream opened = zip;
-        zip = null;
-        opened.close();
-    }
-
     @Override
     public Async<Void> close() {
         return JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
-            try { finishZip(); }
+            try {
+                if (archive != null) archive.close();
+            }
             finally { JvmFileAccess.removeStage(stage); }
             return null;
         }));
