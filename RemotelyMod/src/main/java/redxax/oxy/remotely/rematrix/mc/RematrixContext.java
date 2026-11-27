@@ -2838,9 +2838,7 @@ public final class RematrixContext implements ReContext {
     }
 
     private void drawTooltipOnTop(Runnable draw) {
-        //#if MC >= 1.21.6 || MC >= 26.1
-        graphics.nextStratum();
-        //#endif
+        beginLayer();
         draw.run();
     }
 
@@ -2869,14 +2867,7 @@ public final class RematrixContext implements ReContext {
     }
 
     public void advanceRenderLayer() {
-        //#if MC >= 1.21.6 || MC >= 26.1
-        graphics.nextStratum();
-        //#elseif MC >= 1.20.1
-        //$$ graphics.flush();
-        //$$ matrices.translate(0, 0, 1000.0f);
-        //#else
-        //$$ matrices.translate(0, 0, 1000.0f);
-        //#endif
+        if (!beginLayer()) matrices.translate(0, 0, 1000.0f);
     }
 
     private boolean applyScissor(float[] scissor) {

@@ -10,6 +10,7 @@ displayName="${mod_name}"
 authors="RedxAx"
 description="${mod_description}"
 logoFile="assets/Remotely.png"
+clientSideOnly=true
 
 [[dependencies.${mod_id}]]
 modId="forge"

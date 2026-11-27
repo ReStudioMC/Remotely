@@ -46,6 +46,7 @@ import java.util.jar.Manifest
 
 private const val MODRINTH_PUBLISH_ATTEMPTS = 3
 private const val MODRINTH_RETRY_DELAY_MILLIS = 15_000L
+private const val REBASE_JAR = "Rebase-1.0-SNAPSHOT.jar"
 
 class RemotelyModCommonPlugin : Plugin<Project> {
     override fun apply(project: Project) {
@@ -264,7 +265,6 @@ private fun Project.configureSharedConfigurations() {
     if (loader() == "neoforge") {
         listOf("bundledTransitives", "nestedRuntimeJars").forEach { configurationName ->
             configurations.getByName(configurationName).apply {
-                exclude(mapOf("group" to "org.jetbrains.kotlin", "module" to "kotlin-stdlib"))
                 exclude(mapOf("group" to "org.jetbrains.kotlin", "module" to "kotlin-stdlib-jdk7"))
                 exclude(mapOf("group" to "org.jetbrains.kotlin", "module" to "kotlin-stdlib-jdk8"))
             }
@@ -346,8 +346,10 @@ private fun Project.configureSharedDependencies() {
 
     bundledFile(remotelyAppJar, remotelyAppNested)
     bundledFile(networkCoreJar)
-    bundledFile(remotelySnakeYamlJar)
-    bundledFile(rescreenJsoupJar)
+    if (!isNeoForge) {
+        bundledFile(remotelySnakeYamlJar)
+        bundledFile(rescreenJsoupJar)
+    }
     bundled("dev.restudio:rescreen:1.0")
     bundled("dev.restudio:remodel:1.0.0")
     bundled("dev.restudio:rebase:1.0-SNAPSHOT")
@@ -905,9 +907,9 @@ private fun injectNestedJars(archive: File, loader: String, modVersion: String, 
     val nestedRoot = if (loader == "neoforge") "META-INF/jarjar" else "META-INF/jars"
     val temp = archive.resolveSibling("${archive.name}.tmp")
     val written = linkedSetOf<String>()
-    val outerPackages = linkedSetOf<String>()
-    val fabricOuterJars = if (loader == "fabric") jars.filter(::isReStudioNestedJar) else emptyList()
-    val injectedJars = if (loader == "fabric") jars.filterNot(::isReStudioNestedJar) else jars
+    val outerRuntimeJars = jars.filter { isOuterRuntimeJar(it, loader) }
+    val rebaseAccess = jars.singleOrNull { isRebaseAccessJar(it, loader) }
+    val injectedJars = jars - (outerRuntimeJars.toSet() + listOfNotNull(rebaseAccess))
     ZipInputStream(archive.inputStream().buffered()).use { input ->
         ZipOutputStream(temp.outputStream().buffered()).use { output ->
             generateSequence { input.nextEntry }.forEach { entry ->
@@ -916,7 +918,6 @@ private fun injectNestedJars(archive: File, loader: String, modVersion: String, 
                     input.closeEntry()
                     return@forEach
                 }
-                classPackage(name)?.let { outerPackages.add(it) }
                 val bytes = input.readBytes()
                 val nextBytes = if (loader == "fabric" && name == "fabric.mod.json") {
                     injectFabricJarMetadata(bytes.toString(Charsets.UTF_8), injectedJars).toByteArray(Charsets.UTF_8)
@@ -926,21 +927,15 @@ private fun injectNestedJars(archive: File, loader: String, modVersion: String, 
                 writeZipEntry(output, entry, name, nextBytes, written)
                 input.closeEntry()
             }
-            if (loader == "fabric") {
-                fabricOuterJars.forEach { jar ->
-                    writeFabricOuterJarEntries(output, jar, written)
-                }
+            outerRuntimeJars.forEach { jar ->
+                writeRuntimeJarEntries(output, jar, written)
             }
-            if (loader == "neoforge") {
-                injectedJars.filter(::isReStudioNestedJar).forEach { jar ->
-                    writeNeoForgeCoalescedClasses(output, jar, outerPackages, written)
-                }
-            }
+            if (loader == "neoforge") verifyNeoForgePackages(injectedJars, written, rebaseAccess)
             writeOuterRemotelyMonoAssets(output, jars, written)
             injectedJars.forEachIndexed { index, jar ->
                 val bytes = when (loader) {
                     "fabric" -> fabricNestedJarBytes(jar, index, modVersion)
-                    "neoforge" -> neoForgeNestedJarBytes(jar, outerPackages)
+                    "neoforge" -> neoForgeNestedJarBytes(jar, rebaseAccess?.takeIf { jar.name == REBASE_JAR })
                     else -> jar.readBytes()
                 }
                 writeZipEntry(output, ZipEntry("$nestedRoot/${jar.name}"), "$nestedRoot/${jar.name}", bytes, written)
@@ -967,25 +962,39 @@ private fun verifyPackagedRuntime(archive: File, loader: String, runtimeJars: Se
             "restudio/reproxy/connector/ReProxyConnector\$Listener.class"
         )
         requiredClasses.removeAll(packagedEntries)
+        if (loader == "neoforge") requiredClasses.add("kotlin/jvm/internal/Intrinsics.class")
+        val requiredRebaseEntries = linkedSetOf<String>()
+        jars.singleOrNull { isRebaseAccessJar(it, loader) }?.let { access ->
+            ZipFile(access).use { source ->
+                source.entries().asSequence()
+                    .filter { !it.isDirectory && isRuntimeJarEntry(access, it.name) }
+                    .mapTo(requiredRebaseEntries) { it.name }
+            }
+        }
         jars.forEach { jar ->
-            if (loader == "fabric" && isReStudioNestedJar(jar)) {
+            if (isRebaseAccessJar(jar, loader)) return@forEach
+            if (isOuterRuntimeJar(jar, loader)) {
                 ZipFile(jar).use { source ->
                     source.entries().asSequence()
-                        .filter { !it.isDirectory && it.name.endsWith(".class") && !shouldDropNestedJarEntry(jar, it.name) }
+                        .filter { !it.isDirectory && (loader == "neoforge" || it.name.endsWith(".class")) && isRuntimeJarEntry(jar, it.name) }
                         .map { it.name }
                         .filterNot(packagedEntries::contains)
                         .forEach(missing::add)
                 }
             } else if ("$nestedRoot/${jar.name}" !in packagedEntries) {
                 missing.add("$nestedRoot/${jar.name}")
-            } else if (requiredClasses.isNotEmpty()) {
+            } else if (requiredClasses.isNotEmpty() || jar.name == REBASE_JAR && requiredRebaseEntries.isNotEmpty()) {
                 val entry = packaged.getEntry("$nestedRoot/${jar.name}")
                 ZipInputStream(packaged.getInputStream(entry)).use { nested ->
-                    generateSequence { nested.nextEntry }.forEach { requiredClasses.remove(it.name) }
+                    generateSequence { nested.nextEntry }.forEach {
+                        requiredClasses.remove(it.name)
+                        if (jar.name == REBASE_JAR) requiredRebaseEntries.remove(it.name)
+                    }
                 }
             }
         }
         missing.addAll(requiredClasses)
+        missing.addAll(requiredRebaseEntries.map { "$REBASE_JAR!/$it" })
         if (missing.isNotEmpty()) {
             val preview = missing.take(20).joinToString(", ")
             val remainder = missing.size - minOf(missing.size, 20)
@@ -995,10 +1004,10 @@ private fun verifyPackagedRuntime(archive: File, loader: String, runtimeJars: Se
     }
 }
 
-private fun writeFabricOuterJarEntries(output: ZipOutputStream, jar: File, written: MutableSet<String>) {
+private fun writeRuntimeJarEntries(output: ZipOutputStream, jar: File, written: MutableSet<String>) {
     ZipInputStream(jar.inputStream().buffered()).use { input ->
         generateSequence { input.nextEntry }.forEach { entry ->
-            if (entry.isDirectory || entry.name == "fabric.mod.json" || entry.name == "META-INF/MANIFEST.MF" || isSignatureEntry(entry.name) || shouldDropNestedJarEntry(jar, entry.name)) {
+            if (entry.isDirectory || !isRuntimeJarEntry(jar, entry.name)) {
                 input.closeEntry()
                 return@forEach
             }
@@ -1007,6 +1016,18 @@ private fun writeFabricOuterJarEntries(output: ZipOutputStream, jar: File, writt
             input.closeEntry()
         }
     }
+}
+
+private fun isOuterRuntimeJar(jar: File, loader: String): Boolean = when (loader) {
+    "fabric" -> isReStudioNestedJar(jar)
+    "neoforge" -> jar.name == "Remotely-App.jar" || jar.name.startsWith("NetworkCore-")
+    else -> false
+}
+
+private fun isRebaseAccessJar(jar: File, loader: String): Boolean = loader == "neoforge" && jar.name == "access-1.0.jar"
+
+private fun isRuntimeJarEntry(jar: File, name: String): Boolean {
+    return name != "fabric.mod.json" && name != "META-INF/MANIFEST.MF" && !isSignatureEntry(name) && !shouldDropNestedJarEntry(jar, name)
 }
 
 private fun writeOuterRemotelyMonoAssets(output: ZipOutputStream, jars: List<File>, written: MutableSet<String>) {
@@ -1063,7 +1084,7 @@ private fun fabricNestedJarBytes(jar: File, index: Int, modVersion: String): Byt
     return outputBytes.toByteArray()
 }
 
-private fun neoForgeNestedJarBytes(jar: File, outerPackages: Set<String>): ByteArray {
+private fun neoForgeNestedJarBytes(jar: File, rebaseAccess: File?): ByteArray {
     val outputBytes = ByteArrayOutputStream()
     val written = linkedSetOf<String>()
     val manifest = ZipFile(jar).use { zip ->
@@ -1076,7 +1097,7 @@ private fun neoForgeNestedJarBytes(jar: File, outerPackages: Set<String>): ByteA
     ZipInputStream(jar.inputStream().buffered()).use { input ->
         ZipOutputStream(outputBytes.buffered()).use { output ->
             generateSequence { input.nextEntry }.forEach { entry ->
-                if (entry.name == "META-INF/MANIFEST.MF" || isSignatureEntry(entry.name) || shouldDropNestedJarEntry(jar, entry.name) || shouldCoalesceNeoForgeClass(jar, entry.name, outerPackages)) {
+                if (entry.name == "META-INF/MANIFEST.MF" || isSignatureEntry(entry.name) || shouldDropNestedJarEntry(jar, entry.name)) {
                     input.closeEntry()
                     return@forEach
                 }
@@ -1084,6 +1105,7 @@ private fun neoForgeNestedJarBytes(jar: File, outerPackages: Set<String>): ByteA
                 writeZipEntry(output, entry, entry.name, bytes, written)
                 input.closeEntry()
             }
+            if (rebaseAccess != null) writeRuntimeJarEntries(output, rebaseAccess, written)
             val manifestBytes = ByteArrayOutputStream()
             manifest.write(manifestBytes)
             writeZipEntry(output, ZipEntry("META-INF/MANIFEST.MF"), "META-INF/MANIFEST.MF", manifestBytes.toByteArray(), written)
@@ -1092,33 +1114,28 @@ private fun neoForgeNestedJarBytes(jar: File, outerPackages: Set<String>): ByteA
     return outputBytes.toByteArray()
 }
 
-private fun writeNeoForgeCoalescedClasses(output: ZipOutputStream, jar: File, outerPackages: Set<String>, written: MutableSet<String>) {
-    ZipInputStream(jar.inputStream().buffered()).use { input ->
-        generateSequence { input.nextEntry }.forEach { entry ->
-            if (!shouldCoalesceNeoForgeClass(jar, entry.name, outerPackages)) {
-                input.closeEntry()
-                return@forEach
-            }
-            val bytes = input.readBytes()
-            writeZipEntry(output, entry, entry.name, bytes, written)
-            input.closeEntry()
+private fun verifyNeoForgePackages(jars: List<File>, outerEntries: Set<String>, rebaseAccess: File?) {
+    val owners = outerEntries.mapNotNull(::classPackage).associateWithTo(hashMapOf()) { "Remotely" }
+    for (jar in jars + listOfNotNull(rebaseAccess)) {
+        val owner = if (jar == rebaseAccess) REBASE_JAR else jar.name
+        ZipFile(jar).use { archive ->
+            archive.entries().asSequence()
+                .map { it.name }
+                .filterNot { shouldDropNestedJarEntry(jar, it) }
+                .mapNotNull(::classPackage)
+                .toSet()
+                .forEach { name ->
+                    val existing = owners.putIfAbsent(name, owner)
+                    if (existing != null && existing != owner) {
+                        throw GradleException("NeoForge split package ${name.replace('/', '.')} in $existing and $owner")
+                    }
+                }
         }
     }
 }
 
-private fun shouldCoalesceNeoForgeClass(jar: File, name: String, outerPackages: Set<String>): Boolean {
-    if (!isReStudioNestedJar(jar)) {
-        return false
-    }
-    val classPackage = classPackage(name) ?: return false
-    if (jar.name == "Remotely-App.jar") {
-        return true
-    }
-    return classPackage in outerPackages
-}
-
 private fun shouldDropNestedJarEntry(jar: File, name: String): Boolean {
-    if (jar.name == "Rebase-1.0-SNAPSHOT.jar" && isRebaseEmbeddedTerminalLibrary(name)) {
+    if (jar.name == REBASE_JAR && isRebaseEmbeddedTerminalLibrary(name)) {
         return true
     }
     if (jar.name == "jediterm-pty-2.69.jar" && isJeditermCorePackage(name)) {
@@ -1163,15 +1180,18 @@ private fun isRemotelyMonoAsset(name: String): Boolean {
 }
 
 private fun classPackage(name: String): String? {
-    if (!name.endsWith(".class") || !name.contains("/")) {
+    val relative = if (name.startsWith("META-INF/versions/")) {
+        name.removePrefix("META-INF/versions/").substringAfter('/', "")
+    } else name
+    if (!relative.endsWith(".class") || !relative.contains("/") || relative.startsWith("META-INF/")) {
         return null
     }
-    return name.substringBeforeLast("/")
+    return relative.substringBeforeLast("/")
 }
 
 private fun isReStudioNestedJar(jar: File): Boolean {
     return jar.name.startsWith("NetworkCore-")
-            || jar.name in setOf("Remotely-App.jar", "ReScreen-1.0.jar", "Remodel-1.0.0.jar", "Rebase-1.0-SNAPSHOT.jar")
+            || jar.name in setOf("Remotely-App.jar", "ReScreen-1.0.jar", "Remodel-1.0.0.jar", REBASE_JAR)
 }
 
 private fun isSignatureEntry(name: String): Boolean {
@@ -1237,7 +1257,7 @@ private fun jarCoordinate(jar: File, modVersion: String): NestedJarCoordinate {
         "Remotely-App.jar" -> NestedJarCoordinate("dev.restudio", "remotely-app", modVersion)
         "ReScreen-1.0.jar" -> NestedJarCoordinate("dev.restudio", "rescreen", "1.0")
         "Remodel-1.0.0.jar" -> NestedJarCoordinate("dev.restudio", "remodel", "1.0.0")
-        "Rebase-1.0-SNAPSHOT.jar" -> NestedJarCoordinate("dev.restudio", "rebase", "1.0-SNAPSHOT")
+        REBASE_JAR -> NestedJarCoordinate("dev.restudio", "rebase", "1.0-SNAPSHOT")
         else -> {
             val name = jar.nameWithoutExtension
             val split = Regex("""^(.+)-([0-9][A-Za-z0-9_.+-]*)$""").matchEntire(name)
@@ -1246,6 +1266,7 @@ private fun jarCoordinate(jar: File, modVersion: String): NestedJarCoordinate {
             val group = when (artifact) {
                 "common-image", "common-io", "common-lang" -> "com.twelvemonkeys.common"
                 "imageio-core", "imageio-metadata", "imageio-webp" -> "com.twelvemonkeys.imageio"
+                "kotlin-stdlib" -> "org.jetbrains.kotlin"
                 else -> "remotely.embedded"
             }
             NestedJarCoordinate(group, artifact, version)
