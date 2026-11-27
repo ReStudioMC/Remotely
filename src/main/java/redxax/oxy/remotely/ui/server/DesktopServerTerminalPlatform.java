@@ -1,7 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.packcontent.DesktopGlyphPreviewAccess;
-import redxax.oxy.remotely.packcontent.GlyphPreviewAccess;
 import redxax.oxy.remotely.packcontent.GlyphPreviewRenderer;
 import redxax.oxy.remotely.packcontent.RemotelyPackContentIntegration;
 import redxax.oxy.remotely.servers.QuickServerSyncManager;
@@ -47,7 +46,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     private final AtomicBoolean localLaunchAllowed = new AtomicBoolean();
     private Consumer<InstanceState> stateListener;
     private Consumer<InstanceOperation> operationListener;
-    private GlyphPreviewRenderer glyphPreviewRenderer;
+    private DesktopGlyphPreviewAccess glyphPreviewAccess;
     private long lastStartRequested;
     private String recoveredStartOperationId = "";
     private String lastFailureNotice = "";
@@ -152,7 +151,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         terminal.setTextDecoration(null);
         stateListener = null;
         operationListener = null;
-        glyphPreviewRenderer = null;
+        if (glyphPreviewAccess != null) glyphPreviewAccess.close();
+        glyphPreviewAccess = null;
         view = null;
     }
 
