@@ -5,20 +5,32 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.localcontrol.LocalServerControllerModels;
+import restudio.rebase.platform.jvm.NativeFileAttributes;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
 
 import java.io.IOException;
-import java.nio.file.FileVisitResult;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileStore;
+import java.nio.file.FileSystemException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -223,7 +235,29 @@ public final class QuickServerSyncManager {
 
     private static void syncDirectoryIncremental(Path source, Path target, Set<String> excludes) throws IOException {
         Files.createDirectories(target);
-        ensureDiskSpace(source, target, excludes);
+        SyncPlan plan = planSync(source, target, excludes);
+        ensureDiskSpace(target, plan.bytes());
+        Set<Path> changedParents = new HashSet<>();
+        for (var deletion : plan.deletes().entrySet()) {
+            Path relative = deletion.getKey();
+            if (deletePlanned(source, target, relative, deletion.getValue(), changedParents.contains(relative))) {
+                changedParents.add(relative.getParent());
+            }
+        }
+        for (SyncEntry entry : plan.entries()) {
+            Path destination = target.resolve(entry.relative());
+            if (entry.directory()) {
+                Files.createDirectories(destination);
+            } else if (plan.deletes().containsKey(entry.relative())) {
+                Files.copy(source.resolve(entry.relative()), destination, StandardCopyOption.COPY_ATTRIBUTES);
+            } else {
+                Files.copy(source.resolve(entry.relative()), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+            }
+        }
+    }
+
+    private static SyncPlan planSync(Path source, Path target, Set<String> excludes) throws IOException {
+        Map<Path, Deletion> deletes = new LinkedHashMap<>();
         try (var stream = Files.walk(target)) {
             for (Path existing : stream.sorted((a, b) -> b.getNameCount() - a.getNameCount()).toList()) {
                 if (existing.equals(target)) {
@@ -234,35 +268,47 @@ public final class QuickServerSyncManager {
                     continue;
                 }
                 Path sourcePath = source.resolve(relative);
-                if (!Files.exists(sourcePath) || typeMismatch(sourcePath, existing)) {
-                    deleteIfEmptyOrFile(existing);
+                if (Files.exists(sourcePath, LinkOption.NOFOLLOW_LINKS) && !typeMismatch(sourcePath, existing)) continue;
+                FileIdentity original = deletionSource(source, relative);
+                FileIdentity destination = fileIdentity(existing);
+                if (destination != null && (original == null || original.directory() != destination.directory())) {
+                    deletes.put(relative, new Deletion(original, destination));
                 }
             }
         }
-        Files.walkFileTree(source, new SimpleFileVisitor<>() {
+        List<SyncEntry> entries = new ArrayList<>();
+        var selection = new SimpleFileVisitor<Path>() {
+            private long bytes;
+
             @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 Path relative = source.relativize(dir);
                 if (!relative.toString().isEmpty() && isExcluded(relative, excludes)) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
-                Files.createDirectories(target.resolve(relative));
+                entries.add(new SyncEntry(relative, true));
                 return FileVisitResult.CONTINUE;
             }
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Path relative = source.relativize(file);
-                if (!isExcluded(relative, excludes) && shouldCopy(file, target.resolve(relative))) {
-                    Files.copy(file, target.resolve(relative), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                if (!isExcluded(relative, excludes)) {
+                    Path destination = target.resolve(relative);
+                    BasicFileAttributes content = attrs.isSymbolicLink() ? Files.readAttributes(file, BasicFileAttributes.class) : attrs;
+                    if (deletes.containsKey(relative) || shouldCopy(file, destination, content)) {
+                        entries.add(new SyncEntry(relative, false));
+                        if (!content.isDirectory()) bytes += content.size();
+                    }
                 }
                 return FileVisitResult.CONTINUE;
             }
-        });
+        };
+        Files.walkFileTree(source, selection);
+        return new SyncPlan(deletes, List.copyOf(entries), selection.bytes);
     }
 
-    private static void ensureDiskSpace(Path source, Path target, Set<String> excludes) throws IOException {
-        long required = requiredCopyBytes(source, target, excludes);
+    private static void ensureDiskSpace(Path target, long required) throws IOException {
         if (required <= 0) {
             return;
         }
@@ -273,40 +319,22 @@ public final class QuickServerSyncManager {
         }
     }
 
-    private static long requiredCopyBytes(Path source, Path target, Set<String> excludes) throws IOException {
-        final long[] total = {0L};
-        Files.walkFileTree(source, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                Path relative = source.relativize(dir);
-                if (!relative.toString().isEmpty() && isExcluded(relative, excludes)) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Path relative = source.relativize(file);
-                if (!isExcluded(relative, excludes) && shouldCopy(file, target.resolve(relative))) {
-                    total[0] += attrs.size();
-                }
-                return FileVisitResult.CONTINUE;
-            }
-        });
-        return total[0];
+    private record SyncPlan(Map<Path, Deletion> deletes, List<SyncEntry> entries, long bytes) {
     }
 
-    private static boolean shouldCopy(Path source, Path target) throws IOException {
+    private record SyncEntry(Path relative, boolean directory) {
+    }
+
+    private static boolean shouldCopy(Path source, Path target, BasicFileAttributes attrs) throws IOException {
         if (!Files.isRegularFile(target)) {
             return true;
         }
-        long sourceSize = Files.size(source);
+        long sourceSize = attrs.size();
         long targetSize = Files.size(target);
         if (sourceSize != targetSize) {
             return true;
         }
-        long sourceTime = Files.getLastModifiedTime(source).toMillis();
+        long sourceTime = attrs.lastModifiedTime().toMillis();
         long targetTime = Files.getLastModifiedTime(target).toMillis();
         if (Math.abs(sourceTime - targetTime) > 1000L) {
             return true;
@@ -348,15 +376,63 @@ public final class QuickServerSyncManager {
         return Files.isDirectory(source) != Files.isDirectory(target);
     }
 
-    private static void deleteIfEmptyOrFile(Path path) throws IOException {
-        if (!Files.isDirectory(path)) {
-            Files.deleteIfExists(path);
-            return;
+    private static boolean deletePlanned(Path source, Path target, Path relative, Deletion expected, boolean removedChild) throws IOException {
+        Path path = target.resolve(relative);
+        if (!Objects.equals(expected.source(), deletionSource(source, relative))) {
+            throw new IOException("World Sync Source Changed Before Deletion: " + relative);
         }
-        try (var children = Files.list(path)) {
-            if (children.findAny().isEmpty()) {
-                Files.deleteIfExists(path);
+        FileIdentity current = fileIdentity(path);
+        if (current == null) return false;
+        if (!expected.target().matches(current, removedChild)) {
+            throw new IOException("World Sync Destination Changed Before Deletion: " + relative);
+        }
+        try {
+            return Files.deleteIfExists(path);
+        } catch (DirectoryNotEmptyException retained) {
+            return false;
+        }
+    }
+
+    private static FileIdentity deletionSource(Path root, Path relative) throws IOException {
+        Path path = root.resolve(relative);
+        try {
+            return fileIdentity(path);
+        } catch (FileSystemException unavailable) {
+            for (Path parent = path.getParent(); parent != null && !parent.equals(root); parent = parent.getParent()) {
+                if (Files.isRegularFile(parent)) return null;
             }
+            throw unavailable;
+        }
+    }
+
+    private static FileIdentity fileIdentity(Path path) throws IOException {
+        try {
+            if (path.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+                Map<String, Object> attributes = Files.readAttributes(path,
+                        "unix:dev,ino,creationTime,lastModifiedTime,ctime,size,isDirectory,isSymbolicLink", LinkOption.NOFOLLOW_LINKS);
+                return new FileIdentity(attributes.get("dev") + ":" + attributes.get("ino"),
+                        (FileTime) attributes.get("creationTime"), (FileTime) attributes.get("lastModifiedTime"),
+                        (FileTime) attributes.get("ctime"), (Long) attributes.get("size"),
+                        (Boolean) attributes.get("isDirectory"), (Boolean) attributes.get("isSymbolicLink"));
+            }
+            BasicFileAttributes basic = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            BasicFileAttributes attributes = basic.isSymbolicLink() ? basic : NativeFileAttributes.read(path);
+            return new FileIdentity(attributes.fileKey(), attributes.creationTime(), attributes.lastModifiedTime(),
+                    NativeFileAttributes.changed(attributes), attributes.size(), attributes.isDirectory(), attributes.isSymbolicLink());
+        } catch (NoSuchFileException absent) {
+            return null;
+        }
+    }
+
+    private record Deletion(FileIdentity source, FileIdentity target) { }
+
+    private record FileIdentity(Object key, FileTime created, FileTime modified, FileTime changed, long size,
+                                boolean directory, boolean symlink) {
+        private boolean matches(FileIdentity current, boolean removedChild) {
+            if (directory && removedChild) {
+                return key != null && current.directory() && key.equals(current.key()) && created.equals(current.created());
+            }
+            return equals(current);
         }
     }
 
