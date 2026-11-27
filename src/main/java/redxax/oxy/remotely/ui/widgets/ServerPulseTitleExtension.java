@@ -28,6 +28,7 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.TextRenderer;
@@ -89,7 +90,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private final Map<UUID, Long> playerFaceRetryAt = BrowserSafeState.map();
     private final Set<UUID> requestedPlayerFaces = BrowserSafeState.set();
     private final Map<String, PlayerSubscription> subscriptions = new HashMap<>();
-    private final ServerPlayerEvents playerEvents = new ServerPlayerEvents(this::playerScope, this::usesNetworkPlayerEvents, this::updateSnapshotPlayers, event -> {});
+    private final ServerPlayerEvents playerEvents = new ServerPlayerEvents(this::playerScope, this::usesNetworkPlayerEvents, this::updateSnapshotPlayers, event -> invalidatePaint());
+    private final Runnable refreshPresentation = this::scheduleRefresh;
     private Consumer<NetworkEvent> networkEventListener;
     private long networkGeneration;
     private final Map<String, MountableButtonWidget> rows = new LinkedHashMap<>();
@@ -97,7 +99,9 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private volatile List<ServerSnapshot> snapshots = List.of();
     private volatile boolean closed;
     private long playerSubscriptionGeneration;
-    private volatile long nextRefreshAt;
+    private TaskScheduler.ScheduledTask refreshTimer;
+    private Object refreshScope;
+    private boolean watchingRefresh;
     private volatile long nextDiscoveryAt;
     private DesktopNetworkManager networkManager;
     private boolean expandedContentVisible;
@@ -146,7 +150,15 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     public void tick() {
         if (closed) return;
         bindNetworkEvents();
-        Event event = currentEvents(System.currentTimeMillis()).stream().findFirst().orElse(null);
+        if (!watchingRefresh) {
+            watchingRefresh = true;
+            ScreenManager.getInstance().addPresentationListener(refreshPresentation);
+            scheduleRefresh();
+        }
+        long now = System.currentTimeMillis();
+        playerEvents.tick(now);
+        Event event = currentEvents(now).stream().findFirst().orElse(null);
+        schedulePlayerEvents();
         setAccent(ThemeManager.getAccent(event == null ? "default" : event.joined() ? "nice" : "danger"));
         setSelected(true);
         super.tick();
@@ -169,8 +181,6 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
         if (closed) return;
         long now = System.currentTimeMillis();
-        playerEvents.tick(now);
-        requestRefresh(now);
         if (isExpanded()) {
             expandedContentVisible = true;
             expandedContentWidth = renderWidth();
@@ -230,12 +240,24 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         return Math.round(value * raster) / raster;
     }
 
-    private void requestRefresh(long now) {
-        if (closed || now < nextRefreshAt || !refreshing.compareAndSet(false, true)) return;
-        nextRefreshAt = now + REFRESH_INTERVAL_MS;
+    private void scheduleRefresh() {
+        refreshScope = null;
+        if (refreshTimer != null) refreshTimer.cancel();
+        refreshTimer = null;
+        ScreenManager manager = ScreenManager.getInstance();
+        if (closed || !manager.presentationActive()) return;
+        Object scope = new Object();
+        refreshScope = scope;
+        refreshTimer = TaskSchedulers.current().scheduleAtFixedRate(() -> manager.executeQuiet(() -> {
+            if (!closed && refreshScope == scope && isVisible()) requestRefresh(System.currentTimeMillis(), scope);
+        }), Duration.ZERO, Duration.ofMillis(REFRESH_INTERVAL_MS));
+    }
+
+    private void requestRefresh(long now, Object scope) {
+        if (!refreshing.compareAndSet(false, true)) return;
         discoverInstances(now).thenCompose(this::collectSnapshots).whenComplete((result, throwable) -> {
-            if (!closed && throwable == null && result != null) ScreenManager.getInstance().execute(() -> {
-                if (!closed) applySnapshots(result);
+            if (!closed && throwable == null && result != null) ScreenManager.getInstance().executeQuiet(() -> {
+                if (!closed && refreshScope == scope) applySnapshots(result);
             });
             refreshing.set(false);
         });
@@ -327,7 +349,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
             merged.add(new ServerSnapshot(snapshot.instance(), snapshot.uptimeMs(), snapshot.cpuPercent(), snapshot.memoryBytes(), snapshot.memoryLimitBytes(),
                     players == null ? snapshot.players() : players));
         }
-        snapshots = List.copyOf(merged);
+        List<ServerSnapshot> next = List.copyOf(merged);
+        if (next.equals(snapshots)) return;
+        snapshots = next;
+        if (isExpanded() || expandedContentVisible) invalidatePaint();
     }
 
     private void reconcileSubscriptions(List<Instance> running) {
@@ -355,7 +380,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
                     PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
                     created.observation = controller.observePresence(snapshot -> {
                         PlayerSubscription current = subscriptions.get(id);
-                        if (!closed && current == created && current.generation == generation) playerEvents.accept(id, snapshot, System.currentTimeMillis());
+                        if (!closed && current == created && current.generation == generation) {
+                            playerEvents.accept(id, snapshot, System.currentTimeMillis());
+                            schedulePlayerEvents();
+                        }
                     });
                     if (closed || subscriptions.get(id) != created) created.close();
                 } catch (RuntimeException failure) {
@@ -401,17 +429,25 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private void applyNetworkEvent(DesktopNetworkManager owner, long generation, NetworkEvent event) {
-        ScreenManager.getInstance().execute(() -> {
+        ScreenManager.getInstance().executeQuiet(() -> {
             if (closed || networkManager != owner || networkGeneration != generation) return;
             playerEvents.acceptNetwork(event, System.currentTimeMillis());
+            schedulePlayerEvents();
         });
     }
 
+    private void schedulePlayerEvents() {
+        long next = playerEvents.nextWorkAt();
+        if (next != Long.MAX_VALUE) FrameSchedule.deadline(next);
+    }
+
     private void updateSnapshotPlayers(String instanceId, List<UnifiedPlayer> players) {
+        if (snapshots.stream().noneMatch(snapshot -> snapshot.instance().getInstanceId().equals(instanceId) && !snapshot.players().equals(players))) return;
         List<ServerSnapshot> updated = snapshots.stream().map(snapshot -> snapshot.instance().getInstanceId().equals(instanceId)
                 ? new ServerSnapshot(snapshot.instance(), snapshot.uptimeMs(), snapshot.cpuPercent(), snapshot.memoryBytes(), snapshot.memoryLimitBytes(), players)
                 : snapshot).toList();
-        snapshots = List.copyOf(updated);
+        snapshots = updated;
+        if (isExpanded() || expandedContentVisible) invalidatePaint();
     }
 
     private List<Event> currentEvents(long now) {
@@ -492,6 +528,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
             if (closed) return;
             closed = true;
         }
+        if (watchingRefresh) ScreenManager.getInstance().removePresentationListener(refreshPresentation);
+        scheduleRefresh();
         networkGeneration++;
         playerSubscriptionGeneration++;
         if (networkManager != null) networkManager.removeRuntimeEventListener(networkEventListener);

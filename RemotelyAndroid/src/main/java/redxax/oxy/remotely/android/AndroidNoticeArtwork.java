@@ -4,7 +4,6 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
 import redxax.oxy.remotely.data.player.model.PlayerHead;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import redxax.oxy.remotely.ui.widgets.ServerPlayerEvents.Event;
@@ -141,8 +140,11 @@ final class AndroidNoticeArtwork implements AutoCloseable {
                 retryUntil = System.currentTimeMillis() + 30_000;
             }
             Identifier id = face.head.image();
-            ImageAsset asset = id == null || id.equals(Identifier.icon("steve.png")) ? null : images.resolveImage(id);
-            if (asset == null) continue;
+            ImageAsset asset = id.equals(Identifier.icon("steve.png")) ? null : images.resolveImage(id);
+            if (asset == null) {
+                waiting = true;
+                continue;
+            }
             if (asset == images.missingImage()) continue;
             badges.add(new Badge(event.playerId(), event.name(), event.joined(), event.createdAt(), new Image(id, images.imageRevision(id))));
             heads.add(asset);
@@ -252,20 +254,13 @@ final class AndroidNoticeArtwork implements AutoCloseable {
 
     private final class Face implements AutoCloseable {
         private final String name;
-        private final PlayerHead head = new PlayerHead(images, 64);
-        private final Async<ImageAsset> preparation;
+        private final PlayerHead head = new PlayerHead();
 
         private Face(Event event) {
             name = event.name();
             head.update(name, event.playerId());
-            head.image();
-            preparation = images.prepareRemoteImage(PlayerAvatarUrl.resolve(name, event.playerId(), 64));
-            preparation.whenComplete((value, failure) -> dispatch.accept(() -> {
-                if (valid() && faces.get(event.playerId()) == this && events.stream().anyMatch(active -> event.playerId().equals(active.playerId())
-                        && Objects.equals(name, active.name()))) changed.run();
-            }));
         }
 
-        @Override public void close() { preparation.cancel(); head.close(); }
+        @Override public void close() { head.close(); }
     }
 }
