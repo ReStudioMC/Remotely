@@ -241,6 +241,8 @@ public interface ServerUiCapabilityProvider {
 
     default int playerTimeoutMillis(Object server) { return 5000; }
 
+    default int playerFallbackPollMillis(Object server) { return 5000; }
+
     default Async<PlayerSnapshot> playerSnapshot(Object server) {
         return Async.completed(PlayerSnapshot.unavailable(serverId(server), "Player State Is Unavailable"));
     }

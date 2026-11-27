@@ -133,6 +133,7 @@ import java.util.UUID;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -16672,7 +16673,14 @@ public class FlowManager {
     }
 
     public AutoCloseable addPlayerTrackingListener(String serverId, Consumer<PlayerTrackingUpdate> admitted, Runnable unavailable) {
-        AutoCloseable listener = playerService.addListener(serverId, admitted, unavailable);
+        return watchPlayerTracking(serverId, playerService.addListener(serverId, admitted, unavailable));
+    }
+
+    public AutoCloseable addLivePlayerTrackingListener(String serverId, BiConsumer<PlayerTrackingUpdate, Integer> admitted, Runnable unavailable) {
+        return watchPlayerTracking(serverId, playerService.addListener(serverId, admitted, unavailable, false));
+    }
+
+    private AutoCloseable watchPlayerTracking(String serverId, AutoCloseable listener) {
         ReSyncFlowClient source = connectionManager.getFlowClient(serverId);
         AutoCloseable watch;
         try {

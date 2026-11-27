@@ -45,6 +45,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private long childStamp = -1L;
     private boolean empty = true;
     private long viewToken;
+    private boolean viewPending;
     private boolean viewDirty;
     private View view = new View(List.of(), Map.of(), List.of());
     private List<UnifiedPlayer> requestedSnapshot;
@@ -99,6 +100,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         if (controller != null) controller.releaseUiBinding(this);
         controller = null;
         viewToken++;
+        viewPending = false;
         viewDirty = false;
         view = new View(List.of(), Map.of(), List.of());
         requestedSnapshot = null;
@@ -129,6 +131,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     @Override
     public void cleanup() {
         viewToken++;
+        viewPending = false;
         requestedSnapshot = null;
         bindingToken++;
         if (bindingTask != null) bindingTask.cancel();
@@ -140,7 +143,9 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     public void presentationChanged() {
+        if (!ScreenManager.getInstance().presentationActive()) onViewportExit();
         viewToken++;
+        viewPending = false;
         requestedSnapshot = null;
     }
 
@@ -162,8 +167,9 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     public void syncUi(List<UnifiedPlayer> snapshot) {
         if (snapshot == null || controller == null) return;
         lastSnapshot = snapshot;
-        if (!ScreenManager.getInstance().presentationActive()) return;
+        if (viewPending || !ScreenManager.getInstance().presentationActive()) return;
         if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
+        viewPending = true;
         requestedSnapshot = snapshot;
         requestedQuery = searchQuery;
         long ticket = ++viewToken;
@@ -176,6 +182,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
                 .whenComplete((plan, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!current(ticket, binding, owner, base)) return;
                     if (failure != null) {
+                        viewPending = false;
                         requestedSnapshot = null;
                         return;
                     }
@@ -194,12 +201,15 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
             if (row != null) rows.put(player.getUuid(), row);
             if (dirty || row == null || !same(previous.get(player.getUuid()), player)) updates.add(player);
         }
-        boolean layout = !players.stream().map(UnifiedPlayer::getUuid).toList().equals(base.players().stream().map(UnifiedPlayer::getUuid).toList());
+        boolean layout = players.size() != base.players().size();
+        for (int index = 0; !layout && index < players.size(); index++) {
+            layout = !players.get(index).getUuid().equals(base.players().get(index).getUuid());
+        }
         return new Plan(players, List.copyOf(updates), rows, new ArrayList<>(), layout);
     }
 
     private static boolean same(UnifiedPlayer left, UnifiedPlayer right) {
-        return left != null && Objects.equals(left.getName(), right.getName()) && left.presence() == right.presence()
+        return left == right || left != null && Objects.equals(left.getName(), right.getName()) && left.presence() == right.presence()
                 && left.isOp() == right.isOp() && left.getPingValue() == right.getPingValue() && left.getLastSeenValue() == right.getLastSeenValue()
                 && Objects.equals(left.getIp().getValue(), right.getIp().getValue()) && Objects.equals(left.getBan().getValue(), right.getBan().getValue());
     }
@@ -215,17 +225,28 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         }
         viewDirty = true;
         int end = Math.min(index + 32, plan.updates().size());
-        for (int i = index; i < end; i++) {
-            UnifiedPlayer player = plan.updates().get(i);
-            PlayerEntryWidget row = plan.rows().get(player.getUuid());
-            if (row == null) {
-                row = new PlayerEntryWidget(player, owner);
-                plan.rows().put(player.getUuid(), row);
-                plan.created().add(row);
-            } else row.update(player);
+        try {
+            for (int i = index; i < end; i++) {
+                UnifiedPlayer player = plan.updates().get(i);
+                PlayerEntryWidget row = plan.rows().get(player.getUuid());
+                if (row == null) {
+                    row = new PlayerEntryWidget(player, owner);
+                    plan.rows().put(player.getUuid(), row);
+                    plan.created().add(row);
+                } else row.update(player);
+            }
+        } catch (RuntimeException failure) {
+            viewPending = false;
+            requestedSnapshot = null;
+            discard(plan.created(), 0);
+            throw failure;
         }
         if (end < plan.updates().size()) {
             ScreenManager.getInstance().execute(() -> apply(plan, end, ticket, binding, owner, base));
+            return;
+        }
+        if (!plan.layout()) {
+            finish(plan.players(), base.rows(), base.widgets(), false, owner);
             return;
         }
         AsyncTools.supply(TaskSchedulers.current(), () -> {
@@ -236,16 +257,24 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
                 discard(plan.created(), 0);
                 return;
             }
+            viewPending = false;
             if (failure != null) {
                 requestedSnapshot = null;
                 discard(plan.created(), 0);
                 return;
             }
-            view = next;
-            viewDirty = false;
-            if (plan.layout()) replaceWidgets(next.widgets());
-            DiscordRpcBridge.updateServerMetrics(owner.getReSyncServerId(), owner.getOnlinePlayerCount(), 0, 0, 0, 0);
+            finish(next.players(), next.rows(), next.widgets(), true, owner);
         }));
+    }
+
+    private void finish(List<UnifiedPlayer> players, Map<UUID, PlayerEntryWidget> rows, List<AnimatedWidget> widgets,
+                        boolean layout, PlayerManagerController owner) {
+        view = new View(players, rows, widgets);
+        viewDirty = false;
+        viewPending = false;
+        if (layout) replaceWidgets(widgets);
+        DiscordRpcBridge.updateServerMetrics(owner.getReSyncServerId(), owner.getOnlinePlayerCount(), 0, 0, 0, 0);
+        syncUi(lastSnapshot);
     }
 
     private void discard(List<PlayerEntryWidget> rows, int index) {
@@ -255,7 +284,10 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     public void search(String query) {
-        searchQuery = query == null ? "" : query.trim();
+        String next = query == null ? "" : query.trim();
+        if (searchQuery.equals(next)) return;
+        searchQuery = next;
+        presentationChanged();
         syncUi(lastSnapshot);
     }
 

@@ -19,6 +19,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 
@@ -36,7 +37,7 @@ public class ReSyncPlayerService {
         private String projectionId() { return physicalId + "/" + (streamId == null ? "" : streamId); }
     }
     private final Map<String, List<Listener>> listeners = new LinkedHashMap<>();
-    private record Listener(Consumer<PlayerTrackingUpdate> admitted, Runnable unavailable) {}
+    private record Listener(BiConsumer<PlayerTrackingUpdate, Integer> admitted, Runnable unavailable) {}
 
     public ReSyncPlayerService() {
         this(UnaryOperator.identity());
@@ -251,7 +252,7 @@ public class ReSyncPlayerService {
                 applied = false;
                 break;
             }
-            try { listener.admitted().accept(update); } catch (RuntimeException failure) { applied = false; }
+            try { listener.admitted().accept(update, generation); } catch (RuntimeException failure) { applied = false; }
         }
         applied &= currentSource.getAsBoolean();
         if (!applied) {
@@ -387,14 +388,20 @@ public class ReSyncPlayerService {
         inventoryBaselines.keySet().removeIf(key -> key.startsWith(prefix));
     }
 
-    public synchronized AutoCloseable addListener(String serverId, Consumer<PlayerTrackingUpdate> admitted, Runnable unavailable) {
+    public AutoCloseable addListener(String serverId, Consumer<PlayerTrackingUpdate> admitted, Runnable unavailable) {
+        return addListener(serverId, (update, generation) -> admitted.accept(update), unavailable, true);
+    }
+
+    synchronized AutoCloseable addListener(String serverId, BiConsumer<PlayerTrackingUpdate, Integer> admitted, Runnable unavailable, boolean replay) {
         String target = serverKey.apply(serverId);
         Listener listener = new Listener(admitted, unavailable);
         listeners.computeIfAbsent(target, ignored -> new ArrayList<>()).add(listener);
-        String prefix = target + ":";
-        List<PlayerDossier> cached = playerDossierCache.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix)).map(Map.Entry::getValue).toList();
-        if (rosterCurrent(target)) admitted.accept(new PlayerTrackingUpdate("roster", "Cached Player Tracking", null, null, cached));
-        else if (!cached.isEmpty()) admitted.accept(new PlayerTrackingUpdate("cache", "Cached Player Tracking", null, null, cached));
+        if (replay) {
+            String prefix = target + ":";
+            List<PlayerDossier> cached = playerDossierCache.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix)).map(Map.Entry::getValue).toList();
+            if (rosterCurrent(target)) admitted.accept(new PlayerTrackingUpdate("roster", "Cached Player Tracking", null, null, cached), null);
+            else if (!cached.isEmpty()) admitted.accept(new PlayerTrackingUpdate("cache", "Cached Player Tracking", null, null, cached), null);
+        }
         return () -> removeListener(target, listener);
     }
 

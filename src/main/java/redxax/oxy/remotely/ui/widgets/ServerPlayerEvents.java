@@ -29,7 +29,7 @@ public final class ServerPlayerEvents {
     private record PendingPlayerLeave(UnifiedPlayer player, long createdAt) { }
     private record RecentNetworkLifecycle(boolean joined, long occurredAt) { }
 
-    private static final long PLAYER_STABILITY_MS = 750L;
+    private static final long NETWORK_SETTLE_MS = 150L;
     private static final long NETWORK_TRANSFER_GRACE_MS = 5_000L;
     private static final long AUTHORITATIVE_EVENT_WINDOW_MS = 30_000L;
     private static final long EVENT_DURATION_MS = 4_200L;
@@ -38,6 +38,7 @@ public final class ServerPlayerEvents {
     private final BiConsumer<String, List<UnifiedPlayer>> playersChanged;
     private final Consumer<Event> emitted;
     private final Map<String, Map<UUID, UnifiedPlayer>> knownPlayers = new HashMap<>();
+    private final Map<String, List<UnifiedPlayer>> publishedPlayers = new HashMap<>();
     private final Map<String, Map<UUID, UnifiedPlayer>> observedPlayers = new HashMap<>();
     private final Map<String, Long> observedPlayersSince = new HashMap<>();
     private final Set<String> initializedPlayers = new HashSet<>();
@@ -58,13 +59,8 @@ public final class ServerPlayerEvents {
         String id = Objects.requireNonNull(target);
         Objects.requireNonNull(snapshot);
         if (!snapshot.presenceKnown()) {
-            knownPlayers.remove(id);
-            publishPlayers(id, Map.of());
-            observedPlayers.remove(id);
-            observedPlayersSince.remove(id);
-            initializedPlayers.remove(id);
-            String scope = scopeOf.apply(id);
-            pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
+            forget(id);
+            playersChanged.accept(id, List.of());
             return;
         }
         Map<UUID, UnifiedPlayer> current = new LinkedHashMap<>();
@@ -73,25 +69,22 @@ public final class ServerPlayerEvents {
                 current.put(player.getUuid(), player);
             }
         }
-        if (snapshot.baseline() || !initializedPlayers.contains(id)) {
+        publishPlayers(id, current);
+        String scope = scopeOf.apply(id);
+        Map<UUID, UnifiedPlayer> previous = knownPlayers.getOrDefault(id, Map.of());
+        boolean baseline = snapshot.baseline() || !initializedPlayers.contains(id);
+        boolean network = scope.startsWith("network:");
+        boolean authoritative = network && usesNetworkEvents.test(scope);
+        if (baseline || authoritative || previous.keySet().equals(current.keySet()) || !network) {
             observedPlayers.remove(id);
             observedPlayersSince.remove(id);
             knownPlayers.put(id, current);
             initializedPlayers.add(id);
-            String scope = scopeOf.apply(id);
-            pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
-            publishPlayers(id, current);
+            if (baseline || authoritative) pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(scope));
+            else if (!network) reconcilePlayerEvents(scope, previous, current, now);
             return;
         }
-        if (knownPlayers.getOrDefault(id, Map.of()).keySet().equals(current.keySet())) {
-            observedPlayers.remove(id);
-            observedPlayersSince.remove(id);
-            knownPlayers.put(id, current);
-            publishPlayers(id, current);
-            return;
-        }
-        Map<UUID, UnifiedPlayer> observed = observedPlayers.get(id);
-        if (observed == null || !observed.keySet().equals(current.keySet())) observedPlayersSince.put(id, now);
+        observedPlayersSince.putIfAbsent(id, now);
         observedPlayers.put(id, current);
     }
 
@@ -101,12 +94,12 @@ public final class ServerPlayerEvents {
         for (Map.Entry<String, Map<UUID, UnifiedPlayer>> entry : new ArrayList<>(observedPlayers.entrySet())) {
             String id = entry.getKey();
             long observedSince = observedPlayersSince.getOrDefault(id, now);
-            if (now - observedSince < PLAYER_STABILITY_MS) continue;
+            if (now - observedSince < NETWORK_SETTLE_MS) continue;
             String scope = scopeOf.apply(id);
             if (!settledScopes.add(scope)) continue;
             Set<String> scopeIds = playerScopeIds(scope);
             long scopeObservedSince = scopeIds.stream().filter(observedPlayers::containsKey).mapToLong(scopeId -> observedPlayersSince.getOrDefault(scopeId, now)).max().orElse(now);
-            if (now - scopeObservedSince < PLAYER_STABILITY_MS) continue;
+            if (now - scopeObservedSince < NETWORK_SETTLE_MS) continue;
             Map<UUID, UnifiedPlayer> previous = scopedPlayers(scopeIds, knownPlayers);
             Map<UUID, UnifiedPlayer> observed = scopedPlayers(scopeIds, observedPlayers);
             reconcilePlayerEvents(scope, previous, observed, now);
@@ -116,7 +109,6 @@ public final class ServerPlayerEvents {
                 knownPlayers.put(scopeId, scopePlayers);
                 observedPlayers.remove(scopeId);
                 observedPlayersSince.remove(scopeId);
-                publishPlayers(scopeId, scopePlayers);
             }
         }
         flushPendingPlayerLeaves(now);
@@ -126,7 +118,7 @@ public final class ServerPlayerEvents {
         long next = Long.MAX_VALUE;
         if (!observedPlayersSince.isEmpty()) {
             Map<String, Long> due = new HashMap<>();
-            observedPlayersSince.forEach((id, since) -> due.merge(scopeOf.apply(id), since + PLAYER_STABILITY_MS, Math::max));
+            observedPlayersSince.forEach((id, since) -> due.merge(scopeOf.apply(id), since + NETWORK_SETTLE_MS, Math::max));
             for (long deadline : due.values()) next = Math.min(next, deadline);
         }
         for (PendingPlayerLeave leave : pendingPlayerLeaves.values()) next = Math.min(next, leave.createdAt() + NETWORK_TRANSFER_GRACE_MS);
@@ -171,8 +163,10 @@ public final class ServerPlayerEvents {
     }
 
     private void flushPendingPlayerLeaves(long now) {
+        if (pendingPlayerLeaves.isEmpty()) return;
         List<ScopedPlayer> expired = pendingPlayerLeaves.entrySet().stream()
                 .filter(entry -> now - entry.getValue().createdAt() >= NETWORK_TRANSFER_GRACE_MS).map(Map.Entry::getKey).toList();
+        Map<String, Map<UUID, UnifiedPlayer>> presentByScope = new HashMap<>();
         for (ScopedPlayer player : expired) {
             if (usesNetworkEvents.test(player.scope())) {
                 pendingPlayerLeaves.remove(player);
@@ -180,7 +174,7 @@ public final class ServerPlayerEvents {
             }
             PendingPlayerLeave pending = pendingPlayerLeaves.remove(player);
             if (pending == null) continue;
-            Map<UUID, UnifiedPlayer> observed = scopedPlayers(playerScopeIds(player.scope()), observedPlayers);
+            Map<UUID, UnifiedPlayer> observed = presentByScope.computeIfAbsent(player.scope(), scope -> scopedPlayers(playerScopeIds(scope), observedPlayers));
             if (!observed.containsKey(player.playerId()) && !matchesRecentNetworkLifecycle(player.scope(), player.playerId(), false)) {
                 enqueuePlayerEvent(player.scope(), pending.player(), false, now);
             }
@@ -208,7 +202,9 @@ public final class ServerPlayerEvents {
     }
 
     private void publishPlayers(String target, Map<UUID, UnifiedPlayer> players) {
-        playersChanged.accept(target, List.copyOf(players.values()));
+        List<UnifiedPlayer> next = List.copyOf(players.values());
+        publishedPlayers.put(target, next);
+        playersChanged.accept(target, next);
     }
 
     private void enqueuePlayerEvent(String scope, UnifiedPlayer player, boolean joined, long now) {
@@ -233,7 +229,7 @@ public final class ServerPlayerEvents {
     }
 
     public List<UnifiedPlayer> players(String target) {
-        return List.copyOf(knownPlayers.getOrDefault(target, Map.of()).values());
+        return publishedPlayers.getOrDefault(target, List.of());
     }
 
     public boolean hasPresence(String target) {
@@ -244,6 +240,7 @@ public final class ServerPlayerEvents {
         String selectedScope = scopeOf.apply(target);
         pendingPlayerLeaves.keySet().removeIf(player -> player.scope().equals(selectedScope));
         knownPlayers.remove(target);
+        publishedPlayers.remove(target);
         observedPlayers.remove(target);
         observedPlayersSince.remove(target);
         initializedPlayers.remove(target);
@@ -251,6 +248,7 @@ public final class ServerPlayerEvents {
 
     public void clear() {
         knownPlayers.clear();
+        publishedPlayers.clear();
         observedPlayers.clear();
         observedPlayersSince.clear();
         initializedPlayers.clear();

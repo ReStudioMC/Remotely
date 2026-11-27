@@ -24,6 +24,7 @@ import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.IPlayerHistoryProvider;
 import redxax.oxy.remotely.data.player.PlayerService;
+import redxax.oxy.remotely.data.player.PlayerService.PresencePlayer;
 import redxax.oxy.remotely.data.player.PlayerUpdateBatch;
 import redxax.oxy.remotely.data.player.PlayerFiles;
 import redxax.oxy.remotely.data.player.management.PlayerManagementService;
@@ -107,7 +108,6 @@ public class PlayerManagerController {
 
     private IPlayerHistoryProvider historyProvider;
 
-    private volatile long playerRequest;
     private boolean playerPreparing;
     private long projectionRequest;
     private volatile PlayerRoster players = PlayerRoster.empty();
@@ -139,7 +139,8 @@ public class PlayerManagerController {
     private boolean dataChanging;
     private final List<DataLease> dataLeases = new ArrayList<>();
     private volatile boolean playerBaselineActive;
-    private volatile boolean nextPlayerSnapshotBaseline;
+    private final BrowserSafeState.LongValue playerBaseline = new BrowserSafeState.LongValue();
+    private long publishedPlayerBaseline;
     private String playerPresenceIdentity = "";
     private volatile LoadState loadState = LoadState.LOADING;
     private volatile String loadFailure = "";
@@ -340,9 +341,15 @@ public class PlayerManagerController {
         if (playerService == null || listenerRegistered) return;
         PlayerService source = playerService;
         long generation = serviceGeneration;
-        source.onChange(() -> ScreenManager.getInstance().execute(() -> {
-            if (source == playerService && generation == serviceGeneration) preparePlayers(source, generation);
-        }));
+        BrowserSafeState.BooleanValue queued = new BrowserSafeState.BooleanValue();
+        ScreenManager screen = ScreenManager.getInstance();
+        source.onChange(() -> {
+            if (!queued.compareAndSet(false, true)) return;
+            screen.executeQuiet(() -> {
+                queued.set(false);
+                if (source == playerService && generation == serviceGeneration) preparePlayers(source, generation);
+            });
+        });
         listenerRegistered = true;
         preparePlayers(source, generation);
     }
@@ -385,7 +392,6 @@ public class PlayerManagerController {
             if (historyProvider != null) historyProvider.shutdown();
             if (playerManagementService != null) playerManagementService.shutdown();
         }
-        playerRequest++;
         playerPreparing = false;
         projectionRequest++;
         players = PlayerRoster.empty();
@@ -771,12 +777,13 @@ public class PlayerManagerController {
 
     private String playerPresenceIdentity() {
         PlayerSnapshot backend = backendPlayers;
+        ReSyncPlayerSource source = reSyncPlayerSource;
+        if (source != null && source.currentRoster()
+                && (backend == null || backend.availability().status() != PlayerSnapshot.Status.STOPPED || !backend.presenceCurrent(System.currentTimeMillis()))) {
+            return "resync:" + source.binding + ":" + source.rosterGeneration;
+        }
         if (backend != null && backend.complete() && backend.presenceCurrent(System.currentTimeMillis())) {
             return "controller:" + backend.owner() + ":" + backend.epoch() + ":" + backend.generation();
-        }
-        ReSyncPlayerSource source = reSyncPlayerSource;
-        if (source != null && source.complete && source.owner != null && source.owner.isPlayerRosterCurrent(getReSyncServerId())) {
-            return "resync:" + source.binding;
         }
         return "";
     }
@@ -819,7 +826,7 @@ public class PlayerManagerController {
     public void endPlayerBaseline() {
         if (!playerBaselineActive || playerService == null) return;
         playerBaselineActive = false;
-        nextPlayerSnapshotBaseline = true;
+        playerBaseline.incrementAndGet();
         playerService.endNotificationBatch();
     }
 
@@ -2022,53 +2029,72 @@ public class PlayerManagerController {
     }
 
     private void preparePlayers(PlayerService source, long generation) {
+        if (playerPreparing) return;
         String identity = playerPresenceIdentity();
         boolean full = policyDemanded();
         long revision = source.revision();
-        if (!playerPreparing && revision >= 0 && players.revision() == revision && players.full() == full
-                && !rosterBaseline && !nextPlayerSnapshotBaseline && identity.equals(playerPresenceIdentity)) return;
-        long ticket = ++playerRequest;
-        if (playerPreparing) return;
+        long baselineNumber = playerBaseline.get();
+        boolean known = !identity.isEmpty();
+        boolean baseline = rosterBaseline || baselineNumber != publishedPlayerBaseline || known && !identity.equals(playerPresenceIdentity);
+        if (revision >= 0 && players.revision() == revision && players.full() == full && !baseline && identity.equals(playerPresenceIdentity)) return;
         playerPreparing = true;
         int token = uiToken;
         ServerUiCapabilityProvider provider = capabilities;
         Object target = instance;
-        boolean known = !identity.isEmpty();
-        boolean baseline = rosterBaseline || nextPlayerSnapshotBaseline || known && !identity.equals(playerPresenceIdentity);
-        rosterBaseline = baseline;
+        PlayerRoster previous = players;
         AsyncTools.supply(TaskSchedulers.current(), () -> {
-            long observedRevision = source.revision();
-            List<UnifiedPlayer> players = source.getRegistry().getAll().stream().filter(player -> full || player.isOnline()).map(UnifiedPlayer::snapshot)
+            long before = source.revision();
+            if (before < 0) return null;
+            List<UnifiedPlayer> selected = source.getRegistry().getAll().stream().filter(player -> full || player.isOnline()).map(UnifiedPlayer::snapshot)
                     .sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed()
                             .thenComparing(player -> Objects.requireNonNullElse(player.getName(), ""), String.CASE_INSENSITIVE_ORDER)
                             .thenComparing(UnifiedPlayer::getUuid)).toList();
-            List<UnifiedPlayer> online = players.stream().filter(UnifiedPlayer::isOnline).toList();
-            Set<UUID> ids = online.stream().map(UnifiedPlayer::getUuid).collect(Collectors.toUnmodifiableSet());
-            PlayerListSnapshot snapshot = new PlayerListSnapshot(players, baseline, known, ids);
+            if (before != source.revision()) return null;
+            if (selected.equals(previous.snapshot().players())) selected = previous.snapshot().players();
+            List<UnifiedPlayer> online = full ? selected.stream().filter(UnifiedPlayer::isOnline).toList() : selected;
+            if (online.equals(previous.online())) online = previous.online();
+            Set<UUID> ids = sameOnlineNames(online, previous.online()) ? previous.presence().onlinePlayers()
+                    : online.stream().map(UnifiedPlayer::getUuid).collect(Collectors.toUnmodifiableSet());
+            PlayerListSnapshot snapshot = new PlayerListSnapshot(selected, baseline, known, ids);
             PlayerListSnapshot presence = full ? new PlayerListSnapshot(online, baseline, known, ids) : snapshot;
-            return new PlayerRoster(snapshot, presence, online, observedRevision, full);
-        }).whenComplete((prepared, failure) -> ScreenManager.getInstance().execute(() -> {
+            return new PlayerRoster(snapshot, presence, online, before, full);
+        }).whenComplete((prepared, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (source != playerService || generation != serviceGeneration || provider != capabilities || target != instance) return;
             playerPreparing = false;
-            if (ticket != playerRequest || token != uiToken || full != policyDemanded() || !identity.equals(playerPresenceIdentity())
-                    || failure == null && (prepared.revision() < 0 || prepared.revision() != source.revision())) {
-                preparePlayers(source, generation);
-                return;
-            }
             if (failure != null) {
                 setLoadState(LoadState.FAILED, "Could Not Load Players");
                 return;
             }
+            if (prepared == null || token != uiToken || full != policyDemanded() || baselineNumber != playerBaseline.get()
+                    || !identity.equals(playerPresenceIdentity())) {
+                preparePlayers(source, generation);
+                return;
+            }
             players = prepared;
             playerPresenceIdentity = identity;
-            nextPlayerSnapshotBaseline = false;
+            publishedPlayerBaseline = baselineNumber;
             rosterBaseline = false;
-            if (token == uiToken) publishPlayers();
-            for (PlayerObservation observation : List.copyOf(presenceObservers)) observation.accept(prepared.presence());
-            if (policyDemanded()) for (Consumer<PlayerListSnapshot> listener : List.copyOf(playerListeners)) {
+            if (baseline || previous.presence().presenceKnown() != known || prepared.presence().onlinePlayers() != previous.presence().onlinePlayers()) {
+                for (PlayerObservation observation : List.copyOf(presenceObservers)) observation.accept(prepared.presence());
+            }
+            publishPlayers();
+            if (full && (!previous.full() || baseline || previous.presence().presenceKnown() != known
+                    || previous.snapshot().players() != prepared.snapshot().players())) for (Consumer<PlayerListSnapshot> listener : List.copyOf(playerListeners)) {
                 try { listener.accept(prepared.snapshot()); } catch (RuntimeException ignored) { }
             }
+            if (prepared.revision() != source.revision()) preparePlayers(source, generation);
         }));
+    }
+
+    private static boolean sameOnlineNames(List<UnifiedPlayer> left, List<UnifiedPlayer> right) {
+        if (left == right) return true;
+        if (left.size() != right.size()) return false;
+        for (int index = 0; index < left.size(); index++) {
+            UnifiedPlayer a = left.get(index);
+            UnifiedPlayer b = right.get(index);
+            if (!a.getUuid().equals(b.getUuid()) || !Objects.equals(a.getName(), b.getName())) return false;
+        }
+        return true;
     }
 
     private void publishPlayers() {
@@ -2340,8 +2366,8 @@ public class PlayerManagerController {
         private volatile boolean requested;
         private volatile boolean complete;
         private long connectAt;
-        private final Map<UUID, PresencePlayer> roster = new LinkedHashMap<>();
-        private PresenceStamp rosterStamp;
+        private volatile int rosterGeneration;
+        private boolean explicitPresence;
         private TaskScheduler.ScheduledTask expiry;
         private final BrowserSafeState.LongValue epoch = new BrowserSafeState.LongValue();
         private final BrowserSafeState.LongValue streamEpoch = new BrowserSafeState.LongValue();
@@ -2349,8 +2375,6 @@ public class PlayerManagerController {
         private final ArrayDeque<PresenceDelivery> deliveries = new ArrayDeque<>();
         private Object deliveryTask;
 
-        private record PresencePlayer(String name, boolean online) {}
-        private record PresenceStamp(long revision, PlayerSnapshot.Stamp stamp, boolean fresh, ReSyncFlowClient source, int generation) {}
         private record PresenceDelivery(String type, Map<UUID, PresencePlayer> players, long ticket, long stream, ReSyncFlowClient source, int generation, boolean replaceable) {}
 
         @Override public void init(PlayerService service) { this.service = service; }
@@ -2423,24 +2447,22 @@ public class PlayerManagerController {
             }
             if (subscription == null && current != null) {
                 long ticket = binding;
-                subscription = owner.addPlayerTrackingListener(current.getServerId(), update -> admitted(update, ticket, current), () -> unavailable(ticket));
+                subscription = owner.addLivePlayerTrackingListener(current.getServerId(),
+                        (update, generation) -> admitted(update, ticket, current, generation), () -> unavailable(ticket));
             }
             if (isReSyncPlayerManagementAvailable() && !requested) {
                 requested = true;
-                PlayerTrackingUpdate cached = owner.getPlayerRoster(getReSyncServerId());
-                if (cached != null) admitted(cached, binding, current);
-                else owner.requestPlayerTrackingSnapshot(getReSyncServerId());
+                owner.requestPlayerTrackingSnapshot(getReSyncServerId());
             }
         }
 
-        private void admitted(PlayerTrackingUpdate update, long ticket, ReSyncFlowClient source) {
-            if (update == null || !enabled || !demanded || ticket != binding || source == null) return;
+        private void admitted(PlayerTrackingUpdate update, long ticket, ReSyncFlowClient source, int generation) {
+            if (update == null || !enabled || !demanded || ticket != binding || !source.isPlayerStreamCurrent(generation)) return;
             String type = update.getType();
             boolean snapshot = "roster".equalsIgnoreCase(type) || "snapshot".equalsIgnoreCase(type);
             boolean heartbeat = "heartbeat".equalsIgnoreCase(type);
             if (!snapshot && !heartbeat && !"presence".equalsIgnoreCase(type) && !"delta".equalsIgnoreCase(type)) return;
             long stream = streamEpoch.get();
-            int generation = source.handshakeObservation().activeGeneration();
             List<PlayerDossier> dossiers = update.getDossier() == null ? update.getDossiers() : List.of(update.getDossier());
             Map<UUID, PresencePlayer> values = new LinkedHashMap<>();
             for (PlayerDossier dossier : dossiers) {
@@ -2534,49 +2556,20 @@ public class PlayerManagerController {
             boolean snapshot = "roster".equalsIgnoreCase(type) || "snapshot".equalsIgnoreCase(type);
             boolean heartbeat = "heartbeat".equalsIgnoreCase(type);
             if (!snapshot && !heartbeat && !"presence".equalsIgnoreCase(type) && !"delta".equalsIgnoreCase(type)) return;
-            boolean changed = snapshot ? !roster.equals(delivery.players())
-                    : delivery.players().entrySet().stream().anyMatch(entry -> !entry.getValue().equals(roster.get(entry.getKey())));
-            boolean baseline = snapshot && (!complete || rosterStamp == null || rosterStamp.source() != source
-                    || rosterStamp.generation() != delivery.generation());
-            PlayerSnapshot backend = backendPlayers;
-            PresenceStamp stamp = new PresenceStamp(service.revision(), backend == null ? null : backend.stamp(),
-                    backend != null && backend.presenceCurrent(System.currentTimeMillis()), source, delivery.generation());
-            boolean reconcile = stamp.revision() < 0 || !stamp.equals(rosterStamp);
             if (snapshot) {
-                if (baseline) nextPlayerSnapshotBaseline = true;
-                if (changed) roster.clear();
+                boolean baseline = !complete || rosterGeneration != delivery.generation();
+                rosterGeneration = delivery.generation();
+                explicitPresence = "roster".equalsIgnoreCase(type);
                 complete = true;
-            }
-            if (!heartbeat && (changed || baseline || reconcile)) {
-                if (changed || baseline) roster.putAll(delivery.players());
-                PlayerUpdateBatch batch = new PlayerUpdateBatch("resync", getPriority());
-                if (complete) {
-                    if (changed || baseline) {
-                        Map<UUID, Boolean> presence = new LinkedHashMap<>();
-                        roster.forEach((id, player) -> presence.put(id, player.online()));
-                        service.applyReSyncPresence(presence, System.currentTimeMillis() + 15000);
-                    } else service.renewReSyncPresence(System.currentTimeMillis() + 15000);
-                }
-                for (Map.Entry<UUID, PresencePlayer> item : roster.entrySet()) {
-                    if (service.hasCurrentPresence(item.getKey())) continue;
-                    UnifiedPlayer existing = service.getRegistry().get(item.getKey());
-                    PresencePlayer value = item.getValue();
-                    if (existing != null && existing.hasOnlineSource("resync") && existing.isOnline() == value.online()
-                            && Objects.equals(existing.getName(), value.name())) continue;
-                    PlayerUpdateBatch.PlayerUpdate player = new PlayerUpdateBatch.PlayerUpdate(item.getKey(), value.name());
-                    player.setOnline(value.online());
-                    batch.add(player);
-                }
-                if (complete) for (UnifiedPlayer existing : service.getRegistry().getAll()) {
-                    if (roster.containsKey(existing.getUuid()) || service.hasCurrentPresence(existing.getUuid())
-                            || existing.hasOnlineSource("resync") && !existing.isOnline()) continue;
-                    PlayerUpdateBatch.PlayerUpdate player = new PlayerUpdateBatch.PlayerUpdate(existing.getUuid(), existing.getName());
-                    player.setOnline(false);
-                    batch.add(player);
-                }
-                if (baseline || !batch.getUpdates().isEmpty()) service.submitUpdate(batch);
-                rosterStamp = stamp.revision() < 0 ? null : stamp;
-            } else if (complete) service.renewReSyncPresence(System.currentTimeMillis() + 15000);
+                if (baseline) playerBaseline.incrementAndGet();
+            } else if (!complete || rosterGeneration != delivery.generation()) return;
+            long until = System.currentTimeMillis() + 15000;
+            if (snapshot) {
+                service.applyReSyncPresence(delivery.players(), true, until);
+                preparePlayers(service, serviceGeneration);
+            } else if (heartbeat) service.renewReSyncPresence(until);
+            else if (!explicitPresence || "presence".equalsIgnoreCase(type)) service.applyReSyncPresence(delivery.players(), false, until);
+            else return;
             long lease = epoch.incrementAndGet();
             if (expiry != null) expiry.cancel();
             expiry = TaskSchedulers.current().schedule(() -> ScreenManager.getInstance().execute(() -> expire(ticket, lease)), Duration.ofSeconds(15));
@@ -2586,8 +2579,6 @@ public class PlayerManagerController {
             if (!current(ticket, lease)) return;
             complete = false;
             requested = false;
-            roster.clear();
-            rosterStamp = null;
             service.clearReSyncPresence();
         }
 
@@ -2603,9 +2594,12 @@ public class PlayerManagerController {
         private synchronized void disconnect(long ticket, long stream) {
             if (!enabled || !demanded || ticket != binding || stream != streamEpoch.get()) return;
             complete = false;
-            roster.clear();
-            rosterStamp = null;
             service.clearReSyncPresence();
+        }
+
+        private boolean currentRoster() {
+            ReSyncFlowClient client = subscribedClient;
+            return complete && client != null && client.isPlayerStreamCurrent(rosterGeneration);
         }
 
         private boolean current(long ticket, long captured) {
@@ -2618,8 +2612,6 @@ public class PlayerManagerController {
             if (expiry != null) expiry.cancel();
             expiry = null;
             complete = false;
-            roster.clear();
-            rosterStamp = null;
             if (subscription != null) {
                 try { subscription.close(); } catch (Exception ignored) { }
                 subscription = null;
@@ -2754,6 +2746,11 @@ public class PlayerManagerController {
         private void scheduleRefresh() {
             if (!enabled || !demanded || this != unifiedPlayerSource) return;
             long delay = refreshDelay;
+            ReSyncPlayerSource live = reSyncPlayerSource;
+            boolean stopped = backendPlayers != null && backendPlayers.availability().status() == PlayerSnapshot.Status.STOPPED;
+            if ((live == null || !live.currentRoster() || stopped) && capabilities.serverRunning(instance)) {
+                delay = Math.min(delay, capabilities.playerFallbackPollMillis(instance));
+            }
             if (backendPlayers != null && backendPlayers.presenceCurrent(System.currentTimeMillis())) {
                 delay = Math.min(delay, Math.max(1000, backendPlayers.freshUntil() - System.currentTimeMillis() - 1000));
             }
@@ -2814,7 +2811,7 @@ public class PlayerManagerController {
         PlayerSnapshot snapshot = backendPlayers;
         if (isServerRunning() && type != PlayerOperation.Type.COMMAND && type != PlayerOperation.Type.INVENTORY_EDIT
                 && snapshot != null && snapshot.targetPolicy() == PlayerSnapshot.TargetPolicy.ONLINE_UUID
-                && snapshot.players().stream().noneMatch(value -> value.uuid().equals(player.getUuid()) && value.presence() == PlayerSnapshot.Presence.ONLINE)) return false;
+                && (playerService == null || !playerService.snapshotOnline(player.getUuid()))) return false;
         if ((type == PlayerOperation.Type.WHITELIST || type == PlayerOperation.Type.UNWHITELIST) && !isWhitelistEnabled()) return false;
         return canExecutePlayerAction(actionName(type));
     }

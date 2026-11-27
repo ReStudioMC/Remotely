@@ -4,9 +4,11 @@ import java.util.UUID;
 import restudio.rebase.backend.player.PlayerSnapshot;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 public class UnifiedPlayer {
     private boolean frozen;
+    private UnifiedPlayer snapshot;
     private final UUID uuid;
     private volatile String name;
 
@@ -25,9 +27,14 @@ public class UnifiedPlayer {
         this.name = name;
     }
 
-    public UnifiedPlayer snapshot() {
+    public synchronized UnifiedPlayer snapshot() {
+        if (frozen) return this;
+        UnifiedPlayer current = snapshot;
+        if (current != null && current.onlineRevision == onlineRevision && Objects.equals(current.name, name)
+                && current.ping == ping && current.op == op && current.ban == ban && current.ip == ip && current.lastSeen == lastSeen) return current;
         UnifiedPlayer copy = copy();
         copy.frozen = true;
+        snapshot = copy;
         return copy;
     }
 
@@ -77,7 +84,8 @@ public class UnifiedPlayer {
 
     private <T> PlayerAttribute<T> resolve(PlayerAttribute<T> current, T newValue, String source, int priority) {
         if (priority >= current.getPriority() || source.equals(current.getSource())) {
-            return new PlayerAttribute<>(newValue, source, priority);
+            return priority == current.getPriority() && source.equals(current.getSource()) && Objects.equals(newValue, current.getValue())
+                    ? current : new PlayerAttribute<>(newValue, source, priority);
         }
         return current;
     }
@@ -86,8 +94,16 @@ public class UnifiedPlayer {
 
     public synchronized boolean hasOnlineSource(String source) { return presence.containsKey(source); }
 
+    public synchronized boolean onlineMatches(String source, boolean value) {
+        Presence current = presence.get(source);
+        return current != null && current.value().getValue() == value;
+    }
+
     public synchronized void updateOnline(boolean value, String source, int priority) {
         requireMutable();
+        Presence previous = presence.get(source);
+        if (previous != null && previous.value().getPriority() == priority && previous.value().getValue() == value
+                && (online == previous.value() || online.getPriority() > priority)) return;
         presence.put(source, new Presence(new PlayerAttribute<>(value, source, priority), ++onlineRevision));
         resolveOnline();
     }

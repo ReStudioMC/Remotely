@@ -8,6 +8,7 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
+import redxax.oxy.remotely.data.player.model.PlayerHead;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.network.DesktopNetworkManager;
@@ -17,7 +18,6 @@ import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.ui.widgets.ServerPlayerEvents.Event;
 import restudio.rebase.Rebase;
-import restudio.rebase.account.Account;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.feature.ResourceUsageFeature;
@@ -39,7 +39,6 @@ import restudio.rescreen.ui.widgets.ExpandableWindowTitleWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.WindowTitleBarRenderer;
 import restudio.rescreen.util.Identifier;
-import restudio.rescreen.util.ResourceManager;
 import restudio.resync.network.NetworkEvent;
 
 import java.util.ArrayList;
@@ -60,6 +59,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private static final class PlayerSubscription {
         private final Instance instance;
         private final long generation;
+        private Async<PlayerManagerController> binding;
         private PlayerManagerController.PlayerObservation observation;
 
         private PlayerSubscription(Instance instance, long generation) {
@@ -68,6 +68,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         }
 
         private void close() {
+            if (binding != null) binding.cancel();
             if (observation != null) observation.close();
         }
     }
@@ -80,15 +81,11 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private static final int EVENT_HEAD_SIZE = 8;
     private static final int EVENT_HEIGHT = 12;
     private static final int EVENT_HORIZONTAL_PADDING = 5;
-    private static final long FACE_RETRY_MS = 30_000L;
-    private static final Identifier MISSING_FACE = Identifier.icon("steve.png");
     private final RemotelyClient client;
     private final DesktopServerHost serverHost;
     private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue();
     private final ServerIconManager iconManager = new ServerIconManager(new DesktopServerIconProvider(DesktopRemotelyPaths.appDir()));
-    private final Map<UUID, Identifier> playerFaces = BrowserSafeState.map();
-    private final Map<UUID, Long> playerFaceRetryAt = BrowserSafeState.map();
-    private final Set<UUID> requestedPlayerFaces = BrowserSafeState.set();
+    private final Map<UUID, PlayerHead> playerFaces = new HashMap<>();
     private final Map<String, PlayerSubscription> subscriptions = new HashMap<>();
     private final ServerPlayerEvents playerEvents = new ServerPlayerEvents(this::playerScope, this::usesNetworkPlayerEvents, this::updateSnapshotPlayers, event -> invalidatePaint());
     private final Runnable refreshPresentation = this::scheduleRefresh;
@@ -157,7 +154,13 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         }
         long now = System.currentTimeMillis();
         playerEvents.tick(now);
-        Event event = currentEvents(now).stream().findFirst().orElse(null);
+        List<Event> events = currentEvents(now);
+        if (!playerFaces.isEmpty()) playerFaces.entrySet().removeIf(entry -> {
+            for (Event visible : events) if (visible.playerId().equals(entry.getKey())) return false;
+            entry.getValue().close();
+            return true;
+        });
+        Event event = events.isEmpty() ? null : events.getFirst();
         schedulePlayerEvents();
         setAccent(ThemeManager.getAccent(event == null ? "default" : event.joined() ? "nice" : "danger"));
         setSelected(true);
@@ -254,6 +257,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private void requestRefresh(long now, Object scope) {
+        List<Instance> known = knownInstances();
+        List<Instance> active = known.stream().filter(instance -> isLifecycleActive(instance.getState())
+                || subscriptions.containsKey(instance.getInstanceId()) && shouldProbe(instance)).toList();
+        reconcileSubscriptions(active);
         if (!refreshing.compareAndSet(false, true)) return;
         discoverInstances(now).thenCompose(this::collectSnapshots).whenComplete((result, throwable) -> {
             if (!closed && throwable == null && result != null) ScreenManager.getInstance().executeQuiet(() -> {
@@ -273,15 +280,18 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
             }
             discovery = AsyncTools.withTimeout(serverHost.restudioServers(), TaskSchedulers.current(), Duration.ofSeconds(8)).exceptionally(ignored -> null);
         }
-        return discovery.thenApply(ignored -> {
-            Map<String, Instance> instances = new LinkedHashMap<>();
-            for (Instance instance : manager.getLocalInstances()) addDiscoveredInstance(instances, instance);
-            for (RemoteHost host : manager.getRemoteHosts()) {
-                for (Instance instance : manager.getRemoteInstances(host)) addDiscoveredInstance(instances, instance);
-            }
-            for (Instance instance : serverHost.restudioInstances()) instances.put(discoveryKey(instance), instance);
-            return instances.values().stream().filter(this::shouldProbe).toList();
-        });
+        return discovery.thenApply(ignored -> knownInstances().stream().filter(this::shouldProbe).toList());
+    }
+
+    private List<Instance> knownInstances() {
+        InstanceManager manager = Rebase.get().getInstanceManager();
+        Map<String, Instance> instances = new LinkedHashMap<>();
+        for (Instance instance : manager.getLocalInstances()) addDiscoveredInstance(instances, instance);
+        for (RemoteHost host : manager.getRemoteHosts()) {
+            for (Instance instance : manager.getRemoteInstances(host)) addDiscoveredInstance(instances, instance);
+        }
+        for (Instance instance : serverHost.restudioInstances()) instances.put(discoveryKey(instance), instance);
+        return List.copyOf(instances.values());
     }
 
     private void addDiscoveredInstance(Map<String, Instance> instances, Instance instance) {
@@ -323,11 +333,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
 
     private Async<ServerSnapshot> collectSnapshot(Instance instance) {
         ResourceUsage empty = emptyUsage();
-        return AsyncTools.withTimeout(resourceUsage(instance), TaskSchedulers.current(), Duration.ofSeconds(4)).exceptionally(ignored -> empty).thenApply(usage -> {
-            List<UnifiedPlayer> players = snapshots.stream().filter(snapshot -> snapshot.instance().getInstanceId().equals(instance.getInstanceId()))
-                    .findFirst().map(ServerSnapshot::players).orElseGet(List::of);
-            return new ServerSnapshot(instance, usage.uptimeMs(), usage.cpuPercent(), usage.memoryBytes(), usage.memoryLimitBytes(), players);
-        });
+        return AsyncTools.withTimeout(resourceUsage(instance), TaskSchedulers.current(), Duration.ofSeconds(4)).exceptionally(ignored -> empty)
+                .thenApply(usage -> new ServerSnapshot(instance, usage.uptimeMs(), usage.cpuPercent(), usage.memoryBytes(), usage.memoryLimitBytes(), List.of()));
     }
 
     private Async<ResourceUsage> resourceUsage(Instance instance) {
@@ -359,37 +366,45 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         Set<String> runningIds = running.stream().map(Instance::getInstanceId).collect(Collectors.toSet());
         List<String> removed = subscriptions.keySet().stream().filter(id -> !runningIds.contains(id)).toList();
         for (String id : removed) {
-            PlayerSubscription subscription = subscriptions.remove(id);
-            subscription.close();
             playerEvents.forget(id);
+            subscriptions.remove(id).close();
         }
         for (Instance instance : running) {
             String id = instance.getInstanceId();
             PlayerSubscription subscription = subscriptions.get(id);
             if (subscription != null && subscription.instance != instance) {
+                playerEvents.forget(id);
                 subscriptions.remove(id);
                 subscription.close();
-                playerEvents.forget(id);
                 subscription = null;
             }
             if (subscription == null) {
                 long generation = ++playerSubscriptionGeneration;
                 PlayerSubscription created = new PlayerSubscription(instance, generation);
                 subscriptions.put(id, created);
-                try {
-                    PlayerManagerController controller = PlayerManagerController.getOrCreate(instance);
-                    created.observation = controller.observePresence(snapshot -> {
-                        PlayerSubscription current = subscriptions.get(id);
-                        if (!closed && current == created && current.generation == generation) {
-                            playerEvents.accept(id, snapshot, System.currentTimeMillis());
-                            schedulePlayerEvents();
-                        }
-                    });
-                    if (closed || subscriptions.get(id) != created) created.close();
-                } catch (RuntimeException failure) {
-                    subscriptions.remove(id, created);
-                    created.close();
-                }
+                created.binding = PlayerManagerController.getOrCreateAsync(instance, null, null,
+                        () -> !closed && subscriptions.get(id) == created);
+                created.binding.whenComplete((controller, failure) -> {
+                    if (closed || subscriptions.get(id) != created) return;
+                    created.binding = null;
+                    if (failure != null) {
+                        subscriptions.remove(id, created);
+                        return;
+                    }
+                    try {
+                        created.observation = controller.observePresence(snapshot -> {
+                            PlayerSubscription current = subscriptions.get(id);
+                            if (!closed && current == created && current.generation == generation) {
+                                playerEvents.accept(id, snapshot, System.currentTimeMillis());
+                                schedulePlayerEvents();
+                            }
+                        });
+                        if (closed || subscriptions.get(id) != created) created.close();
+                    } catch (RuntimeException error) {
+                        subscriptions.remove(id, created);
+                        created.close();
+                    }
+                });
             }
         }
     }
@@ -400,8 +415,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
             String networkId = manager.getNetworkForInstance(instanceId).map(network -> network.networkId()).orElse("");
             if (!networkId.isBlank()) return "network:" + networkId;
         }
-        String networkId = snapshots.stream().filter(snapshot -> snapshot.instance().getInstanceId().equals(instanceId))
-                .map(snapshot -> snapshot.instance().getNetworkId()).filter(id -> !id.isBlank()).findFirst().orElse("");
+        PlayerSubscription subscription = subscriptions.get(instanceId);
+        String networkId = subscription == null ? "" : subscription.instance.getNetworkId();
         return networkId.isBlank() ? "instance:" + instanceId : "network:" + networkId;
     }
 
@@ -499,27 +514,9 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private Identifier playerFace(Event event) {
-        Identifier face = playerFaces.get(event.playerId());
-        if (face != null) return face;
-        requestPlayerFace(event.playerId(), event.name());
-        return MISSING_FACE;
-    }
-
-    private void requestPlayerFace(UUID playerId, String playerName) {
-        if (System.currentTimeMillis() < playerFaceRetryAt.getOrDefault(playerId, 0L)) return;
-        if (!requestedPlayerFaces.add(playerId)) return;
-        String name = playerName == null || playerName.isBlank() ? "Unknown" : playerName;
-        new Account(name, playerId.toString(), null, 0).getFaceIdAsync().whenComplete((identifier, error) -> ScreenManager.getInstance().execute(() -> {
-            if (closed) return;
-            requestedPlayerFaces.remove(playerId);
-            if (error == null && identifier != null && !MISSING_FACE.equals(identifier)) {
-                ResourceManager.getInstance().retainImage(identifier);
-                playerFaces.put(playerId, identifier);
-                playerFaceRetryAt.remove(playerId);
-            } else {
-                playerFaceRetryAt.put(playerId, System.currentTimeMillis() + FACE_RETRY_MS);
-            }
-        }));
+        PlayerHead head = playerFaces.computeIfAbsent(event.playerId(), ignored -> new PlayerHead());
+        head.update(event.name(), event.playerId());
+        return head.image();
     }
 
     @Override
@@ -539,10 +536,8 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         for (PlayerSubscription subscription : detached) {
             try { subscription.close(); } catch (RuntimeException ignored) { }
         }
-        for (Identifier face : playerFaces.values()) ResourceManager.getInstance().releaseImage(face);
+        playerFaces.values().forEach(PlayerHead::close);
         playerFaces.clear();
-        playerFaceRetryAt.clear();
-        requestedPlayerFaces.clear();
         playerEvents.clear();
         rows.clear();
         snapshots = List.of();

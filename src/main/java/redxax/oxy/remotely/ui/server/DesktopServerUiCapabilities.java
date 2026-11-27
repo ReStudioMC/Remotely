@@ -153,6 +153,12 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
     }
 
     @Override
+    default int playerFallbackPollMillis(Object server) {
+        BackendConfig config = server instanceof Instance instance ? instance.getBackendConfig() : null;
+        return config != null && "LOCAL".equalsIgnoreCase(config.type) ? 1000 : 5000;
+    }
+
+    @Override
     default boolean residentPlayers(Object server) {
         ServerBackend backend = server instanceof Instance instance ? instance.getBackend() : null;
         return backend != null && backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident).isPresent();
@@ -1348,6 +1354,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
         @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }
         @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return DesktopServerUiCapabilities.desktop().playerSnapshot(instance); }
+        @Override public int playerFallbackPollMillis(Object server) { return DesktopServerUiCapabilities.desktop().playerFallbackPollMillis(instance); }
         @Override public boolean residentPlayers(Object server) { return DesktopServerUiCapabilities.desktop().residentPlayers(instance); }
         @Override public boolean playerIpPoliciesAvailable(Object server) { return DesktopServerUiCapabilities.desktop().playerIpPoliciesAvailable(instance); }
         @Override public Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) { return DesktopServerUiCapabilities.desktop().playerPolicies(instance, query); }
