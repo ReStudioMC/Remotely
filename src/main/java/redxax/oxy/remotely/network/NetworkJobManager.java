@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -78,7 +79,25 @@ public class NetworkJobManager {
     }
 
     public synchronized List<NetworkJob> getJobs(String networkId) {
-        return getJobs().stream().filter(job -> job.networkId().equals(networkId)).toList();
+        return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
+    }
+
+    synchronized List<NetworkJob> recoveryJobs(String networkId, Predicate<NetworkJob> recovery) {
+        return jobs.values().stream().filter(job -> networkId == null || job.networkId().equals(networkId))
+                .filter(NetworkJobManager::canFinalize).filter(recovery).sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
+    }
+
+    private static boolean canFinalize(NetworkJob job) {
+        if ("renew-enrollment".equals(job.context().get("operation")) && "true".equals(job.context().get("enrollmentMetadataPending"))) {
+            return job.status() == NetworkJobStatus.SUCCEEDED || job.status() == NetworkJobStatus.ROLLED_BACK;
+        }
+        if (job.status() != NetworkJobStatus.SUCCEEDED) return false;
+        if (job.type() == NetworkJobType.QUICK_CREATE) return "true".equals(job.context().get("creationMetadataPending"));
+        return switch (job.type()) {
+            case ATTACH, DETACH, ROUTING, REALMS, ADOPT, ROTATE_SECRET -> true;
+            case DELETE -> "dissolve".equals(job.context().get("operation"));
+            default -> false;
+        };
     }
 
     static boolean completedFinalization(NetworkJob job) {

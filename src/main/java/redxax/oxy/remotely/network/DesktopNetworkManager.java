@@ -52,12 +52,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
+import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
 
@@ -99,6 +101,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private long endpointGeneration;
     private long metadataEpoch;
     private boolean closed;
+    private volatile boolean selectingSavedRecovery;
+    private final Set<String> recoveringSavedNetworks = ConcurrentHashMap.newKeySet();
 
     private record RuntimeEndpoint(Instance instance, BackendConfig config, String path, String type, Map<String, String> credentials, long revision, String stamp) {
     }
@@ -309,6 +313,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private NetworkDefinition saveInternal(NetworkDefinition network, boolean allowLocked) {
         Objects.requireNonNull(network, "Network is required");
+        if (!allowLocked) requireSavedRecovery(network.networkId());
         if (jobManager.getJobs(network.networkId()).stream().anyMatch(job -> enrollmentRenewal(job)
                 && "true".equals(job.context().get("enrollmentMetadataPending")))) {
             throw new IllegalStateException("Complete Server Enrollment Recovery Before Changing This Network");
@@ -1671,32 +1676,105 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }));
     }
 
+    public void reserveSavedRecovery() {
+        selectingSavedRecovery = true;
+    }
+
     public Async<Void> recoverCompletedJobs(Collection<Instance> instances) {
-        Async<Void> recovery = Async.completed(null);
+        List<NetworkJob> jobs = jobManager.recoveryJobs(null, this::shouldRecoverSavedJob);
+        List<NetworkLifecycleJob> lifecycle = lifecycleJobManager.recoveryJobs(null,
+                job -> shouldRecoverLifecycle(job, networkCatalog.byId().get(job.networkId())));
+        StartupTiming.mark("remotely.network-recovery.jobs." + jobs.size());
+        StartupTiming.mark("remotely.network-recovery.lifecycle." + lifecycle.size());
+        Map<String, List<Supplier<Async<Void>>>> byNetwork = new LinkedHashMap<>();
+        for (NetworkJob job : jobs) {
+            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedJob(job, instances));
+        }
+        for (NetworkLifecycleJob job : lifecycle) {
+            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedLifecycleJob(job, instances));
+        }
+        recoveringSavedNetworks.addAll(byNetwork.keySet());
+        selectingSavedRecovery = false;
+        List<Async<Throwable>> scopes = new ArrayList<>();
+        byNetwork.forEach((networkId, recovery) -> scopes.add(recoverNetwork(recovery).handle((ignored, failure) -> {
+            recoveringSavedNetworks.remove(networkId);
+            return failure;
+        })));
+        return Async.allOf(scopes.toArray(Async[]::new)).thenRun(() ->
+                requireRecoverySuccess(scopes.stream().map(Async::value).filter(Objects::nonNull).toList()));
+    }
+
+    private Async<Void> recoverNetwork(List<Supplier<Async<Void>>> jobs) {
         List<Throwable> failures = new ArrayList<>();
-        for (NetworkJob job : jobManager.getJobs()) {
-            if (job.status() == NetworkJobStatus.SUCCEEDED || job.status() == NetworkJobStatus.ROLLED_BACK
-                    && enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"))) {
-                recovery = recovery.thenCompose(unused -> recoverCompletedJob(job, instances)).handle((unused, failure) -> {
+        Async<Void> recovery = Async.completed(null);
+        for (Supplier<Async<Void>> job : jobs) {
+            recovery = recovery.thenCompose(ignored -> job.get()).handle((ignored, failure) -> {
+                if (failure != null) failures.add(failure);
+                return null;
+            });
+        }
+        return recovery.thenRun(() -> requireRecoverySuccess(failures));
+    }
+
+    private static void requireRecoverySuccess(List<Throwable> failures) {
+        if (failures.isEmpty()) return;
+        IllegalStateException failure = new IllegalStateException("Saved Network Recovery Did Not Finish", failures.getFirst());
+        failures.stream().skip(1).forEach(failure::addSuppressed);
+        throw failure;
+    }
+
+    private boolean shouldRecoverSavedJob(NetworkJob job) {
+        if (job.type() == NetworkJobType.DELETE && NetworkJobManager.completedFinalization(job)) return false;
+        return shouldRecoverCompleted(job);
+    }
+
+    public Async<Void> recoverReleasedBindings(Collection<Instance> instances) {
+        if (instances == null || !loadError.isBlank()) return Async.completed(null);
+        Map<String, Set<String>> orphans = new LinkedHashMap<>();
+        NetworkCatalog catalog = networkCatalog;
+        for (Instance instance : instances) {
+            if (instance == null || !instance.isNetworkMember() || catalog.byId().containsKey(instance.getNetworkId())
+                    || catalog.byInstanceId().containsKey(instance.getInstanceId())) continue;
+            orphans.computeIfAbsent(instance.getNetworkId(), ignored -> new LinkedHashSet<>()).add(instance.getInstanceId());
+        }
+        List<Throwable> failures = new ArrayList<>();
+        Async<Void> recovery = Async.completed(null);
+        for (var orphan : orphans.entrySet()) {
+            List<NetworkJob> dissolves = jobManager.recoveryJobs(orphan.getKey(), job -> job.type() == NetworkJobType.DELETE
+                    && NetworkJobManager.completedFinalization(job)
+                    && commaSeparated(job.context().get("memberIds")).stream().anyMatch(orphan.getValue()::contains));
+            for (NetworkJob job : dissolves) {
+                recovery = recovery.thenCompose(ignored -> withMutationLock(job.networkId(), "", true, () -> {
+                    if (getNetwork(job.networkId()).isPresent() || jobManager.getJob(job.jobId()).filter(job::equals).isEmpty()) return Async.completed(null);
+                    return finalizeDissolve(job, instances);
+                })).handle((ignored, failure) -> {
                     if (failure != null) failures.add(failure);
                     return null;
                 });
             }
         }
-        for (NetworkLifecycleJob job : lifecycleJobManager.getJobs()) {
-            if (job.status() == NetworkLifecycleStatus.SUCCEEDED) {
-                recovery = recovery.thenCompose(unused -> recoverCompletedLifecycleJob(job, instances)).handle((unused, failure) -> {
-                    if (failure != null) failures.add(failure);
-                    return null;
-                });
-            }
+        return recovery.thenRun(() -> requireRecoverySuccess(failures));
+    }
+
+    private boolean shouldRecoverCompleted(NetworkJob job) {
+        NetworkDefinition network = networkCatalog.byId().get(job.networkId());
+        if (enrollmentRenewal(job) || job.type() == NetworkJobType.QUICK_CREATE) return true;
+        if (job.type() == NetworkJobType.DELETE) return network == null || network.revision() == job.networkRevision();
+        if (network == null) return false;
+        if (job.type() == NetworkJobType.DETACH) {
+            String instanceId = job.context().getOrDefault("instanceId", "");
+            boolean member = network.members().stream().anyMatch(value -> value.instanceId().equals(instanceId));
+            return network.revision() == job.networkRevision() && member || network.revision() == job.networkRevision() + 1 && !member;
         }
-        return recovery.thenRun(() -> {
-            if (failures.isEmpty()) return;
-            IllegalStateException failure = new IllegalStateException("Saved Network Recovery Did Not Finish", failures.getFirst());
-            failures.stream().skip(1).forEach(failure::addSuppressed);
-            throw failure;
-        });
+        return network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision();
+    }
+
+    private void requireSavedRecovery(String networkId) {
+        boolean selecting = selectingSavedRecovery;
+        if (recoveringSavedNetworks.contains(networkId) || selecting && (!jobManager.recoveryJobs(networkId, this::shouldRecoverSavedJob).isEmpty()
+                || !lifecycleJobManager.recoveryJobs(networkId, job -> shouldRecoverLifecycle(job, networkCatalog.byId().get(networkId))).isEmpty())) {
+            throw new IllegalStateException("Saved Network Recovery Is Still In Progress");
+        }
     }
 
     private Async<Void> recoverCompletedJob(NetworkJob job, Collection<Instance> instances) {
@@ -1706,43 +1784,36 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     private Async<Void> dispatchCompletedJob(NetworkJob job, Collection<Instance> instances) {
-        NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
-        if (enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"))) {
-            if (network == null || network.revision() != job.networkRevision()) return Async.failed(new IllegalStateException("Network Changed Before Server Enrollment Recovery"));
-            return withMutationLock(job.networkId(), job.jobId(), () -> {
+        boolean enrollment = enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"));
+        return withMutationLock(job.networkId(), enrollment ? job.jobId() : "", true, () -> {
+            NetworkJob current = jobManager.getJob(job.jobId()).orElse(null);
+            if (!job.equals(current) || !shouldRecoverCompleted(job)) return Async.completed(null);
+            NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
+            if (enrollment) {
+                if (network == null || network.revision() != job.networkRevision()) return Async.failed(new IllegalStateException("Network Changed Before Server Enrollment Recovery"));
                 NetworkJob recovered = finishEnrollment(job);
                 return recovered.status() == NetworkJobStatus.SUCCEEDED || recovered.status() == NetworkJobStatus.ROLLED_BACK
                         ? Async.completed(null) : Async.failed(new IllegalStateException(recovered.message()));
-            });
-        }
-        if (job.type() == NetworkJobType.QUICK_CREATE && "true".equals(job.context().get("creationMetadataPending"))) {
-            boolean dissolved = jobManager.getJobs(job.networkId()).stream().anyMatch(value -> value.type() == NetworkJobType.DELETE
-                    && value.status() == NetworkJobStatus.SUCCEEDED && "dissolve".equals(value.context().get("operation")));
-            if (dissolved || network != null && network.revision() > job.networkRevision()) {
-                jobManager.completeCreationMetadata(job.jobId());
-                return Async.completed(null);
             }
-            return withMutationLock(job.networkId(), () -> finalizeCreation(job, instances));
-        }
-        if (job.type() == NetworkJobType.DELETE && "dissolve".equals(job.context().get("operation"))) {
-            if (network != null) {
-                return network.revision() == job.networkRevision() ? withMutationLock(job.networkId(), () -> finalizeDissolve(job, instances)) : Async.completed(null);
+            if (job.type() == NetworkJobType.QUICK_CREATE) {
+                boolean dissolved = jobManager.getJobs(job.networkId()).stream().anyMatch(value -> value.type() == NetworkJobType.DELETE
+                        && value.status() == NetworkJobStatus.SUCCEEDED && "dissolve".equals(value.context().get("operation")));
+                if (dissolved || network != null && network.revision() > job.networkRevision()) {
+                    jobManager.completeCreationMetadata(job.jobId());
+                    return Async.completed(null);
+                }
+                return finalizeCreation(job, instances);
             }
-            return withMutationLock(job.networkId(), () -> finalizeDissolve(job, instances));
-        }
-        if (network == null) {
-            return Async.completed(null);
-        }
-        String instanceId = job.context().getOrDefault("instanceId", "");
-        return withMutationLock(job.networkId(), () -> switch (job.type()) {
-            case DETACH -> (network.revision() == job.networkRevision() && network.members().stream().anyMatch(member -> member.instanceId().equals(instanceId))
-                    || network.revision() == job.networkRevision() + 1 && network.members().stream().noneMatch(member -> member.instanceId().equals(instanceId))) ? finalizeDetach(job, instances) : Async.completed(null);
-            case ATTACH -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeAttach(job, instances) : Async.completed(null);
-            case ROUTING -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeRouting(job, instances) : Async.completed(null);
-            case REALMS -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeRealms(job, instances) : Async.completed(null);
-            case ADOPT -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeReSync(job, instances) : Async.completed(null);
-            case ROTATE_SECRET -> network.revision() == job.networkRevision() || network.revision() + 1 == job.networkRevision() ? finalizeSecretRotation(job, instances) : Async.completed(null);
-            default -> Async.completed(null);
+            return switch (job.type()) {
+                case DELETE -> finalizeDissolve(job, instances);
+                case DETACH -> finalizeDetach(job, instances);
+                case ATTACH -> finalizeAttach(job, instances);
+                case ROUTING -> finalizeRouting(job, instances);
+                case REALMS -> finalizeRealms(job, instances);
+                case ADOPT -> finalizeReSync(job, instances);
+                case ROTATE_SECRET -> finalizeSecretRotation(job, instances);
+                default -> Async.completed(null);
+            };
         });
     }
 
@@ -1754,7 +1825,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private Async<Void> dispatchCompletedLifecycleJob(NetworkLifecycleJob job, Collection<Instance> instances) {
         NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
-        return shouldRecoverLifecycle(job, network) ? withMutationLock(job.networkId(), () -> {
+        return shouldRecoverLifecycle(job, network) ? withMutationLock(job.networkId(), "", true, () -> {
             NetworkDefinition current = getNetwork(job.networkId()).orElse(null);
             return shouldRecoverLifecycle(job, current) ? finalizeLifecycle(job, instances) : Async.completed(null);
         }) : Async.completed(null);
@@ -1773,7 +1844,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public synchronized List<NetworkValidationIssue> reconcileInstanceBindings(Collection<Instance> instances) {
-        if (instances == null || !loadError.isBlank()) {
+        if (instances == null || closed || selectingSavedRecovery || !loadError.isBlank()) {
             return List.of();
         }
         List<Instance> instanceSnapshot = instances.stream().filter(Objects::nonNull).toList();
@@ -1787,6 +1858,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 continue;
             }
             NetworkDefinition network = owner.get();
+            if (recoveringSavedNetworks.contains(network.networkId())) continue;
             NetworkMember member = network.members().stream().filter(candidate -> candidate.instanceId().equals(instance.getInstanceId())).findFirst().orElseThrow();
             if (!network.networkId().equals(instance.getNetworkId()) || !member.nodeId().equals(instance.getNetworkNodeId()) || network.revision() != instance.getNetworkRevision()) {
                 instance.bindNetwork(network.networkId(), member.nodeId(), network.revision());
@@ -3305,6 +3377,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     private <T> Async<T> withMutationLock(String networkId, String recoveryJobId, Supplier<Async<T>> operation) {
+        return withMutationLock(networkId, recoveryJobId, false, operation);
+    }
+
+    private <T> Async<T> withMutationLock(String networkId, String recoveryJobId, boolean saved, Supplier<Async<T>> operation) {
         synchronized (mutationGuard) {
             if (!mutationLocks.add(networkId)) {
                 return Async.failed(new IllegalStateException("Network has an active operation"));
@@ -3312,6 +3388,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         Async<T> result = Async.pending();
         try {
+            if (!saved) requireSavedRecovery(networkId);
             if (jobManager.getJobs(networkId).stream().anyMatch(job -> enrollmentRenewal(job) && !job.jobId().equals(recoveryJobId)
                     && "true".equals(job.context().get("enrollmentMetadataPending")))) {
                 throw new IllegalStateException("Resume Or Roll Back Server Enrollment Renewal Before Changing This Network");

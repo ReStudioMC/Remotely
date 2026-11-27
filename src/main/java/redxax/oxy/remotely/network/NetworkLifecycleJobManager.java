@@ -32,6 +32,7 @@ import restudio.rebase.platform.jvm.JvmAsyncBridge;
 
 
 
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public class NetworkLifecycleJobManager {
@@ -82,7 +83,13 @@ public class NetworkLifecycleJobManager {
     }
 
     public synchronized List<NetworkLifecycleJob> getJobs(String networkId) {
-        return getJobs().stream().filter(job -> job.networkId().equals(networkId)).toList();
+        return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
+    }
+
+    synchronized List<NetworkLifecycleJob> recoveryJobs(String networkId, Predicate<NetworkLifecycleJob> recovery) {
+        return jobs.values().stream().filter(job -> networkId == null || job.networkId().equals(networkId))
+                .filter(job -> job.status() == NetworkLifecycleStatus.SUCCEEDED && job.operation() != NetworkLifecycleOperation.DRAIN).filter(recovery)
+                .sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
     public synchronized Optional<NetworkLifecycleJob> getJob(String jobId) {

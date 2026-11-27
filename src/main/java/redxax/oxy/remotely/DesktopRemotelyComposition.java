@@ -269,22 +269,10 @@ public final class DesktopRemotelyComposition {
                     StartupTiming.mark("remotely.desktop.network.settled");
                 }
                 if (network != null && client.getComposition().capabilities().has(RemotelyComposition.Capability.INSTANCE_RECONCILIATION)) {
-                    List<Instance> snapshot = instances.getAllInstances();
-                    long recovering = Profiler.start();
-                    StartupTiming.mark("remotely.network-recovery.begin");
-                    try {
-                        network.recoverCompletedJobs(snapshot).handle((unused, failure) -> {
-                            StartupTiming.mark(failure == null ? "remotely.network-recovery.ready" : "remotely.network-recovery.failed");
-                            if (failure != null) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Saved Network Recovery Did Not Finish", failure);
-                            return null;
-                        }).join();
-                    } finally { Profiler.end("remotely.network-recovery", recovering); }
-                    long reconciling = Profiler.start();
-                    StartupTiming.mark("remotely.network-bindings.begin");
-                    try { network.reconcileInstanceBindings(instances.getAllInstances()); }
-                    finally {
-                        Profiler.end("remotely.network-bindings", reconciling);
-                        StartupTiming.mark("remotely.network-bindings.settled");
+                    if (lane == null) recoverNetworks(network);
+                    else {
+                        network.reserveSavedRecovery();
+                        lane.defer(-1, "saved-networks", () -> recoverNetworks(network));
                     }
                     networksChanged = changed(client, () -> network.reconcileInstanceBindings(instances.getAllInstances()));
                 }
@@ -304,6 +292,32 @@ public final class DesktopRemotelyComposition {
             } finally {
                 Profiler.end("remotely.desktop.prepare", preparing);
                 StartupTiming.mark("remotely.desktop.prepare.settled");
+            }
+        }
+
+        private void recoverNetworks(DesktopNetworkManager network) {
+            if (closed) return;
+            long recovering = Profiler.start();
+            StartupTiming.mark("remotely.network-recovery.begin");
+            try {
+                network.recoverCompletedJobs(instances.getAllInstances()).handle((unused, failure) -> {
+                    if (failure != null && !closed) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Saved Network Recovery Did Not Finish", failure);
+                    return failure;
+                }).thenCompose(failure -> {
+                    if (closed) return Async.completed(failure);
+                    return network.recoverReleasedBindings(instances.getAllInstances()).handle((unused, orphanFailure) -> {
+                        if (orphanFailure != null && !closed) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Released Network Binding Recovery Did Not Finish", orphanFailure);
+                        return failure == null ? orphanFailure : failure;
+                    });
+                }).thenAccept(failure -> StartupTiming.mark(failure == null ? "remotely.network-recovery.ready" : "remotely.network-recovery.failed")).join();
+            } finally { Profiler.end("remotely.network-recovery", recovering); }
+            if (closed) return;
+            long reconciling = Profiler.start();
+            StartupTiming.mark("remotely.network-bindings.begin");
+            try { network.reconcileInstanceBindings(instances.getAllInstances()); }
+            finally {
+                Profiler.end("remotely.network-bindings", reconciling);
+                StartupTiming.mark("remotely.network-bindings.settled");
             }
         }
 

@@ -8,12 +8,15 @@ import restudio.rescreen.platform.TaskScheduler;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -139,6 +142,24 @@ class NetworkJobRepositoryTest {
             assertEquals(List.of(oldNetworkId, oldNetworkId), cleaned);
         } finally {
             manager.close();
+        }
+
+        Files.delete(jobs.getDirectory().resolve(conflict.jobId() + ".json"));
+        List<Instance> inventory = List.of(moved, stale, unknown);
+        AtomicInteger inventoryReads = new AtomicInteger();
+        var observedInventory = new AbstractCollection<Instance>() {
+            @Override public Iterator<Instance> iterator() {
+                inventoryReads.incrementAndGet();
+                return inventory.iterator();
+            }
+            @Override public int size() { return inventory.size(); }
+        };
+        DesktopNetworkManager reopened = new DesktopNetworkManager(directory, TaskScheduler.direct());
+        try {
+            reopened.recoverCompletedJobs(observedInventory).join();
+            assertEquals(0, inventoryReads.get());
+        } finally {
+            reopened.close();
         }
     }
 }
