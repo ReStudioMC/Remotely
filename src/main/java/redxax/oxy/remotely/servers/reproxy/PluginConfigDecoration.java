@@ -36,7 +36,6 @@ public final class PluginConfigDecoration implements TextLineDecoration {
     private int portLine;
     private boolean unlinking;
     private boolean closed;
-    private String unlinkWaitingHint = "";
     private boolean painted;
     private boolean clickable;
     private ClipRect clip;
@@ -125,7 +124,6 @@ public final class PluginConfigDecoration implements TextLineDecoration {
         if (context.lineIndex() != portLine) return;
         boolean busy = unlinking || state.busy();
         String label = busy ? waitingLabel(state.hint()) : state.connected() ? state.address().isBlank() ? "Linked" : state.address() : "Needs Attention";
-        notifyUnlinkWait(state);
         if (!label.equals(address.getMessage())) address.setMessage(label);
         Identifier icon = busy ? LOADING : state.connected() ? LINK : ATTENTION;
         if (address.getIconId() != icon) address.setIcon(icon);
@@ -147,7 +145,7 @@ public final class PluginConfigDecoration implements TextLineDecoration {
         address.limitWidth(available);
         disconnect.setPosition(right - disconnect.getWidth(), y);
         address.setPosition(disconnect.getX() - address.getWidth() - 3, y);
-        disconnect.setActive(!unlinking);
+        disconnect.setActive(!busy);
         String status = state.hint().isBlank() ? state.connected() ? local ? "ReProxy Linked" : "Public Port Linked" : "Connection Needs Attention" : state.hint();
         address.setHint(state.address().isBlank() ? status : status + "\n" + state.address());
         disconnect.setHint(unlinking ? status : "Disconnect " + definition.name());
@@ -181,37 +179,27 @@ public final class PluginConfigDecoration implements TextLineDecoration {
 
     @Override
     public boolean mouseClicked(TextLineDecorationClickContext context) {
-        if (closed || !forwarding.configState(path).visible() || !contains(context.mouseX(), context.mouseY())) return false;
-        if (context.button() == 0 && !unlinking) disconnect.onClick(context.mouseX(), context.mouseY(), context.button());
+        ResourceForwarding.State state = forwarding.configState(path);
+        if (closed || !state.visible() || !contains(context.mouseX(), context.mouseY())) return false;
+        if (context.button() == 0 && !unlinking && !state.busy()) disconnect.onClick(context.mouseX(), context.mouseY(), context.button());
         return true;
     }
 
     private void unlink() {
         if (closed || unlinking) return;
         unlinking = true;
-        unlinkWaitingHint = "";
         try {
             forwarding.unlinkConfig(path).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> finish(failure)));
-            notifyUnlinkWait(forwarding.configState(path));
         } catch (RuntimeException failure) {
             finish(failure);
         }
     }
 
     private static String waitingLabel(String hint) {
-        if (hint.startsWith("Stop ")) return "Stop Server";
         if (hint.startsWith("Start ")) return "Start Server";
         if (hint.startsWith("Choose ")) return "Choose Address";
         if (hint.startsWith("Enable ")) return "Enable Plugin";
         return "Updating";
-    }
-
-    private void notifyUnlinkWait(ResourceForwarding.State state) {
-        String hint = state.hint();
-        if (closed || !unlinking || !state.busy() || !(hint.startsWith("Stop ") || hint.startsWith("Start ") || hint.startsWith("Choose ") || hint.startsWith("Enable "))
-                || hint.equals(unlinkWaitingHint)) return;
-        unlinkWaitingHint = hint;
-        new Notification("Plugin Disconnect Queued", hint, Notification.Type.INFO);
     }
 
     private void finish(Throwable failure) {
@@ -219,11 +207,12 @@ public final class PluginConfigDecoration implements TextLineDecoration {
         unlinking = false;
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) if (cause instanceof Async.Cancellation) return;
         if (failure == null) {
-            new Notification("Plugin Settings Applied", forwarding.configState(path).hint(), Notification.Type.INFO);
+            String notice = forwarding.configState(path).notice();
+            if (!notice.isBlank()) new Notification("Plugin Settings Saved", notice, Notification.Type.INFO);
             diskChanged.run();
             return;
         }
-        Notification.error("Plugin Connection Failed", ReProxyManager.failureMessage(failure), failure);
+        Notification.error("Plugin Disconnect Failed", ReProxyManager.failureMessage(failure), failure);
     }
 
     private boolean contains(double x, double y) {

@@ -19,6 +19,7 @@
         "voicechatfabric",
         "voicechatforge",
         "voicechatneoforge",
+        "voicechatquilt",
         "voicechatvelocity",
         "voicechatbungee",
         "voicechatbungeecord",
@@ -216,7 +217,9 @@
       "aliases": [
         "squaremap",
         "squaremappaper",
-        "squaremapfabric"
+        "squaremapfabric",
+        "squaremapneoforge",
+        "squaremapsponge"
       ],
       "projects": {
         "modrinth": [

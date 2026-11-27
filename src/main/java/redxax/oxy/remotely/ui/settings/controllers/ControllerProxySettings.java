@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -55,6 +56,7 @@ public final class ControllerProxySettings implements AutoCloseable {
     private final ControllerClients.Events events;
     private final List<Runnable> listeners = new ArrayList<>();
     private ReProxySettingsController editor;
+    private Function<Connection, Async<Void>> restoreRoute;
     private boolean editorOpen;
     private final Setting setting = new Setting.Builder("ReProxy").build();
     private final SquareButtonWidget start = new SquareButtonWidget.Builder().imagePath("start.png").hint("Start ReProxy").size(18, 18).onClick(() -> change(true)).build();
@@ -90,9 +92,22 @@ public final class ControllerProxySettings implements AutoCloseable {
         }
         return List.of(setting);
     }
-    public void editor(ReProxySettingsController editor) { this.editor = Objects.requireNonNull(editor); }
+    public void editor(ReProxySettingsController editor, Function<Connection, Async<Void>> restoreRoute) {
+        this.editor = Objects.requireNonNull(editor);
+        this.restoreRoute = Objects.requireNonNull(restoreRoute);
+    }
     public Async<Void> reconcile(Connection connection, boolean startApproved) {
         return editor == null ? Async.failed(new IllegalStateException("ReProxy Is Unavailable")) : editor.reconcile(connection, startApproved);
+    }
+    public Async<Void> restoreRoute(Connection connection) {
+        return restoreRoute == null ? Async.failed(new IllegalStateException("ReProxy Is Unavailable")) : restoreRoute.apply(connection);
+    }
+    public Async<ControllerProxy.State> selection() {
+        return refresh().thenApply(ignored -> {
+            Snapshot current = currentSnapshot();
+            if (current == null) throw new Async.Cancellation();
+            return current.state();
+        });
     }
     public ReProxyAddresses addresses() { return editor == null ? null : editor.addresses(); }
     public void owner(Supplier<Screen> owner) { if (editor != null) editor.owner(owner); }

@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 
 public final class PluginForwarding implements ResourceForwarding, AutoCloseable {
     public record Document(boolean exists, String content, String stamp) {
@@ -58,6 +59,15 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     private static final class MoveRolledBack extends IllegalStateException {
         private MoveRolledBack(String message) {
             super(message);
+        }
+    }
+
+    private static final class RelayReconcileFailed extends IllegalStateException {
+        private final boolean pending;
+
+        private RelayReconcileFailed(Throwable cause, boolean pending) {
+            super(message(cause), cause);
+            this.pending = pending;
         }
     }
 
@@ -96,6 +106,17 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             return Async.failed(new UnsupportedOperationException("Plugin Reload Is Unavailable"));
         }
         ReProxyTarget localTarget();
+        default boolean nativeRelay() { return true; }
+        default Async<Connection> selectedRelay() {
+            ReProxyTarget target = localTarget();
+            Connection connection = ReProxyManager.serverConnection(target);
+            return connection == null ? ReProxyManager.refreshSummary().thenApply(ignored -> ReProxyManager.serverConnection(target))
+                    : Async.completed(connection);
+        }
+        default Async<Void> reconcilePendingRelay(Operation pending) {
+            return Async.failed(new UnsupportedOperationException("The Host Cannot Apply The Pending ReProxy Change"));
+        }
+        default Async<Void> reconcileRelay(Connection connection) { return Async.completed(null); }
     }
 
     public record NetworkRoute(String host, int port) {
@@ -169,11 +190,11 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     private Map<String, Admission> resources = Map.of();
     private Connection canonical;
     private AutoCloseable watch;
-    private TaskScheduler.ScheduledTask stopWatch;
-    private long stopGeneration;
-    private boolean checkingStop;
+    private TaskScheduler.ScheduledTask retryWatch;
+    private long retryGeneration;
     private boolean closed;
     private static final State HIDDEN = new State(false, false, false, "", "");
+    private static final String PUBLIC_PORT_UNAVAILABLE = "Automatic Public Plugin Ports Are Unavailable For This Host";
     private static final Set<String> PHASES = Set.of("OFF", "ABANDONED", "PREPARED", "ALLOCATED", "ENDPOINT_REQUESTED", "ENDPOINT_PENDING",
             "CONFIG_READY", "ACTIVE", "SYNC_PREPARED", "SYNC_REQUESTED", "SYNC_PENDING", "MOVE_REQUESTED", "MOVE_ALLOCATED", "MOVE_CONFIG_READY", "MOVE_APPLIED", "MOVE_ROLLBACK", "RESTORE_REQUESTED", "RESTORED", "REMOVE_REQUESTED", "REMOVE_PENDING", "REMOVED");
 
@@ -191,8 +212,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private static boolean networkFile(ReProxyIntegrations.Integration integration, String path) {
-        return integration.paths().contains(path) || "plasmovoice".equals(integration.id()) && integration.paths().stream().map(value ->
-                value.substring(0, value.lastIndexOf('/') + 1) + "forwarding-secret").anyMatch(path::equals);
+        return integration.paths().contains(path) || ReProxyIntegrations.forwardingSecret(integration, path);
     }
 
     public synchronized void admitIntegration(ReProxyIntegrations.Integration integration, boolean proxy) {
@@ -283,6 +303,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     private Async<Void> pendingNetwork(Entry entry, String group) {
         if (group.isBlank()) return Async.completed(null);
         synchronized (this) {
+            entry.deferRefresh = true;
             if (entry.journal == null || inactive(entry.journal.phase)) return Async.completed(null);
             if (closed || entry.busy || entry.desired != null) return Async.failed(new IllegalStateException("Wait For The Current Plugin Change To Finish"));
             entry.busy = true;
@@ -326,7 +347,27 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     public Async<Void> disconnect(ReProxyIntegrations.Integration integration) {
         Entry entry;
         synchronized (this) { entry = entry(integration); }
-        return action(entry, true, "", "", Goal.UNLINK);
+        return action(entry, true, "", "", Goal.UNLINK, true);
+    }
+
+    public Async<Void> refreshNetwork(ReProxyIntegrations.Integration integration) {
+        Entry entry;
+        synchronized (this) { entry = entry(integration); }
+        return entry.loaded.thenCompose(ignored -> {
+            synchronized (this) {
+                if (closed) return Async.failed(new Async.Cancellation());
+                if (entry.change != null) return entry.change.handle((done, failure) -> (Void) null).thenCompose(done -> refreshNetwork(integration));
+                if (entry.desired != null) return entry.desired.result.handle((done, failure) -> (Void) null).thenCompose(done -> refreshNetwork(integration));
+                entry.deferRefresh = false;
+                if (entry.journal == null || entry.journal.networkPending || !entry.journal.reloadPending) return Async.completed(null);
+                entry.busy = true;
+            }
+            return refresh(entry).whenComplete((done, failure) -> {
+                synchronized (this) { entry.busy = false; }
+                announce(entry);
+                drain(entry);
+            });
+        });
     }
 
     public Async<Void> configureNetwork(ReProxyIntegrations.Integration integration, List<NetworkEdit> edits) {
@@ -345,8 +386,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 try { lease = access.change(); } catch (RuntimeException failure) { return Async.failed(failure); }
                 entry.busy = true;
             }
-            return running().thenCompose(active -> {
-                if (Boolean.TRUE.equals(active)) throw new IllegalStateException("Stop The Network Before Configuring Its Plugins");
+            return Async.supply(() -> {
                 requireAuthority(entry);
                 for (NetworkEdit edit : edits) {
                     if (!networkFile(integration(entry), edit.path())) throw new IllegalArgumentException("Network Plugin File Is Unavailable");
@@ -362,7 +402,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 entry.journal.networkReady = !entry.journal.networkPending && entry.journal.auxiliary.values().stream().allMatch(edit -> edit.applied && edit.verified);
                 entry.journal.sequence++;
                 return save(entry).thenCompose(done -> auxiliary(entry, false));
-            }).thenCompose(done -> refresh(entry)).whenComplete((done, failure) -> {
+            }).thenCompose(result -> result).whenComplete((done, failure) -> {
                 close(lease);
                 synchronized (this) { entry.busy = false; }
                 announce(entry);
@@ -382,9 +422,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 try { lease = access.change(); } catch (RuntimeException failure) { return Async.failed(failure); }
                 entry.busy = true;
             }
-            Async<Void> result = running().thenAccept(active -> {
-                if (Boolean.TRUE.equals(active)) throw new IllegalStateException("Stop The Network Before Restoring Its Plugin Settings");
-            });
+            Async<Void> result = Async.completed(null);
             for (Map.Entry<String, Auxiliary> item : List.copyOf(entry.journal.auxiliary.entrySet())) {
                 Auxiliary edit = item.getValue();
                 if (!changeId.equals(edit.changeId)) continue;
@@ -393,31 +431,31 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                     return access.observe(integration(entry), item.getKey()).thenCompose(current -> {
                         if (current.equals(edit.previous)) return Async.completed(current);
                         if (!current.exists() || !current.content().equals(edit.content)) throw new IllegalStateException("Network Plugin Settings Were Edited. Their Manual Values Were Preserved");
-                        return access.mutate(integration(entry), item.getKey(), current, edit.previous.exists() ? edit.previous.content() : null,
+                        return mutateNetworkFile(entry, item.getKey(), current, edit.previous.exists() ? edit.previous.content() : null,
                                 operation(entry.journal, (12L << 32) ^ entry.journal.sequence));
                     }).thenCompose(current -> {
                         if (current.exists() != edit.previous.exists() || !current.content().equals(edit.previous.content())) {
                             throw new IllegalStateException("Network Plugin Settings Were Edited. Their Manual Values Were Preserved");
                         }
                         synchronized (PluginForwarding.this) {
-                        if (item.getKey().equals(entry.journal.path)) document(entry, current);
-                        if (edit.previous.equals(edit.original)) entry.journal.auxiliary.remove(item.getKey());
-                        else {
-                            edit.content = edit.previous.content();
-                            edit.applied = true;
-                            edit.verified = true;
-                            edit.observation++;
-                            edit.changeId = "";
-                            edit.previous = null;
-                        }
-                        entry.journal.sequence++;
-                        entry.journal.networkReady = !entry.journal.networkPending && entry.journal.auxiliary.values().stream().allMatch(value -> value.applied && value.verified);
+                            if (item.getKey().equals(entry.journal.path)) document(entry, current);
+                            if (edit.previous.equals(edit.original)) entry.journal.auxiliary.remove(item.getKey());
+                            else {
+                                edit.content = edit.previous.content();
+                                edit.applied = true;
+                                edit.verified = true;
+                                edit.observation++;
+                                edit.changeId = "";
+                                edit.previous = null;
+                            }
+                            entry.journal.sequence++;
+                            entry.journal.networkReady = !entry.journal.networkPending && entry.journal.auxiliary.values().stream().allMatch(value -> value.applied && value.verified);
                         }
                         return save(entry);
                     });
                 });
             }
-            return result.thenCompose(done -> refresh(entry)).whenComplete((done, failure) -> {
+            return result.whenComplete((done, failure) -> {
                 close(lease);
                 synchronized (this) { entry.busy = false; }
                 announce(entry);
@@ -427,9 +465,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Void> auxiliary(Entry entry, boolean restore) {
-        Async<Void> result = running().thenAccept(active -> {
-            if (Boolean.TRUE.equals(active)) throw new IllegalStateException("Stop The Network Before Changing Its Plugin Settings");
-        });
+        Async<Void> result = Async.completed(null);
         for (Map.Entry<String, Auxiliary> item : List.copyOf(entry.journal.auxiliary.entrySet())) {
             String path = item.getKey();
             Auxiliary edit = item.getValue();
@@ -438,24 +474,29 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 return access.observe(integration(entry), path).thenCompose(current -> {
                     String content = restore ? edit.original.exists() ? edit.original.content() : null : edit.content;
                     if (current.exists() == (content != null) && Objects.equals(current.content(), Objects.requireNonNullElse(content, ""))) return Async.completed(current);
-                    boolean matches = restore ? current.exists() && Objects.equals(current.content(), edit.content) : current.equals(edit.original);
+                    boolean matches = restore ? current.exists() && Objects.equals(current.content(), edit.content)
+                            : current.equals(edit.previous == null ? edit.original : edit.previous);
                     if (!matches) throw new IllegalStateException("Network Plugin Settings Were Edited. Their Manual Values Were Preserved");
-                    return access.mutate(integration(entry), path, current, content, operation(entry.journal, (11L << 32) ^ entry.journal.sequence));
+                    return mutateNetworkFile(entry, path, current, content, operation(entry.journal, (11L << 32) ^ entry.journal.sequence));
                 }).thenCompose(current -> {
                     String expected = restore ? edit.original.exists() ? edit.original.content() : null : edit.content;
                     if (current.exists() != (expected != null) || !current.content().equals(Objects.requireNonNullElse(expected, ""))) {
                         throw new IllegalStateException("Network Plugin Settings Were Edited. Their Manual Values Were Preserved");
                     }
                     synchronized (PluginForwarding.this) {
-                    if (path.equals(entry.journal.path)) document(entry, current);
-                    if (restore) entry.journal.auxiliary.remove(path);
-                    else {
-                        edit.applied = true;
-                        edit.verified = true;
-                        edit.observation++;
-                    }
-                    entry.journal.sequence++;
-                    entry.journal.networkReady = !entry.journal.networkPending && entry.journal.auxiliary.values().stream().allMatch(value -> value.applied && value.verified);
+                        if (path.equals(entry.journal.path)) document(entry, current);
+                        if (restore || !edit.applied) {
+                            entry.journal.reloadPending = true;
+                            if (ReProxyIntegrations.forwardingSecret(integration(entry), path)) entry.journal.secretRestartPending = true;
+                        }
+                        if (restore) entry.journal.auxiliary.remove(path);
+                        else {
+                            edit.applied = true;
+                            edit.verified = true;
+                            edit.observation++;
+                        }
+                        entry.journal.sequence++;
+                        entry.journal.networkReady = !entry.journal.networkPending && entry.journal.auxiliary.values().stream().allMatch(value -> value.applied && value.verified);
                     }
                     return save(entry);
                 });
@@ -464,9 +505,26 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         return result;
     }
 
-    private boolean local(Entry entry) {
-        NetworkRoute route = entry.journal == null ? entry.networkRoute : entry.journal.networkRoute;
-        return access.local() && route == null;
+    private Async<Document> mutateNetworkFile(Entry entry, String path, Document expected, String content, String operation) {
+        ReProxyIntegrations.Integration integration = integration(entry);
+        boolean secret = ReProxyIntegrations.forwardingSecret(integration, path);
+        Async<Void> proof = secret ? access.secretFiles() : Async.completed(null);
+        return proof.thenCompose(ignored -> {
+            requireAuthority(entry);
+            return mutate(entry, path, expected, content, operation).thenApply(document -> {
+                if (secret) entry.journal.secretRestartPending = true;
+                return document;
+            });
+        });
+    }
+
+    private boolean relay(Entry entry) {
+        Journal journal = entry.journal;
+        return journal == null || inactive(journal.phase) ? access.ports() == Access.Ports.RELAY && entry.networkRoute == null : relay(journal);
+    }
+
+    private boolean relay(Journal journal) {
+        return journal.networkRoute == null && (access.local() || !journal.connection.isBlank());
     }
 
     @Override
@@ -531,7 +589,10 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     @Override
     public synchronized State configState(String relativePath) {
         Entry entry = config(relativePath);
-        if (entry == null || entry.desired == null && (!entry.loading && entry.journal == null || entry.journal != null && inactive(entry.journal.phase))) return HIDDEN;
+        if (entry == null) return HIDDEN;
+        if (entry.desired == null && (!entry.loading && entry.journal == null || entry.journal != null && inactive(entry.journal.phase))) {
+            return entry.notice.isBlank() ? HIDDEN : new State(false, false, false, "", "", entry.notice);
+        }
         return state(entry, true);
     }
 
@@ -573,7 +634,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     private Async<Void> queued(Entry entry, boolean force) {
         Async<Void> result;
         synchronized (this) {
-            if (closed || entry.journal == null || inactive(entry.journal.phase)) return Async.completed(null);
+            if (closed || entry.journal == null || inactive(entry.journal.phase) && !entry.journal.reloadPending) return Async.completed(null);
             if (entry.change == null) {
                 entry.change = Async.pending();
                 entry.restores = 0;
@@ -593,7 +654,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         synchronized (this) {
             if (closed) return;
             if (entry.desired != null) {
-                resume(entry, null);
+                resume(entry);
                 return;
             }
             if (entry.loading || entry.busy || entry.change == null || entry.changing) return;
@@ -607,10 +668,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         Async.supply(() -> {
             lease[0] = access.change();
             return entry.recover ? running().thenCompose(ignored -> read(entry)).thenRun(() -> entry.recover = false) : Async.<Void>completed(null);
-        })
-                .thenCompose(value -> value).thenCompose(ignored -> "plasmovoice".equals(integration(entry).id())
-                        ? running().thenCompose(active -> Boolean.TRUE.equals(active) ? Async.completed(null) : access.secretFiles()) : Async.<Void>completed(null))
-                .thenCompose(ignored -> reconcile(entry, force)).thenCompose(ignored -> refresh(entry)).whenComplete((ignored, failure) -> {
+        }).thenCompose(value -> value).thenCompose(ignored -> reconcile(entry, force)).thenCompose(ignored -> refresh(entry)).whenComplete((ignored, failure) -> {
             close(lease[0]);
             Async<Void> result;
             boolean again;
@@ -627,7 +685,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             if (again) drain(entry);
             else {
                 if (failure == null) result.complete(null); else result.fail(failure);
-                resume(entry, null);
+                resume(entry);
             }
         });
     }
@@ -648,13 +706,18 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         else if (!entry.error.isBlank()) hint = entry.error;
         else if (entry.loading) hint = "Loading Connection";
         else if (entry.busy) hint = "Updating Connection";
-        else if (!entry.notice.isBlank()) hint = entry.notice;
-        else if (connected) hint = "Settings Are Saved. Restart The Server To Apply Them";
-        else if (journal != null && "ACTIVE".equals(journal.phase) && local(entry)) hint = "The Server Connection Changed. Stop The Server And Reconnect";
-        else if (journal != null && !inactive(journal.phase)) hint = "Finish The Previous Connection Change. Stop The Server First";
+        else if (connected) hint = "Disconnect " + integration(entry).name();
+        else if (journal != null && "ACTIVE".equals(journal.phase) && relay(entry)) hint = "The Server Connection Changed. Reconnect The Plugin";
+        else if (journal != null && !inactive(journal.phase)) hint = "Finish The Previous Connection Change";
+        else if (publicPortUnavailable(entry)) hint = PUBLIC_PORT_UNAVAILABLE;
         else if (!enabled) hint = "Enable " + integration(entry).name() + " Before Connecting";
-        else hint = "Connect " + integration(entry).name() + (integration(entry).requiresStopped() ? ". Stop The Server First" : ". Settings Are Saved Before Reloading The Plugin");
-        return new State(true, connected, entry.loading || entry.busy || entry.desired != null, hint, address);
+        else hint = "Connect " + integration(entry).name();
+        return new State(true, connected, entry.loading || entry.busy || entry.desired != null, hint, address, entry.notice);
+    }
+
+    private boolean publicPortUnavailable(Entry entry) {
+        Journal journal = entry.journal;
+        return access.ports() == Access.Ports.PRIVATE && entry.networkRoute == null && (journal == null || inactive(journal.phase));
     }
 
     @Override
@@ -670,35 +733,41 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Void> action(Entry entry, boolean unlink, String resourceKey, String resourceStamp, Goal goal) {
+        return action(entry, unlink, resourceKey, resourceStamp, goal, false);
+    }
+
+    private Async<Void> action(Entry entry, boolean unlink, String resourceKey, String resourceStamp, Goal goal, boolean deferRefresh) {
         Desired desired;
         synchronized (this) {
             if (closed) return Async.failed(new IllegalStateException("This Server Connection Was Closed"));
             if (entry.desired != null) {
                 Desired previous = entry.desired;
-                return unlink && previous.goal != Goal.UNLINK ? previous.result.thenCompose(ignored -> action(entry, true, resourceKey, resourceStamp)) : previous.result;
+                return unlink && previous.goal != Goal.UNLINK
+                        ? previous.result.thenCompose(ignored -> action(entry, true, resourceKey, resourceStamp, goal, deferRefresh)) : previous.result;
             }
             String authority = access.authorityStamp();
             AutoCloseable lease;
             try { lease = access.change(); } catch (RuntimeException failure) { return Async.failed(failure); }
-            desired = new Desired(entry.loading && !local(entry) && authority.isBlank() ? null : authority, resourceKey, resourceStamp, unlink);
+            desired = new Desired(entry.loading && !relay(entry) && authority.isBlank() ? null : authority, resourceKey, resourceStamp, unlink);
             desired.lease = lease;
             desired.result.whenComplete((ignored, failure) -> settle(desired, false));
             if (goal != null) desired.goal = goal;
             else if (!entry.loading && !entry.busy && entry.journal != null && "ACTIVE".equals(entry.journal.phase) && linked(entry)) desired.goal = Goal.UNLINK;
             entry.desired = desired;
+            entry.deferRefresh = deferRefresh || goal == Goal.CONNECT && !entry.networkGroup.isBlank();
             entry.error = "";
+            entry.notice = "";
             entry.restores = 0;
             entry.endpointRetries = 0;
             entry.removeRetries = 0;
-            ensureStopWatch();
         }
         desired.result.onCancel(() -> failDesired(entry, new Async.Cancellation()));
         announce(entry);
-        resume(entry, null);
+        resume(entry);
         return desired.result;
     }
 
-    private void resume(Entry entry, Boolean active) {
+    private void resume(Entry entry) {
         Desired desired;
         synchronized (this) {
             desired = entry.desired;
@@ -710,18 +779,17 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             desired.hint = "Updating " + integration(entry).name() + " Connection";
         }
         Async.supply(() -> {
-            requireDesired(entry, desired);
-            return active == null ? running() : Async.completed(active);
-        }).thenCompose(value -> value).thenCompose(running -> {
-            if (Boolean.TRUE.equals(running) && integration(entry).requiresStopped()) throw stop(entry, desired);
-            Async<Void> check = "plasmovoice".equals(integration(entry).id()) ? access.secretFiles() : Async.completed(null);
-            return check.thenCompose(checked -> desired.read && !entry.recover ? Async.<Void>completed(null) : read(entry).thenRun(() -> {
+            synchronized (this) {
+                requireDesired(entry, desired);
+                if (desired.goal != Goal.UNLINK && publicPortUnavailable(entry)) throw new ReservationRejected(PUBLIC_PORT_UNAVAILABLE);
+            }
+            return desired.read && !entry.recover ? Async.<Void>completed(null) : running().thenCompose(ignored -> read(entry)).thenRun(() -> {
                 desired.read = true;
                 entry.recover = false;
-            }));
-        }).thenCompose(ignored -> connectionReady(entry, desired)).thenCompose(ignored -> {
+            });
+        }).thenCompose(value -> value).thenCompose(ignored -> connectionReady(entry, desired)).thenCompose(ignored -> {
             requireDesired(entry, desired);
-            if (local(entry) && entry.client == null) entry.client = ReProxyManager.serverClient();
+            if (relay(entry) && entry.client == null) entry.client = ReProxyManager.serverClient();
             if (entry.journal != null) requireAuthority(entry);
             Journal journal = entry.journal;
             Async<Void> selection;
@@ -729,7 +797,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             else if (journal == null || inactive(journal.phase)) {
                 desired.goal = Goal.CONNECT;
                 selection = Async.completed(null);
-            } else if ("ACTIVE".equals(journal.phase) && local(entry)) {
+            } else if ("ACTIVE".equals(journal.phase) && relay(entry)) {
                 desired.goal = linked(entry) ? Goal.UNLINK : Goal.REPAIR;
                 selection = Async.completed(null);
             } else {
@@ -748,20 +816,20 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 if (waiting != null) {
                     desired.hint = waiting.getMessage();
                     entry.error = "";
-                    ensureStopWatch();
+                    ensureRetryWatch();
                 } else {
                     entry.desired = null;
                     entry.resourceKey = "";
                     entry.resourceStamp = "";
                     entry.error = failure == null ? "" : message(failure);
+                    if (failure == null && entry.notice.isBlank() && !entry.deferRefresh && entry.journal != null && desired.goal == Goal.UNLINK) entry.notice = "Plugin Connection Removed";
                     if (failure != null) {
                         failedChange = entry.change;
                         entry.change = null;
                         entry.dirty = false;
                         entry.force = false;
-                        entry.waitingStop = false;
                     }
-                    if (integrations.values().stream().noneMatch(value -> value.waitingStop || value.desired != null)) cancelStop();
+                    if (integrations.values().stream().noneMatch(value -> value.desired != null)) cancelRetry();
                 }
             }
             announce(entry);
@@ -774,19 +842,22 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Void> connectionReady(Entry entry, Desired desired) {
         requireDesired(entry, desired);
-        if (!local(entry) || desired.goal == Goal.UNLINK && (entry.journal == null || inactive(entry.journal.phase))) return Async.completed(null);
+        if (!relay(entry) || desired.goal == Goal.UNLINK && (entry.journal == null || inactive(entry.journal.phase))) return Async.completed(null);
         if (entry.client == null) entry.client = ReProxyManager.serverClient();
-        Connection connection = assigned();
-        if (connection.pendingOperationId() == null || connection.pendingOperationId().isBlank()) {
-            admitted(connection);
-            return Async.completed(null);
-        }
-        synchronized (this) { desired.hint = "Waiting For The Server Connection To Finish Updating"; }
-        announce(entry);
-        return ReProxyManager.serverReady(access.localTarget(), connection.id()).thenAccept(current -> {
+        return assigned().thenCompose(connection -> {
             requireDesired(entry, desired);
-            requireConnection(current, connection.id());
-            admitted(current);
+            requireRelaySelection(entry, connection);
+            if (connection.pendingOperationId() == null || connection.pendingOperationId().isBlank()) {
+                admitted(connection);
+                return Async.completed(null);
+            }
+            synchronized (this) { desired.hint = "Waiting For The Server Connection To Finish Updating"; }
+            announce(entry);
+            return ReProxyManager.serverReady(relayTarget(), connection.id(), pendingRelay(entry)).thenAccept(current -> {
+                requireDesired(entry, desired);
+                requireConnection(current, connection.id());
+                admitted(current);
+            });
         });
     }
 
@@ -807,14 +878,9 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 .thenCompose(done -> disconnect(entry));
         if (desired.goal == Goal.UNLINK) return disconnect(entry);
         if (disconnecting(journal.phase)) return disconnect(entry).thenCompose(ignored -> prepare(entry));
-        if ("ACTIVE".equals(journal.phase)) return (local(entry) ? settled(entry).thenCompose(connection -> repair(entry, connection)) : reconcile(entry, true))
+        if ("ACTIVE".equals(journal.phase)) return (relay(entry) ? settled(entry).thenCompose(connection -> repair(entry, connection)) : reconcile(entry, true))
                 .thenCompose(ignored -> !journal.networkReady ? auxiliary(entry, false) : Async.completed(null));
         return connect(entry);
-    }
-
-    private Waiting stop(Entry entry, Desired desired) {
-        String action = desired.goal == null ? "Updating " : desired.goal == Goal.UNLINK ? "Disconnecting " : "Connecting ";
-        return new Waiting("Stop The Server And We Will Finish " + action + integration(entry).name());
     }
 
     private static Waiting waiting(Throwable failure) {
@@ -867,14 +933,19 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         return running().thenCompose(ignored -> read(entry)).thenCompose(ignored -> {
             synchronized (this) {
                 if (closed) throw new Async.Cancellation();
-                if (local(entry)) {
+                if (relay(entry)) {
                     if (entry.client == null) entry.client = ReProxyManager.serverClient();
-                    if (watch == null) watch = ReProxyManager.watchServer(access.localTarget(), this::admitted);
+                    if (watch == null && access.localTarget() != null) watch = ReProxyManager.watchServer(relayTarget(), this::admitted);
                 }
             }
             if (entry.journal == null || inactive(entry.journal.phase) || !"ACTIVE".equals(entry.journal.phase) && !syncing(entry.journal.phase) && !moving(entry.journal.phase)) return Async.completed(null);
             watch(entry);
-            Async<Void> ready = local(entry) ? settled(entry).thenAccept(connection -> { }) : Async.completed(null);
+            Async<Void> ready = !relay(entry) ? Async.completed(null) : access.nativeRelay() ? settled(entry).thenAccept(connection -> { })
+                    : ReProxyManager.serverRead(api -> { requireClient(entry, api); return api.connection(entry.journal.connection); }).thenAccept(connection -> {
+                        requireAuthority(entry);
+                        requireConnection(connection, entry.journal.connection);
+                        admitted(connection);
+                    });
             return ready.thenCompose(done -> {
                 watch(entry);
                 return observe(entry);
@@ -1056,7 +1127,6 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Void> reconcile(Entry entry, boolean force) {
-        clearStop(entry);
         Journal journal = entry.journal;
         if (journal == null || inactive(journal.phase)) return Async.completed(null);
         if (syncing(journal.phase)) return sync(entry).thenCompose(ignored -> reconcile(entry, force));
@@ -1064,37 +1134,29 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         if (!"ACTIVE".equals(journal.phase)) return Async.failed(new IllegalStateException("Finish The Previous Plugin Connection Change First"));
         watch(entry);
         return observe(entry).thenCompose(document -> {
-            if (!local(entry)) {
+            if (!relay(entry)) {
                 if (entry.prepared.targetPort() == journal.targetPort) return Async.completed(null);
-                return running().thenCompose(active -> {
-                    if (active && integration(entry).requiresStopped()) {
-                        awaitStop(entry);
-                        throw entry.desired == null ? new IllegalStateException("Stop The Server Before Moving This Plugin To Its New Port. The Port Updates Automatically After It Stops") : stop(entry, entry.desired);
-                    }
-                    ReProxyIntegrations.Change values = entry.prepared.connect(journal.publicHost, journal.publicPort, entry.prepared.targetPort());
-                    requireLayout(journal, values);
-                    journal.movePort = entry.prepared.targetPort();
-                    journal.source = document;
-                    journal.config = document.content();
-                    journal.currentValues = values.original();
-                    journal.publicValues = values.desired();
-                    journal.moveOwned = journal.desiredValues;
-                    journal.previousPort = journal.port;
-                    journal.nextPort = null;
-                    journal.moveAttempt++;
-                    journal.sequence++;
-                    journal.phase = "MOVE_REQUESTED";
-                    return save(entry).thenCompose(ignored -> move(entry));
-                });
+                ReProxyIntegrations.requireSupportedConnection(integration(entry), document.content());
+                ReProxyIntegrations.Change values = entry.prepared.connect(journal.publicHost, journal.publicPort, entry.prepared.targetPort());
+                requireLayout(journal, values);
+                journal.movePort = entry.prepared.targetPort();
+                journal.source = document;
+                journal.config = document.content();
+                journal.currentValues = values.original();
+                journal.publicValues = values.desired();
+                journal.moveOwned = journal.desiredValues;
+                journal.previousPort = journal.port;
+                journal.nextPort = null;
+                journal.moveAttempt++;
+                journal.sequence++;
+                journal.phase = "MOVE_REQUESTED";
+                return save(entry).thenCompose(ignored -> move(entry));
             }
             return settled(entry).thenCompose(connection -> {
                 Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
                 if (endpoint == null) {
-                    if (force) return running().thenCompose(active -> {
-                        if (active && integration(entry).requiresStopped()) throw entry.desired == null ? new IllegalStateException("Stop The Server And Reconnect This Plugin. Its Linked Port Was Removed") : stop(entry, entry.desired);
-                        return repair(entry, connection);
-                    });
-                    throw new IllegalStateException("The Linked Plugin Port Was Removed. Stop The Server And Reconnect");
+                    if (force) return repair(entry, connection);
+                    throw new IllegalStateException("The Linked Plugin Port Was Removed. Reconnect The Plugin");
                 }
                 requireOwned(entry, connection, endpoint);
                 if (entry.prepared.targetPort() != endpoint.target().port()) return beginSync(entry, connection, endpoint, document).thenCompose(ignored -> reconcile(entry, force));
@@ -1143,25 +1205,23 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         Journal journal = entry.journal;
         Patch patch = patch(entry, document, endpoint.publicHost(), endpoint.publicPort(), endpoint.target().port());
         boolean write = !patch.content().equals(document.content());
-        return running().thenCompose(active -> {
-            if (active && write && integration(entry).requiresStopped()) throw entry.desired == null ? new IllegalStateException("Stop The Server To Update This Plugin's Public Address") : stop(entry, entry.desired);
-            journal.binding = connection.binding().id();
-            journal.targetPort = endpoint.target().port();
-            journal.publicHost = endpoint.publicHost();
-            journal.publicPort = endpoint.publicPort();
-            journal.address = address(entry, journal.publicHost, journal.publicPort);
-            journal.source = document;
-            journal.config = patch.content();
-            journal.desiredValues = patch.owned();
-            journal.currentValues = patch.current();
-            journal.publicValues = patch.expected();
-            journal.applyAttempt++;
-            journal.sequence++;
-            journal.phase = write ? "CONFIG_READY" : "ACTIVE";
-            return save(entry).thenCompose(ignored -> write ? apply(entry) : Async.completed(null)).thenCompose(ignored ->
-                    patch.current().equals(patch.expected()) ? Async.completed(null)
-                            : Async.failed(new IllegalStateException("The Plugin's Public Settings Were Edited. Its Manual Values Were Preserved")));
-        });
+        if (write) ReProxyIntegrations.requireSupportedConnection(integration(entry), document.content());
+        journal.binding = connection.binding().id();
+        journal.targetPort = endpoint.target().port();
+        journal.publicHost = endpoint.publicHost();
+        journal.publicPort = endpoint.publicPort();
+        journal.address = address(entry, journal.publicHost, journal.publicPort);
+        journal.source = document;
+        journal.config = patch.content();
+        journal.desiredValues = patch.owned();
+        journal.currentValues = patch.current();
+        journal.publicValues = patch.expected();
+        journal.applyAttempt++;
+        journal.sequence++;
+        journal.phase = write ? "CONFIG_READY" : "ACTIVE";
+        return save(entry).thenCompose(ignored -> write ? apply(entry) : Async.completed(null)).thenCompose(ignored ->
+                patch.current().equals(patch.expected()) ? Async.completed(null)
+                        : Async.failed(new IllegalStateException("The Plugin's Public Settings Were Edited. Its Manual Values Were Preserved")));
     }
 
     private String address(Entry entry, String host, int port) {
@@ -1177,18 +1237,9 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Void> beginSync(Entry entry, Connection connection, Endpoint endpoint, Document source) {
-        return running().thenCompose(active -> {
-            if (active && integration(entry).requiresStopped()) {
-                awaitStop(entry);
-                throw entry.desired == null ? new IllegalStateException("Stop The Server To Update This Plugin Port. It Resumes Automatically After The Server Stops") : stop(entry, entry.desired);
-            }
-            return beginSyncStopped(entry, connection, endpoint, source);
-        });
-    }
-
-    private Async<Void> beginSyncStopped(Entry entry, Connection connection, Endpoint endpoint, Document source) {
         requireAuthority(entry);
         Journal journal = entry.journal;
+        ReProxyIntegrations.requireSupportedConnection(integration(entry), source.content());
         ReProxyIntegrations.Change values = entry.prepared.connect(endpoint.publicHost(), endpoint.publicPort(), entry.prepared.targetPort());
         requireLayout(journal, values);
         journal.syncPort = endpoint.target().port();
@@ -1210,7 +1261,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Void> sync(Entry entry) {
         Journal journal = entry.journal;
-        return ReProxyManager.serverChange(access.localTarget(), journal.connection, (api, connection) -> {
+        return changeRelay(entry, (api, connection) -> {
             requireClient(entry, api);
             requireConnection(connection, journal.connection);
             Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst()
@@ -1221,17 +1272,18 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             if ("SYNC_PREPARED".equals(journal.phase)) {
                 journal.syncRevision = connection.revision();
                 journal.phase = "SYNC_REQUESTED";
-                return save(entry).thenCompose(ignored -> requestSync(entry, api));
+                return save(entry).thenCompose(ignored -> requestSync(entry, api, null));
             }
-            return requestSync(entry, api);
+            return requestSync(entry, api, null);
         }).thenCompose(operation -> settled(entry)).thenCompose(connection -> finishSync(entry, connection)).exceptionallyCompose(failure -> {
+            if (failure instanceof RelayReconcileFailed relayFailure) return recoverRelayFailure(entry, relayFailure);
             if ("SYNC_REQUESTED".equals(journal.phase) && revisionFailure(failure)) return reconcileSync(entry, failure);
             if (!"SYNC_PENDING".equals(journal.phase)) return Async.failed(failure);
             return terminal(entry).thenCompose(terminal -> terminal ? reconcileSync(entry, failure) : Async.failed(failure));
         });
     }
 
-    private Async<Operation> requestSync(Entry entry, ReProxyClient api) {
+    private Async<Operation> requestSync(Entry entry, ReProxyClient api, String recoveryOperation) {
         requireAuthority(entry);
         Journal journal = entry.journal;
         EndpointSpec spec = new EndpointSpec(journal.endpoint, integration(entry).name(), integration(entry).protocol(), "DEDICATED",
@@ -1239,6 +1291,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         Async<Operation> request = "SYNC_PENDING".equals(journal.phase) ? api.operation(journal.operation)
                 : api.updateEndpoint(journal.connection, journal.endpoint, spec, journal.syncRevision, operation(journal, (6L << 32) ^ journal.syncAttempt));
         return request.thenCompose(receipt -> {
+            requireReceipt(entry, receipt, "SYNC_PENDING".equals(journal.phase) ? journal.operation : recoveryOperation);
             journal.operation = receipt.id();
             journal.phase = "SYNC_PENDING";
             return save(entry).thenApply(ignored -> receipt);
@@ -1251,43 +1304,37 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 .orElseThrow(() -> new IllegalStateException("The Linked Plugin Port Was Removed. Reconnect This Plugin"));
         requireEndpoint(entry, connection, endpoint);
         if (!journal.publicHost.equals(endpoint.publicHost()) || journal.publicPort != endpoint.publicPort()) throw new IllegalStateException("The Public Port Changed While Updating This Plugin");
-        journal.phase = "ACTIVE";
-        return save(entry);
+        return reconcileRelay(entry, connection).thenCompose(ignored -> {
+            journal.reloadPending = true;
+            journal.phase = "ACTIVE";
+            return save(entry);
+        });
     }
 
     private Async<Void> reconcileSync(Entry entry, Throwable failure) {
         Journal journal = entry.journal;
         return settled(entry).thenCompose(connection -> {
-            Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst()
-                    .orElseThrow(() -> new IllegalStateException("The Linked Plugin Port Was Removed. Reconnect This Plugin"));
-            requireOwned(entry, connection, endpoint);
-            if (endpoint.target().port() == journal.targetPort) return finishSync(entry, connection);
-            if (!journal.binding.equals(connection.binding().id()) || endpoint.target().port() != journal.syncPort
-                    || !journal.syncPolicy.equals(endpoint.publicPortPolicy()) || journal.publicPort != endpoint.publicPort() || !journal.publicHost.equals(endpoint.publicHost())) {
-                throw new IllegalStateException("The Linked Plugin Port Was Edited. Its Manual Settings Were Preserved");
-            }
-            if (entry.endpointRetries++ >= 2) return Async.failed(failure);
-            journal.syncRevision = connection.revision();
-            journal.syncAttempt++;
-            journal.sequence++;
-            journal.phase = "SYNC_REQUESTED";
-            return save(entry).thenCompose(ignored -> sync(entry));
+            Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
+            if (endpoint != null && endpoint.target() != null && endpoint.target().port() == journal.targetPort) return finishSync(entry, connection);
+            return reconcileRelay(entry, connection).thenCompose(ignored -> {
+                if (endpoint == null) throw new IllegalStateException("The Linked Plugin Port Was Removed. Reconnect This Plugin");
+                requireOwned(entry, connection, endpoint);
+                if (!journal.binding.equals(connection.binding().id()) || endpoint.target().port() != journal.syncPort
+                        || !journal.syncPolicy.equals(endpoint.publicPortPolicy()) || journal.publicPort != endpoint.publicPort() || !journal.publicHost.equals(endpoint.publicHost())) {
+                    throw new IllegalStateException("The Linked Plugin Port Was Edited. Its Manual Settings Were Preserved");
+                }
+                if (entry.endpointRetries++ >= 2) return Async.failed(failure);
+                journal.syncRevision = connection.revision();
+                journal.syncAttempt++;
+                journal.sequence++;
+                journal.phase = "SYNC_REQUESTED";
+                return save(entry).thenCompose(saved -> sync(entry));
+            });
         });
     }
 
     private Async<Void> move(Entry entry) {
         requireAuthority(entry);
-        return running().thenCompose(active -> {
-            if (active && integration(entry).requiresStopped()) {
-                awaitStop(entry);
-                throw entry.desired == null ? new IllegalStateException("Stop The Server To Finish This Plugin Port Move. It Resumes Automatically After The Server Stops") : stop(entry, entry.desired);
-            }
-            clearStop(entry);
-            return moveStopped(entry);
-        });
-    }
-
-    private Async<Void> moveStopped(Entry entry) {
         Journal journal = entry.journal;
         if ("MOVE_REQUESTED".equals(journal.phase)) return access.reserveExact(integration(entry), journal.movePort, operation(journal, (7L << 32) ^ journal.moveAttempt))
                 .exceptionallyCompose(failure -> failure instanceof ReservationRejected ? cancelMove(entry, failure).thenCompose(ignored -> Async.failed(failure)) : Async.failed(failure))
@@ -1313,13 +1360,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 return save(entry).thenCompose(ignored -> move(entry));
             });
         }
-        if ("MOVE_CONFIG_READY".equals(journal.phase)) return running().thenCompose(active -> {
-            if (active && integration(entry).requiresStopped()) {
-                awaitStop(entry);
-                throw entry.desired == null ? new IllegalStateException("Stop The Server To Update This Plugin's Public Address. It Resumes Automatically After The Server Stops") : stop(entry, entry.desired);
-            }
-            return access.observe(integration(entry), journal.path);
-        }).thenCompose(document -> {
+        if ("MOVE_CONFIG_READY".equals(journal.phase)) return access.observe(integration(entry), journal.path).thenCompose(document -> {
             if (document.content().equals(journal.config)) return Async.completed(document);
             if (!document.equals(journal.source)) return releaseMove(entry, "The Plugin Configuration Changed Before Its New Public Address Was Saved").thenApply(ignored -> (Document) null);
             return mutate(entry, journal.path, journal.source, journal.config, applyOperation(journal));
@@ -1332,6 +1373,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             journal.publicHost = journal.port.host();
             journal.publicPort = journal.port.port();
             journal.address = address(entry, journal.publicHost, journal.publicPort);
+            journal.reloadPending = true;
             journal.phase = "MOVE_APPLIED";
             return save(entry).thenCompose(ignored -> move(entry));
         });
@@ -1391,14 +1433,8 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 if (++entry.restores > 2) throw new IllegalStateException("The Plugin Configuration Keeps Changing. Retry To Finish Releasing Its New Port");
                 return releaseMove(entry, journal.moveHint).thenApply(ignored -> (Document) null);
             }
-            return running().thenCompose(active -> {
-                if (active && integration(entry).requiresStopped()) {
-                    awaitStop(entry);
-                    throw entry.desired == null ? new IllegalStateException("Stop The Server To Restore This Plugin's Previous Public Address. It Resumes Automatically After The Server Stops") : stop(entry, entry.desired);
-                }
-                requireAuthority(entry);
-                return mutate(entry, journal.path, journal.restoreExpected, journal.restoreContent, restoreOperation(journal));
-            });
+            requireAuthority(entry);
+            return mutate(entry, journal.path, journal.restoreExpected, journal.restoreContent, restoreOperation(journal));
         }).thenCompose(document -> {
             if (document == null) return Async.completed(null);
             document(entry, document);
@@ -1434,61 +1470,19 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         if (connection == null) integrations.values().forEach(this::unwatch);
     }
 
-    private synchronized void awaitStop(Entry entry) {
-        if (closed) return;
-        requireAuthority(entry);
-        entry.waitingStop = true;
-        ensureStopWatch();
+    private synchronized void ensureRetryWatch() {
+        if (closed || retryWatch != null) return;
+        long generation = ++retryGeneration;
+        retryWatch = TaskSchedulers.current().scheduleAtFixedRate(() -> retryWaiting(generation), Duration.ofSeconds(4), Duration.ofSeconds(4));
     }
 
-    private synchronized void ensureStopWatch() {
-        if (closed) return;
-        if (stopWatch != null) return;
-        long generation = ++stopGeneration;
-        TaskScheduler.ScheduledTask task = TaskSchedulers.current().scheduleAtFixedRate(() -> pollStop(generation), Duration.ofSeconds(4), Duration.ofSeconds(4));
-        if (closed || generation != stopGeneration || integrations.values().stream().noneMatch(value -> value.waitingStop || value.desired != null)) task.cancel();
-        else stopWatch = task;
-    }
-
-    private synchronized void clearStop(Entry entry) {
-        entry.waitingStop = false;
-        if (integrations.values().stream().noneMatch(value -> value.waitingStop || value.desired != null)) cancelStop();
-    }
-
-    private void pollStop(long generation) {
+    private void retryWaiting(long generation) {
         List<Entry> waiting;
         synchronized (this) {
-            if (closed || generation != stopGeneration || checkingStop) return;
-            waiting = integrations.values().stream().filter(entry -> entry.waitingStop || entry.desired != null && !entry.loading && !entry.busy).toList();
-            if (waiting.isEmpty()) {
-                if (integrations.values().stream().noneMatch(entry -> entry.waitingStop || entry.desired != null)) cancelStop();
-                return;
-            }
-            checkingStop = true;
+            if (closed || generation != retryGeneration) return;
+            waiting = integrations.values().stream().filter(entry -> entry.desired != null && !entry.loading && !entry.busy).toList();
         }
-        Async.supply(() -> {
-            return running();
-        }).thenCompose(value -> value).whenComplete((active, failure) -> {
-            List<Entry> resumed = new ArrayList<>();
-            synchronized (PluginForwarding.this) {
-                checkingStop = false;
-                if (closed || generation != stopGeneration) return;
-                for (Entry entry : waiting) {
-                    if (entry.waitingStop && (failure != null || !Boolean.TRUE.equals(active))) {
-                        entry.waitingStop = false;
-                        if (failure != null) entry.error = message(failure);
-                        else resumed.add(entry);
-                    }
-                }
-                if (integrations.values().stream().noneMatch(entry -> entry.waitingStop || entry.desired != null)) cancelStop();
-            }
-            for (Entry entry : waiting) {
-                if (entry.desired == null) continue;
-                if (failure == null) resume(entry, active);
-                else failDesired(entry, failure);
-            }
-            resumed.forEach(entry -> queued(entry, false));
-        });
+        waiting.forEach(this::resume);
     }
 
     private void failDesired(Entry entry, Throwable failure) {
@@ -1500,17 +1494,17 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             entry.resourceKey = "";
             entry.resourceStamp = "";
             entry.error = message(failure);
-            if (integrations.values().stream().noneMatch(value -> value.waitingStop || value.desired != null)) cancelStop();
+            if (integrations.values().stream().noneMatch(value -> value.desired != null)) cancelRetry();
         }
         desired.result.fail(failure);
         announce(entry);
         drain(entry);
     }
 
-    private synchronized void cancelStop() {
-        stopGeneration++;
-        if (stopWatch != null) stopWatch.cancel();
-        stopWatch = null;
+    private synchronized void cancelRetry() {
+        retryGeneration++;
+        if (retryWatch != null) retryWatch.cancel();
+        retryWatch = null;
     }
 
     private void settle(Desired desired, boolean pipeline) {
@@ -1530,7 +1524,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         Journal journal = entry.journal;
         if (entry.parseFailure != null || entry.prepared != null && entry.prepared.targetPort() != journal.targetPort
                 || !entry.actualValues.isEmpty() && !entry.actualValues.equals(journal.publicValues)) return false;
-        if (!local(entry)) return journal.port != null && journal.targetPort == journal.port.port() && journal.publicHost.equals(journal.port.host()) && journal.publicPort == journal.port.port();
+        if (!relay(entry)) return journal.port != null && journal.targetPort == journal.port.port() && journal.publicHost.equals(journal.port.host()) && journal.publicPort == journal.port.port();
         Connection connection = canonical;
         if (connection == null || !journal.connection.equals(connection.id()) || connection.binding() == null
                 || !journal.binding.equals(connection.binding().id()) || connection.pendingOperationId() != null && !connection.pendingOperationId().isBlank()) return false;
@@ -1542,7 +1536,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Connection> settled(Entry entry) {
         requireAuthority(entry);
-        return ReProxyManager.serverReady(access.localTarget(), entry.journal.connection).thenApply(connection -> {
+        return ReProxyManager.serverReady(relayTarget(), entry.journal.connection, pendingRelay(entry)).thenApply(connection -> {
             requireAuthority(entry);
             requireConnection(connection, entry.journal.connection);
             admitted(connection);
@@ -1550,15 +1544,68 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         });
     }
 
+    private Async<Operation> changeRelay(Entry entry, BiFunction<ReProxyClient, Connection, Async<Operation>> action) {
+        Async<Void> selected = access.nativeRelay() ? Async.completed(null) : assigned().thenAccept(connection -> requireRelaySelection(entry, connection));
+        return selected.thenCompose(ignored -> {
+            requireAuthority(entry);
+            return ReProxyManager.serverChange(relayTarget(), entry.journal.connection, pendingRelay(entry), action);
+        });
+    }
+
+    private ReProxyManager.ServerRelay pendingRelay(Entry entry) {
+        return access.nativeRelay() ? null : pending -> {
+            Journal journal = entry.journal;
+            if (journal == null || !pending.resourceId().equals(journal.connection)) return access.reconcileRelay(pending.connection());
+            requireAuthority(entry);
+            Async<Operation> recovery = switch (journal.phase) {
+                case "ENDPOINT_REQUESTED" -> requestEndpoint(entry, entry.client, pending.id());
+                case "SYNC_REQUESTED" -> requestSync(entry, entry.client, pending.id());
+                case "REMOVE_REQUESTED" -> requestRemoval(entry, entry.client, pending.id());
+                default -> Async.completed(null);
+            };
+            return recovery.exceptionallyCompose(failure -> failure instanceof ReProxyClient.Failure response && (response.status() == 409 || response.status() == 412)
+                    ? Async.completed(null) : Async.failed(failure)).thenCompose(ignored -> {
+                boolean owned = pending.id().equals(journal.operation) && Set.of("ENDPOINT_PENDING", "SYNC_PENDING", "REMOVE_PENDING").contains(journal.phase);
+                if (!owned) return access.reconcileRelay(pending.connection());
+                requireAuthority(entry);
+                requireConnection(pending.connection(), journal.connection);
+                if (!journal.binding.equals(pending.connection().binding().id())) throw new IllegalStateException("The Server Connection Target Changed");
+                return Async.supply(() -> access.reconcilePendingRelay(pending)).thenCompose(result -> result)
+                        .exceptionallyCompose(failure -> Async.failed(failure instanceof Async.Cancellation ? failure : new RelayReconcileFailed(failure, true)));
+            });
+        };
+    }
+
+    private void requireReceipt(Entry entry, Operation receipt, String expectedOperation) {
+        if (receipt == null || receipt.id() == null || receipt.id().isBlank() || !entry.journal.connection.equals(receipt.resourceId())
+                || expectedOperation != null && !expectedOperation.equals(receipt.id())) {
+            throw new IllegalStateException("The ReProxy Change Does Not Belong To This Plugin Connection");
+        }
+    }
+
+    private Async<Void> reconcileRelay(Entry entry, Connection connection) {
+        requireAuthority(entry);
+        requireConnection(connection, entry.journal.connection);
+        if (!entry.journal.binding.equals(connection.binding().id())) throw new IllegalStateException("The Server Connection Target Changed");
+        return Async.supply(() -> access.reconcileRelay(connection)).thenCompose(result -> result)
+                .exceptionallyCompose(failure -> Async.failed(failure instanceof Async.Cancellation ? failure : new RelayReconcileFailed(failure, false)));
+    }
+
+    private Async<Void> recoverRelayFailure(Entry entry, RelayReconcileFailed failure) {
+        if (!failure.pending) return Async.failed(failure);
+        return terminal(entry, true).thenCompose(failed -> failed
+                ? settled(entry).thenCompose(connection -> reconcileRelay(entry, connection)).thenCompose(ignored -> Async.failed(failure))
+                : Async.failed(failure));
+    }
+
     @Override
     public synchronized void close() {
         closed = true;
-        cancelStop();
+        cancelRetry();
         integrations.values().forEach(entry -> {
             entry.noticeGeneration++;
             if (entry.notification != null) entry.notification.cancel();
             entry.notification = null;
-            entry.waitingStop = false;
             if (entry.desired != null) entry.desired.result.fail(new Async.Cancellation());
             entry.desired = null;
             unwatch(entry);
@@ -1575,42 +1622,36 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Document> mutate(Entry entry, String path, Document expected, String content, String operation) {
         return access.mutate(integration(entry), path, expected, content, operation).thenApply(document -> {
-            if (!Objects.equals(expected.content(), content)) {
-                entry.refreshNeeded = true;
-                entry.notice = "Settings Are Saved. Restart The Server To Apply Them";
-            }
+            if (expected.exists() != document.exists() || !expected.content().equals(document.content())) entry.journal.reloadPending = true;
             return document;
         });
     }
 
     private Async<Void> refresh(Entry entry) {
-        if (!entry.refreshNeeded) return Async.completed(null);
-        entry.refreshNeeded = false;
-        ReProxyIntegrations.Integration integration = integration(entry);
-        entry.notice = "Settings Are Saved. Restart The Server To Apply Them";
+        Journal journal = entry.journal;
+        if (journal == null || !journal.reloadPending || entry.deferRefresh || journal.networkPending) return Async.completed(null);
+        ReProxyIntegrations.Integration integration = journal.definition;
         String authority = access.authorityStamp();
         return running().thenCompose(active -> {
-            if (!active) {
-                entry.notice = "Settings Are Saved. Start The Server When You Are Ready";
-                return Async.completed(null);
-            }
-            if (integration.reloadCommands().isEmpty()) return Async.completed(null);
+            if (!active) return Async.completed("Changes Will Apply When The Server Starts");
+            if (!ReProxyIntegrations.supportsReload(integration, entry.proxy) || journal.secretRestartPending) return Async.completed("Restart The Server To Apply Changes");
             if (closed || !authority.equals(access.authorityStamp())) throw new Async.Cancellation();
             if (entry.desired != null) requireDesired(entry, entry.desired);
-            Journal journal = entry.journal;
-            boolean newPort = !local(entry) && "ACTIVE".equals(journal.phase) && journal.port != null && journal.port.created()
-                    && ReProxyIntegrations.prepare(integration, journal.path, journal.source.content(), access.serverPort()).targetPort() != journal.targetPort;
+            Auxiliary auxiliary = journal.auxiliary.get(journal.path);
+            String expected = inactive(journal.phase) ? journal.restoreContent : auxiliary != null && auxiliary.applied ? auxiliary.content : journal.config;
             return access.observe(integration, journal.path).thenCompose(document -> {
                 if (closed || !authority.equals(access.authorityStamp())) throw new Async.Cancellation();
                 if (entry.desired != null) requireDesired(entry, entry.desired);
-                if (!document.equals(entry.observed)) throw new IllegalStateException("Plugin Settings Changed Before Reload");
+                if (!document.exists() || !expected.equals(document.content())) throw new IllegalStateException("Plugin Settings Changed Before Reload");
                 return access.reload(integration, journal.path, document);
-            }).thenRun(() -> entry.notice = newPort
-                    ? "Settings Are Saved. Plugin Reload Commands Were Sent. Restart The Server To Open Its New Port"
-                    : "Settings Are Saved. Plugin Reload Commands Were Sent; Check The Console For The Result");
-        }).exceptionally(failure -> {
-            entry.notice = "Settings Are Saved. Restart The Server Or Reload The Plugin Manually. " + message(failure);
-            return null;
+            }).thenApply(ignored -> "Reload Command Sent. Check The Console For The Result");
+        }).exceptionallyCompose(failure -> failure instanceof Async.Cancellation ? Async.failed(failure)
+                : Async.completed("Could Not Send The Reload Command. Reload The Plugin From The Console. " + message(failure)))
+                .thenCompose(notice -> {
+            journal.reloadPending = false;
+            journal.secretRestartPending = false;
+            journal.sequence++;
+            return save(entry).thenRun(() -> entry.notice = notice);
         });
     }
 
@@ -1631,8 +1672,11 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Void> prepare(Entry entry) {
-        Async<Void> check = "plasmovoice".equals(integration(entry).id()) ? access.secretFiles() : Async.completed(null);
-        return check.thenCompose(ignored -> configuration(entry, 0)).thenCompose(found -> {
+        boolean forwarded = access.ports() == Access.Ports.RELAY && entry.networkRoute == null;
+        return configuration(entry, 0).thenApply(found -> {
+            ReProxyIntegrations.requireSupportedConnection(integration(entry), found.document().content());
+            return found;
+        }).thenCompose(found -> (forwarded ? assigned() : Async.<Connection>completed(null)).thenCompose(connection -> {
             Journal journal = new Journal();
             journal.definition = integration(entry);
             journal.phase = "PREPARED";
@@ -1647,8 +1691,9 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             journal.networkPending = !journal.networkGroup.isBlank();
             journal.networkReady = !journal.networkPending;
             if (journal.networkRoute != null) journal.targetPort = journal.networkRoute.port();
-            if (local(entry)) {
-                Connection connection = assigned();
+            if (forwarded) {
+                requireRelaySelection(entry, connection);
+                if (entry.client == null) entry.client = ReProxyManager.serverClient();
                 journal.connection = connection.id();
                 journal.revision = connection.revision();
                 journal.binding = connection.binding().id();
@@ -1656,10 +1701,16 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             }
             entry.journal = journal;
             return save(entry).thenCompose(ignored -> connect(entry));
-        });
+        }));
     }
 
     private record Found(String path, Document document, ReProxyIntegrations.Prepared prepared) {
+    }
+
+    static IllegalStateException missingConfiguration(ReProxyIntegrations.Integration integration, String server, List<String> paths) {
+        String settings = integration.name() + " Settings";
+        if (paths.isEmpty()) return new IllegalStateException("No " + settings + " Paths For " + server);
+        return new IllegalStateException(settings + " Were Not Found On " + server + ". Check " + String.join(", ", paths) + " And Retry");
     }
 
     private Async<Found> configuration(Entry entry, int index) {
@@ -1670,28 +1721,43 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             entry.pathProxy = entry.proxy;
         }
         List<String> paths = entry.paths;
-        if (index >= paths.size()) return Async.failed(new Waiting("Start The Server Once To Create " + integration.name() + " Settings, Then Stop It. We Will Continue Automatically"));
+        if (index >= paths.size()) return Async.failed(missingConfiguration(integration, access.name(), paths));
         String path = paths.get(index);
         return access.observe(integration, path).thenCompose(document -> document.exists() && !document.content().isBlank()
                 ? Async.completed(new Found(path, document, ReProxyIntegrations.prepare(integration, path, document.content(), access.serverPort())))
                 : configuration(entry, index + 1));
     }
 
-    private Connection assigned() {
+    private Async<Connection> assigned() {
+        ReProxyTarget target = relayTarget();
+        return access.selectedRelay().thenApply(connection -> {
+            if (connection == null || !target.matches(connection.binding()) || connection.address() == null || connection.address().publicHost() == null
+                    || connection.address().publicHost().isBlank() || connection.endpoints().stream().noneMatch(endpoint -> "JAVA_HOSTNAME".equals(endpoint.routingMode()))) {
+                throw new Waiting("Choose A Minecraft Address In Server Settings And We Will Continue");
+            }
+            return connection;
+        });
+    }
+
+    private ReProxyTarget relayTarget() {
         ReProxyTarget target = access.localTarget();
-        if (target == null || !"LOCAL".equals(target.binding().kind())) throw new IllegalStateException("Choose A Private Server");
-        Connection connection = ReProxyManager.serverConnection(target);
-        if (connection == null || !target.matches(connection.binding()) || connection.address() == null || connection.address().publicHost() == null
-                || connection.address().publicHost().isBlank() || connection.endpoints().stream().noneMatch(endpoint -> "JAVA_HOSTNAME".equals(endpoint.routingMode()))) {
-            throw new Waiting("Choose A Minecraft Address In Server Settings And We Will Continue");
+        if (target == null || !"LOCAL".equals(target.binding().kind())) throw new IllegalStateException("ReProxy Is Unavailable For This Host");
+        return target;
+    }
+
+    private void requireRelaySelection(Entry entry, Connection connection) {
+        Journal journal = entry.journal;
+        if (!access.nativeRelay() && journal != null && relay(journal) && !inactive(journal.phase) && (!journal.connection.equals(connection.id())
+                || !journal.binding.equals(connection.binding().id()))) {
+            throw new IllegalStateException("The Controller's ReProxy Connection Changed. Select The Original Connection To Continue");
         }
-        return connection;
     }
 
     private Async<Void> connect(Entry entry) {
         Journal journal = entry.journal;
+        if ("PREPARED".equals(journal.phase) && !relay(journal) && journal.networkRoute == null && access.ports() == Access.Ports.RELAY) return prepare(entry);
         return switch (journal.phase) {
-            case "PREPARED" -> local(entry) ? addEndpoint(entry) : (journal.networkRoute == null
+            case "PREPARED" -> relay(entry) ? addEndpoint(entry) : (journal.networkRoute == null
                     ? access.reserve(integration(entry), journal.targetPort, operation(journal, 1))
                     : Async.completed(new Port(journal.networkRoute.host(), journal.networkRoute.port(), "network:" + access.serverKey(), false, operation(journal, 1))))
                     .thenCompose(port -> {
@@ -1713,24 +1779,25 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Void> addEndpoint(Entry entry) {
         Journal journal = entry.journal;
-        return ReProxyManager.serverChange(access.localTarget(), journal.connection, (api, connection) -> {
+        return changeRelay(entry, (api, connection) -> {
             requireClient(entry, api);
             requireConnection(connection, journal.connection);
             if (!journal.binding.equals(connection.binding().id())) throw new IllegalStateException("The Server Connection Target Changed");
             if ("PREPARED".equals(journal.phase)) {
                 journal.revision = connection.revision();
                 journal.phase = "ENDPOINT_REQUESTED";
-                return save(entry).thenCompose(ignored -> requestEndpoint(entry, api));
+                return save(entry).thenCompose(ignored -> requestEndpoint(entry, api, null));
             }
-            return requestEndpoint(entry, api);
+            return requestEndpoint(entry, api, null);
         }).thenCompose(operation -> settled(entry)).thenCompose(connection -> configured(entry, connection)).exceptionallyCompose(failure -> {
+            if (failure instanceof RelayReconcileFailed relayFailure) return recoverRelayFailure(entry, relayFailure);
             if ("ENDPOINT_REQUESTED".equals(journal.phase) && revisionFailure(failure)) return reconcileAdd(entry, failure);
             if (!"ENDPOINT_PENDING".equals(journal.phase)) return Async.failed(failure);
             return terminal(entry).thenCompose(terminal -> terminal ? reconcileAdd(entry, failure) : Async.failed(failure));
         });
     }
 
-    private Async<Operation> requestEndpoint(Entry entry, ReProxyClient api) {
+    private Async<Operation> requestEndpoint(Entry entry, ReProxyClient api, String recoveryOperation) {
         requireAuthority(entry);
         Journal journal = entry.journal;
         Async<Operation> request;
@@ -1741,6 +1808,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             request = api.addEndpoint(journal.connection, spec, journal.revision, operation(journal, (2L << 32) ^ journal.endpointAttempt));
         }
         return request.thenCompose(receipt -> {
+            requireReceipt(entry, receipt, "ENDPOINT_PENDING".equals(journal.phase) ? journal.operation : recoveryOperation);
             journal.operation = receipt.id();
             journal.phase = "ENDPOINT_PENDING";
             return save(entry).thenApply(ignored -> receipt);
@@ -1748,10 +1816,14 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
     }
 
     private Async<Boolean> terminal(Entry entry) {
+        return terminal(entry, false);
+    }
+
+    private Async<Boolean> terminal(Entry entry, boolean failedOnly) {
         Journal journal = entry.journal;
         String id = journal.operation;
         return ReProxyManager.serverRead(api -> { requireClient(entry, api); return api.operation(id); }).thenApply(receipt ->
-                receipt != null && id.equals(receipt.id()) && journal.connection.equals(receipt.resourceId()) && (receipt.failed() || receipt.succeeded()))
+                receipt != null && id.equals(receipt.id()) && journal.connection.equals(receipt.resourceId()) && (receipt.failed() || !failedOnly && receipt.succeeded()))
                 .exceptionally(failure -> false);
     }
 
@@ -1762,7 +1834,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             if (!journal.binding.equals(connection.binding().id())) throw new IllegalStateException("The Server Connection Target Changed");
             Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
             if (endpoint != null) return configured(entry, connection);
-            return access.observe(integration(entry), journal.path).thenCompose(document -> {
+            return reconcileRelay(entry, connection).thenCompose(ignored -> access.observe(integration(entry), journal.path)).thenCompose(document -> {
                 if (!document.equals(journal.original)) return abandon(entry, "The Plugin Configuration Changed. Retry To Use Its Current Settings");
                 if (entry.endpointRetries++ >= 2) return abandon(entry, message(failure) + ". Connection Setup Stopped. Retry To Connect Again");
                 journal.revision = connection.revision();
@@ -1789,7 +1861,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         if (!endpoint.enabled() || endpoint.publicPort() < 1 || endpoint.publicHost() == null || endpoint.publicHost().isBlank()) {
             throw entry.desired == null ? new IllegalStateException("The Plugin Port Is Still Preparing") : new Waiting("Waiting For The Plugin's Public Address To Be Ready");
         }
-        return ready(entry, endpoint.publicHost(), endpoint.publicPort(), journal.targetPort);
+        return reconcileRelay(entry, connection).thenCompose(ignored -> ready(entry, endpoint.publicHost(), endpoint.publicPort(), journal.targetPort));
     }
 
     private Async<Void> ready(Entry entry, String host, int publicPort, int targetPort) {
@@ -1812,10 +1884,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
 
     private Async<Void> apply(Entry entry) {
         Journal journal = entry.journal;
-        return running().thenCompose(running -> {
-            if (Boolean.TRUE.equals(running) && integration(entry).requiresStopped()) throw entry.desired == null ? new IllegalStateException("Stop The Server Before Connecting " + integration(entry).name()) : stop(entry, entry.desired);
-            return access.observe(integration(entry), journal.path);
-        }).thenCompose(current -> {
+        return access.observe(integration(entry), journal.path).thenCompose(current -> {
             if (!current.exists()) throw new IllegalStateException("The Plugin Configuration Was Removed");
             if (current.content().equals(journal.config)) return Async.completed(current);
             if (!current.equals(journal.source)) {
@@ -1826,6 +1895,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             return mutate(entry, journal.path, journal.source, journal.config, applyOperation(journal));
         }).thenCompose(document -> {
             document(entry, document);
+            journal.reloadPending |= !journal.source.content().equals(journal.config);
             journal.phase = "ACTIVE";
             return save(entry);
         });
@@ -1836,10 +1906,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         if ("ACTIVE".equals(journal.phase) && !journal.auxiliary.isEmpty()) return auxiliary(entry, true).thenCompose(ignored -> disconnect(entry));
         if ("ACTIVE".equals(journal.phase)) return access.observe(integration(entry), journal.path).thenCompose(current ->
                 beginRestore(entry, current).thenCompose(ignored -> disconnect(entry)));
-        if ("RESTORE_REQUESTED".equals(journal.phase)) return running().thenCompose(running -> {
-            if (Boolean.TRUE.equals(running) && integration(entry).requiresStopped()) throw entry.desired == null ? new IllegalStateException("Stop The Server Before Disconnecting " + integration(entry).name()) : stop(entry, entry.desired);
-            return access.observe(integration(entry), journal.path);
-        }).thenCompose(current -> {
+        if ("RESTORE_REQUESTED".equals(journal.phase)) return access.observe(integration(entry), journal.path).thenCompose(current -> {
             if (!current.exists()) throw new IllegalStateException("Restore The Plugin Configuration Before Disconnecting");
             if (current.content().equals(journal.restoreContent)) return Async.completed(current);
             if (!current.equals(journal.restoreExpected)) {
@@ -1853,11 +1920,12 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         }).thenCompose(document -> {
             if (document == null) return Async.completed(null);
             document(entry, document);
+            journal.reloadPending |= !journal.restoreExpected.content().equals(journal.restoreContent);
             journal.phase = "RESTORED";
             return save(entry).thenCompose(saved -> disconnect(entry));
         });
         if ("RESTORED".equals(journal.phase)) {
-            if (local(entry)) return removeEndpoint(entry);
+            if (relay(entry)) return removeEndpoint(entry);
             requireAuthority(entry);
             Async<Void> release = journal.networkRoute == null ? access.release(integration(entry), journal.port) : Async.completed(null);
             return release.thenCompose(ignored -> {
@@ -1869,6 +1937,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         if ("REMOVED".equals(journal.phase)) {
             journal.phase = "OFF";
             journal.address = "";
+            journal.networkPending = false;
             return save(entry);
         }
         return Async.failed(new IllegalStateException("The Previous Connection Change Must Be Finished First"));
@@ -1890,11 +1959,10 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
             if (endpoint == null) {
                 if (connection.pendingOperationId() != null && !connection.pendingOperationId().isBlank()) return Async.failed(new IllegalStateException("The Server Connection Did Not Settle Safely"));
-                journal.phase = "REMOVED";
-                return save(entry).thenCompose(ignored -> disconnect(entry));
+                return finishRemoval(entry, connection);
             }
             requireEndpoint(entry, connection, endpoint);
-            return ReProxyManager.serverChange(access.localTarget(), journal.connection, (api, current) -> {
+            return changeRelay(entry, (api, current) -> {
                 requireClient(entry, api);
                 requireConnection(current, journal.connection);
                 Endpoint owned = current.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
@@ -1903,30 +1971,42 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
                 if ("RESTORED".equals(journal.phase)) {
                     journal.removeRevision = current.revision();
                     journal.phase = "REMOVE_REQUESTED";
-                    return save(entry).thenCompose(ignored -> requestRemoval(entry, api));
+                    return save(entry).thenCompose(ignored -> requestRemoval(entry, api, null));
                 }
-                return requestRemoval(entry, api);
-            }).thenCompose(operation -> {
-                journal.phase = "REMOVED";
-                return save(entry).thenCompose(ignored -> disconnect(entry));
-            });
+                return requestRemoval(entry, api, null);
+            }).thenCompose(operation -> access.nativeRelay() ? removed(entry) : settled(entry).thenCompose(current -> finishRemoval(entry, current)));
         }).exceptionallyCompose(failure -> {
+            if (failure instanceof RelayReconcileFailed relayFailure) return recoverRelayFailure(entry, relayFailure);
             if ("REMOVE_REQUESTED".equals(journal.phase) && revisionFailure(failure)) return reconcileRemove(entry, failure);
             if (!"REMOVE_PENDING".equals(journal.phase)) return Async.failed(failure);
             return terminal(entry).thenCompose(terminal -> terminal ? reconcileRemove(entry, failure) : Async.failed(failure));
         });
     }
 
-    private Async<Operation> requestRemoval(Entry entry, ReProxyClient api) {
+    private Async<Operation> requestRemoval(Entry entry, ReProxyClient api, String recoveryOperation) {
         requireAuthority(entry);
         Journal journal = entry.journal;
         Async<Operation> request = "REMOVE_PENDING".equals(journal.phase) ? api.operation(journal.operation)
                 : api.deleteEndpoint(journal.connection, journal.endpoint, journal.removeRevision, operation(journal, (5L << 32) ^ journal.removeAttempt));
         return request.thenCompose(receipt -> {
+            requireReceipt(entry, receipt, "REMOVE_PENDING".equals(journal.phase) ? journal.operation : recoveryOperation);
             journal.operation = receipt.id();
             journal.phase = "REMOVE_PENDING";
             return save(entry).thenApply(ignored -> receipt);
         });
+    }
+
+    private Async<Void> finishRemoval(Entry entry, Connection connection) {
+        Journal journal = entry.journal;
+        if (connection.endpoints().stream().anyMatch(endpoint -> journal.endpoint.equals(endpoint.id()))) {
+            return Async.failed(new IllegalStateException("The Plugin Port Could Not Be Removed"));
+        }
+        return reconcileRelay(entry, connection).thenCompose(ignored -> removed(entry));
+    }
+
+    private Async<Void> removed(Entry entry) {
+        entry.journal.phase = "REMOVED";
+        return save(entry).thenCompose(ignored -> disconnect(entry));
     }
 
     private Async<Void> reconcileRemove(Entry entry, Throwable failure) {
@@ -1934,21 +2014,20 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         return settled(entry).thenCompose(connection -> {
             requireConnection(connection, journal.connection);
             Endpoint endpoint = connection.endpoints().stream().filter(value -> journal.endpoint.equals(value.id())).findFirst().orElse(null);
-            if (endpoint == null) {
-                journal.phase = "REMOVED";
-                return save(entry).thenCompose(ignored -> disconnect(entry));
-            }
-            requireEndpoint(entry, connection, endpoint);
-            if (entry.removeRetries++ >= 2) return Async.failed(new IllegalStateException(message(failure) + ". The Plugin Port Could Not Be Removed. Retry To Finish Disconnecting"));
-            return access.observe(integration(entry), journal.path).thenCompose(document -> {
-                if (!document.exists() || !ReProxyIntegrations.restore(integration(entry), document.content(), journal.originalValues, journal.desiredValues).equals(document.content())) {
-                    throw new IllegalStateException("The Plugin Configuration Changed After Restore. Restore Its Saved Settings Before Retrying");
-                }
-                journal.removeRevision = connection.revision();
-                journal.phase = "REMOVE_REQUESTED";
-                journal.removeAttempt++;
-                journal.sequence++;
-                return save(entry).thenCompose(ignored -> removeEndpoint(entry));
+            if (endpoint == null) return finishRemoval(entry, connection);
+            return reconcileRelay(entry, connection).thenCompose(ignored -> {
+                requireEndpoint(entry, connection, endpoint);
+                if (entry.removeRetries++ >= 2) return Async.failed(new IllegalStateException(message(failure) + ". The Plugin Port Could Not Be Removed. Retry To Finish Disconnecting"));
+                return access.observe(integration(entry), journal.path).thenCompose(document -> {
+                    if (!document.exists() || !ReProxyIntegrations.restore(integration(entry), document.content(), journal.originalValues, journal.desiredValues).equals(document.content())) {
+                        throw new IllegalStateException("The Plugin Configuration Changed After Restore. Restore Its Saved Settings Before Retrying");
+                    }
+                    journal.removeRevision = connection.revision();
+                    journal.phase = "REMOVE_REQUESTED";
+                    journal.removeAttempt++;
+                    journal.sequence++;
+                    return save(entry).thenCompose(saved -> removeEndpoint(entry));
+                });
             });
         });
     }
@@ -1983,7 +2062,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             }
         }
         if (!entry.journal.authority.equals(access.authorityStamp())) throw new IllegalStateException("The Server Identity Changed. Restore Its Previous Connection Before Continuing");
-        if (local(entry)) requireClient(entry, ReProxyManager.serverClient());
+        if (relay(entry.journal)) requireClient(entry, ReProxyManager.serverClient());
     }
 
     private Async<Void> save(Entry entry) {
@@ -2004,6 +2083,8 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         json.addProperty("version", journal.networkRoute != null || !journal.auxiliary.isEmpty() || !journal.networkGroup.isBlank() ? 2 : 1);
         json.addProperty("networkGroup", journal.networkGroup);
         json.addProperty("networkPending", journal.networkPending);
+        if (journal.reloadPending) json.addProperty("reloadPending", true);
+        if (journal.secretRestartPending) json.addProperty("secretRestartPending", true);
         json.addProperty("serverKey", access.serverKey());
         json.addProperty("authorityStamp", journal.authority);
         json.addProperty("local", access.local());
@@ -2084,6 +2165,8 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         Journal journal = new Journal();
         journal.networkGroup = string(json, "networkGroup");
         journal.networkPending = json.has("networkPending") && json.get("networkPending").getAsBoolean();
+        journal.reloadPending = json.has("reloadPending") && json.get("reloadPending").getAsBoolean();
+        journal.secretRestartPending = json.has("secretRestartPending") && json.get("secretRestartPending").getAsBoolean();
         if (journal.networkPending && journal.networkGroup.isBlank()) throw new IllegalStateException("Saved Network Plugin Setup Is Invalid");
         journal.networkReady = !journal.networkPending;
         if (json.has("networkRoute")) {
@@ -2160,13 +2243,15 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
             boolean initial = journal.port.operationId().equals(operation(journal, 1));
             boolean moved = reservation(journal, journal.port);
             if (!initial && !moved) throw new IllegalStateException("The Saved Port Does Not Belong To This Connection");
-            if (!json.has("sourceDocument") && !(access.local() && journal.networkRoute == null) && "ACTIVE".equals(journal.phase)) journal.targetPort = journal.port.port();
+            if (!json.has("sourceDocument") && !relay(journal) && "ACTIVE".equals(journal.phase)) journal.targetPort = journal.port.port();
         }
         if (!journal.original.exists() || journal.original.stamp().isBlank() || journal.targetPort < 1 || journal.targetPort > 65535) {
             throw new IllegalStateException("The Saved Plugin Configuration Is Invalid");
         }
-        if (access.local() && journal.networkRoute == null) {
-            if (journal.connection.isBlank() || journal.revision.isBlank() || journal.binding.isBlank()) throw new IllegalStateException("The Saved Plugin Connection Is Invalid");
+        if (relay(journal)) {
+            if (journal.connection.isBlank() || journal.revision.isBlank() || journal.binding.isBlank() || journal.port != null) {
+                throw new IllegalStateException("The Saved Plugin Connection Is Invalid");
+            }
             UUID.fromString(journal.endpoint);
         } else if (!Set.of("PREPARED", "ABANDONED").contains(journal.phase) && journal.port == null) {
             throw new IllegalStateException("The Saved Plugin Port Is Missing");
@@ -2380,7 +2465,6 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         private boolean force;
         private boolean changing;
         private boolean recover;
-        private boolean waitingStop;
         private String resourceKey = "";
         private String resourceStamp = "";
         private ReProxyClient client;
@@ -2392,7 +2476,7 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         private int removeRetries;
         private String error = "";
         private String notice = "";
-        private boolean refreshNeeded;
+        private boolean deferRefresh;
         private boolean proxy;
         private NetworkRoute networkRoute;
         private String networkGroup = "";
@@ -2420,6 +2504,8 @@ public final class PluginForwarding implements ResourceForwarding, AutoCloseable
         private NetworkRoute networkRoute;
         private String networkGroup = "";
         private boolean networkPending;
+        private boolean reloadPending;
+        private boolean secretRestartPending;
         private final Map<String, Auxiliary> auxiliary = new LinkedHashMap<>();
         private volatile boolean networkReady = true;
         private ReProxyIntegrations.Integration definition;

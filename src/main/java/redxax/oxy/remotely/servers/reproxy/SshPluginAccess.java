@@ -1,17 +1,21 @@
 package redxax.oxy.remotely.servers.reproxy;
 
-import redxax.oxy.remotely.servers.ReProxyTarget;
 import redxax.oxy.remotely.network.NetworkHostScope;
+import redxax.oxy.remotely.servers.ReProxyTarget;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
-import restudio.rebase.backend.impl.SshBackend.SshFileSystem;
+import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.RootedFileSystem;
 import restudio.rebase.backend.feature.RemoteShellFeature;
+import restudio.rebase.backend.impl.SshBackend.SshFileSystem;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceRepairer;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.reproxy.ReProxyModels.Connection;
+import restudio.rebase.reproxy.ReProxyModels.Operation;
 import restudio.rebase.util.Executors;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Sha256;
@@ -20,28 +24,46 @@ import restudio.rescreen.platform.TaskScheduler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Map;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.IntSupplier;
 
 public final class SshPluginAccess implements PluginForwarding.Access {
+    public interface Relay {
+        boolean current();
+        ReProxyTarget target();
+        Async<Connection> selected();
+        Async<Void> reconcile(Connection connection);
+        Async<Void> reconcilePending(Operation operation);
+    }
+
+    private static final int MAX_FILE_BYTES = 8 * 1024 * 1024;
     private final Instance instance;
     private final String root;
+    private final RemotePath remoteRoot;
     private final String stamp;
     private final IntSupplier port;
+    private final Relay relay;
     private volatile SecretProof secretProof;
     private int changes;
     private record SecretProof(String script, PluginForwarding.Document document, boolean changesDirectory, Object backend) { }
     private record Script(String path, PluginForwarding.Document document) { }
-    private record Target(SshFileSystem files, Path path) { }
+    private record Target(FileSystemProvider files, Path path, RemotePath remotePath, RootedFileSystem rooted, Runnable authority) { }
 
     public SshPluginAccess(Instance instance, IntSupplier port) {
+        this(instance, port, null);
+    }
+
+    public SshPluginAccess(Instance instance, IntSupplier port, Relay relay) {
         this.instance = Objects.requireNonNull(instance, "Server Is Required");
         this.port = Objects.requireNonNull(port, "Server Port Is Required");
+        this.relay = relay;
         root = canonical(instance.getPath());
+        remoteRoot = RemotePath.of(root);
         stamp = location();
     }
 
@@ -61,7 +83,10 @@ public final class SshPluginAccess implements PluginForwarding.Access {
     public boolean local() { return false; }
 
     @Override
-    public Ports ports() { return Ports.PRIVATE; }
+    public Ports ports() { return relay == null ? Ports.PRIVATE : Ports.RELAY; }
+
+    @Override
+    public boolean nativeRelay() { return false; }
 
     @Override
     public boolean proxy() { return instance.isProxyServer(); }
@@ -92,8 +117,7 @@ public final class SshPluginAccess implements PluginForwarding.Access {
         SecretProof proof = secretProof;
         if (!admit && proof == null) return Async.failed(new IllegalStateException("Check The Host Again Before Configuring Plasmo Voice"));
         List<String> scripts = InstanceRepairer.usesForgeScript(instance) ? List.of("run.sh") : instance.startupScriptCandidates(false);
-        return running().thenCompose(active -> active ? Async.failed(new IllegalStateException("Stop The Server Before Configuring Plasmo Voice"))
-                : script(scripts, 0)).thenCompose(found -> JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
+        return script(scripts, 0).thenCompose(found -> JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
                     try {
                         files();
                         boolean changesDirectory;
@@ -133,33 +157,52 @@ public final class SshPluginAccess implements PluginForwarding.Access {
 
     @Override
     public Async<PluginForwarding.Document> observe(String value) {
-        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)
-                .thenComposeAsync(target -> target.files().readWithin(Path.of(root), target.path()).thenApplyAsync(valueRead -> {
-                    if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
-                    return valueRead.map(content -> new PluginForwarding.Document(true, content, Sha256.hex(content.getBytes(StandardCharsets.UTF_8))))
-                            .orElseGet(() -> new PluginForwarding.Document(false, "", ""));
-                }, Executors.IO), Executors.IO));
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)).thenCompose(this::observe);
+    }
+
+    private Async<PluginForwarding.Document> observe(Target target) {
+        requireCurrent(target);
+        Async<Optional<String>> read = target.files() instanceof SshFileSystem ssh
+                ? JvmAsyncBridge.fromFuture(ssh.readWithin(Path.of(root), target.path()))
+                : guardedRead(target).thenApply(snapshot -> snapshot.exists() ? Optional.of(snapshot.text()) : Optional.empty());
+        return read.thenApply(content -> {
+            requireCurrent(target);
+            return content.map(text -> new PluginForwarding.Document(true, text, Sha256.hex(text.getBytes(StandardCharsets.UTF_8))))
+                    .orElseGet(() -> new PluginForwarding.Document(false, "", ""));
+        });
     }
 
     @Override
     public Async<PluginForwarding.Document> mutate(String value, PluginForwarding.Document expected, String content, String operationId) {
-        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)
-                .thenComposeAsync(target -> {
-                    if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
-                    return target.files().writeConditionalWithin(Path.of(root), target.path(), expected.exists(), expected.content(), content).thenRunAsync(() -> {
-                        if (files() != target.files()) throw new IllegalStateException("Server Files Changed; Reopen Server Details");
-                    }, Executors.IO);
-                }, Executors.IO))
-                .thenCompose(ignored -> observe(value));
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> target(value), Executors.IO)).thenCompose(target ->
+                write(target, expected, content).thenCompose(ignored -> observe(target)));
+    }
+
+    private Async<Void> write(Target target, PluginForwarding.Document expected, String content) {
+        requireCurrent(target);
+        if (target.files() instanceof SshFileSystem ssh) {
+            return JvmAsyncBridge.fromFuture(ssh.writeConditionalWithin(Path.of(root), target.path(), expected.exists(), expected.content(), content));
+        }
+        if (content != null && (content.length() > MAX_FILE_BYTES || content.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_BYTES)) {
+            return Async.failed(new IllegalArgumentException("Plugin Settings Exceed The Host's 8 MiB File Limit"));
+        }
+        return guardedRead(target).thenCompose(snapshot -> {
+            requireCurrent(target);
+            if (snapshot.exists() != expected.exists() || !snapshot.text().equals(expected.content())) {
+                throw new IllegalStateException("Plugin Configuration Changed Before Save");
+            }
+            return target.rooted().writeConditional(remoteRoot, target.remotePath(), snapshot, content);
+        });
+    }
+
+    private Async<RootedFileSystem.TextSnapshot> guardedRead(Target target) {
+        return target.rooted().read(remoteRoot, target.remotePath(), MAX_FILE_BYTES);
     }
 
     @Override
     public Async<PluginForwarding.Document> mutate(ReProxyIntegrations.Integration integration, String value, PluginForwarding.Document expected, String content, String operationId) {
-        boolean journal = value.equals(".remotely/plugin-forwarding-" + integration.id() + ".json");
-        return running().thenCompose(active -> active && !journal && integration.requiresStopped()
-                ? Async.failed(new IllegalStateException("Stop The Server Before Changing " + integration.name()))
-                : (!journal && "plasmovoice".equals(integration.id()) ? secretFiles(false) : Async.<Void>completed(null))
-                        .thenCompose(ignored -> mutate(value, expected, content, operationId)));
+        Async<Void> proof = ReProxyIntegrations.forwardingSecret(integration, value) ? secretFiles(false) : Async.completed(null);
+        return proof.thenCompose(ignored -> mutate(value, expected, content, operationId));
     }
 
     @Override
@@ -192,13 +235,33 @@ public final class SshPluginAccess implements PluginForwarding.Access {
     }
 
     @Override
-    public ReProxyTarget localTarget() { return null; }
+    public ReProxyTarget localTarget() { return relay == null || !currentLocation() ? null : relay.target(); }
+
+    @Override
+    public Async<Connection> selectedRelay() {
+        return relay == null ? Async.completed(null) : Async.supply(this::requireRelay).thenCompose(Relay::selected);
+    }
+
+    @Override
+    public Async<Void> reconcileRelay(Connection connection) {
+        return Async.supply(this::requireRelay).thenCompose(current -> current.reconcile(connection));
+    }
+
+    @Override
+    public Async<Void> reconcilePendingRelay(Operation operation) {
+        return Async.supply(this::requireRelay).thenCompose(current -> current.reconcilePending(operation));
+    }
+
+    private Relay requireRelay() {
+        if (relay == null || !currentLocation()) throw new IllegalStateException("ReProxy Is Unavailable For This Host");
+        return relay;
+    }
 
     @Override
     public String hostScope() { return NetworkHostScope.resolve(instance); }
 
     private FileSystemProvider files() {
-        if (!stamp.equals(location())) throw new IllegalStateException("Server Location Changed. Reopen Server Details");
+        if (!currentLocation()) throw new IllegalStateException("Server Location Changed. Reopen Server Details");
         if (instance.getBackend() == null || !instance.getBackend().isConnected()) throw new IllegalStateException("Connect To The Host Before Configuring Plugins");
         FileSystemProvider files = instance.getBackend().getFileSystem();
         if (files == null || !files.supportsConditionalWrites()) throw new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host");
@@ -207,8 +270,18 @@ public final class SshPluginAccess implements PluginForwarding.Access {
 
     private Target target(String value) {
         FileSystemProvider provider = files();
-        if (!(provider instanceof SshFileSystem ssh)) throw new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host");
-        return new Target(ssh, path(value));
+        Runnable authority = provider.captureFileView();
+        RootedFileSystem rooted = provider.rooted();
+        if (rooted == null) throw new IllegalStateException("Safe Plugin Configuration Is Unavailable For This Host");
+        Path path = path(value);
+        Target target = new Target(provider, path, RemotePath.of(path.toString()), rooted, authority);
+        requireCurrent(target);
+        return target;
+    }
+
+    private void requireCurrent(Target target) {
+        if (files() != target.files()) throw new IllegalStateException("Server Files Changed. Reopen Server Details");
+        target.authority().run();
     }
 
     private Path path(String value) {
@@ -228,7 +301,7 @@ public final class SshPluginAccess implements PluginForwarding.Access {
         return Sha256.hex(identity.getBytes(StandardCharsets.UTF_8));
     }
 
-    public boolean currentLocation() { return stamp.equals(location()); }
+    public boolean currentLocation() { return stamp.equals(location()) && (relay == null || relay.current()); }
 
     private static String canonical(String value) {
         return Path.of(value).normalize().toString().replace('\\', '/');

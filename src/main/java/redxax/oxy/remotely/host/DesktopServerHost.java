@@ -4697,21 +4697,22 @@ public final class DesktopServerHost implements ServerScreenHost {
             ControllerProxySetup[] setup = new ControllerProxySetup[1];
             ReProxyTarget target = new ReProxyTarget(selected.getInstanceId(), selected.getName(), pluginGamePort(selected),
                     new Binding("", "LOCAL", access.binding().instanceId(), "", "", "", ""));
-            DesktopReProxySettingsCapability capability = new DesktopReProxySettingsCapability(target, active, (connection, startApproved) -> {
-                try {
-                    if (setup[0] == null) {
-                        CollaborationComposition composition = collaboration();
-                        if (composition == null || account.isBlank()) return Async.failed(new IllegalStateException("Sign In To Set Up ReProxy"));
-                        ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
-                            @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
-                            @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
-                        });
-                        setup[0] = new ControllerProxySetup(selected.getName(), access, proxy, controllerApproval(selected, access, composition, cloud), active);
-                    }
-                    return setup[0].attach(connection, startApproved).thenCompose(ignored -> ui.refresh());
-                } catch (RuntimeException failure) { return Async.failed(failure); }
-            }, connection -> (setup[0] == null ? Async.<Void>completed(null) : setup[0].settle()).thenCompose(ignored -> ui.detach(connection.id())));
-            ui.editor(new ReProxySettingsController(capability, target));
+            Supplier<ControllerProxySetup> owner = () -> {
+                if (setup[0] != null) return setup[0];
+                CollaborationComposition composition = collaboration();
+                if (composition == null || account.isBlank()) throw new IllegalStateException("Sign In To Set Up ReProxy");
+                ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+                    @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
+                    @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
+                });
+                setup[0] = new ControllerProxySetup(selected.getName(), access, proxy, controllerApproval(selected, access, composition, cloud), active);
+                return setup[0];
+            };
+            DesktopReProxySettingsCapability capability = new DesktopReProxySettingsCapability(target, active, (connection, startApproved) ->
+                    Async.supply(owner).thenCompose(selectedSetup -> selectedSetup.attach(connection, startApproved)).thenCompose(ignored -> ui.refresh()),
+                    connection -> (setup[0] == null ? Async.<Void>completed(null) : setup[0].settle()).thenCompose(ignored -> ui.detach(connection.id())));
+            ui.editor(new ReProxySettingsController(capability, target), connection ->
+                    Async.supply(owner).thenCompose(selectedSetup -> selectedSetup.recoverRoute(connection)).thenCompose(ignored -> ui.refresh()));
             controllerProxyAccounts.put(instance, account);
             controllerProxyAccess.put(instance, access); controllerProxies.put(instance, ui);
         }
@@ -4787,15 +4788,91 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (local) return pluginForwarding.computeIfAbsent(localKey, ignored -> new PluginForwarding(new JvmPluginAccess(instance, () -> pluginGamePort(instance))));
         if (instance.getBackendConfig() != null && "SSH".equalsIgnoreCase(instance.getBackendConfig().type)) {
             String key = "ssh:" + instance.getInstanceId();
+            ControllerUiAccess controller = sshProxyAccess(instance);
             PluginForwarding cached = pluginForwarding.get(key);
-            if (cached != null && cached.access() instanceof SshPluginAccess ssh && !ssh.currentLocation()) {
+            if (cached != null && cached.access() instanceof SshPluginAccess ssh && (!ssh.currentLocation()
+                    || (controller != null) != (ssh.ports() == PluginForwarding.Access.Ports.RELAY))) {
                 pluginForwarding.remove(key, cached);
                 cached.close();
             }
-            return pluginForwarding.computeIfAbsent(key, ignored -> new PluginForwarding(new SshPluginAccess(instance, () -> pluginGamePort(instance))));
+            return pluginForwarding.computeIfAbsent(key, ignored -> new PluginForwarding(new SshPluginAccess(instance, () -> pluginGamePort(instance),
+                    controller == null ? null : sshPluginRelay(instance, controller, owner))));
         }
         String identifier = restudioIdentifier(instance);
         return identifier.isBlank() ? null : hostedPluginConnection(identifier, instance.getName(), observedPort(instance, 25565));
+    }
+
+    private ControllerUiAccess sshProxyAccess(Instance instance) {
+        if (instance.getBackend() == null) return null;
+        ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        if (access == null) return null;
+        try { return access.owner("proxy") == ControllerOwner.SERVICE ? access : null; }
+        catch (IllegalStateException unavailable) { return null; }
+    }
+
+    private SshPluginAccess.Relay sshPluginRelay(Instance instance, ControllerUiAccess access, PluginOwner owner) {
+        return new SshPluginAccess.Relay() {
+            @Override public boolean current() {
+                return !closed && owner.equals(pluginOwner(ReStudio.getInstance())) && sshProxyAccess(instance) == access;
+            }
+
+            @Override public ReProxyTarget target() {
+                return new ReProxyTarget(instance.getInstanceId(), instance.getName(), pluginGamePort(instance),
+                        new Binding("", "LOCAL", access.binding().instanceId(), "", "", "", ""));
+            }
+
+            @Override public Async<Connection> selected() {
+                return settings(ControllerProxySettings::selection).thenCompose(state -> {
+                    ReProxyTarget target = target();
+                    if (state.connectionId().isBlank()) return ReProxyManager.serverSummary().thenApply(summary -> {
+                        List<Connection> matches = summary.connections().stream().filter(connection -> target.matches(connection.binding())
+                                && "STOPPED".equals(connection.desiredState())).toList();
+                        return matches.size() == 1 ? matches.getFirst() : null;
+                    });
+                    return ReProxyManager.serverRead(api -> api.connection(state.connectionId())).thenApply(connection -> {
+                        if (!current() || !target.matches(connection.binding()) || !state.bindingId().equals(connection.binding().id())) {
+                            throw new SecurityException("The Selected Server Connection Changed");
+                        }
+                        return connection;
+                    });
+                });
+            }
+
+            @Override public Async<Void> reconcile(Connection connection) {
+                return applyRoute(connection, false);
+            }
+
+            @Override public Async<Void> reconcilePending(Operation operation) {
+                return applyRoute(operation.connection(), true);
+            }
+
+            private Async<Void> applyRoute(Connection connection, boolean pendingOwned) {
+                if (!"ENABLED".equals(connection.desiredState())) return Async.completed(null);
+                return settings(ui -> ui.selection().thenCompose(state -> {
+                    if (!current() || !connection.id().equals(state.connectionId()) || !connection.binding().id().equals(state.bindingId())) {
+                        return Async.failed(new SecurityException("The Selected Server Connection Changed"));
+                    }
+                    return pendingOwned ? ui.reconcile(connection, false) : ui.restoreRoute(connection);
+                }));
+            }
+
+            private <T> Async<T> settings(Function<ControllerProxySettings, Async<T>> action) {
+                Async<T> result = Async.pending();
+                application().execute(() -> {
+                    try {
+                        if (!current()) throw new Async.Cancellation();
+                        ControllerProxySettings ui = controllerProxyUi(instance);
+                        if (ui == null) throw new IllegalStateException("The Server ReProxy Controller Is Unavailable");
+                        action.apply(ui).whenComplete((value, failure) -> {
+                            if (!current()) result.fail(new Async.Cancellation());
+                            else if (failure == null) result.complete(value);
+                            else result.fail(failure);
+                        });
+                    } catch (RuntimeException failure) { result.fail(failure); }
+                });
+                return result;
+            }
+        };
     }
 
     private PluginForwarding hostedPluginConnection(String identifier, String name, int port) {

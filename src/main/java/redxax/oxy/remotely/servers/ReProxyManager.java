@@ -321,6 +321,7 @@ public final class ReProxyManager {
         final Async<T> result;
         final Function<ServerJob<T>, Async<T>> action;
         final CreationOwner creation;
+        final ServerRelay relay;
         long deadline;
         boolean started;
         Async<T> source;
@@ -328,15 +329,23 @@ public final class ReProxyManager {
         boolean ownsPoll;
         TaskScheduler.ScheduledTask expiry;
 
-        ServerJob(ReProxyTarget target, Async<T> result, Function<ServerJob<T>, Async<T>> action, CreationOwner creation) {
+        ServerJob(ReProxyTarget target, Async<T> result, Function<ServerJob<T>, Async<T>> action, CreationOwner creation, ServerRelay relay) {
             this.target = target;
             this.api = client;
             this.generation = accountGeneration;
             this.result = result;
             this.action = action;
             this.creation = creation;
+            this.relay = relay;
         }
     }
+
+    @FunctionalInterface
+    public interface ServerRelay {
+        Async<Void> reconcile(Operation pending);
+    }
+
+    private enum Settlement { RECONCILE, OBSERVE, STOP }
 
     private static final class ServerWatch {
         final ReProxyTarget target;
@@ -491,6 +500,10 @@ public final class ReProxyManager {
     }
 
     private static <T> Async<T> serverQueue(ReProxyTarget target, CreationOwner creation, Function<ServerJob<T>, Async<T>> action) {
+        return serverQueue(target, creation, null, action);
+    }
+
+    private static <T> Async<T> serverQueue(ReProxyTarget target, CreationOwner creation, ServerRelay relay, Function<ServerJob<T>, Async<T>> action) {
         Async<T> result = Async.pending();
         work.execute(() -> {
             try {
@@ -499,7 +512,7 @@ public final class ReProxyManager {
                 requireOriginal(target.key());
                 ArrayDeque<ServerJob<?>> queue = serverJobs.computeIfAbsent(target.key(), ignored -> new ArrayDeque<>());
                 if (queue.size() >= MAX_SERVER_JOBS) throw new IllegalStateException("This Server Has Too Many Changes Waiting");
-                ServerJob<T> job = new ServerJob<>(target, result, action, creation);
+                ServerJob<T> job = new ServerJob<>(target, result, action, creation, relay);
                 job.expiry = TaskSchedulers.current().schedule(() -> work.execute(() -> expireServerJob(job)), SERVER_WAIT);
                 queue.addLast(job);
                 result.onCancel(() -> work.execute(() -> expireServerJob(job)));
@@ -590,7 +603,11 @@ public final class ReProxyManager {
     }
 
     public static Async<Connection> serverReady(ReProxyTarget target, String connectionId) {
-        return serverQueue(target, job -> serverReady(job, connectionId));
+        return serverReady(target, connectionId, null);
+    }
+
+    public static Async<Connection> serverReady(ReProxyTarget target, String connectionId, ServerRelay relay) {
+        return serverQueue(target, null, relay, job -> serverReady(job, connectionId));
     }
 
     private static Async<Connection> serverReady(ServerJob<?> job, String connectionId) {
@@ -607,7 +624,10 @@ public final class ReProxyManager {
                 return Async.failed(new MissingConnection(job));
             }
             return Async.failed(failure);
-        }).thenCompose(connection -> awaitServer(job, connection, 0, activate));
+        }).thenCompose(connection -> {
+            checkServerConnection(job, connection, id);
+            return awaitServer(job, connection, 0, activate);
+        });
         return serverJobRequest(job, serverSummary()).thenCompose(ignored -> {
             checkServerJob(job);
             Connection connection = serverConnection(job.target);
@@ -628,14 +648,16 @@ public final class ReProxyManager {
         if (pending != null && !pending.isBlank()) {
             if (attempt >= 8) throw new IllegalStateException("This Server Is Still Updating");
             return serverJobRequest(job, job.api.operation(pending)).thenCompose(receipt -> {
-                if (!connection.id().equals(receipt.resourceId())) throw new IllegalStateException("The Server Change Belongs To Another Connection");
-                return settleServerJob(job, receipt, false, activate);
+                checkServerReceipt(job, receipt, connection.id());
+                if (!pending.equals(receipt.id())) throw new IllegalStateException("The Server Change Identity Changed");
+                return settleServerJob(job, receipt, false, activate ? Settlement.RECONCILE : Settlement.OBSERVE, null);
             }).thenCompose(ignored -> serverJobRequest(job, job.api.connection(connection.id())))
                     .thenCompose(current -> awaitServer(job, current, attempt + 1, activate));
         }
-        if (legacy && activate) return recoverAttachment(job, connection);
+        boolean nativeConnector = activate && job.relay == null;
+        if (legacy && nativeConnector) return recoverAttachment(job, connection);
         admitServer(job.target, connection);
-        if (!activate || !"ENABLED".equals(connection.desiredState())) return Async.completed(connection);
+        if (!nativeConnector || !"ENABLED".equals(connection.desiredState())) return Async.completed(connection);
         return serverJobRequest(job, attachConnection(connection)).thenApply(ignored -> connection);
     }
 
@@ -660,17 +682,22 @@ public final class ReProxyManager {
     }
 
     public static Async<Operation> serverChange(ReProxyTarget target, String connectionId, BiFunction<ReProxyClient, Connection, Async<Operation>> action) {
-        return serverQueue(target, job -> serverReady(job, connectionId).thenCompose(connection -> {
+        return serverChange(target, connectionId, null, action);
+    }
+
+    public static Async<Operation> serverChange(ReProxyTarget target, String connectionId, ServerRelay relay,
+                                                 BiFunction<ReProxyClient, Connection, Async<Operation>> action) {
+        return serverQueue(target, null, relay, job -> serverReady(job, connectionId).thenCompose(connection -> {
             checkServerJob(job);
             return serverJobRequest(job, action.apply(job.api, connection)).thenCompose(receipt -> {
-                if (!connection.id().equals(receipt.resourceId())) throw new IllegalStateException("The Server Change Belongs To Another Connection");
+                checkServerReceipt(job, receipt, connection.id());
                 return settleServerJob(job, receipt, true);
             });
         }));
     }
 
     private static Async<Operation> settleServerJob(ServerJob<?> job, Operation receipt, boolean requireSuccess) {
-        return settleServerJob(job, receipt, requireSuccess, true);
+        return settleServerJob(job, receipt, requireSuccess, Settlement.RECONCILE, null);
     }
 
     private static void checkServerReceipt(ServerJob<?> job, Operation receipt, String resourceId) {
@@ -692,34 +719,45 @@ public final class ReProxyManager {
         if (!job.target.connectionId().isBlank() && !job.target.connectionId().equals(connection.id())) throw new IllegalStateException("The Saved Server Connection Changed");
     }
 
-    private static Async<Operation> settleServerJob(ServerJob<?> job, Operation receipt, boolean requireSuccess, boolean activate) {
-        return settleServerJob(job, receipt, requireSuccess, activate, null);
-    }
-
     private static void checkPreparedConnection(ConnectionSpec expected, Connection connection) {
         if (expected != null && connection != null && (!expected.bindingId().equals(connection.binding().id()) || connection.address() == null
                 || !expected.addressId().equals(connection.address().id()))) throw new IllegalStateException("The Address Setup Returned Another Server Connection");
     }
 
-    private static Async<Operation> settleServerJob(ServerJob<?> job, Operation receipt, boolean requireSuccess, boolean activate, ConnectionSpec expected) {
+    private static Async<Operation> settleServerJob(ServerJob<?> job, Operation receipt, boolean requireSuccess, Settlement settlement, ConnectionSpec expected) {
         checkServerJob(job);
         checkServerReceipt(job, receipt, null);
-        checkPreparedConnection(expected, receipt.connection());
-        boolean stop = !activate && requireSuccess;
-        if (!stop || receipt.pending()) admitReceipt(receipt, activate);
+        Connection offered = receipt.connection();
+        checkPreparedConnection(expected, offered);
+        boolean stop = settlement == Settlement.STOP;
+        boolean nativeConnector = settlement == Settlement.RECONCILE && job.relay == null;
+        if (job.relay == null && (!stop || receipt.pending())) admitReceipt(receipt, nativeConnector);
+        Async<Void> reconcile = Async.completed(null);
+        if (job.relay != null && offered != null && receipt.pending()) {
+            if (!receipt.id().equals(offered.pendingOperationId())) throw new IllegalStateException("The Server Change Is No Longer Pending");
+            invalidate(offered);
+            if (settlement == Settlement.RECONCILE && "ENABLED".equals(offered.desiredState())
+                    && ("PREPARE".equals(receipt.phase()) || "ACTIVATE".equals(receipt.phase()))) {
+                if (!job.target.matches(offered.binding())) throw new IllegalStateException("The Pending Connection Belongs To Another Server");
+                reconcile = serverJobCall(job, () -> job.relay.reconcile(receipt));
+            }
+        }
         Connection observed = stop ? knownConnections.get(receipt.resourceId()) : null;
-        Entry owner = byConnection(receipt.resourceId());
-        boolean shared = owner != null && owner.poll != null && receipt.id().equals(owner.pollId) && !owner.poll.result().isDone();
-        job.ownsPoll = !shared;
-        job.poll = shared ? owner.poll : job.api.settle(receipt, Duration.ofMillis(Math.max(1, job.deadline - Clock.system().millis())), Clock.system(), TaskSchedulers.current());
-        return serverJobRequest(job, job.poll.result()).thenCompose(operation -> {
+        return reconcile.thenCompose(ignored -> {
+            checkServerJob(job);
+            Entry owner = job.relay == null ? byConnection(receipt.resourceId()) : null;
+            boolean shared = owner != null && owner.poll != null && receipt.id().equals(owner.pollId) && !owner.poll.result().isDone();
+            job.ownsPoll = !shared;
+            job.poll = shared ? owner.poll : job.api.settle(receipt, Duration.ofMillis(Math.max(1, job.deadline - Clock.system().millis())), Clock.system(), TaskSchedulers.current());
+            return serverJobRequest(job, job.poll.result());
+        }).thenCompose(operation -> {
             checkServerReceipt(job, operation, receipt.resourceId());
             checkPreparedConnection(expected, operation.connection());
             if (!receipt.id().equals(operation.id())) throw new IllegalStateException("The Server Change Identity Changed");
             Async<Operation> result = !requireSuccess || operation.succeeded() ? Async.completed(operation)
                     : Async.failed(new IllegalStateException(operation.error() == null ? "Could Not Complete This Change" : operation.error().message()));
             Connection committed = operation.connection();
-            if (committed == null && (!stop || !operation.succeeded())) return result;
+            if (committed == null && (!operation.succeeded() || !stop && (job.relay == null || operation.address() != null))) return result;
             boolean reusable = stop && operation.succeeded() && stopped(committed)
                     && committed.revision() != null && !committed.revision().isBlank()
                     && Objects.equals(observed, knownConnections.get(receipt.resourceId()));
@@ -732,9 +770,9 @@ public final class ReProxyManager {
                     closeStoppedConnection(connection);
                     return result;
                 }
-                settleEntry(connection);
+                if (job.relay == null) settleEntry(connection);
                 if (stop && operation.succeeded()) return Async.failed(new IllegalStateException("ReProxy Is Still Enabled For This Server"));
-                if (!activate || !"ENABLED".equals(connection.desiredState()) || legacyAttachment(job.target, connection)) return result;
+                if (!nativeConnector || !"ENABLED".equals(connection.desiredState()) || legacyAttachment(job.target, connection)) return result;
                 return serverJobRequest(job, attachConnection(connection)).thenCompose(ignored -> result);
             });
         });
@@ -772,7 +810,7 @@ public final class ReProxyManager {
             checkServerReceipt(job, receipt, mutation.receipt == null ? null : mutation.receipt.resourceId());
             if (mutation.connection == null && receipt.connection() != null) throw new IllegalStateException("The Address Setup Returned Another Connection");
             mutation.receipt = receipt;
-            return settleServerJob(job, receipt, false, true, mutation.connection);
+            return settleServerJob(job, receipt, false, Settlement.RECONCILE, mutation.connection);
         }).thenCompose(operation -> {
             if (!operation.succeeded()) return Async.completed(operation);
             if (mutation.connection == null) {
@@ -1111,7 +1149,7 @@ public final class ReProxyManager {
             }
             return serverJobRequest(job, job.api.stop(connection.id(), connection.revision(), operationKey())).thenCompose(receipt -> {
                 if (!connection.id().equals(receipt.resourceId())) throw new IllegalStateException("The Server Change Belongs To Another Connection");
-                return settleServerJob(job, receipt, true, false);
+                return settleServerJob(job, receipt, true, Settlement.STOP, null);
             }).thenApply(ignored -> null);
         });
     }

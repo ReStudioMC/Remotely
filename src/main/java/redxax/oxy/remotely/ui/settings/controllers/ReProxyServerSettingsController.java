@@ -571,7 +571,6 @@ public final class ReProxyServerSettingsController {
         private final IconButton toggle;
         private ResourceForwarding.State rendered;
         private boolean pending;
-        private String waitingHint = "";
 
         private PluginRow(ResourceContainerItem resource, ReProxyIntegrations.Integration integration) {
             super(integration.name(), "", "Share This Plugin With Players Through ReProxy", new ArrayList<>(), null);
@@ -581,11 +580,10 @@ public final class ReProxyServerSettingsController {
         }
 
         private void toggle() {
-            if (closed || pending) return;
+            if (closed || pending || forwarding.state(resource).busy()) return;
             long epoch = generation;
             pending = true;
             rendered = null;
-            waitingHint = "";
             try {
                 forwarding.toggle(resource).whenComplete((ignored, failure) -> host.application().execute(() -> {
                     if (closed || generation != epoch) return;
@@ -593,10 +591,13 @@ public final class ReProxyServerSettingsController {
                     rendered = null;
                     if (!current(epoch)) return;
                     if (failure != null) failure(failure);
+                    else {
+                        String notice = forwarding.state(resource).notice();
+                        if (!notice.isBlank()) host.application().notify("Plugin Settings Saved", notice, ReSyncNotificationLevel.INFO);
+                    }
                     loaded = false;
                     reload();
                 }));
-                notifyWait(forwarding.state(resource));
             } catch (RuntimeException failure) {
                 pending = false;
                 rendered = null;
@@ -610,20 +611,13 @@ public final class ReProxyServerSettingsController {
             ResourceForwarding.State state = forwarding.state(resource);
             if (!state.equals(rendered)) {
                 rendered = state;
-                toggle.setIcon(state.busy() || pending ? LOADING : state.connected() ? DISCONNECT : CONNECT);
+                boolean busy = state.busy() || pending;
+                toggle.setActive(!busy);
+                toggle.setIcon(busy ? LOADING : state.connected() ? DISCONNECT : CONNECT);
                 toggle.setHint(state.hint());
-                setDescription(state.connected() && !state.address().isBlank() ? "Shared At " + state.address()
+                setDescription(!busy && state.connected() && !state.address().isBlank() ? "Shared At " + state.address()
                         : state.hint().isBlank() ? "Share This Plugin With Players Through ReProxy" : state.hint());
             }
-            notifyWait(state);
-        }
-
-        private void notifyWait(ResourceForwarding.State state) {
-            String hint = state.hint();
-            if (closed || !pending || !state.busy() || !(hint.startsWith("Stop ") || hint.startsWith("Start ") || hint.startsWith("Choose ") || hint.startsWith("Enable "))
-                    || hint.equals(waitingHint)) return;
-            waitingHint = hint;
-            host.application().notify("Plugin Connection Queued", hint, ReSyncNotificationLevel.INFO);
         }
     }
 

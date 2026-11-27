@@ -97,7 +97,7 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
     }
 
     private record Result(String stamp, String error) { }
-    private record NetworkState(boolean connected, boolean busy, String address) { }
+    private record NetworkState(boolean connected, boolean busy, String address, String notice) { }
     private record Configuration(Member member, String path, PluginForwarding.Document document, ReProxyIntegrations.Prepared prepared) { }
     private record Plan(Network network, ReProxyIntegrations.Integration integration, List<Configuration> configurations,
                         Map<String, PluginForwarding.NetworkRoute> routes, Map<String, PluginForwarding.Document> secrets,
@@ -170,12 +170,18 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
         State state = proxy.forwarding() == null ? new State(false, false, false, "", "") : proxy.forwarding().state(integration);
         boolean connected = state.connected() && proxy.forwarding() != null && proxy.forwarding().networkGroup(integration, value.stamp());
         boolean busy = state.busy();
+        Map<Member, String> notices = new LinkedHashMap<>();
+        if (!state.notice().isBlank()) notices.put(proxy, state.notice());
         if (!"geyser".equals(integration.id())) for (Member member : value.members()) if (!member.proxy()) {
             State current = member.forwarding() == null ? new State(false, false, false, "", "") : member.forwarding().state(integration);
             connected &= current.connected() && member.forwarding() != null && member.forwarding().networkGroup(integration, value.stamp());
             busy |= current.busy();
+            if (!current.notice().isBlank()) notices.put(member, current.notice());
         }
-        states.put(integration.id(), new NetworkState(connected, busy, state.address()));
+        List<String> outcomes = notices.values().stream().distinct().toList();
+        String notice = outcomes.size() <= 1 ? outcomes.stream().findFirst().orElse("") : String.join("\n", notices.entrySet().stream()
+                .map(item -> item.getKey().forwarding().access().name() + " · " + item.getValue()).toList());
+        states.put(integration.id(), new NetworkState(connected, busy, state.address(), notice));
     }
 
     private void clearWatches() {
@@ -243,15 +249,14 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
         if (direct.contains(integration.id())) return own.state(resource);
         Member proxy = network.proxy();
         if (proxy.forwarding() == null) return new State(true, false, false, "Network Proxy Is Unavailable", "");
-        NetworkState state = states.getOrDefault(integration.id(), new NetworkState(false, true, ""));
+        NetworkState state = states.getOrDefault(integration.id(), new NetworkState(false, true, "", ""));
         if (coordinator.busy(network, integration)) return new State(true, false, true, "Updating Network Plugin Settings", state.address());
         if (state.busy()) return new State(true, false, true, "Updating Network Plugin Settings", state.address());
         Result result = coordinator.result(network, integration);
         boolean connected = state.connected();
-        if (result != null) return new State(true, connected && result.error().isBlank(), false, result.error().isBlank()
-                ? connected ? "Network Settings Are Saved. Restart The Network To Apply Them" : "Network Plugin Settings Were Restored" : result.error(), state.address());
+        if (result != null && !result.error().isBlank()) return new State(true, connected, false, result.error(), state.address());
         return new State(true, connected, state.busy(), connected ? "Disconnect " + integration.name() + " From The Network"
-                : "Configure " + integration.name() + " For The Network", state.address());
+                : "Configure " + integration.name() + " For The Network", state.address(), result == null ? "" : state.notice());
     }
 
     @Override
@@ -274,11 +279,13 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
                 if (plan == null) return own.toggle(resource);
                 boolean connected = plan.configurations().stream().allMatch(configuration -> configuration.member().forwarding().state(integration).connected()
                         && configuration.member().forwarding().networkGroup(integration, value.stamp()));
+                if (connected) return disconnect(plan).thenCompose(ignored -> refresh(plan));
+                for (Configuration configuration : plan.configurations()) ReProxyIntegrations.requireSupportedConnection(integration, configuration.document().content());
                 if (plan.configurations().stream().anyMatch(configuration -> configuration.member().forwarding().hasConnection(integration)
                         && !configuration.member().forwarding().networkGroup(integration, value.stamp()))) {
                     return disconnect(plan).thenCompose(ignored -> prepare(value, integration)).thenCompose(next -> validate(next).thenCompose(ignored -> connect(next)));
                 }
-                return connected ? disconnect(plan) : validate(plan).thenCompose(ignored -> connect(plan));
+                return validate(plan).thenCompose(ignored -> connect(plan));
             }))).whenComplete((ignored, failure) -> update(value, integration));
         });
     }
@@ -318,43 +325,33 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
                     synchronized (this) { direct.add(integration.id()); }
                     return Async.completed(null);
                 }
-                return Async.failed(new IllegalStateException("Install Geyser On The Network Proxy And Start It Once To Create Its Settings"));
+                return Async.failed(missingConfiguration(proxy, integration));
             }
             List<Configuration> configurations = new ArrayList<>();
             configurations.add(found);
-            Async<Void> preflight = stopped(found, integration);
+            Async<Void> preflight = Async.completed(null);
             if (!"geyser".equals(integration.id())) for (Member member : value.members()) if (!member.proxy()) {
                 if (member.forwarding() == null) return Async.failed(new IllegalStateException("Every Backend Must Be Managed Before Configuring Network Voice Chat"));
-                preflight = preflight.thenCompose(ignored -> configuration(member, integration, 0).thenCompose(configuration -> {
-                    if (configuration == null) throw new IllegalStateException("Install " + integration.name() + " On " + member.route() + " And Start It Once To Create Its Settings");
+                preflight = preflight.thenCompose(ignored -> configuration(member, integration, 0).thenAccept(configuration -> {
+                    if (configuration == null) throw missingConfiguration(member, integration);
                     configurations.add(configuration);
-                    return stopped(configuration, integration);
                 }));
             }
             return preflight.thenCompose(ignored -> privateRoutes(value, integration, configurations)).thenCompose(routes -> {
                 if (proxy.forwarding().access().ports() == PluginForwarding.Access.Ports.PRIVATE) throw new IllegalStateException("The Proxy Host Must Provide A Reachable UDP Port Before Configuring Network Plugins");
                 if (!"plasmovoice".equals(integration.id())) return Async.completed(new Plan(value, integration, List.copyOf(configurations), routes, Map.of(), "", null, "", UUID.randomUUID().toString()));
-                String path = secretPath(found.path());
+                String path = ReProxyIntegrations.forwardingSecretPath(found.path());
                 Map<String, PluginForwarding.Document> secrets = new LinkedHashMap<>();
                 Async<Void> read = Async.completed(null);
-                for (Configuration configuration : configurations) read = read.thenCompose(done -> configuration.member().forwarding().access().secretFiles()
-                        .thenCompose(checked -> configuration.member().forwarding().access().observe(integration, secretPath(configuration.path())))
+                for (Configuration configuration : configurations) read = read.thenCompose(done -> configuration.member().forwarding().access()
+                        .observe(integration, ReProxyIntegrations.forwardingSecretPath(configuration.path()))
                         .thenAccept(secret -> secrets.put(configuration.member().id(), secret)));
                 return read.thenApply(done -> {
                     PluginForwarding.Document secret = secrets.get(proxy.id());
-                    String content = secret.exists() ? secret.content() : UUID.randomUUID() + "\n";
-                    UUID.fromString(content.strip());
+                    String content = (secret.exists() ? UUID.fromString(secret.content().strip()) : UUID.randomUUID()).toString();
                     return new Plan(value, integration, List.copyOf(configurations), routes, Map.copyOf(secrets), path, secret, content, UUID.randomUUID().toString());
                 });
             });
-        });
-    }
-
-    private Async<Void> stopped(Configuration configuration, ReProxyIntegrations.Integration integration) {
-        return configuration.member().forwarding().access().running().thenAccept(running -> {
-            if (Boolean.TRUE.equals(running) && (!"geyser".equals(integration.id()) || integration.requiresStopped())) {
-                throw new IllegalStateException("Stop The Network Before Configuring " + integration.name());
-            }
         });
     }
 
@@ -425,6 +422,10 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
         return configuration(member, integration, ReProxyIntegrations.paths(integration, member.proxy()), index);
     }
 
+    private static IllegalStateException missingConfiguration(Member member, ReProxyIntegrations.Integration integration) {
+        return PluginForwarding.missingConfiguration(integration, member.forwarding().access().name(), ReProxyIntegrations.paths(integration, member.proxy()));
+    }
+
     private Async<Configuration> configuration(Member member, ReProxyIntegrations.Integration integration, List<String> paths, int index) {
         if (index >= paths.size()) return Async.completed(null);
         String path = paths.get(index);
@@ -446,7 +447,8 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
                 return member.forwarding().connect(plan.integration(), member.proxy(), route, plan.network().stamp());
             });
         }
-        return result.thenCompose(ignored -> configure(plan)).thenCompose(ignored -> finish(plan)).exceptionallyCompose(failure -> rollback(plan, changed, failure));
+        return result.thenCompose(ignored -> configure(plan)).thenCompose(ignored -> finish(plan))
+                .exceptionallyCompose(failure -> rollback(plan, changed, failure)).thenCompose(ignored -> refresh(plan));
     }
 
     private Async<Void> finish(Plan plan) {
@@ -485,7 +487,7 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
                     List<PluginForwarding.NetworkEdit> edits = new ArrayList<>();
                     edits.add(new PluginForwarding.NetworkEdit(configuration.path(), current, ReProxyIntegrations.patch(plan.integration(), current.content(), values)));
                     if (!"plasmovoice".equals(plan.integration().id())) return member.forwarding().configureNetwork(plan.integration(), edits, plan.changeId());
-                    String secret = secretPath(configuration.path());
+                    String secret = ReProxyIntegrations.forwardingSecretPath(configuration.path());
                     edits.add(new PluginForwarding.NetworkEdit(secret, plan.secrets().get(member.id()), plan.secretContent()));
                     return member.forwarding().configureNetwork(plan.integration(), edits, plan.changeId());
                 });
@@ -513,6 +515,15 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
         return result;
     }
 
+    private Async<Void> refresh(Plan plan) {
+        Async<Void> result = Async.completed(null);
+        for (Configuration configuration : plan.configurations().reversed()) result = result.thenCompose(ignored -> {
+            require(plan.network());
+            return configuration.member().forwarding().refreshNetwork(plan.integration());
+        });
+        return result;
+    }
+
     private Async<Void> rollback(Plan plan, List<Configuration> changed, Throwable failure) {
         Async<Void> result = Async.completed(null);
         for (Configuration configuration : plan.configurations().reversed()) if (!changed.contains(configuration)) result = result.thenCompose(ignored ->
@@ -535,10 +546,6 @@ public final class NetworkPluginForwarding implements ResourceForwarding, AutoCl
 
     private static boolean networked(ReProxyIntegrations.Integration integration) {
         return List.of("geyser", "voicechat", "plasmovoice").contains(integration.id());
-    }
-
-    private static String secretPath(String config) {
-        return config.startsWith("config/") ? "config/plasmovoice/server/forwarding-secret" : config.substring(0, config.lastIndexOf('/') + 1) + "forwarding-secret";
     }
 
     private static String quote(String value) {

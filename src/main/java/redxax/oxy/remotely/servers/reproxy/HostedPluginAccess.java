@@ -34,7 +34,6 @@ public final class HostedPluginAccess implements PluginForwarding.Access {
     private volatile NetworkStamp network;
     private NetworkStamp pinnedNetwork;
     private int networkChanges;
-    private volatile boolean secretAuthority;
     private record NetworkStamp(String id, long revision) { }
 
     public HostedPluginAccess(String serverId, String name, int port, Transport transport, BooleanSupplier current) {
@@ -96,13 +95,19 @@ public final class HostedPluginAccess implements PluginForwarding.Access {
 
     @Override
     public Async<Void> secretFiles() {
-        return running().thenAccept(ignored -> {
-            if (!secretAuthority) throw new IllegalStateException("Plasmo Voice Uses An Environment Secret Override. Configure Its Shared Secret Through Server Startup Settings");
+        return target().thenAccept(value -> {
+            if (!value.has("forwardingSecretOverride") || value.get("forwardingSecretOverride").getAsBoolean()) {
+                throw new IllegalStateException("Plasmo Voice Uses An Environment Secret Override. Configure Its Shared Secret Through Server Startup Settings");
+            }
         });
     }
 
     @Override
     public Async<Boolean> running() {
+        return target().thenApply(value -> value.get("running").getAsBoolean());
+    }
+
+    private Async<JsonObject> target() {
         return request("GET", "/target", null).thenApply(value -> {
             String stamp = text(value, "serverStamp");
             if (stamp.isBlank()) throw new IllegalStateException("Server Identity Is Unavailable");
@@ -111,8 +116,7 @@ public final class HostedPluginAccess implements PluginForwarding.Access {
             int observedPort = value.get("serverPort").getAsInt();
             if (observedPort < 1 || observedPort > 65535) throw new IllegalStateException("Server Port Is Unavailable");
             port = observedPort;
-            secretAuthority = value.has("forwardingSecretOverride") && !value.get("forwardingSecretOverride").getAsBoolean();
-            return value.get("running").getAsBoolean();
+            return value;
         });
     }
 
@@ -256,9 +260,8 @@ public final class HostedPluginAccess implements PluginForwarding.Access {
 
     private static String owner(ReProxyIntegrations.Integration integration, String path) {
         String normalized = ReProxyIntegrations.relativePath(path);
-        boolean secret = "plasmovoice".equals(integration.id()) && integration.paths().stream().map(value ->
-                value.substring(0, value.lastIndexOf('/') + 1) + "forwarding-secret").anyMatch(normalized::equals);
-        if (!integration.paths().contains(normalized) && !secret && !normalized.equals(".remotely/plugin-forwarding-" + integration.id() + ".json")) {
+        if (!integration.paths().contains(normalized) && !ReProxyIntegrations.forwardingSecret(integration, normalized)
+                && !normalized.equals(".remotely/plugin-forwarding-" + integration.id() + ".json")) {
             throw new IllegalArgumentException("Plugin File Is Unavailable");
         }
         return integration.id();

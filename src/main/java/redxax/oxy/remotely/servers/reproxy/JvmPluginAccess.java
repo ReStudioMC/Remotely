@@ -240,11 +240,8 @@ public final class JvmPluginAccess implements PluginForwarding.Access {
 
     @Override
     public Async<Document> mutate(ReProxyIntegrations.Integration integration, String path, Document expected, String content, String operationId) {
-        boolean journal = path.equals(".remotely/plugin-forwarding-" + integration.id() + ".json");
-        return running().thenCompose(active -> active && !journal && integration.requiresStopped()
-                ? Async.failed(new IllegalStateException("Stop The Server Before Changing " + integration.name()))
-                : (!journal && "plasmovoice".equals(integration.id()) ? requireSecretFiles() : Async.<Void>completed(null))
-                        .thenCompose(ignored -> mutate(path, expected, content, operationId)));
+        Async<Void> proof = ReProxyIntegrations.forwardingSecret(integration, path) ? requireSecretFiles() : Async.completed(null);
+        return proof.thenCompose(ignored -> mutate(path, expected, content, operationId));
     }
 
     @Override

@@ -130,14 +130,6 @@ public final class ReProxyIntegrations {
     }
 
     public record Prepared(Integration integration, String path, String expectedContent, int targetPort) {
-        public boolean requiresStopped() {
-            return integration.requiresStopped();
-        }
-
-        public void requireEditable(boolean running) {
-            if (running && requiresStopped()) throw new IllegalStateException("Stop The Server Before Connecting " + integration.name());
-        }
-
         public Change connect(String publicHost, int publicPort, int allocatedTargetPort) {
             Integration policy = known(integration);
             host(publicHost);
@@ -246,6 +238,24 @@ public final class ReProxyIntegrations {
         };
     }
 
+    static boolean supportsReload(Integration integration, boolean proxy) {
+        List<String> commands = integration.reloadCommands();
+        return !commands.isEmpty() && !(proxy && "plasmovoice".equals(integration.id()) && commands.equals(List.of("vreload")));
+    }
+
+    static String forwardingSecretPath(String config) {
+        return config.startsWith("config/") ? "config/plasmovoice/server/forwarding-secret" : adjacentForwardingSecret(config);
+    }
+
+    static boolean forwardingSecret(Integration integration, String path) {
+        return "plasmovoice".equals(integration.id()) && integration.paths().stream().anyMatch(config ->
+                forwardingSecretPath(config).equals(path) || adjacentForwardingSecret(config).equals(path));
+    }
+
+    private static String adjacentForwardingSecret(String config) {
+        return config.substring(0, config.lastIndexOf('/') + 1) + "forwarding-secret";
+    }
+
     public static String read(Integration integration, String content, String key) {
         Integration policy = known(integration);
         setting(key, policy.format());
@@ -301,6 +311,18 @@ public final class ReProxyIntegrations {
                 || !known.clonePortKey().isEmpty() && "true".equalsIgnoreCase(reader.read(known.clonePortKey()))) target = serverPort;
         port(target);
         return new Prepared(known, path, content, target);
+    }
+
+    static void requireSupportedConnection(Integration integration, String content) {
+        if (!"geyser".equals(integration.id())) return;
+        NetworkConfigurationAdapter.Reader reader = adapter(integration).prepare(content);
+        String transport = Objects.requireNonNullElse(reader.read("bedrock.transport"), "").strip();
+        String version = Objects.requireNonNullElse(reader.read("config-version"), "").strip();
+        boolean netherNetOnlyDefault = version.matches("\\d{1,9}") && Integer.parseInt(version) >= 12;
+        if (netherNetOnlyDefault || "nethernet".equalsIgnoreCase(transport) || "both".equalsIgnoreCase(transport)
+                || transport.isEmpty() && (reader.contains("bedrock.signaling") || reader.contains("bedrock.webrtc-port"))) {
+            throw invalid("Automatic Port Setup Is Unavailable For Geyser NetherNet. Configure Its Signaling And Gameplay Routes Manually");
+        }
     }
 
     public static String publicAddress(Integration integration, String publicHost, int publicPort, int targetPort) {
@@ -565,7 +587,7 @@ public final class ReProxyIntegrations {
         String normalized = Objects.requireNonNullElse(value, "").toLowerCase(Locale.ROOT).replace("®", "");
         if (normalized.endsWith(".disabled")) normalized = normalized.substring(0, normalized.length() - 9);
         if (normalized.endsWith(".jar")) normalized = normalized.substring(0, normalized.length() - 4);
-        normalized = normalized.replaceFirst("[-_ ](?:v?\\d).*", "");
+        normalized = normalized.replaceFirst("[-_ ](?:mc|v)?\\d.*", "");
         return normalized.replaceAll("[-_ ]", "");
     }
 
