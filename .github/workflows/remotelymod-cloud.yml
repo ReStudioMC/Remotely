@@ -32,7 +32,6 @@ jobs:
       rescreen_ref: ${{ steps.dependencies.outputs.rescreen }}
       remodel_ref: ${{ steps.dependencies.outputs.remodel }}
       rebase_ref: ${{ steps.dependencies.outputs.rebase }}
-      recast_ref: ${{ steps.dependencies.outputs.recast }}
       resync_ref: ${{ steps.dependencies.outputs.resync }}
     steps:
       - id: dependencies
@@ -50,7 +49,6 @@ jobs:
           resolve RedxAx/ReScreen rescreen
           resolve RedxAx/Remodel remodel
           resolve RedxAx/Rebase rebase
-          resolve RedxAx/Recast recast
           resolve RedxAx/ReSync resync
 
   remotelymod:
@@ -97,14 +95,6 @@ jobs:
           token: ${{ secrets.REPROJECTS_PAT }}
           path: Rebase
           ref: ${{ needs.prepare.outputs.rebase_ref }}
-
-      - name: Checkout Recast
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: RedxAx/Recast
-          token: ${{ secrets.REPROJECTS_PAT }}
-          path: Recast
-          ref: ${{ needs.prepare.outputs.recast_ref }}
 
       - name: Checkout ReSync
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

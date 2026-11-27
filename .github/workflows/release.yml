@@ -78,7 +78,6 @@ jobs:
       rescreen_ref: ${{ steps.dependencies.outputs.rescreen }}
       remodel_ref: ${{ steps.dependencies.outputs.remodel }}
       rebase_ref: ${{ steps.dependencies.outputs.rebase }}
-      recast_ref: ${{ steps.dependencies.outputs.recast }}
       resync_ref: ${{ steps.dependencies.outputs.resync }}
       reproxy_ref: ${{ steps.dependencies.outputs.reproxy }}
       commits: ${{ steps.dependencies.outputs.commits }}
@@ -349,12 +348,6 @@ jobs:
         ref: ${{ needs.prepare.outputs.rebase_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        repository: RedxAx/Recast
-        token: ${{ secrets.REPROJECTS_PAT }}
-        path: ReProjects/Recast
-        ref: ${{ needs.prepare.outputs.recast_ref }}
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
         repository: RedxAx/ReSync
         token: ${{ secrets.REPROJECTS_PAT }}
         path: ReProjects/ReSync
@@ -391,7 +384,7 @@ jobs:
       working-directory: ReProjects/Remotely
       shell: bash
       env:
-        RELEASE_COMMITS: '{"Remotely": "${{ needs.prepare.outputs.source_ref }}", "ReStudio": "${{ needs.prepare.outputs.tools_ref }}", "ReScreen": "${{ needs.prepare.outputs.rescreen_ref }}", "Remodel": "${{ needs.prepare.outputs.remodel_ref }}", "Rebase": "${{ needs.prepare.outputs.rebase_ref }}", "Recast": "${{ needs.prepare.outputs.recast_ref }}", "ReSync": "${{ needs.prepare.outputs.resync_ref }}", "ReProxy": "${{ needs.prepare.outputs.reproxy_ref }}"}'
+        RELEASE_COMMITS: '{"Remotely": "${{ needs.prepare.outputs.source_ref }}", "ReStudio": "${{ needs.prepare.outputs.tools_ref }}", "ReScreen": "${{ needs.prepare.outputs.rescreen_ref }}", "Remodel": "${{ needs.prepare.outputs.remodel_ref }}", "Rebase": "${{ needs.prepare.outputs.rebase_ref }}", "ReSync": "${{ needs.prepare.outputs.resync_ref }}", "ReProxy": "${{ needs.prepare.outputs.reproxy_ref }}"}'
       run: |
         python3 - <<'PYCODE'
         import json, os
@@ -957,13 +950,6 @@ jobs:
         token: ${{ secrets.REPROJECTS_PAT }}
         path: ReProjects/Rebase
         ref: ${{ needs.prepare.outputs.rebase_ref }}
-    - name: Checkout Recast
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: RedxAx/Recast
-        token: ${{ secrets.REPROJECTS_PAT }}
-        path: ReProjects/Recast
-        ref: ${{ needs.prepare.outputs.recast_ref }}
     - name: Checkout ReSync
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
