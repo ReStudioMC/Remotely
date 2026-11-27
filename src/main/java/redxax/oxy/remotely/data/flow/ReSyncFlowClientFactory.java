@@ -29,6 +29,11 @@ public interface ReSyncFlowClientFactory {
     ReSyncFlowClient create(String serverId, RemotelyServerApi apiClient, String directWsUrl, String directApiKey,
                             ReSyncFrameTransport suppliedTransport, Object state);
 
+    default ReSyncFlowClient createProfile(String serverId, RemotelyServerApi apiClient, ReSyncConnectionManager.ReSyncConnectionProfile profile, Object state) {
+        if (profile != null && profile.transport() != null) throw new IllegalStateException("The ReSync Connection Transport Is Unavailable");
+        return create(serverId, apiClient, profile == null ? null : profile.wsUrl(), profile == null ? null : profile.apiKey(), null, state);
+    }
+
     default boolean available() {
         return true;
     }

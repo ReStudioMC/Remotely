@@ -6,6 +6,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import restudio.rescreen.util.JsonTreeParser;
+import restudio.resync.flow.canonical.CanonicalJson.StringSharing;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
@@ -186,8 +187,46 @@ public final class FlowJson {
     }
 
     public static OptionCatalogSnapshot optionCatalog(JsonObject json) {
-        OptionCatalogSnapshot snapshot = new OptionCatalogSnapshot(); snapshot.setVersion(integer(json, "version", OptionCatalogSnapshot.CURRENT_VERSION)); snapshot.setServerId(string(json, "serverId", "")); snapshot.setOwnerId(string(json, "ownerId", "")); snapshot.setResourceTypeId(string(json, "resourceTypeId", "")); snapshot.setSourceId(string(json, "sourceId", "")); snapshot.setContextKey(string(json, "contextKey", "")); snapshot.setRevision(string(json, "revision", "")); snapshot.setSequence(longValue(json, "sequence", 0)); snapshot.setValues(stringList(json, "values"));
-        List<OptionCatalogItem> items = new ArrayList<>(); array(json, "items").forEach(value -> { if (!value.isJsonObject()) return; JsonObject encoded = value.getAsJsonObject(); OptionCatalogItem item = new OptionCatalogItem(); String resourceServerId = string(encoded, "resourceServerId", ""); String resourceOwnerId = string(encoded, "resourceOwnerId", ""); String resourceTypeId = string(encoded, "resourceTypeId", ""); String resourceId = string(encoded, "resourceId", ""); if (!resourceServerId.isBlank() || !resourceOwnerId.isBlank() || !resourceTypeId.isBlank() || !resourceId.isBlank()) item.setResource(new ServerResourceLocator(ServerId.parseCanonicalText(resourceServerId), ContractRef.of(OwnerId.of(resourceOwnerId), ResourceTypeId.of(resourceTypeId)), resourceId)); else item.setValue(string(encoded, "value", "")); item.setLabel(string(encoded, "label", item.getValue())); item.setDescription(string(encoded, "description", "")); item.setIcon(string(encoded, "icon", "")); item.setGroup(string(encoded, "group", "")); item.setMetadata(map(encoded.get("metadata"))); items.add(item); }); snapshot.setItems(items); snapshot.setStatus(string(json, "status", "available")); snapshot.setDiagnostic(string(json, "diagnostic", "")); return snapshot;
+        return optionCatalog(json, null);
+    }
+
+    public static OptionCatalogSnapshot optionCatalog(JsonObject json, StringSharing strings) {
+        OptionCatalogSnapshot snapshot = new OptionCatalogSnapshot();
+        snapshot.setVersion(integer(json, "version", OptionCatalogSnapshot.CURRENT_VERSION));
+        snapshot.setServerId(string(json, "serverId", ""));
+        snapshot.setOwnerId(string(json, "ownerId", ""));
+        snapshot.setResourceTypeId(string(json, "resourceTypeId", ""));
+        snapshot.setSourceId(string(json, "sourceId", ""));
+        snapshot.setContextKey(string(json, "contextKey", ""));
+        snapshot.setRevision(share(strings, string(json, "revision", "")));
+        snapshot.setSequence(longValue(json, "sequence", 0));
+        snapshot.setValues(stringList(json, "values", strings));
+        List<OptionCatalogItem> items = new ArrayList<>();
+        for (JsonElement value : array(json, "items")) {
+            if (!value.isJsonObject()) continue;
+            JsonObject encoded = value.getAsJsonObject();
+            OptionCatalogItem item = new OptionCatalogItem();
+            String resourceServerId = string(encoded, "resourceServerId", "");
+            String resourceOwnerId = string(encoded, "resourceOwnerId", "");
+            String resourceTypeId = string(encoded, "resourceTypeId", "");
+            String resourceId = string(encoded, "resourceId", "");
+            if (!resourceServerId.isBlank() || !resourceOwnerId.isBlank() || !resourceTypeId.isBlank() || !resourceId.isBlank()) {
+                item.setResource(new ServerResourceLocator(ServerId.parseCanonicalText(resourceServerId),
+                    ContractRef.of(OwnerId.of(resourceOwnerId), ResourceTypeId.of(resourceTypeId)), resourceId));
+            } else {
+                item.setValue(share(strings, string(encoded, "value", "")));
+            }
+            item.setLabel(share(strings, string(encoded, "label", item.getValue())));
+            item.setDescription(share(strings, string(encoded, "description", "")));
+            item.setIcon(share(strings, string(encoded, "icon", "")));
+            item.setGroup(share(strings, string(encoded, "group", "")));
+            item.setMetadata(map(encoded.get("metadata"), strings));
+            items.add(item);
+        }
+        snapshot.setItems(items);
+        snapshot.setStatus(share(strings, string(json, "status", "available")));
+        snapshot.setDiagnostic(share(strings, string(json, "diagnostic", "")));
+        return snapshot;
     }
 
     public static JsonElement value(Object value) {
@@ -202,8 +241,22 @@ public final class FlowJson {
     }
 
     public static Object value(JsonElement value) {
-        if (value == null || value.isJsonNull()) return null; if (value.isJsonObject()) return map(value); if (value.isJsonArray()) { List<Object> values = new ArrayList<>(); value.getAsJsonArray().forEach(item -> values.add(value(item))); return values; }
-        JsonPrimitive primitive = value.getAsJsonPrimitive(); if (primitive.isBoolean()) return primitive.getAsBoolean(); if (primitive.isNumber()) return primitive.getAsDouble(); return primitive.getAsString();
+        return value(value, null);
+    }
+
+    private static Object value(JsonElement value, StringSharing strings) {
+        if (value == null || value.isJsonNull()) return null;
+        if (value.isJsonObject()) return map(value, strings);
+        if (value.isJsonArray()) {
+            JsonArray array = value.getAsJsonArray();
+            List<Object> values = new ArrayList<>(array.size());
+            for (JsonElement item : array) values.add(value(item, strings));
+            return values;
+        }
+        JsonPrimitive primitive = value.getAsJsonPrimitive();
+        if (primitive.isBoolean()) return primitive.getAsBoolean();
+        if (primitive.isNumber()) return primitive.getAsDouble();
+        return share(strings, primitive.getAsString());
     }
 
     public static String string(JsonObject json, String key, String fallback) { try { JsonElement value = json == null ? null : json.get(key); return value != null && !value.isJsonNull() ? value.getAsString() : fallback; } catch (RuntimeException ignored) { return fallback; } }
@@ -280,9 +333,37 @@ public final class FlowJson {
     private static JsonObject rule(CustomTriggerRule value) { CustomTriggerRule rule = value == null ? new CustomTriggerRule() : value; JsonObject json = new JsonObject(); put(json, "enabled", rule.isEnabled()); put(json, "priority", rule.getPriority()); put(json, "cooldownScope", rule.getCooldownScope()); put(json, "cooldownTicks", rule.getCooldownTicks()); put(json, "permission", rule.getPermission()); put(json, "cancelEvent", rule.isCancelEvent()); put(json, "consumeEvent", rule.isConsumeEvent()); put(json, "requireSneaking", rule.isRequireSneaking()); put(json, "requireOnGround", rule.isRequireOnGround()); put(json, "handFilter", rule.getHandFilter()); put(json, "targetFilter", rule.getTargetFilter()); json.add("allowedWorlds", strings(rule.getAllowedWorlds())); json.add("deniedWorlds", strings(rule.getDeniedWorlds())); put(json, "chancePercent", rule.getChancePercent()); put(json, "maxActivationsPerTick", rule.getMaxActivationsPerTick()); return json; }
     private static CustomTriggerRule rule(JsonObject json) { CustomTriggerRule value = new CustomTriggerRule(); value.setEnabled(bool(json, "enabled", true)); value.setPriority(integer(json, "priority", 0)); value.setCooldownScope(string(json, "cooldownScope", "player")); value.setCooldownTicks(integer(json, "cooldownTicks", 0)); value.setPermission(string(json, "permission", "")); value.setCancelEvent(bool(json, "cancelEvent", false)); value.setConsumeEvent(bool(json, "consumeEvent", false)); value.setRequireSneaking(bool(json, "requireSneaking", false)); value.setRequireOnGround(bool(json, "requireOnGround", false)); value.setHandFilter(string(json, "handFilter", "any")); value.setTargetFilter(string(json, "targetFilter", "any")); value.setAllowedWorlds(stringList(json, "allowedWorlds")); value.setDeniedWorlds(stringList(json, "deniedWorlds")); value.setChancePercent(decimal(json, "chancePercent", 100)); value.setMaxActivationsPerTick(integer(json, "maxActivationsPerTick", 0)); return value; }
 
-    private static Map<String, Object> map(JsonElement value) { Map<String, Object> map = new LinkedHashMap<>(); if (value != null && value.isJsonObject()) value.getAsJsonObject().entrySet().forEach(entry -> map.put(entry.getKey(), FlowJson.value(entry.getValue()))); return map; }
+    private static Map<String, Object> map(JsonElement value) {
+        return map(value, null);
+    }
+
+    private static Map<String, Object> map(JsonElement value, StringSharing strings) {
+        if (value == null || !value.isJsonObject()) return new LinkedHashMap<>();
+        JsonObject object = value.getAsJsonObject();
+        int entries = object.size();
+        Map<String, Object> map = new LinkedHashMap<>(entries + entries / 3 + 1);
+        for (Map.Entry<String, JsonElement> entry : object.entrySet()) {
+            map.put(share(strings, entry.getKey()), value(entry.getValue(), strings));
+        }
+        return map;
+    }
+
+    private static String share(StringSharing strings, String value) {
+        return strings == null ? value : strings.share(value);
+    }
     private static JsonArray strings(List<String> values) { JsonArray array = new JsonArray(); if (values != null) values.forEach(array::add); return array; }
-    public static List<String> stringList(JsonObject json, String key) { List<String> values = new ArrayList<>(); array(json, key).forEach(value -> { if (!value.isJsonNull()) values.add(value.getAsString()); }); return values; }
+    public static List<String> stringList(JsonObject json, String key) {
+        return stringList(json, key, null);
+    }
+
+    private static List<String> stringList(JsonObject json, String key, StringSharing strings) {
+        JsonArray array = array(json, key);
+        List<String> values = new ArrayList<>(array.size());
+        for (JsonElement value : array) {
+            if (!value.isJsonNull()) values.add(share(strings, value.getAsString()));
+        }
+        return values;
+    }
     private static void put(JsonObject json, String key, String value) { if (value != null) json.addProperty(key, value); }
     private static void put(JsonObject json, String key, Number value) { if (value != null) json.addProperty(key, value); }
     private static void put(JsonObject json, String key, Boolean value) { if (value != null) json.addProperty(key, value); }

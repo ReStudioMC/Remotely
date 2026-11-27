@@ -3,6 +3,8 @@ package redxax.oxy.remotely.data.flow;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import redxax.oxy.remotely.RemotelyServerApi;
+import restudio.rescreen.platform.Clock;
 import redxax.oxy.remotely.util.DesktopTaskIdentities;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.platform.TaskScheduler;
@@ -100,13 +102,13 @@ class ReSyncConnectionManagerProfileResolutionTest {
             assertEquals("ws://10.0.0.4:8765", resolution.profile().wsUrl());
             assertEquals("profile-key", resolution.profile().apiKey());
             assertSame(resolution.profile(), manager.getProfile(instance.getInstanceId()));
-            assertEquals(3, backend.existsCalls.get());
+            assertEquals(2, backend.existsCalls.get());
 
             ReSyncConnectionManager.ProfileResolution cached =
                 manager.resolveAndStoreProfile(instance.getInstanceId(), null).join();
             assertNotNull(cached);
             assertEquals(resolution.profile(), cached.profile());
-            assertEquals(3, backend.existsCalls.get());
+            assertEquals(2, backend.existsCalls.get());
         } finally {
             manager.shutdownAll();
         }
@@ -415,6 +417,54 @@ class ReSyncConnectionManagerProfileResolutionTest {
     }
 
     @Test
+    void inventoryNotificationsRetainTheCurrentSshRouteUntilItsBindingChanges() throws Exception {
+        TestBackend backend = new TestBackend(CompletableFuture.completedFuture(true), "port=8765\napi-key=ssh-key");
+        TestInstance instance = new TestInstance("profile:stable-ssh", "ssh-alias", "10.0.0.14", backend);
+        AtomicBoolean current = new AtomicBoolean(true);
+        ReSyncFrameTransportFactory route = new ReSyncFrameTransportFactory() {
+            @Override public ReSyncFrameTransport create(String endpoint) {
+                return new ReSyncWebSocketFrameTransport(endpoint, (url, headers, listener) -> Async.failed(new AssertionError("Unexpected Socket")));
+            }
+            @Override public boolean current() { return current.get(); }
+        };
+        ReSyncFlowClientFactory clients = new ReSyncFlowClientFactory() {
+            @Override public ReSyncFlowClient create(String id, RemotelyServerApi api, String url, String key, ReSyncFrameTransport transport, Object state) {
+                throw new AssertionError("Expected A Profile Transport");
+            }
+
+            @Override public ReSyncFlowClient createProfile(String id, RemotelyServerApi api, ReSyncConnectionManager.ReSyncConnectionProfile profile, Object state) {
+                return new ReSyncFlowClient(id, api, profile.wsUrl(), profile.apiKey(), ReSyncFlowClientContext.defaults(), scheduler,
+                    Clock.system(), profile.transport(), null, ReSyncCredentialProvider.apiKey());
+            }
+        };
+        TestConnectionManager manager = new TestConnectionManager(new AtomicReference<>(instance), ReSyncConnectionProfileProvider.unavailable(), clients);
+        try {
+            ReSyncConnectionManager.ProfileResolution initial = manager.resolveAndStoreProfile(instance.getInstanceId(), null).join();
+            ReSyncConnectionManager.ReSyncConnectionProfile profile = new ReSyncConnectionManager.ReSyncConnectionProfile(initial.serverId(),
+                "ws://127.0.0.1:8765", initial.profile().apiKey(), route);
+            ReSyncFlowClient owner = ensureWithoutConnecting(manager, initial.serverId(), profile);
+            assertNotNull(owner);
+            Method invalidate = ReSyncConnectionManager.class.getDeclaredMethod("invalidateProfileSources");
+            invalidate.setAccessible(true);
+            invalidate.invoke(manager);
+            invalidate.invoke(manager);
+
+            assertSame(owner, manager.getFlowClient(instance.getInstanceId()));
+            assertSame(owner, manager.getFlowClient(instance.backendIdentifier()));
+            assertSame(profile, manager.getProfile(initial.serverId()));
+            assertTrue(manager.withCurrentFlowClientNow(initial.serverId(), owner, ignored -> { }));
+
+            current.set(false);
+            invalidate.invoke(manager);
+            assertNull(manager.getProfile(initial.serverId()));
+            assertNull(manager.getFlowClient(instance.getInstanceId()));
+            assertFalse(manager.withCurrentFlowClientNow(initial.serverId(), owner, ignored -> { }));
+        } finally {
+            manager.shutdownAll();
+        }
+    }
+
+    @Test
     void cachedBackendAliasFollowsTheExactReplacementInstance() throws Exception {
         TestBackend firstBackend = new TestBackend(CompletableFuture.completedFuture(true),
             "port=8765\napi-key=first-key");
@@ -487,8 +537,13 @@ class ReSyncConnectionManagerProfileResolutionTest {
 
         private TestConnectionManager(AtomicReference<Instance> current,
                                       ReSyncConnectionProfileProvider profileProvider) {
+            this(current, profileProvider, ReSyncFlowClientFactory.unavailable());
+        }
+
+        private TestConnectionManager(AtomicReference<Instance> current, ReSyncConnectionProfileProvider profileProvider,
+                                      ReSyncFlowClientFactory factory) {
             super(null, null, ignored -> ReSyncCatalogPublicationCache.deferred(),
-                ReSyncFlowClientFactory.unavailable(), profileProvider, ReSyncConnectionNotificationSink.noop(),
+                factory, profileProvider, ReSyncConnectionNotificationSink.noop(),
                 null, null);
             this.current = current;
         }
@@ -557,6 +612,8 @@ class ReSyncConnectionManagerProfileResolutionTest {
         private TestBackend(CompletableFuture<Boolean> exists, String content) {
             fileSystem = (FileSystemProvider) Proxy.newProxyInstance(FileSystemProvider.class.getClassLoader(),
                 new Class<?>[]{FileSystemProvider.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "captureFileView" -> (Runnable) () -> { };
+                    case "supportsBoundedRead" -> false;
                     case "exists" -> {
                         if (String.valueOf(args[0]).endsWith("active-root")) {
                             yield CompletableFuture.completedFuture(false);

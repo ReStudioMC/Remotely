@@ -11,6 +11,7 @@ import com.google.gson.JsonPrimitive;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.sync.OptionCatalogSnapshot;
 import restudio.rescreen.util.JsonTreeParser;
+import restudio.rescreen.util.JsonTreeParser.Reader;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
@@ -534,7 +535,7 @@ public class OptionCatalogCache {
         if (safeValues.isEmpty() && !safeItems.isEmpty()) {
             safeValues = safeItems.stream().map(OptionCatalogItem::getValue).filter(value -> value != null && !value.isBlank()).toList();
         }
-        Catalog next = new Catalog(revision, Math.max(0L, sequence), safeValues, safeItems, status, diagnostic, false);
+        Catalog next = Catalog.copyOf(revision, sequence, safeValues, safeItems, status, diagnostic, false);
         return put(legacyKey(serverId, sourceId, contextKey), next, () -> rebuildAcrossContexts(serverId, sourceId), serverId,
             sourceId, contextKey);
     }
@@ -554,7 +555,7 @@ public class OptionCatalogCache {
                 throw new IllegalArgumentException("Every resource option must match the catalog server and type");
             }
         }
-        Catalog next = new Catalog(revision, Math.max(0L, sequence), List.of(), safeItems, status, diagnostic, true);
+        Catalog next = Catalog.copyOf(revision, sequence, List.of(), safeItems, status, diagnostic, true);
         return put(key.storageKey(), next, () -> rebuildAcrossContexts(key), key.serverId().canonicalText(), key.sourceId(),
             key.contextKey());
     }
@@ -572,7 +573,7 @@ public class OptionCatalogCache {
                     return previous;
                 }
                 accepted.set(true);
-                boolean sameContent = previous != null && previous.sameContent(next) && previous.sameMetadata(next);
+                boolean sameContent = previous != null && previous.sameContent(next);
                 changed.set(stale || !sameContent);
                 projectionChanged.set(!sameContent);
                 persistenceChanged.set(!sameContent || !previous.revision().equals(next.revision())
@@ -973,8 +974,11 @@ public class OptionCatalogCache {
             if (persisted == null || persisted.isBlank()) {
                 return;
             }
-            PersistedState state = readState(JsonTreeParser.parse(persisted).getAsJsonObject());
-            if (state == null || state.schemaVersion < 1 || state.schemaVersion > CACHE_SCHEMA_VERSION || state.catalogs == null) {
+            PersistedState state = JsonTreeParser.readObject(persisted, OptionCatalogCache::readState);
+            for (int index = 0; index < state.invalidCatalogs; index++) {
+                ReLog.logger(LogTypes.FLOW).operation("Load Option Catalog").warn("Invalid Cached Option Catalog");
+            }
+            if (state.schemaVersion < 1 || state.schemaVersion > CACHE_SCHEMA_VERSION) {
                 return;
             }
             Set<String> restored = new HashSet<>();
@@ -1102,29 +1106,114 @@ public class OptionCatalogCache {
         }
     }
 
-    private static PersistedState readState(JsonObject root) {
-        PersistedState state = new PersistedState();
-        state.schemaVersion = FlowJson.integer(root, "schemaVersion", 0);
-        JsonObject entries = FlowJson.object(root, "catalogs");
-        if (entries == null) {
-            return state;
+    private static PersistedState readState(Reader reader) {
+        JsonObject version = new JsonObject();
+        Map<String, SavedCatalog> decoded = Map.of();
+        reader.beginObject();
+        for (String name = reader.field(true); name != null; name = reader.field(false)) {
+            switch (name) {
+                case "schemaVersion" -> version.add(name, reader.tree());
+                case "catalogs" -> decoded = readCatalogs(reader);
+                default -> reader.tree();
+            }
         }
-        for (Map.Entry<String, JsonElement> entry : entries.entrySet()) {
-            if (!entry.getValue().isJsonObject()) {
-                continue;
-            }
-            try {
-                JsonObject encoded = entry.getValue().getAsJsonObject();
-                OptionCatalogSnapshot decoded = FlowJson.optionCatalog(encoded);
-                state.catalogs.put(entry.getKey(), new Catalog(decoded.getRevision(), decoded.getSequence(),
-                    decoded.getValues(), decoded.getItems(), decoded.getStatus(), decoded.getDiagnostic(),
-                    FlowJson.bool(encoded, "resources", false)));
-            } catch (RuntimeException exception) {
-                ReLog.logger(LogTypes.FLOW).operation("Load Option Catalog").warn("Invalid Cached Option Catalog");
-            }
+        PersistedState state = new PersistedState();
+        state.schemaVersion = FlowJson.integer(version, "schemaVersion", 0);
+        for (Map.Entry<String, SavedCatalog> entry : decoded.entrySet()) {
+            SavedCatalog saved = entry.getValue();
+            if (saved.invalid()) state.invalidCatalogs++;
+            if (saved.catalog() != null) state.catalogs.put(entry.getKey(), saved.catalog());
         }
         return state;
     }
+
+    private static Map<String, SavedCatalog> readCatalogs(Reader reader) {
+        if (!reader.isObject()) {
+            reader.tree();
+            return Map.of();
+        }
+        Map<String, SavedCatalog> decoded = new LinkedHashMap<>();
+        reader.beginObject();
+        for (String name = reader.field(true); name != null; name = reader.field(false)) {
+            SavedCatalog saved = reader.readValue(cursor -> new SavedCatalog(readCatalog(cursor), false),
+                OptionCatalogCache::readCatalog);
+            decoded.put(name, saved);
+        }
+        return decoded;
+    }
+
+    private static Catalog readCatalog(Reader reader) {
+        StringSharing strings = new StringSharing();
+        String revision = "";
+        long sequence = 0;
+        List<String> values = new ArrayList<>();
+        List<OptionCatalogItem> items = new ArrayList<>();
+        String status = "available";
+        String diagnostic = "";
+        boolean resources = false;
+        reader.beginObject();
+        for (String name = reader.field(true); name != null; name = reader.field(false)) {
+            switch (name) {
+                case "revision" -> revision = strings.share(reader.text());
+                case "sequence" -> sequence = Math.max(0L, reader.integer());
+                case "values" -> {
+                    values.clear();
+                    reader.beginArray();
+                    for (boolean next = reader.element(true); next; next = reader.element(false)) values.add(strings.share(reader.text()));
+                }
+                case "items" -> {
+                    items.clear();
+                    reader.beginArray();
+                    for (boolean next = reader.element(true); next; next = reader.element(false)) items.add(readItem(reader, strings));
+                }
+                case "status" -> status = strings.share(reader.text());
+                case "diagnostic" -> diagnostic = strings.share(reader.text());
+                case "resources" -> resources = reader.bool();
+                default -> reader.requireShape(false);
+            }
+        }
+        reader.requireShape(!resources);
+        return new Catalog(revision, sequence, List.copyOf(values), List.copyOf(items),
+            status.isBlank() ? "available" : status, diagnostic, false);
+    }
+
+    private static OptionCatalogItem readItem(Reader reader, StringSharing strings) {
+        OptionCatalogItem item = new OptionCatalogItem();
+        item.setValue("");
+        String label = null;
+        Map<String, Object> metadata = null;
+        reader.beginObject();
+        for (String name = reader.field(true); name != null; name = reader.field(false)) {
+            switch (name) {
+                case "value" -> item.setValue(strings.share(reader.text()));
+                case "label" -> label = strings.share(reader.text());
+                case "description" -> item.setDescription(strings.share(reader.text()));
+                case "icon" -> item.setIcon(strings.share(reader.text()));
+                case "group" -> item.setGroup(strings.share(reader.text()));
+                case "metadata" -> metadata = reader.data(strings::share);
+                default -> reader.requireShape(false);
+            }
+        }
+        item.setLabel(label == null ? item.getValue() : label);
+        item.setMetadata(metadata == null ? new LinkedHashMap<>() : metadata);
+        return item;
+    }
+
+    private static SavedCatalog readCatalog(JsonElement value) {
+        if (!value.isJsonObject()) return new SavedCatalog(null, false);
+        try {
+            JsonObject encoded = value.getAsJsonObject();
+            OptionCatalogSnapshot decoded = FlowJson.optionCatalog(encoded, new StringSharing());
+            Catalog catalog = new Catalog(decoded.getRevision(), decoded.getSequence(),
+                List.copyOf(decoded.getValues()), List.copyOf(decoded.getItems()), decoded.getStatus(), decoded.getDiagnostic(),
+                FlowJson.bool(encoded, "resources", false));
+            return new SavedCatalog(catalog, false);
+        } catch (RuntimeException exception) {
+            return new SavedCatalog(null, true);
+        }
+    }
+
+    private record SavedCatalog(Catalog catalog, boolean invalid) {}
 
     private static String writeState(Map<String, Catalog> catalogs, Map<String, EncodedCatalog> encoded) {
         synchronized (encoded) {
@@ -1189,7 +1278,7 @@ public class OptionCatalogCache {
         for (OptionCatalogItem item : catalog.items()) {
             indexItem(items, resources, item);
         }
-        catalogLookups.put(key, new CatalogLookup(catalogLookupRevision.incrementAndGet(), items, resources));
+        catalogLookups.put(key, CatalogLookup.owned(catalogLookupRevision.incrementAndGet(), items, resources));
     }
 
     private void rebuildAcrossContexts(String serverId, String sourceId) {
@@ -1201,14 +1290,26 @@ public class OptionCatalogCache {
     }
 
     private void rebuildAcrossContexts(String prefix) {
+        List<String> matching = new ArrayList<>();
+        for (String key : catalogs.keySet()) {
+            if (key.startsWith(prefix)) matching.add(key);
+        }
+        long revision = catalogLookupRevision.incrementAndGet();
+        String key = crossContextKey(prefix);
+        if (matching.size() == 1) {
+            CatalogLookup lookup = catalogLookups.get(matching.getFirst());
+            catalogLookups.put(key, new CatalogLookup(revision, lookup));
+            return;
+        }
         LinkedHashMap<String, OptionCatalogItem> items = new LinkedHashMap<>();
         LinkedHashMap<ServerResourceLocator, OptionCatalogItem> resources = new LinkedHashMap<>();
-        catalogs.entrySet().stream()
-            .filter(entry -> entry.getKey().startsWith(prefix))
-            .sorted(Map.Entry.comparingByKey())
-            .flatMap(entry -> entry.getValue().items().stream())
-            .forEach(item -> indexItem(items, resources, item));
-        catalogLookups.put(crossContextKey(prefix), new CatalogLookup(catalogLookupRevision.incrementAndGet(), items, resources));
+        matching.sort(String::compareTo);
+        for (String context : matching) {
+            for (OptionCatalogItem item : catalogs.get(context).items()) {
+                indexItem(items, resources, item);
+            }
+        }
+        catalogLookups.put(key, CatalogLookup.owned(revision, items, resources));
     }
 
     private void indexItem(Map<String, OptionCatalogItem> items, Map<ServerResourceLocator, OptionCatalogItem> resources,
@@ -1254,14 +1355,48 @@ public class OptionCatalogCache {
         return "*" + prefix;
     }
 
-    public record CatalogLookup(long revision, Map<String, OptionCatalogItem> items,
-                                Map<ServerResourceLocator, OptionCatalogItem> resources) {
-        private static final CatalogLookup EMPTY = new CatalogLookup(0L, Map.of(), Map.of());
+    public static final class CatalogLookup {
+        private static final CatalogLookup EMPTY = new CatalogLookup(0L, Map.of(), Map.of(), false);
+        private final long revision;
+        private final Map<String, OptionCatalogItem> items;
+        private final Map<ServerResourceLocator, OptionCatalogItem> resources;
 
-        public CatalogLookup {
-            items = items == null || items.isEmpty() ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(items));
-            resources = resources == null || resources.isEmpty() ? Map.of()
-                : Collections.unmodifiableMap(new LinkedHashMap<>(resources));
+        public CatalogLookup(long revision, Map<String, OptionCatalogItem> items,
+                             Map<ServerResourceLocator, OptionCatalogItem> resources) {
+            this(revision, items, resources, true);
+        }
+
+        private CatalogLookup(long revision, CatalogLookup view) {
+            this(revision, view.items, view.resources, false);
+        }
+
+        private CatalogLookup(long revision, Map<String, OptionCatalogItem> items,
+                              Map<ServerResourceLocator, OptionCatalogItem> resources, boolean copy) {
+            this.revision = revision;
+            this.items = copy ? readonlyCopy(items) : items;
+            this.resources = copy ? readonlyCopy(resources) : resources;
+        }
+
+        private static <K, V> Map<K, V> readonlyCopy(Map<K, V> values) {
+            return values == null || values.isEmpty() ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(values));
+        }
+
+        private static CatalogLookup owned(long revision, Map<String, OptionCatalogItem> items,
+                                           Map<ServerResourceLocator, OptionCatalogItem> resources) {
+            return new CatalogLookup(revision, items.isEmpty() ? Map.of() : Collections.unmodifiableMap(items),
+                resources.isEmpty() ? Map.of() : Collections.unmodifiableMap(resources), false);
+        }
+
+        public long revision() {
+            return revision;
+        }
+
+        public Map<String, OptionCatalogItem> items() {
+            return items;
+        }
+
+        public Map<ServerResourceLocator, OptionCatalogItem> resources() {
+            return resources;
         }
 
         public OptionCatalogItem get(String value) {
@@ -1270,6 +1405,22 @@ public class OptionCatalogCache {
 
         public OptionCatalogItem get(ServerResourceLocator resource) {
             return resource == null ? null : resources.get(resource);
+        }
+
+        @Override
+        public boolean equals(Object value) {
+            return this == value || value instanceof CatalogLookup lookup && revision == lookup.revision
+                && items.equals(lookup.items) && resources.equals(lookup.resources);
+        }
+
+        @Override
+        public int hashCode() {
+            return (Long.hashCode(revision) * 31 + items.hashCode()) * 31 + resources.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return "CatalogLookup[revision=" + revision + ", items=" + items + ", resources=" + resources + "]";
         }
     }
 
@@ -1503,22 +1654,21 @@ public class OptionCatalogCache {
 
     private record EncodedCatalog(Catalog catalog, String body) {
         private boolean matches(Catalog other) {
-            return catalog == other || catalog.sameContent(other) && catalog.sameMetadata(other);
+            return catalog == other || catalog.sameContent(other);
         }
     }
 
     private record Catalog(String revision, long sequence, List<String> values, List<OptionCatalogItem> items,
                            String status, String diagnostic, boolean resources) {
-        private Catalog {
-            revision = revision != null ? revision : "";
-            sequence = Math.max(0L, sequence);
+        private static Catalog copyOf(String revision, long sequence, List<String> values, List<OptionCatalogItem> items,
+                                      String status, String diagnostic, boolean resources) {
             StringSharing strings = new StringSharing();
-            revision = strings.share(revision);
-            values = values != null ? values.stream().map(value -> strings.share(Objects.requireNonNull(value))).toList() : List.of();
-            items = items != null ? items.stream().filter(Objects::nonNull).map(item -> shareItem(item, strings)).toList() : List.of();
+            String admittedRevision = strings.share(safe(revision));
+            List<String> admittedValues = values != null ? values.stream().map(value -> strings.share(Objects.requireNonNull(value))).toList() : List.of();
+            List<OptionCatalogItem> admittedItems = items != null ? items.stream().filter(Objects::nonNull).map(item -> shareItem(item, strings)).toList() : List.of();
             status = status != null && !status.isBlank() ? status : "available";
-            status = strings.share(status);
-            diagnostic = strings.share(diagnostic != null ? diagnostic : "");
+            return new Catalog(admittedRevision, Math.max(0L, sequence), admittedValues, admittedItems,
+                strings.share(status), strings.share(safe(diagnostic)), resources);
         }
 
         private Catalog retain(Catalog previous) {
@@ -1526,7 +1676,7 @@ public class OptionCatalogCache {
                 return this;
             }
             if (!"available".equals(status)) {
-                return new Catalog(revision, sequence, previous.values, previous.items, status, diagnostic, resources);
+                return copyOf(revision, sequence, previous.values, previous.items, status, diagnostic, resources);
             }
             LinkedHashMap<Object, OptionCatalogItem> retained = new LinkedHashMap<>();
             for (OptionCatalogItem item : items) {
@@ -1549,16 +1699,7 @@ public class OptionCatalogCache {
             if (unchangedItems) {
                 return this;
             }
-            return new Catalog(revision, sequence, values, List.copyOf(retained.values()), status, diagnostic, resources);
-        }
-
-        private boolean sameMetadata(Catalog other) {
-            for (int index = 0; index < items.size(); index++) {
-                if (!items.get(index).getMetadata().equals(other.items.get(index).getMetadata())) {
-                    return false;
-                }
-            }
-            return true;
+            return copyOf(revision, sequence, values, List.copyOf(retained.values()), status, diagnostic, resources);
         }
 
         private static Object identity(OptionCatalogItem item) {
@@ -1567,8 +1708,12 @@ public class OptionCatalogCache {
         }
 
         private boolean sameContent(Catalog other) {
-            return other != null && resources == other.resources && values.equals(other.values) && items.equals(other.items)
-                && status.equals(other.status) && diagnostic.equals(other.diagnostic);
+            if (other == null || resources != other.resources || !values.equals(other.values) || items.size() != other.items.size()
+                || !status.equals(other.status) || !diagnostic.equals(other.diagnostic)) return false;
+            for (int index = 0; index < items.size(); index++) {
+                if (!items.get(index).sameCatalogContent(other.items.get(index))) return false;
+            }
+            return true;
         }
 
         private boolean isNewerThan(Catalog other) {
@@ -1632,15 +1777,9 @@ public class OptionCatalogCache {
         }
     }
 
-    private static class PersistedState {
-        private int schemaVersion = CACHE_SCHEMA_VERSION;
-        private Map<String, Catalog> catalogs = new HashMap<>();
-
-        private PersistedState() {
-        }
-
-        private PersistedState(Map<String, Catalog> catalogs) {
-            this.catalogs = catalogs != null ? catalogs : new HashMap<>();
-        }
+    private static final class PersistedState {
+        private int schemaVersion;
+        private int invalidCatalogs;
+        private final Map<String, Catalog> catalogs = new HashMap<>();
     }
 }

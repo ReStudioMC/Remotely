@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 public final class DesktopReSyncStorage implements ReSyncStorage {
     private static final Gson GSON = new GsonBuilder()
@@ -69,8 +70,6 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     private boolean legacyJournal;
     private ReadStamp textStamp;
     private WeakReference<String> text = new WeakReference<>(null);
-    private String pinnedText;
-    private int readers;
 
     private record Stamp(Object key, long bytes, Object modified, Object created, Object changed, Object owner) { }
     private record ReadStamp(Stamp file, ParentStamp parent, boolean trustworthy) { }
@@ -150,18 +149,6 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         legacyStamp = null;
         textStamp = null;
         text.clear();
-        pinnedText = null;
-    }
-
-    @Override
-    public synchronized void retainReadResidency() {
-        readers = Math.incrementExact(readers);
-    }
-
-    @Override
-    public synchronized void releaseReadResidency() {
-        if (readers > 0) readers--;
-        if (readers == 0) invalidateReads();
     }
 
     private void recover(DurableDocument document) throws IOException {
@@ -178,10 +165,17 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     private void admitText(ReadStamp stamp, String value) {
         textStamp = stamp;
         text = new WeakReference<>(value);
-        pinnedText = readers > 0 ? value : null;
     }
 
     private String readDocument(String key) throws IOException {
+        return readDocument(key, Function.identity(), DesktopReSyncStorage::decodeText);
+    }
+
+    private interface Decoder<T> {
+        T decode(byte[] bytes, int limit) throws IOException;
+    }
+
+    private <T> T readDocument(String key, Function<String, T> fromText, Decoder<T> decoder) throws IOException {
         try {
             requireAccess();
             Path target = file(key);
@@ -189,35 +183,78 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
             recover(document);
             ReadStamp before = readStamp(target);
             boolean payload = target.equals(path);
-            String resident = pinnedText != null ? pinnedText : text.get();
+            String resident = text.get();
             if (payload && document.settled() && trustworthy(before) && before.equals(textStamp) && resident != null) {
                 requireAccess();
                 if (!before.equals(readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
-                if (readers > 0) pinnedText = resident;
-                return resident;
+                return fromText.apply(resident);
             }
             if (payload) invalidateReads();
             byte[] bytes = document.read();
             if (!Objects.equals(before, readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
             if (bytes == null) return null;
-            if (bytes.length > Math.multiplyExact(limit(key), 3)) throw new IOException("Resource Recovery Storage Is Too Large");
-            CharBuffer characters = CharBuffer.allocate(Math.min(bytes.length, limit(key) + 1));
-            CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
-            CoderResult decoded = decoder.decode(ByteBuffer.wrap(bytes), characters, true);
-            if (decoded.isError()) decoded.throwException();
-            if (decoded.isOverflow() || characters.position() > limit(key)) throw new IOException("Resource Recovery Storage Is Too Large");
-            CoderResult flushed = decoder.flush(characters);
-            if (flushed.isError()) flushed.throwException();
-            if (flushed.isOverflow() || characters.position() > limit(key)) throw new IOException("Resource Recovery Storage Is Too Large");
-            String value = characters.flip().toString();
+            int limit = limit(key);
+            if (bytes.length > Math.multiplyExact(limit, 3)) throw new IOException("Resource Recovery Storage Is Too Large");
+            T value = decoder.decode(bytes, limit);
             requireAccess();
             if (!Objects.equals(before, readStamp(target))) throw new IOException("Resource Recovery Storage Changed During Admission");
-            if (payload && document.settled() && trustworthy(before)) admitText(before, value);
+            if (payload && document.settled() && trustworthy(before) && value instanceof String decoded) admitText(before, decoded);
             return value;
         } catch (IOException | RuntimeException failure) {
             invalidateReads();
             throw failure;
+        }
+    }
+
+    private static String decodeText(byte[] bytes, int limit) throws IOException {
+        int ascii = 0;
+        while (ascii < bytes.length && bytes[ascii] >= 0) ascii++;
+        if (ascii == bytes.length) {
+            if (bytes.length > limit) throw new IOException("Resource Recovery Storage Is Too Large");
+            return new String(bytes, StandardCharsets.ISO_8859_1);
+        }
+        CharBuffer characters = CharBuffer.allocate(Math.min(bytes.length, limit + 1));
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        CoderResult decoded = decoder.decode(ByteBuffer.wrap(bytes), characters, true);
+        if (decoded.isError()) decoded.throwException();
+        if (decoded.isOverflow() || characters.position() > limit) throw new IOException("Resource Recovery Storage Is Too Large");
+        CoderResult flushed = decoder.flush(characters);
+        if (flushed.isError()) flushed.throwException();
+        if (flushed.isOverflow() || characters.position() > limit) throw new IOException("Resource Recovery Storage Is Too Large");
+        return characters.flip().toString();
+    }
+
+    private static byte[] decodeBinary(byte[] bytes, int limit) throws IOException {
+        int prefix = 0;
+        while (prefix < bytes.length && bytes[prefix] >= 0) prefix++;
+        int length = bytes.length;
+        for (int index = prefix; index < bytes.length; index++) {
+            int first = bytes[index] & 0xff;
+            if (first < 0x80) continue;
+            if ((first != 0xc2 && first != 0xc3) || ++index == bytes.length || (bytes[index] & 0xc0) != 0x80) {
+                return decodeText(bytes, limit).getBytes(StandardCharsets.ISO_8859_1);
+            }
+            length--;
+        }
+        if (length > limit) throw new IOException("Resource Recovery Storage Is Too Large");
+        if (prefix == bytes.length) return bytes;
+        byte[] decoded = new byte[length];
+        System.arraycopy(bytes, 0, decoded, 0, prefix);
+        for (int source = prefix, target = prefix; target < length; source++, target++) {
+            byte first = bytes[source];
+            decoded[target] = first >= 0 ? first : (byte) (((first & 0x1f) << 6) | (bytes[++source] & 0x3f));
+        }
+        return decoded;
+    }
+
+    @Override
+    public synchronized byte[] readBytes(String key) {
+        if (!"payload".equals(key)) return ReSyncStorage.super.readBytes(key);
+        try {
+            return readDocument(key, value -> value.getBytes(StandardCharsets.ISO_8859_1), DesktopReSyncStorage::decodeBinary);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -267,7 +304,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
             recover(document);
             ReadStamp before = readStamp(target);
             boolean known = target.equals(path) && legacyChecked && before.equals(legacyStamp)
-                && valueText.equals(pinnedText != null ? pinnedText : text.get());
+                && valueText.equals(text.get());
             boolean journal = known && legacyJournal;
             if (target.equals(path)) invalidateReads();
             ByteBuffer encoded = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)

@@ -118,6 +118,8 @@ public final class DesktopReSyncProvisioningService {
     record ReSyncRelease(String id, String version, String fileName, String checksum, String changelog) {
     }
 
+    private record StartupConnection(boolean installed, String issue) { }
+
     Async<StartupProbeResult> computeStartupState(String serverId, ClientServerView startupServer, String loaderHint,
                                                  Instance instance, BooleanSupplier current) {
         FlowManager manager = FlowManager.getInstance();
@@ -130,16 +132,18 @@ public final class DesktopReSyncProvisioningService {
             boolean hosted = instance != null ? "RESTUDIO".equalsIgnoreCase(resolveBackendType(instance))
                 : startupServer != null && "RESTUDIO".equalsIgnoreCase(startupServer.backendType);
             if (!hosted && instance == null) throw new IllegalStateException("Server Could Not Be Found");
-            Async<Boolean> installed = hosted
-                ? manager.getReSyncVersionForReStudioServer(serverId).thenApply(version -> !safeText(version).isBlank())
-                : JvmAsyncBridge.fromFuture(Rebase.get().getResourceManager().getResources(instance))
-                    .thenApply(resources -> {
-                        if (!current.getAsBoolean()) throw new Async.Cancellation();
-                        return findReSyncResource(resources) != null;
-                    });
-            return installed.thenApply(present -> {
+            Async<StartupConnection> connection = hosted
+                ? manager.getReSyncVersionForReStudioServer(serverId).thenApply(version -> new StartupConnection(!safeText(version).isBlank(),
+                    manager.getFlowAvailabilityIssue(serverId, startupServer)))
+                : manager.getFlowAvailabilityIssueAsync(serverId, startupServer).thenCompose(issue -> {
+                    if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+                    if (!"ReSyncNotConfigured".equals(issue)) return Async.completed(new StartupConnection(true, issue));
+                    return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> Rebase.get().getResourceManager().getResources(instance), Executors.IO)
+                        .thenCompose(resources -> resources)).thenApply(resources -> new StartupConnection(findReSyncResource(resources) != null, issue));
+                });
+            return connection.thenApply(value -> {
                 if (!current.getAsBoolean()) throw new Async.Cancellation();
-                if (!present) return new StartupProbeResult(StartupStatus.SETUP, false);
+                if (!value.installed()) return new StartupProbeResult(StartupStatus.SETUP, false);
                 if (!hosted && instance != null) {
                     if (instance.getState() == InstanceState.STARTING || instance.getState() == InstanceState.INSTALLING) {
                         return new StartupProbeResult(StartupStatus.LOADING, false, false);
@@ -173,7 +177,7 @@ public final class DesktopReSyncProvisioningService {
                                 : "ReSync Endpoint Unreachable. Check That ReSync Is Running");
                     }
                 }
-                String issue = manager.getFlowAvailabilityIssue(serverId, startupServer);
+                String issue = value.issue();
                 if (issue == null || "ReSyncProfileLoading".equals(issue) || "ReSyncProfileChanged".equals(issue)) {
                     return new StartupProbeResult(StartupStatus.LOADING, false, false,
                         RemotelyServerApi.ReSyncReadinessReason.UNKNOWN, "Checking ReSync Connection");

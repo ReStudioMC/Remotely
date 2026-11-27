@@ -428,6 +428,7 @@ public final class ReSyncCatalogPublicationCache {
             state.readVersion = 0;
             pathState.residents.values().forEach(value -> value.encoded().clearResident());
             pathState.residents.clear();
+            pathState.unscoped = null;
             clearUnpinned(pathState.snapshots);
             pathState.snapshots = null;
             pathState.durableSnapshots = null;
@@ -702,25 +703,37 @@ public final class ReSyncCatalogPublicationCache {
         Objects.requireNonNull(serverId, "Server ID is required");
         synchronized (pathLock) {
             requireAccess();
-            Map<String, CachedPublication> serverSnapshots = currentSnapshots().get(serverId.canonicalText());
-            if (serverSnapshots == null || serverSnapshots.isEmpty()) {
-                return Optional.empty();
-            }
-            CachedPublication encoded = serverSnapshots.values().stream().max(Comparator
-                .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
-                .thenComparingLong(CachedPublication::revision)
-                .thenComparing(value -> value.key().canonicalText())).orElseThrow();
+            String server = serverId.canonicalText();
+            CachedPublication encoded = latestSnapshot(currentSnapshots().get(server));
+            if (encoded == null) return Optional.empty();
             try {
+                boolean scoped = attachments.containsKey(server);
+                CachedPublication admitted = scoped ? attached.get(server) : null;
+                if (admitted != null && sameEncoded(encoded, admitted)) return Optional.of(admitted);
                 CachedPublication resolved = resolveCurrent(encoded);
-                if (attachments.containsKey(serverId.canonicalText())) {
-                    attached.put(serverId.canonicalText(), resolved);
+                if (scoped) {
+                    attached.put(server, resolved);
+                    if (matches(pathState.unscoped, encoded)) pathState.unscoped = null;
                     refreshResidency();
+                    return Optional.of(attached.get(server));
+                }
+                if (!matches(pathState.residents.get(encoded.key()), encoded) && !matches(pathState.unscoped, encoded)) {
+                    pathState.unscoped = new ResidentPublication(encoded, resolved);
                 }
                 return Optional.of(resolved);
             } catch (RuntimeException failure) {
                 return Optional.empty();
             }
         }
+    }
+
+    private static CachedPublication latestSnapshot(Map<String, CachedPublication> values) {
+        if (values == null || values.isEmpty()) return null;
+        if (values.size() == 1) return values.values().iterator().next();
+        return values.values().stream().max(Comparator
+            .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
+            .thenComparingLong(CachedPublication::revision)
+            .thenComparing(value -> value.key().canonicalText())).orElseThrow();
     }
 
     public boolean store(ServerId serverId, CatalogCachePublication publication, byte[] canonicalBytes,
@@ -815,7 +828,12 @@ public final class ReSyncCatalogPublicationCache {
             if (replacement == null) {
                 return false;
             }
-            return replaceSnapshots(replacement.snapshots(), replacement.encoded());
+            if (!replaceSnapshots(replacement.snapshots(), replacement.encoded())) return false;
+            CachedPublication committed = currentEntry(candidate);
+            if (committed != null && sameEncoded(candidate, committed) && !matches(pathState.residents.get(candidate.key()), committed)) {
+                pathState.unscoped = new ResidentPublication(committed, candidate);
+            }
+            return true;
         }
     }
 
@@ -1063,7 +1081,7 @@ public final class ReSyncCatalogPublicationCache {
                 return null;
             }
             CatalogCachePublication nodePublication = nodePublication(publication);
-            CatalogCachePublication nodeHydrationProjection = nodePublication(hydrationProjection);
+            CatalogCachePublication nodeHydrationProjection = hydrationProjection == publication ? nodePublication : nodePublication(hydrationProjection);
             List<String> capabilities = canonicalCapabilities(authoringCapabilities);
             if (authoringPublication != null && (!nodePublication.key().hasCatalogBinding()
                 || !nodePublication.key().catalogBinding().equals(authoringPublication.binding())
@@ -1156,18 +1174,19 @@ public final class ReSyncCatalogPublicationCache {
     }
 
     private static boolean sameProjectionEntries(CatalogCachePublication publication, CatalogCachePublication hydrationProjection) {
-        Map<ContractRef<NodeId>, CatalogCachePublication.Entry> projected = new LinkedHashMap<>();
-        for (CatalogCachePublication.Entry entry : hydrationProjection.entries()) {
-            if (projected.put(entry.definitionKey(), entry) != null) {
-                return false;
-            }
-        }
+        if (publication == hydrationProjection) return true;
         if (!Objects.equals(publication.authoringPublication(), hydrationProjection.authoringPublication())
             || !publication.unknown().equals(hydrationProjection.unknown())) {
             return false;
         }
         if (publication.kind() == CatalogCachePublication.Kind.FULL) {
             return publication.entries().equals(hydrationProjection.entries());
+        }
+        Map<ContractRef<NodeId>, CatalogCachePublication.Entry> projected = new LinkedHashMap<>();
+        for (CatalogCachePublication.Entry entry : hydrationProjection.entries()) {
+            if (projected.put(entry.definitionKey(), entry) != null) {
+                return false;
+            }
         }
         Set<ContractRef<NodeId>> publicationKeys = publication.entries().stream()
             .map(CatalogCachePublication.Entry::definitionKey).collect(Collectors.toSet());
@@ -1194,14 +1213,24 @@ public final class ReSyncCatalogPublicationCache {
             Map<String, Map<String, CachedPublication>> values = readDisk();
             pathState.snapshots = values == null ? Map.of() : encodedSnapshots(values);
             pathState.durableSnapshots = residentOnly ? null : durableSnapshots(pathState.snapshots);
-            refreshResidency(values == null ? Map.of() : values);
+            if (values != null) {
+                for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
+                    for (String server : owner.attachments.keySet()) {
+                        CachedPublication admitted = latestSnapshot(values.get(server));
+                        if (admitted != null) owner.attached.put(server, admitted);
+                    }
+                }
+                refreshResidency();
+            }
         }
         return pathState.snapshots;
     }
 
     private void installSnapshots(Map<String, Map<String, CachedPublication>> values) {
-        snapshots = values == null ? Map.of() : encodedSnapshots(values);
-        invalidateAttachments(snapshots);
+        if (snapshots != values) {
+            snapshots = values == pathState.snapshots ? values : encodedSnapshots(values);
+            invalidateAttachments(snapshots);
+        }
         loaded = true;
     }
 
@@ -1223,58 +1252,63 @@ public final class ReSyncCatalogPublicationCache {
             && left.encodedEntry.equals(right.encodedEntry);
     }
 
+    private CachedPublication currentEntry(CachedPublication value) {
+        if (pathState.snapshots == null) return null;
+        Map<String, CachedPublication> entries = pathState.snapshots.get(value.serverId().canonicalText());
+        return entries == null ? null : entries.get(value.key().canonicalText());
+    }
+
     private void publishShared(Map<String, Map<String, CachedPublication>> values) {
-        pathState.snapshots = encodedSnapshots(values == null ? Map.of() : values);
+        pathState.snapshots = encodedSnapshots(values);
         for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
             owner.invalidateAttachments(pathState.snapshots);
         }
-        refreshResidency(values == null ? Map.of() : values);
+        if (pathState.unscoped != null) {
+            CachedPublication current = currentEntry(pathState.unscoped.encoded());
+            if (current == null || !matches(pathState.unscoped, current)) pathState.unscoped = null;
+        }
+        refreshResidency();
+    }
+
+    private static boolean matches(ResidentPublication resident, CachedPublication encoded) {
+        return resident != null && sameEncoded(resident.encoded(), encoded);
     }
 
     private CachedPublication resolveCurrent(CachedPublication encoded) {
-        ResidentPublication value = pathState.residents.get(encoded.key());
-        return value != null && sameEncoded(value.encoded(), encoded) ? value.decoded() : encoded.resolve();
+        ResidentPublication active = pathState.residents.get(encoded.key());
+        if (matches(active, encoded)) return active.decoded();
+        if (matches(pathState.unscoped, encoded)) return pathState.unscoped.decoded();
+        return encoded.resolve();
     }
 
     private void refreshResidency() {
-        refreshResidency(Map.of());
-    }
-
-    private void refreshResidency(Map<String, Map<String, CachedPublication>> values) {
         Map<CatalogCacheKey, ResidentPublication> pinned = new LinkedHashMap<>();
-        if (pathState.snapshots != null) {
-            pathState.snapshots.forEach((server, entries) -> entries.forEach((key, current) -> {
-                ResidentPublication shared = pathState.residents.get(current.key());
-                if (shared == null || !sameEncoded(shared.encoded(), current)) {
-                    CachedPublication admitted = values.getOrDefault(server, Map.of()).get(key);
-                    shared = new ResidentPublication(current, admitted != null && sameEncoded(current, admitted)
-                        ? admitted.resolve() : current.resolve());
-                }
-                pinned.put(current.key(), shared);
-            }));
-        }
         for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) {
             for (String server : List.copyOf(owner.attached.keySet())) {
-                CachedPublication value = owner.attached.get(server);
-                Map<String, CachedPublication> entries = pathState.snapshots == null ? null : pathState.snapshots.get(server);
-                CachedPublication current = entries == null ? null : entries.get(value.key().canonicalText());
-                if (!owner.attachments.containsKey(server) || current == null || !sameEncoded(current, value)) {
+                CachedPublication selected = owner.attached.get(server);
+                CachedPublication current = currentEntry(selected);
+                if (!owner.attachments.containsKey(server) || current == null || !sameEncoded(current, selected)) {
                     owner.attached.remove(server);
-                } else {
-                    ResidentPublication shared = pinned.get(current.key());
-                    current.remember(shared.decoded());
-                    owner.attached.put(server, shared.decoded());
+                    continue;
                 }
+                ResidentPublication shared = pinned.get(current.key());
+                if (shared == null) {
+                    ResidentPublication previous = pathState.residents.get(current.key());
+                    shared = matches(previous, current) ? previous : new ResidentPublication(current, selected);
+                    pinned.put(current.key(), shared);
+                }
+                current.remember(shared.decoded());
+                owner.attached.put(server, shared.decoded());
             }
         }
         pathState.residents.forEach((key, value) -> {
             ResidentPublication current = pinned.get(key);
-            if (current == null || current.encoded() != value.encoded()) value.encoded().clearResident();
+            if ((current == null || current.encoded() != value.encoded()) && !matches(pathState.unscoped, value.encoded())) {
+                value.encoded().clearResident();
+            }
         });
         pathState.residents.clear();
         pathState.residents.putAll(pinned);
-        for (ReSyncCatalogPublicationCache owner : pathState.owners.keySet()) clearUnpinned(owner.snapshots);
-        clearUnpinned(pathState.snapshots);
     }
 
     private void clearUnpinned(Map<String, Map<String, CachedPublication>> values) {
@@ -1435,7 +1469,7 @@ public final class ReSyncCatalogPublicationCache {
                 return null;
             }
             CatalogCachePublication nodePublication = nodePublication(publication);
-            CatalogCachePublication nodeHydration = nodePublication(hydrationProjection);
+            CatalogCachePublication nodeHydration = hydrationProjection == publication ? nodePublication : nodePublication(hydrationProjection);
             if (!sameProjectionEntries(nodePublication, nodeHydration)
                 || authoringPublication != null && (!nodePublication.key().hasCatalogBinding()
                     || !nodePublication.key().catalogBinding().equals(authoringPublication.binding())
@@ -1631,15 +1665,8 @@ public final class ReSyncCatalogPublicationCache {
             requireAccess();
             installSnapshots(values);
             for (String server : attachments.keySet()) {
-                Map<String, CachedPublication> entries = values.get(server);
-                if (entries == null || entries.isEmpty()) {
-                    continue;
-                }
-                CachedPublication newest = entries.values().stream().max(Comparator
-                    .comparingLong((CachedPublication value) -> value.key().catalogGeneration())
-                    .thenComparingLong(CachedPublication::revision)
-                    .thenComparing(value -> value.key().canonicalText())).orElseThrow();
-                if (newest.encodedEntry == null) {
+                CachedPublication newest = latestSnapshot(values.get(server));
+                if (newest != null && newest.encodedEntry == null) {
                     attached.put(server, newest);
                 }
             }
@@ -2224,6 +2251,7 @@ public final class ReSyncCatalogPublicationCache {
         private final MutationState mutations = new MutationState();
         private final Map<ReSyncCatalogPublicationCache, Boolean> owners = new WeakHashMap<>();
         private final Map<CatalogCacheKey, ResidentPublication> residents = new LinkedHashMap<>();
+        private ResidentPublication unscoped;
         private Map<String, Map<String, CachedPublication>> snapshots;
         private Map<String, Map<String, WeakReference<CachedPublication>>> durableSnapshots;
 

@@ -152,13 +152,20 @@ public class OptionCatalogItem {
         if (!(object instanceof OptionCatalogItem item)) {
             return false;
         }
+        return samePresentation(item) && Objects.equals(stableMetadata(), item.stableMetadata());
+    }
+
+    boolean sameCatalogContent(OptionCatalogItem item) {
+        return this == item || samePresentation(item) && getMetadata().equals(item.getMetadata());
+    }
+
+    private boolean samePresentation(OptionCatalogItem item) {
         return Objects.equals(getValue(), item.getValue())
             && Objects.equals(getResource(), item.getResource())
             && Objects.equals(getLabel(), item.getLabel())
             && Objects.equals(getDescription(), item.getDescription())
             && Objects.equals(getIcon(), item.getIcon())
-            && Objects.equals(getGroup(), item.getGroup())
-            && Objects.equals(stableMetadata(), item.stableMetadata());
+            && Objects.equals(getGroup(), item.getGroup());
     }
 
     @Override

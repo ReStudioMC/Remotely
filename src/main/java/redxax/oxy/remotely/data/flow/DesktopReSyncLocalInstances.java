@@ -3,11 +3,14 @@ package redxax.oxy.remotely.data.flow;
 import restudio.rebase.Rebase;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.impl.SshBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -205,26 +208,33 @@ public final class DesktopReSyncLocalInstances {
             if (!ReSyncLocalInstances.access.backendConnected(backend)) {
                 ReSyncLocalInstances.access.connectBackend(backend);
             }
-            Object fs = ReSyncLocalInstances.access.fileSystem(backend);
-            if (fs == null) {
+            if (!(ReSyncLocalInstances.access.fileSystem(backend) instanceof FileSystemProvider fs)) {
                 return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncConfigurationUnavailable", false);
             }
+            Runnable current = fs.captureFileView();
             Path pluginsPath = Path.of(instancePath == null ? "" : instancePath).resolve("plugins");
             Path configPath = resolveReSyncConfigPath(pluginsPath,
                 path -> Boolean.TRUE.equals(fileExists(fs, path)));
             if (configPath == null) {
+                current.run();
                 return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncNotConfigured", false);
             }
-            if (!Boolean.TRUE.equals(fileExists(fs, configPath))) {
-                return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncNotConfigured", false);
-            }
-            String content = readFile(fs, configPath);
+            String content = readProfileFile(fs, configPath, 64 * 1024);
             Path serverIdPath = configPath.resolveSibling("server-id").normalize();
             if (!serverIdPath.getParent().equals(configPath.getParent())
                 || !Boolean.TRUE.equals(fileExists(fs, serverIdPath))) {
+                current.run();
                 return ReSyncLocalInstances.LocalProfile.missing("ReSyncServerIdMissing", true);
             }
-            return ReSyncLocalInstances.LocalProfile.found(content, backendHost, readFile(fs, serverIdPath));
+            String serverId = readProfileFile(fs, serverIdPath, 256);
+            current.run();
+            if (instance instanceof Instance owner && backend instanceof SshBackend ssh
+                    && "SSH".equalsIgnoreCase(ReSyncLocalInstances.access.backendType(owner.getBackendConfig()))) {
+                if (owner.currentBackend() != ssh || !instancePath.equals(owner.getPath())) throw new IOException("The SSH Server Changed During ReSync Discovery");
+                return new ReSyncLocalInstances.LocalProfile(content, backendHost, serverId, null, false,
+                        new DesktopSshReSyncTransport(owner, ssh, owner.backendStamp(), instancePath));
+            }
+            return ReSyncLocalInstances.LocalProfile.found(content, backendHost, serverId);
         } catch (IllegalStateException error) {
             return ReSyncLocalInstances.LocalProfile.unavailable("ReSyncProfileResolutionTimedOut", false);
         } catch (InterruptedException error) {
@@ -235,12 +245,19 @@ public final class DesktopReSyncLocalInstances {
         }
     }
 
+    private static String readProfileFile(FileSystemProvider files, Path path, int limit) throws Exception {
+        if (!files.supportsBoundedRead()) return readFile(files, path);
+        RemoteFileSystemProvider.BoundedText text = files.readBounded(path, limit).get(10, TimeUnit.SECONDS);
+        if (text.truncated()) throw new IOException("The ReSync Connection File Is Too Large");
+        return text.text();
+    }
+
     public static Path resolveReSyncConfigPath(Path pluginsPath, FileSystemProvider files) throws Exception {
         return resolveReSyncConfigPath(pluginsPath, path -> Boolean.TRUE.equals(files.exists(path).get(10, TimeUnit.SECONDS)));
     }
 
     private static Path resolveReSyncConfigPath(Path pluginsPath, CheckedPathPredicate exists) throws Exception {
-        Path config = pluginsPath.toAbsolutePath().normalize().resolve("ReSync").resolve("config.properties");
+        Path config = pluginsPath.normalize().resolve("ReSync").resolve("config.properties");
         return exists.test(config) ? config : null;
     }
 

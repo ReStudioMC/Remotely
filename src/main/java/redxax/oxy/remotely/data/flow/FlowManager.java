@@ -2499,6 +2499,7 @@ public class FlowManager {
             case PROTOCOL_MISMATCH, RUNTIME_VERSION_MISMATCH -> "The ReSync protocol is incompatible. Update ReSync and Remotely.";
             case HANDSHAKE_REJECTED -> "The server rejected the ReSync handshake. Check the server ReSync configuration.";
             case ENDPOINT_UNREACHABLE -> "The ReSync endpoint is unreachable. Check that the server and ReSync are running.";
+            case TLS_VALIDATION_FAILED -> "The secure ReSync endpoint could not be verified. Check the server's ReSync endpoint and TLS fingerprint.";
             case DISPLACED -> "Another Remotely window connected to this server with the same identity. Close the other window or reopen this server here.";
             case NONE -> client.handshakeObservation().authenticated()
                 ? "ReSync authenticated but did not acknowledge a current typed catalog before the connection deadline. Check the server ReSync version and catalog status."

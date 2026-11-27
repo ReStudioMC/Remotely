@@ -131,7 +131,12 @@ public final class ReSyncLocalInstances {
         };
     }
 
-    public record LocalProfile(String content, String host, String serverId, String issue, boolean retryable) {
+    public record LocalProfile(String content, String host, String serverId, String issue, boolean retryable,
+                               ReSyncFrameTransportFactory loopbackTransport) {
+        public LocalProfile(String content, String host, String serverId, String issue, boolean retryable) {
+            this(content, host, serverId, issue, retryable, null);
+        }
+
         public static LocalProfile unavailable(String issue, boolean retryable) {
             return new LocalProfile(null, "", "", issue, retryable);
         }
