@@ -122,6 +122,19 @@ public final class ServerPlayerEvents {
         flushPendingPlayerLeaves(now);
     }
 
+    public long nextWorkAt() {
+        long next = Long.MAX_VALUE;
+        if (!observedPlayersSince.isEmpty()) {
+            Map<String, Long> due = new HashMap<>();
+            observedPlayersSince.forEach((id, since) -> due.merge(scopeOf.apply(id), since + PLAYER_STABILITY_MS, Math::max));
+            for (long deadline : due.values()) next = Math.min(next, deadline);
+        }
+        for (PendingPlayerLeave leave : pendingPlayerLeaves.values()) next = Math.min(next, leave.createdAt() + NETWORK_TRANSFER_GRACE_MS);
+        Event event = events.peekFirst();
+        if (event != null) next = Math.min(next, event.createdAt() + EVENT_DURATION_MS + 1);
+        return next;
+    }
+
     private Set<String> playerScopeIds(String scope) {
         Set<String> ids = new HashSet<>(knownPlayers.keySet());
         ids.addAll(observedPlayers.keySet());

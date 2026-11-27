@@ -32,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -39,6 +40,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Consumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 public final class PlayerAnalytics implements AutoCloseable {
     public record Person(UUID id, String name, boolean online, long firstSeen, long lastSeen) {}
@@ -145,7 +147,7 @@ public final class PlayerAnalytics implements AutoCloseable {
     }
 
     public void activityChanged(UUID player) {
-        ScreenManager.getInstance().execute(() -> {
+        ScreenManager.getInstance().executeQuiet(() -> {
             if (closed || player == null) return;
             activityQueue.add(player);
             readActivity();
@@ -153,13 +155,13 @@ public final class PlayerAnalytics implements AutoCloseable {
     }
 
     public void backfillChanged(List<UnifiedPlayer> players) {
-        ScreenManager.getInstance().execute(() -> {
+        ScreenManager.getInstance().executeQuiet(() -> {
             if (closed) return;
             backfillPlayers = List.copyOf(players);
             if (backfillPending) return;
             backfillPending = true;
             if (history != null) history.refresh();
-            if (busy) refresh.whenComplete((value, failure) -> ScreenManager.getInstance().execute(this::readBackfill));
+            if (busy) refresh.whenComplete((value, failure) -> ScreenManager.getInstance().executeQuiet(this::readBackfill));
             else readBackfill();
         });
     }
@@ -190,7 +192,7 @@ public final class PlayerAnalytics implements AutoCloseable {
                 values.put(player, retainLive(previous.get(player), capture(person, List.of(), System.currentTimeMillis())));
             }
             return values;
-        }).whenComplete((values, failure) -> ScreenManager.getInstance().execute(() -> {
+        }).whenComplete((values, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (closed) return;
             if (ticket != generation) {
                 activityWorking = false;
@@ -203,7 +205,17 @@ public final class PlayerAnalytics implements AutoCloseable {
                 readActivity();
                 return;
             }
-            live.putAll(values);
+            boolean changed = false;
+            for (Map.Entry<UUID, History> entry : values.entrySet()) {
+                if (entry.getValue().equals(live.get(entry.getKey()))) continue;
+                live.put(entry.getKey(), entry.getValue());
+                changed = true;
+            }
+            if (!changed) {
+                activityWorking = false;
+                readActivity();
+                return;
+            }
             publishActivity(() -> {
                 activityWorking = false;
                 readActivity();
@@ -253,7 +265,7 @@ public final class PlayerAnalytics implements AutoCloseable {
         int failures = failed.size();
         boolean partial = incomplete(List.copyOf(people.values()));
         AsyncTools.supply(TaskSchedulers.current(), () -> collect(List.copyOf(people.values()), stored, changes, now, stamp, statistics, failures, partial))
-                .whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+                .whenComplete((value, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
                     if (!closed && ticket != generation) {
                         projectionWaiters.addAll(finished);
                         projectionAgain = false;
@@ -276,6 +288,10 @@ public final class PlayerAnalytics implements AutoCloseable {
 
     private void admit(Snapshot value) {
         if (value.revision() < snapshot.revision()) return;
+        if (value.sessions().isEmpty() && snapshot.sessions().isEmpty() && value.events().isEmpty() && snapshot.events().isEmpty()
+                && value.loaded() == snapshot.loaded() && value.failed() == snapshot.failed() && value.partial() == snapshot.partial()
+                && value.players().equals(snapshot.players()) && value.statistics().equals(snapshot.statistics())
+                && snapshot.capturedAt() > 0) return;
         snapshot = value;
         reports.clear();
         for (Consumer<Snapshot> observer : List.copyOf(observers)) observer.accept(value);
@@ -312,7 +328,7 @@ public final class PlayerAnalytics implements AutoCloseable {
             work.add(load(lane, 0, ticket));
             work.add(loadStatistics(lane, 0, ticket));
         }
-        Async.allOf(work.toArray(Async[]::new)).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+        Async.allOf(work.toArray(Async[]::new)).whenComplete((ignored, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (closed || ticket != generation) return;
             if (failure != null) { busy = false; refresh.fail(failure); return; }
             long stamp = ++revision;
@@ -320,7 +336,7 @@ public final class PlayerAnalytics implements AutoCloseable {
             Map<UUID, History> changes = Map.copyOf(live);
             int failures = failed.size();
             boolean partial = incomplete(people);
-            AsyncTools.supply(TaskSchedulers.current(), () -> collect(people, stored, changes, now, stamp, aggregateStatistics(people, now), failures, partial)).whenComplete((admitted, error) -> ScreenManager.getInstance().execute(() -> {
+            AsyncTools.supply(TaskSchedulers.current(), () -> collect(people, stored, changes, now, stamp, aggregateStatistics(people, now), failures, partial)).whenComplete((admitted, error) -> ScreenManager.getInstance().executeQuiet(() -> {
                 if (closed || ticket != generation) return;
                 busy = false;
                 if (error != null) { refresh.fail(error); return; }
@@ -350,19 +366,18 @@ public final class PlayerAnalytics implements AutoCloseable {
                     if (stored.failure() != null && remote.join() == null) throw new IllegalStateException("Player History Is Unavailable", stored.failure());
                     return capture(person, stored.failure() == null && stored.join() != null ? stored.join() : List.of(), System.currentTimeMillis());
                 }));
-        visitWork.whenComplete((admitted, error) -> ScreenManager.getInstance().execute(() -> {
+        visitWork.whenComplete((admitted, error) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (closed || ticket != generation) { result.complete(null); return; }
             if (error != null) failed.add(person.id());
             else {
                 if (admitted != null) {
-                    loaded.put(person.id(), admitted);
-                    failed.remove(person.id());
-                    publishActivity(null);
+                    boolean changed = !Objects.equals(loaded.get(person.id()), admitted);
+                    if (changed) loaded.put(person.id(), admitted);
+                    boolean recovered = failed.remove(person.id());
+                    if (changed || recovered) publishActivity(null);
                 }
             }
-            TaskSchedulers.current().schedule(() -> load(people, index + 1, ticket).whenComplete((value, failure) -> {
-                if (failure == null) result.complete(null); else result.fail(failure);
-            }), Duration.ofMillis(1));
+            continueRead(result, () -> load(people, index + 1, ticket));
         }));
         return result;
     }
@@ -371,7 +386,7 @@ public final class PlayerAnalytics implements AutoCloseable {
         if (closed || ticket != generation || index >= people.size() || System.currentTimeMillis() - lastRefresh > 45000) return Async.completed(null);
         Person person = people.get(index);
         Async<Void> result = Async.pending();
-        readStatistics(person, statisticEntries.get(person.id())).whenComplete((statistics, failure) -> ScreenManager.getInstance().execute(() -> {
+        readStatistics(person, statisticEntries.get(person.id())).whenComplete((statistics, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (closed || ticket != generation) { result.complete(null); return; }
             if (failure != null || statistics.failed()) statisticFailures.add(person.id());
             else {
@@ -379,11 +394,15 @@ public final class PlayerAnalytics implements AutoCloseable {
                 if (statistics.entry() == null) statisticEntries.remove(person.id());
                 else statisticEntries.put(person.id(), statistics.entry());
             }
-            TaskSchedulers.current().schedule(() -> loadStatistics(people, index + 1, ticket).whenComplete((value, error) -> {
-                if (error == null) result.complete(null); else result.fail(error);
-            }), Duration.ofMillis(1));
+            continueRead(result, () -> loadStatistics(people, index + 1, ticket));
         }));
         return result;
+    }
+
+    private void continueRead(Async<Void> result, Supplier<Async<Void>> read) {
+        AsyncTools.delay(TaskSchedulers.current(), Duration.ofMillis(1)).thenCompose(ignored -> read.get()).whenComplete((value, failure) -> {
+            if (failure == null) result.complete(null); else result.fail(failure);
+        });
     }
 
     private Async<StatisticRead> readStatistics(Person person, StatisticEntry previous) {

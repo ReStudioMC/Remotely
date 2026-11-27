@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
@@ -48,7 +49,13 @@ class PlayerManagerControllerCapabilityTest {
         Async.installExecutor(Runnable::run, ignored -> { });
         previousScheduler = TaskSchedulers.current();
         scheduler = new JvmTaskScheduler();
-        TaskSchedulers.configure(scheduler);
+        TaskSchedulers.configure(new TaskScheduler() {
+            @Override public void execute(Runnable task) { task.run(); }
+            @Override public ScheduledTask schedule(Runnable task, Duration delay) { return scheduler.schedule(task, delay); }
+            @Override public ScheduledTask scheduleAtFixedRate(Runnable task, Duration initialDelay, Duration period) {
+                return scheduler.scheduleAtFixedRate(task, initialDelay, period);
+            }
+        });
     }
 
     @AfterEach
@@ -66,7 +73,7 @@ class PlayerManagerControllerCapabilityTest {
 
         controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
-        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
+        await(() -> !ScreenManager.getInstance().hasPendingTasks());
 
         assertEquals(PlayerManagerController.LoadState.LOADING, controller.getLoadState());
         assertEquals(0, capabilities.requests);
@@ -77,7 +84,7 @@ class PlayerManagerControllerCapabilityTest {
         screenManager.restoreRuntimeReference(screenManager);
         try {
             capabilities.notifyListeners();
-            for (int attempt = 0; attempt < 100 && capabilities.requests == 0; attempt++) screenManager.processTasks();
+            await(() -> controller.getLoadState() == PlayerManagerController.LoadState.LOADED);
         } finally {
             screenManager.restoreRuntimeReference(runtime);
         }
@@ -96,7 +103,7 @@ class PlayerManagerControllerCapabilityTest {
 
         controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
-        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
+        await(() -> controller.getLoadState() == PlayerManagerController.LoadState.FAILED);
 
         assertEquals(PlayerManagerController.LoadState.FAILED, controller.getLoadState());
         assertEquals("Player Snapshot Timed Out", controller.getLoadFailure());
@@ -163,22 +170,26 @@ class PlayerManagerControllerCapabilityTest {
         PlayerManagerController controller = PlayerManagerController.getOrCreate(server("whitelist-gate"), capabilities);
         controller.addPlayerListener(players -> { });
         controller.setUiBindings(null, null);
-        for (int attempt = 0; attempt < 20; attempt++) ScreenManager.getInstance().processTasks();
+        await(() -> controller.isWhitelistEnabled() && controller.isWhitelisted(player));
         assertTrue(controller.isWhitelistEnabled());
         assertTrue(controller.isWhitelisted(player));
         assertTrue(controller.canExecutePlayerAction("unwhitelist"));
 
         capabilities.properties = "white-list=false\n";
         controller.setWhitelisted(player, false);
+        await(() -> !controller.isWhitelistEnabled());
+        await(() -> !ScreenManager.getInstance().hasPendingTasks());
         assertFalse(controller.isWhitelistEnabled());
         assertFalse(controller.canExecutePlayerAction("whitelist"));
         assertTrue(capabilities.actions.isEmpty());
 
         capabilities.properties = "white-list=true\n";
         capabilities.whitelist = "[]";
-        controller.refreshWhitelist().join();
+        complete(controller.refreshWhitelist());
         assertFalse(controller.isWhitelisted(player));
         controller.setWhitelisted(List.of(player, new UnifiedPlayer(UUID.randomUUID(), "Player_2")), true);
+        await(() -> capabilities.actions.size() >= 2 && controller.isWhitelisted(player));
+        await(() -> !ScreenManager.getInstance().hasPendingTasks());
         assertEquals(List.of("whitelist", "whitelist"), capabilities.actions);
 
         capabilities.stopped = true;
@@ -187,18 +198,23 @@ class PlayerManagerControllerCapabilityTest {
         ScreenManager.getInstance().processTasks();
         assertTrue(controller.canExecutePlayerAction("op"));
         assertFalse(controller.canExecutePlayerAction("kick"));
-        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.OP, "", false).join().success());
+        assertTrue(complete(controller.submitPlayerOperation(player, PlayerOperation.Type.OP, "", false)).success());
         var operators = JsonParser.parseString(capabilities.files.get("ops.json")).getAsJsonArray();
         assertEquals(2, operators.size());
         assertTrue(operators.get(0).getAsJsonObject().get("custom").getAsBoolean());
         assertEquals(4, operators.get(1).getAsJsonObject().get("level").getAsInt());
-        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.BAN, "Offline Ban", false).join().success());
+        assertTrue(complete(controller.submitPlayerOperation(player, PlayerOperation.Type.BAN, "Offline Ban", false)).success());
         assertEquals("Offline Ban", JsonParser.parseString(capabilities.files.get("banned-players.json")).getAsJsonArray().get(0).getAsJsonObject().get("reason").getAsString());
-        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.UNBAN, "", false).join().success());
+        assertTrue(complete(controller.submitPlayerOperation(player, PlayerOperation.Type.UNBAN, "", false)).success());
         assertEquals("[]", capabilities.files.get("banned-players.json"));
-        assertTrue(controller.submitPlayerOperation(player, PlayerOperation.Type.UNWHITELIST, "", false).join().success());
+        assertTrue(complete(controller.submitPlayerOperation(player, PlayerOperation.Type.UNWHITELIST, "", false)).success());
         assertFalse(controller.isWhitelisted(player));
         assertEquals(List.of("whitelist", "whitelist"), capabilities.actions);
+    }
+
+    private static <T> T complete(Async<T> result) {
+        await(result::isDone);
+        return result.join();
     }
 
     private static void await(BooleanSupplier ready) {

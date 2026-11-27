@@ -458,7 +458,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 float slide = (modelHeight(getWidth()) + 4f) * outgoing;
                 inventory.renderPlayer(context, getX(), getY() + 3 + slide, getWidth(), modelHeight(getWidth()) - 6,
                         mouseX, mouseY + slide, 1.45f, playerOnline && visualClient != null && animation != null && animation.look() != null
-                                ? EntityPreviewWidget.Tracking.LIVE : EntityPreviewWidget.Tracking.MOUSE);
+                                ? EntityPreviewWidget.Tracking.LIVE : mouseTracking(context, mouseX, mouseY));
                 int chatHeight = Math.max(0, getHeight() - hud.preferredHeight() - 34);
                 int chatSlide = Math.round(slide);
                 context.getMatrices().push();
@@ -551,10 +551,16 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         context.pushScissorState();
         try {
             context.enableScissor(preview.x(), top, preview.x() + width, top + preview.height());
-            inventory.renderPlayer(context, preview.x(), y, width, preview.height(), lookX, lookY, preview.scale());
+            inventory.renderPlayer(context, preview.x(), y, width, preview.height(), lookX, lookY, preview.scale(), mouseTracking(context, mouseX, mouseY));
         } finally {
             context.popScissorState();
         }
+    }
+
+    private EntityPreviewWidget.Tracking mouseTracking(IDrawContext context, int mouseX, int mouseY) {
+        if (playerOnline || isVisuallyFocused()) return EntityPreviewWidget.Tracking.MOUSE;
+        boolean pointing = ScreenManager.getInstance().isRenderingPointerAvailable() && isMouseOver(mouseX, mouseY) && context.scissorsContains(mouseX, mouseY);
+        return pointing ? EntityPreviewWidget.Tracking.MOUSE : EntityPreviewWidget.Tracking.ON_DEMAND_MOUSE;
     }
 
     private static float phase(float progress, float start, float end) {

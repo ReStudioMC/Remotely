@@ -92,6 +92,8 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         return HEIGHT + (heartRows - 1) * rowSpacing;
     }
 
+    @Override protected boolean livePaint() { return false; }
+
     public void setTooltipsEnabled(boolean enabled) {
         tooltipsEnabled = enabled;
         if (!enabled) clearHovered();
@@ -127,6 +129,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
             tooltips[slot] = fallback(renderedItems[slot], projection);
             counts[slot] = item != null && item.count() > 1 ? String.valueOf(item.count()) : "";
         }
+        publishHud();
     }
 
     @Override
@@ -136,32 +139,39 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     @Override
-    protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-        clearHovered();
+    protected void preparePaintData() {
+        super.preparePaintData();
         refreshAssets();
         refreshItems();
+        publishHud();
+    }
+
+    @Override
+    protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
+        clearHovered();
         if (data == null) return;
         int x = getX() + (getWidth() - WIDTH) / 2;
         int bottom = getY() + getHeight();
-        hudPaint.prepare(context, hudStamp(), getX(), getY(), getWidth(), getHeight(), paint -> drawHud(paint, x, bottom));
+        hudPaint.prepare(context, hudRevision, getX(), getY(), getWidth(), getHeight(), paint -> drawHud(paint, x, bottom));
         context.drawFragment(hudPaint, getX(), getY());
         if (data.inventory() != null) recordHovered(context, mouseX, mouseY, x, bottom);
     }
 
-    private long hudStamp() {
+    private void publishHud() {
         boolean changed = hudData != data || hudAssets != assets || hudAssetRevision != assetRevision || hudSprites != assetSprites;
         if (!changed) {
             for (int slot = 0; slot < renderedItems.length; slot++) {
                 if (hudItems[slot] != renderedItems[slot]) { changed = true; break; }
             }
         }
-        if (!changed) return hudRevision;
+        if (!changed) return;
         hudData = data;
         hudAssets = assets;
         hudAssetRevision = assetRevision;
         hudSprites = assetSprites;
         System.arraycopy(renderedItems, 0, hudItems, 0, renderedItems.length);
-        return ++hudRevision;
+        hudRevision++;
+        invalidatePaint();
     }
 
     private void drawHud(IDrawContext paint, int x, int bottom) {

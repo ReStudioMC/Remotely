@@ -4,6 +4,7 @@ import redxax.oxy.remotely.data.player.management.PlayerAnalytics;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
 import redxax.oxy.remotely.data.player.management.PlayerSection;
 import redxax.oxy.remotely.data.player.management.PlayerSectionState;
+import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.resync.player.PlayerHistoryFeed;
 import restudio.rebase.minecraft.player.PlayerStatistic;
 import redxax.oxy.remotely.ui.widgets.management.PlayerDetails;
@@ -118,6 +119,7 @@ final class PlayerDashboard {
     private UUID statPlayer;
     private boolean lifetimeServer;
     private long reportStamp = -1;
+    private long summaryOnline = -1;
     private long request;
     private int days = 30;
     private UUID viewPlayer;
@@ -338,6 +340,7 @@ final class PlayerDashboard {
     private void clearReport(boolean resetLimits) {
         request++;
         reportStamp = -1;
+        summaryOnline = -1;
         if (resetLimits) {
             sessionLimit = 40;
             leaderLimit = 5;
@@ -365,11 +368,10 @@ final class PlayerDashboard {
         PlayerAnalytics current = screen.controller.getPlayerAnalytics();
         bind(current);
         long ticket = ++request;
-        current.refresh(screen.players(), force).whenComplete((snapshot, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (screen.disposed() || current != owner || ticket != request || current != screen.controller.getPlayerAnalytics()) return;
+        current.refresh(screen.players(), force).whenComplete((snapshot, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
+            if (screen.disposed() || !active || current != owner || ticket != request || current != screen.controller.getPlayerAnalytics()) return;
             if (failure != null) {
-                historyFailed = true;
-                renderLayout();
+                showHistoryFailure();
                 return;
             }
             showSnapshot(current, snapshot, ticket);
@@ -377,21 +379,34 @@ final class PlayerDashboard {
     }
 
     private void showSnapshot(PlayerAnalytics current, PlayerAnalytics.Snapshot snapshot, long ticket) {
-            serverStats = snapshot.statistics();
-            if (reportStamp == snapshot.revision()) { historyFailed = false; renderSummary(); renderLeaderboard(); renderStats(); renderLayout(); resize(); return; }
-            current.report(viewPlayer, days).whenComplete((value, error) -> ScreenManager.getInstance().execute(() -> {
-                if (screen.disposed() || current != owner || ticket != request || current != screen.controller.getPlayerAnalytics()) return;
-                if (error != null) {
-                    historyFailed = true;
-                    renderLayout();
-                    return;
-                }
-                report = value;
+        serverStats = snapshot.statistics();
+        if (reportStamp == snapshot.revision()) {
+            if (report != null) updateOnlineSummary();
+            if (historyFailed) {
                 historyFailed = false;
-                reportStamp = snapshot.revision();
-                syncHistoryWatch();
-                render();
-            }));
+                renderLayout();
+            }
+            return;
+        }
+        current.report(viewPlayer, days).whenComplete((value, error) -> ScreenManager.getInstance().executeQuiet(() -> {
+            if (screen.disposed() || !active || current != owner || ticket != request || current != screen.controller.getPlayerAnalytics()) return;
+            if (error != null) {
+                showHistoryFailure();
+                return;
+            }
+            report = value;
+            historyFailed = false;
+            reportStamp = snapshot.revision();
+            summaryOnline = -1;
+            syncHistoryWatch();
+            render();
+        }));
+    }
+
+    private void showHistoryFailure() {
+        if (historyFailed) return;
+        historyFailed = true;
+        renderLayout();
     }
 
     void active(boolean value) {
@@ -399,6 +414,7 @@ final class PlayerDashboard {
         active = value;
         if (value) bind(screen.controller.getPlayerAnalytics());
         else {
+            request++;
             closeLease(activitySubscription);
             activitySubscription = null;
             closeLease(historyWatch);
@@ -471,8 +487,7 @@ final class PlayerDashboard {
         if (report == null) return;
         primary("Active Players", Integer.toString(report.active()), report.newcomers() + " New · " + report.returning() + " Returning");
         primary("Play Time", PlayerDetails.duration(report.playTime()), "");
-        long online = screen.players().stream().filter(player -> player.isOnline()).count();
-        primary("Peak Online", Integer.toString(report.peak()), online + " Online Now");
+        updateOnlineSummary();
         setValue(values.get("Sessions"), Integer.toString(report.sessions()));
         metricWidgets.get("Sessions").setName("Sessions · " + PlayerDetails.duration(report.average()) + " Average");
         setValue(values.get("Typical Session"), PlayerDetails.duration(report.median()));
@@ -481,6 +496,13 @@ final class PlayerDashboard {
         primary("player-Play Time", PlayerDetails.duration(report.playTime()), "");
         primary("player-Sessions", Integer.toString(report.sessions()), PlayerDetails.duration(report.average()) + " Average Length");
         primary("player-Longest Session", PlayerDetails.duration(report.longest()), "");
+    }
+
+    private void updateOnlineSummary() {
+        long online = screen.players().stream().filter(UnifiedPlayer::isOnline).count();
+        if (online == summaryOnline) return;
+        summaryOnline = online;
+        primary("Peak Online", Integer.toString(report.peak()), online + " Online Now");
     }
 
     private String rangeLabel() { return days == 0 ? "All Time" : days + " Days"; }

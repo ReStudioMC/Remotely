@@ -30,6 +30,8 @@ import restudio.rebase.ui.widgets.ViewSwitcherWidget;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
+import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -124,6 +126,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private long generation;
     private long refreshAt;
     private long analyticsAt;
+    private Object presentationScope;
+    private TaskScheduler.ScheduledTask presentationTask;
     private boolean connected;
     private boolean disposed;
     private boolean suspended;
@@ -323,6 +327,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             snapshot = null;
             pending = null;
             displayedInventory = null;
+            refreshAt = 0;
         }
         if (inventorySections != null && (owner != nextOwner || connected != nextConnected)) {
             inventorySections.suspend();
@@ -361,7 +366,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             if (rosterDeliveryQueued) return;
             rosterDeliveryQueued = true;
         }
-        ScreenManager.getInstance().execute(() -> {
+        ScreenManager.getInstance().executeQuiet(() -> {
             PlayerManagerController.PlayerListSnapshot latest;
             PlayerManagementService source;
             synchronized (rosterDeliveryLock) {
@@ -375,7 +380,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             players = latest.players().stream().sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed().thenComparing(entry -> entry.getName() == null ? "" : entry.getName(), String.CASE_INSENSITIVE_ORDER).thenComparing(entry -> entry.getUuid().toString())).toList();
             UnifiedPlayer current = players.stream().filter(valuePlayer -> valuePlayer.getUuid().equals(player.getUuid())).findFirst().orElse(player);
             if (current != player) adoptPlayer(current);
-            renderRoster();
+            else renderRoster();
             if (analyticsTab()) dashboard.refresh(false);
         });
     }
@@ -421,7 +426,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             row.setVisible(rosterQuery.isBlank() || (PlayerDetails.name(current) + " " + current.getUuid()).toLowerCase(Locale.ROOT).contains(rosterQuery));
             entries.add(row);
         }
-        roster.container().replaceWidgets(entries, true);
+        Container rows = roster.container();
+        if (!entries.equals(rows.widgetSnapshot())) rows.replaceWidgetsFromIndex(0, entries);
         Set<UUID> retained = players.stream().map(UnifiedPlayer::getUuid).collect(Collectors.toSet());
         rosterRows.keySet().retainAll(retained);
         faces.entrySet().removeIf(entry -> {
@@ -509,6 +515,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (inventoryView != null) inventoryView.getWidget().setVisible(inventoryTab());
         dashboard.rangeControl().setVisible(analyticsTab());
         dashboard.active(uiActive && analyticsTab());
+        if (profile != null) profile.active(uiActive && overviewActive());
         if (uiActive && analyticsTab()) {
             restoreSearchText(dashboard.searchText());
             dashboard.refresh(false);
@@ -631,15 +638,31 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         bindWindow();
         syncPresentation();
         if (!uiActive || owner == null) return;
-        if (owner != controller.getPlayerManagementService() || connected != controller.isReSyncPlayerManagementAvailable()) bind();
-        rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
-        if (pendingInventoryIndex >= 0 && !interacting()) {
+        if (pendingInventoryIndex < 0 && pending == null && refreshAt == 0 && !inventoryTab()) return;
+        boolean editing = interacting();
+        if (editing && inventorySections != null) inventorySections.updateFeedback();
+        if (pendingInventoryIndex >= 0 && !editing) {
             int index = pendingInventoryIndex;
             pendingInventoryIndex = -1;
             inventoryView.setActiveIndex(index);
         }
-        if (pending != null) renderInventory();
-        if (refreshAt > 0 && refreshAt <= System.currentTimeMillis() && !interacting()) { refreshAt = 0; owner.refresh(player, true); }
+        if (pending != null && !editing) renderInventory();
+        if (!editing) refreshInventoryWhenDue();
+    }
+
+    private void schedulePresentation(Object scope) {
+        presentationTask = TaskSchedulers.current().schedule(() -> ScreenManager.getInstance().executeQuiet(() -> {
+            if (presentationScope != scope || !uiActive) return;
+            try { updatePresentation(); }
+            finally { if (presentationScope == scope && uiActive) schedulePresentation(scope); }
+        }), Duration.ofMillis(250));
+    }
+
+    private void updatePresentation() {
+        if (owner == null) return;
+        if (owner != controller.getPlayerManagementService() || connected != controller.isReSyncPlayerManagementAvailable()) bind();
+        rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
+        refreshInventoryWhenDue();
         boolean analyticsVisible = analyticsTab();
         dashboard.active(analyticsVisible);
         if (analyticsVisible && System.currentTimeMillis() >= analyticsAt) { analyticsAt = System.currentTimeMillis() + 2000; dashboard.refresh(false); }
@@ -655,9 +678,15 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (inventorySections != null) inventorySections.updateFeedback();
         if (profile != null) {
             profile.active(overviewActive());
-            profile.tick();
+            if (overviewActive()) profile.tick();
         }
         updateConnectionStatus();
+    }
+
+    private void refreshInventoryWhenDue() {
+        if (refreshAt <= 0 || refreshAt > System.currentTimeMillis() || interacting()) return;
+        refreshAt = 0;
+        owner.refresh(player, true);
     }
 
     private boolean overviewActive() {
@@ -671,16 +700,22 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (source == historySizeOwner && now < historySizeAt) return;
         historySizeOwner = source;
         historySizeAt = now + 30000;
-        if (source == null) { title.setHint("History Unavailable"); return; }
+        if (source == null) { updateTitleHint("History Unavailable"); return; }
         AsyncTools.withTimeout(AsyncTools.supply(TaskSchedulers.current(), source::storage).thenCompose(value -> value), TaskSchedulers.current(), Duration.ofSeconds(3))
-                .whenComplete((storage, failure) -> ScreenManager.getInstance().execute(() -> {
+                .whenComplete((storage, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (disposed || !uiActive || source != controller.getHistoryProvider() || historySizeOwner != source) return;
             if (failure != null || storage == null || storage.bytes() < 0) {
-                title.setHint("History File Size Is Unavailable");
+                updateTitleHint("History File Size Is Unavailable");
                 return;
             }
-            title.setHint("History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
+            updateTitleHint("History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
         }));
+    }
+
+    private void updateTitleHint(String hint) {
+        if (hint.equals(title.getHint())) return;
+        title.setHint(hint);
+        if (title.isHovered()) FrameSchedule.request();
     }
 
     private void bindWindow() {
@@ -708,7 +743,13 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             if (profile != null) profile.active(overviewActive());
             if (dashboard != null) dashboard.active(analyticsTab());
             rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
+            Object scope = new Object();
+            presentationScope = scope;
+            schedulePresentation(scope);
         } else {
+            presentationScope = null;
+            if (presentationTask != null) presentationTask.cancel();
+            presentationTask = null;
             generation++;
             controller.removePlayerListener(rosterListener);
             if (subscription != null) subscription.close();
@@ -761,14 +802,18 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         int flags = (connected ? 1 : 0) | (inventory ? 2 : 0) | (editable ? 4 : 0) | (stream.visuals() ? 8 : 0)
                 | (stream.containers() ? 16 : 0) | (stream.inventoryEditing() ? 32 : 0) | (stream.metrics().available() ? 64 : 0) | (stream.diagnostics() ? 128 : 0);
         long tick = System.nanoTime();
-        if (tick >= connectionHintAt || flags != connectionHintFlags || stream.batchVersion() != connectionHintVersion
+        if ((connectionStatus.isHovered() && tick >= connectionHintAt) || flags != connectionHintFlags || stream.batchVersion() != connectionHintVersion
                 || !state.equals(connectionHintState) || !Objects.equals(reason, connectionHintReason)) {
             connectionHintAt = tick + 1_000_000_000L;
             connectionHintFlags = flags;
             connectionHintVersion = stream.batchVersion();
             connectionHintState = state;
             connectionHintReason = reason;
-            connectionStatus.setHint(connectionHint(stream, state, age, inventory, editable, reason));
+            String hint = connectionHint(stream, state, age, inventory, editable, reason);
+            if (!hint.equals(connectionStatus.getHint())) {
+                connectionStatus.setHint(hint);
+                if (connectionStatus.isHovered()) FrameSchedule.request();
+            }
         }
         connectionStatus.setAccent(ThemeManager.getAccent("Live".equals(state) ? "nice" : "calm"));
     }
