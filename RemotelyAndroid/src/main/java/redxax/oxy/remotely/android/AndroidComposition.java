@@ -110,7 +110,8 @@ public final class AndroidComposition {
                 .storageBreakdownStore(view.hostActions().persistentStore("storage-breakdown"), 1_500_000)
                 .serverUiCapabilityProvider(ServerUiCapabilityProvider.api(api))
                 .preparationHook(host::attach)
-                .collaboration(value -> collaboration(value, account))
+                .collaboration(ignored -> collaboration(account))
+                .initializationHook(value -> value.collaboration().attach(value))
                 .build();
         client = new RemotelyClient(composition);
         files = new AndroidFiles();
@@ -142,7 +143,7 @@ public final class AndroidComposition {
         });
     }
 
-    private CollaborationComposition collaboration(RemotelyClient owner, NativeCollaborationAccount account) {
+    private CollaborationComposition collaboration(NativeCollaborationAccount account) {
         try { recovery = new AndroidCollaborationRecovery(directory.resolve("collaboration"), account::recoveryAccount); }
         catch (IOException failure) { throw new IllegalStateException("Collaboration Recovery Could Not Be Opened", failure); }
         ServerCollaborationClient.Transport requests = new ServerCollaborationClient.Transport() {
@@ -165,7 +166,6 @@ public final class AndroidComposition {
         var community = ReStudioCommunityProviders.current();
         community.addAccountChangeListener(changed);
         composition.onClose(() -> community.removeAccountChangeListener(changed));
-        composition.attach(owner);
         return composition;
     }
 
