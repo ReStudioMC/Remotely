@@ -224,8 +224,8 @@ public class RemotelyInit {
         Rebase.installPlatform(platform);
         StartupTiming.mark("remotely.platform.install.ready");
         StartupTiming.mark("remotely.controller.begin");
-        remotelyManager.start();
-        StartupTiming.mark("remotely.controller.requested");
+        startLocalController(current);
+        StartupTiming.mark("remotely.controller.checked");
         StartupTiming.mark("remotely.schedules.begin");
         DesktopServerSchedules schedules = new DesktopServerSchedules(InstanceManager.getInstance());
         current.schedules = schedules;
@@ -271,7 +271,12 @@ public class RemotelyInit {
         synchronized (current) {
             if (!current.prepared || current.stopping || current.closed) throw new IllegalStateException("Common Services Are Not Ready");
         }
-        current.manager.start();
+        startLocalController(current);
+    }
+
+    private static void startLocalController(Common current) {
+        if (current.application == RemotelyApplication.APP) current.manager.startOnOpen();
+        else current.manager.start();
     }
 
     public static void retireProxy(Instance instance) {
@@ -478,6 +483,6 @@ public class RemotelyInit {
         Main.setEntryClass(RemotelyEntry.class);
         Config.setConfigManagerWithoutThemeReload(new ConfigManager(null));
         StartupTiming.mark("remotely.platform.launch");
-        Main.main(args);
+        Main.launch(args, Path.of(System.getProperty("user.home"), ".restudio", "rescreen", "remotely", "logs"));
     }
 }

@@ -125,7 +125,10 @@ public class RemotelyEntry extends ReStudioEntry {
                     Identifier.icon("missing.png"), Identifier.icon("terminal.png"), Identifier.icon("explorer.png"),
                     Identifier.icon("remotely.png"), Identifier.icon("steve.png"), Identifier.icon("newTab.png")))
                     .thenApply(ignored -> { StartupTiming.mark("remotely.images.ready"); return null; });
-            return Async.allOf(prepared, images).thenApply(ignored -> active);
+            return Async.allOf(prepared, images).thenCompose(ignored -> {
+                var collaboration = active.client().collaboration();
+                return collaboration == null ? Async.completed(active) : collaboration.observeRecovery().handle((ready, failure) -> active);
+            });
         }).thenCompose(active -> task.ui("Applying Desktop Settings", () -> {
             RemotelyInit.installCommon();
             getRemotelyConfigManager().resumePanorama();

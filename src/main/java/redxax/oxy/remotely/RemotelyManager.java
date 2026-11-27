@@ -2,8 +2,6 @@ package redxax.oxy.remotely;
 
 import restudio.rebase.instance.Instance;
 
-import redxax.oxy.remotely.util.BrowserSafeState;
-
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.config.DesktopRemotelyConfigManager;
 import restudio.rebase.backend.impl.ReStudioBackend;
@@ -18,6 +16,7 @@ import restudio.rebase.backup.DesktopControllerBackups;
 import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.util.ssh.SshControllerInstaller;
+import restudio.rebase.util.ssh.SshOriginalAdmission.StorageRefused;
 import restudio.rebase.content.app.DesktopPackRuntime;
 import restudio.rebase.content.app.DesktopContentPacks;
 import restudio.rebase.content.app.ContentPacks;
@@ -29,6 +28,7 @@ import restudio.rebase.controller.jvm.ControllerTransfers;
 import restudio.rebase.controller.jvm.DesktopControllerSession;
 import restudio.rebase.controller.jvm.DesktopSshController;
 import restudio.rebase.controller.jvm.ControllerEnrollment;
+import restudio.rescreen.config.AppStoragePaths;
 import restudio.rescreen.debug.Profiler;
 import restudio.rebase.backend.BackendFeatures;
 import restudio.rebase.backend.BackendUnavailable;
@@ -160,8 +160,9 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final ServerTwinManager twinManager;
     private final List<IResourceProvider> resourceProviders;
     private final Map<String, CompletableFuture<List<ModLoaderVersion>>> loaderVersions = new HashMap<>();
-    private CompletableFuture<Void> catalog;
-    private final Map<String, GameVersion> allGameVersions = BrowserSafeState.map();
+    private VersionCatalog catalog;
+    private record CatalogRoute(long generation, ControllerBinding binding, String revision) { }
+    private record VersionCatalog(CatalogRoute route, CompletableFuture<LocalBaseVersions> result) { }
     private static final Duration CONTROLLER_START = Duration.ofMinutes(2);
     private static final Duration CONTROLLER_DRAIN = Duration.ofSeconds(30);
     private static final String VERSION_MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -245,6 +246,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             init();
             instanceManager.addChangeListener(controllerInstances);
             instanceManager.localServerRetirement(server -> controller.retireLocalServer(server, Instant.now().plus(CONTROLLER_DRAIN)));
+            instanceManager.sshServerRemoval(this::removeSshServer);
             controller.serverAvailabilityChanged(this::controllerProjectionChanged);
             controller.projection().addChangeListener(controllerChanges);
             if (bootstrap.start()) start();
@@ -267,22 +269,30 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         }
     }
 
-    public void start() {
-        CompletableFuture<Void> connecting;
-        synchronized (this) {
+    public synchronized void startOnOpen() {
+        requireServicesOpen();
+        if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+        if (controllerStartup != null || controllerStartupChecked) return;
+        controllerStartupChecked = true;
+        if (hasLocalServers() || !Files.notExists(AppStoragePaths.temp(applicationDir).resolve("packs"), LinkOption.NOFOLLOW_LINKS)
+                || ControllerLocalInstall.mayHaveLocalState()) start();
+    }
+
+    private boolean hasLocalServers() {
+        InstanceManager.LocalServers local = instanceManager.catalog().local();
+        return !instanceManager.localInventoryComplete() || !instanceManager.localServersCurrent(local) || !local.servers().isEmpty();
+    }
+
+    public synchronized CompletableFuture<Void> readyLocalProfile() {
+        try {
             requireServicesOpen();
             if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
-            if (controllerStartup == null || controllerStartup.isDone() && (controllerStartup.isCompletedExceptionally()
-                    || !controllerConnected() || !controller.serversReady(instanceManager))) startController();
-            connecting = controllerStartup;
+            if (controllerConnected()) return CompletableFuture.completedFuture(null);
+            start();
+            return controllerStartup.copy();
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
         }
-        connecting.whenComplete((ignored, failure) -> {
-            synchronized (this) {
-                if (connecting != controllerStartup || servicesClosed || servicesDraining) return;
-                if (failure != null) retryController();
-                else controllerRetryDelay = 0;
-            }
-        });
     }
 
     public synchronized CompletableFuture<Void> readyJavaRuntimes() {
@@ -318,6 +328,24 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             });
         }
         return javaInventoryRefresh.copy();
+    }
+
+    public void start() {
+        CompletableFuture<Void> connecting;
+        synchronized (this) {
+            requireServicesOpen();
+            if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
+            if (controllerStartup == null || controllerStartup.isDone() && (controllerStartup.isCompletedExceptionally()
+                    || !controllerConnected() || !controller.serversReady(instanceManager))) startController();
+            connecting = controllerStartup;
+        }
+        connecting.whenComplete((ignored, failure) -> {
+            synchronized (this) {
+                if (connecting != controllerStartup || servicesClosed || servicesDraining) return;
+                if (failure != null) retryController();
+                else controllerRetryDelay = 0;
+            }
+        });
     }
 
     public synchronized boolean controllerConnected() {
@@ -522,16 +550,17 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     private CompletableFuture<Void> enrollControllerServers(long generation, Instant deadline) {
+        ControllerBinding binding;
         synchronized (this) {
             requireControllerAttempt(generation);
-            if (!controllerConnected()) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Profile Changed Before Server Enrollment"));
+            binding = controllerProfile;
+            if (binding == null) return CompletableFuture.failedFuture(new IllegalStateException("The Local Controller Profile Is Unavailable"));
             if (!Instant.now().isBefore(deadline)) return CompletableFuture.failedFuture(new IllegalStateException("Local Server Enrollment Timed Out"));
         }
-        return controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, deadline).thenComposeAsync(ignored -> {
+        return controller.enrollServers(instanceManager, (ControllerBackupManager) backupManager, binding, deadline).thenComposeAsync(ignored -> {
             synchronized (this) {
                 requireControllerAttempt(generation);
-                if (!controllerConnected()) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Profile Changed During Server Enrollment"));
-                if (controller.serversReady(instanceManager)) return CompletableFuture.completedFuture(null);
+                if (controllerConnected() && controller.serversReady(instanceManager)) return CompletableFuture.completedFuture(null);
             }
             return enrollControllerServers(generation, deadline);
         });
@@ -562,11 +591,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     private synchronized void enrollLocalServers() {
         if (servicesClosed || servicesDraining) return;
-        if (controllerStartup != null && controllerStartup.isDone()) start();
-        for (SshOwner owner : List.copyOf(sshControllers.values())) if (owner.binding().current() && owner.controller().ready()) {
-            owner.controller().enrollServers(Instant.now().plus(CONTROLLER_START))
-                    .whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
-        }
+        if (controllerStartup == null ? !instanceManager.catalog().local().servers().isEmpty() : controllerStartup.isDone()) start();
+        for (SshOwner owner : List.copyOf(sshControllers.values())) migrateSshServers(owner);
     }
 
     private static void controllerFailed(Throwable failure) {
@@ -588,7 +614,12 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             if (drainingServices != null && !drainingServices.isCompletedExceptionally()) return drainingServices.copy();
             Instant deadline = Instant.now().plus(CONTROLLER_DRAIN);
             List<CompletableFuture<?>> remoteWork = new ArrayList<>();
-            for (var entry : Map.copyOf(sshControllers).entrySet()) remoteWork.add(step(drains, "ssh:" + entry.getKey(), () -> entry.getValue().controller().drain()));
+            for (var entry : Map.copyOf(sshControllers).entrySet()) {
+                SshOwner owner = entry.getValue();
+                CompletableFuture<Void> migration = owner.migration().work;
+                remoteWork.add(step(drains, "ssh:" + entry.getKey(), () -> migration == null ? owner.controller().drain()
+                        : all(List.of(migration, owner.controller().drain()))));
+            }
             pending.addAll(remoteWork);
             CompletableFuture<Void> local = step(drains, "controller", () -> controller == null ? CompletableFuture.completedFuture(null) : controller.drain(deadline));
             pending.add(local);
@@ -1177,6 +1208,39 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         return current.controller();
     }
 
+    public synchronized DesktopSshController existingSshController(RemoteHost host) {
+        DesktopSshController connected = connectedSshController(host);
+        if (connected == null) throw new IllegalStateException("Connect This SSH Controller First");
+        return connected;
+    }
+
+    public synchronized DesktopSshController connectedSshController(RemoteHost host) {
+        requireSshHost(host);
+        SshOwner current = sshControllers.get(host.hostId);
+        return current != null && current.host() == host && current.binding().current() && current.controller().ready() ? current.controller() : null;
+    }
+
+    private CompletableFuture<InstanceManager.SshServerRetirement> removeSshServer(RemoteHost host, Instance instance, boolean permanent) {
+        try {
+            requireSshHost(host);
+            host.getSshManager().connectSFTPOrThrow();
+            DesktopSshController selected = sshController(host, ignored -> { });
+            Instant deadline = Instant.now().plusSeconds(120);
+            CompletableFuture<Void> ready = selected.ready() ? CompletableFuture.completedFuture(null) : selected.connectProfile(null, Map.of(), deadline);
+            return ready.<CompletableFuture<InstanceManager.SshServerRetirement>>handle((ignored, failure) -> {
+                if (failure == null) return selected.removeServer(instance, permanent, deadline);
+                Throwable cause = controllerSetupCause(failure);
+                if (cause instanceof SshControllerInstaller.ControllerAbsent) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Connect This Server To Its Controller Before Deleting It", cause));
+                }
+                if (cause instanceof DesktopSshController.ProfileRequired) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("Connect The SSH Host To Finish Controller Setup Before Removing This Server", cause));
+                }
+                return CompletableFuture.failedFuture(cause);
+            }).thenCompose(Function.identity());
+        } catch (IOException | RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
+    }
+
     private synchronized BackendFeatures sshFeatures(BackendConfig config, Instance instance) {
         if (config == null || config.credentials == null) return BackendFeatures.empty();
         SshOwner current = sshControllers.get(config.credentials.get("hostId"));
@@ -1196,29 +1260,55 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     @Override public List<GameVersion> getLocalBaseVersions() {
-        CompletableFuture<Void> loading;
-        synchronized (allGameVersions) {
-            if (catalog == null) {
-                catalog = JvmAsyncBridge.toFuture(new ControllerClientLaunches(controller.projection().transport()).catalog(catalogCall(null))).thenAccept(snapshot -> {
-                    Map<String, GameVersion> selected = new HashMap<>();
+        return versionCatalog().join().versions();
+    }
+
+    @Override public Async<LocalBaseVersions> localBaseVersions() {
+        return JvmAsyncBridge.fromFuture(versionCatalog());
+    }
+
+    private CompletableFuture<LocalBaseVersions> versionCatalog() {
+        return CompletableFuture.supplyAsync(this::readyLocalProfile)
+                .thenCompose(Function.identity()).thenComposeAsync(ignored -> loadVersionCatalog());
+    }
+
+    private synchronized CompletableFuture<LocalBaseVersions> loadVersionCatalog() {
+        CatalogRoute route = catalogRoute();
+        if (catalog != null && route.equals(catalog.route()) && !catalog.result().isCompletedExceptionally()) return catalog.result();
+
+        ControllerCall<Void> call = new ControllerCall<>(new ControllerRequest(route.binding().scope().requestNamespace(), UUID.randomUUID().toString()),
+                route.binding(), route.revision(), null);
+        CompletableFuture<LocalBaseVersions> result = JvmAsyncBridge.toFuture(new ControllerClientLaunches(controller.projection().transport()).catalog(call))
+                .thenApply(snapshot -> {
+                    Map<String, GameVersion> versions = new HashMap<>();
+                    Path root = UserDataPaths.minecraftDir().resolve("versions");
                     for (var value : snapshot.versions()) {
                         GameVersion version = new GameVersion(value.id(), value.type(), value.base(), ModLoader.valueOf(value.loader()), value.loaderVersion(),
-                                UserDataPaths.minecraftDir().resolve("versions").resolve(value.id()));
+                                root.resolve(value.id()));
                         version.setReleaseTime(value.releasedAt());
-                        selected.put(value.id(), version);
+                        versions.put(value.id(), version);
                     }
-                    synchronized (allGameVersions) { allGameVersions.clear(); allGameVersions.putAll(selected); }
+                    LocalBaseVersions prepared = new LocalBaseVersions(versions.values().stream().filter(version -> version.getModLoader() == ModLoader.VANILLA).toList());
+                    synchronized (this) {
+                        if (!route.equals(catalogRoute())) throw new IllegalStateException("The Local Controller Changed While Loading Minecraft Versions");
+                    }
+                    return prepared;
                 });
-                catalog.whenComplete((ignored, failure) -> { if (failure != null) synchronized (allGameVersions) { catalog = null; } });
-            }
-            loading = catalog;
-        }
-        loading.join();
-        synchronized (allGameVersions) { return allGameVersions.values().stream().filter(value -> value.getModLoader() == ModLoader.VANILLA).toList(); }
+        catalog = new VersionCatalog(route, result);
+        return result;
+    }
+
+    private CatalogRoute catalogRoute() {
+        if (!controllerConnected()) throw new IllegalStateException("The Local Controller Is Unavailable");
+        ControllerWorkspace workspace = controller.profile();
+        String revision = workspace.features().stream().filter(feature -> "client-launch".equals(feature.id())).findFirst()
+                .orElseThrow(() -> new IllegalStateException("Minecraft Versions Are Unavailable")).revision();
+        return new CatalogRoute(controllerGeneration, workspace.binding(), revision);
     }
 
     @Override public List<ModLoaderVersion> getModLoaderVersions(ModLoader loader, String minecraft) {
         if (loader == null || loader == ModLoader.VANILLA) return List.of();
+        readyLocalProfile().join();
         String key = controller.profile().binding().revision() + ":" + loader + ":" + minecraft;
         CompletableFuture<List<ModLoaderVersion>> loading;
         synchronized (loaderVersions) {
