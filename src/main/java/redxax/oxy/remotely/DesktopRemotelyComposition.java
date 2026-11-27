@@ -64,8 +64,11 @@ import redxax.oxy.remotely.session.TerminalSessionManager;
 import redxax.oxy.remotely.settings.server.DesktopServerSettingsRegistry;
 import redxax.oxy.remotely.util.DesktopTaskIdentities;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 public final class DesktopRemotelyComposition {
@@ -130,7 +133,7 @@ public final class DesktopRemotelyComposition {
                 .agentPreparationHook(desktop::promoteAgents)
                 .agentEmbedsFactory(client -> new DesktopAgentEmbeds(client.getComposition()::createInstanceManager, host.serverScreenHost(client),
                         client::getApiClient, () -> client.getComposition().agents(client).targets()))
-                .collaboration(DesktopRemotelyComposition::collaboration)
+                .collaboration(client -> collaboration(client, desktop))
                 .preparationHook(desktop::prepare)
                 .initializationHook(desktop::install)
                 .cleanupHook(desktop::close);
@@ -138,10 +141,11 @@ public final class DesktopRemotelyComposition {
         return builder;
     }
 
-    private static CollaborationComposition collaboration(RemotelyClient client) {
+    private static CollaborationComposition collaboration(RemotelyClient client, DesktopState desktop) {
         NativeCollaborationAccount account = new NativeCollaborationAccount();
         if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("The Controller Product Owner Is Unavailable");
         Async<Void> attached = Async.pending();
+        AtomicReference<Async<CollaborationRecovery>> opening = new AtomicReference<>();
         CollaborationComposition result = new CollaborationComposition(new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
             @Override
             public Async<String> request(String method, String path, String body) {
@@ -153,13 +157,19 @@ public final class DesktopRemotelyComposition {
                 return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, hostProof);
             }
         }), new JvmWebSocketTransport(CollaborationWire.MAX_FRAME_BYTES), Clock.system(), client.getComposition().scheduler(), account, account::subject,
-                () -> attached.thenCompose(ignored -> {
-                    try {
-                        Path directory = DesktopRemotelyPaths.appDir().resolve("data").resolve("collaboration-recovery");
-                        CollaborationRecovery recovery = new DesktopCollaborationRecovery(directory, account::recoveryAccount);
-                        return Async.completed(recovery);
-                    } catch (Exception failure) { return Async.failed(failure); }
-                }));
+                () -> {
+                    if (desktop.startup == null) return attached.thenApply(ignored -> openCollaborationRecovery(account, desktop));
+                    Async<CollaborationRecovery> existing = opening.get();
+                    if (existing != null && !existing.isDone()) return existing;
+                    Async<CollaborationRecovery> recovery = attached.thenApplyAsync(ignored -> openCollaborationRecovery(account, desktop));
+                    opening.set(recovery);
+                    return recovery;
+                });
+        result.onPreparing(ignored -> desktop.requireCollaborationStartup());
+        result.onClose(() -> {
+            Async<CollaborationRecovery> recovery = opening.getAndSet(null);
+            if (recovery != null) recovery.cancel();
+        });
         manager.controllerOwners().attach(result);
         ReStudio studio = ReStudio.getInstance();
         if (studio != null) {
@@ -181,6 +191,15 @@ public final class DesktopRemotelyComposition {
         return result;
     }
 
+    private static CollaborationRecovery openCollaborationRecovery(NativeCollaborationAccount account, DesktopState desktop) {
+        desktop.requireCollaborationStartup();
+        Path directory = DesktopRemotelyPaths.appDir().resolve("data").resolve("collaboration-recovery");
+        try {
+            CollaborationRecovery recovery = new DesktopCollaborationRecovery(directory, account::recoveryAccount);
+            desktop.requireCollaborationStartup();
+            return recovery;
+        } catch (IOException failure) { throw new UncheckedIOException(failure); }
+    }
 
     private static RemotelyConfigStore configManager() {
         try {
@@ -217,6 +236,10 @@ public final class DesktopRemotelyComposition {
         private DesktopState(DesktopStartup startup, StartupLane lane) {
             this.startup = startup;
             this.lane = lane;
+        }
+
+        private void requireCollaborationStartup() {
+            if (closed || startup != null && startup.isStopping()) throw new Async.Cancellation();
         }
 
         private void promoteAgents(RemotelyClient client) {

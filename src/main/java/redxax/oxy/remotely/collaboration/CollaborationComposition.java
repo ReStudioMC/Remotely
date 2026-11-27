@@ -78,7 +78,7 @@ public final class CollaborationComposition implements AutoCloseable {
     private final Supplier<Async<CollaborationRecovery>> recoveryFactory;
     private final List<Runnable> readyActions = new ArrayList<>();
     private final List<Consumer<ServerCollaborationRuntime>> preparingActions = new ArrayList<>();
-    private Async<Void> recoveryAttempt;
+    private volatile Async<Void> recoveryAttempt;
     private Throwable recoveryFailure;
     private Notification recoveryNotice;
     private final ServerCollaborationClient client;
@@ -163,6 +163,17 @@ public final class CollaborationComposition implements AutoCloseable {
         else readyActions.add(Objects.requireNonNull(action));
     }
 
+    public Async<Void> observeRecovery() {
+        Async<Void> attempt = recoveryAttempt;
+        if (attempt == null) return Async.completed(null);
+        Async<Void> result = Async.pending();
+        attempt.whenComplete((ignored, failure) -> {
+            if (failure == null) result.complete(null);
+            else result.fail(failure);
+        });
+        return result;
+    }
+
     public synchronized Async<Void> retryRecovery() {
         if (closed) return Async.failed(new IllegalStateException("Collaboration Is Closed"));
         if (ready) return Async.completed(null);
@@ -178,6 +189,7 @@ public final class CollaborationComposition implements AutoCloseable {
             synchronized (CollaborationComposition.this) {
                 if (closed) { result.complete(null); return; }
                 try {
+                    if (failure instanceof Async.Cancellation cancelled) throw cancelled;
                     if (failure != null) throw new IllegalStateException("Collaboration Recovery Storage Is Unavailable", failure);
                     if (runtime == null) {
                         runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests, () -> null, Objects.requireNonNull(store), server -> !reactor(server));
@@ -201,6 +213,7 @@ public final class CollaborationComposition implements AutoCloseable {
                 } catch (Throwable problem) {
                     ready = false;
                     if (presencePoll != null) presencePoll.cancel();
+                    if (problem instanceof Async.Cancellation) { result.fail(problem); return; }
                     recoveryFailure = problem;
                     ReLog.logger(LogTypes.APPLICATION).component(CollaborationComposition.class).warn("Collaboration Preparation Failed", problem);
                     showRecoveryFailure();

@@ -2,8 +2,6 @@ package redxax.oxy.remotely.collaboration;
 
 import com.google.gson.JsonObject;
 import restudio.rebase.backend.ServerExecutionRequests.Appearance;
-import restudio.rebase.collaboration.CollaborationControllerCodecs;
-import restudio.rebase.controller.ControllerCodec;
 import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.JsonTreeParser;
@@ -31,12 +29,13 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import static restudio.rebase.backend.ServerExecutionCodecs.APPEARANCE;
+
 public final class CollaborationGuests implements CollaborationGuestSessions, AutoCloseable {
     private final Runnable appearanceChanged;
     private final Map<String, CollaborationGuestTarget> sessions = new LinkedHashMap<>();
     private final Map<String, ClientServerView> views = new LinkedHashMap<>();
     private final Map<String, Identity> identities = new LinkedHashMap<>();
-    private static final ControllerCodec<Appearance> APPEARANCE = CollaborationControllerCodecs.create().require(Appearance.class);
     private final Map<String, Appearance> appearances = new LinkedHashMap<>();
     private final Map<String, Appearance> publishedAppearances = new LinkedHashMap<>();
     private final Map<String, AppearanceLoad> appearanceLoads = new LinkedHashMap<>();

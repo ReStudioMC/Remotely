@@ -6,7 +6,6 @@ import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.jvm.CollaborationNativeFiles;
 
 import com.google.gson.JsonObject;
-import com.google.gson.JsonArray;
 import redxax.oxy.remotely.ui.server.DesktopServerUiCapabilities;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import restudio.rebase.backend.ServerExecutionRequests.Appearance;
@@ -15,12 +14,9 @@ import restudio.rebase.backend.ExecutionProvider;
 import restudio.rebase.backend.ExecutionAdmission;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
-import restudio.rebase.backend.RemoteFileSystemProvider.FileEntry;
-import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.backend.RootedFileSystem;
 import restudio.rebase.backend.impl.LocalBackend;
-import restudio.rebase.backend.feature.RemoteShellFeature;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
@@ -139,19 +135,13 @@ public final class DesktopCollaborationExecution extends CapabilityCollaboration
             return rooted == null ? FileAccess.unavailable("Guarded Local File Access Is Unavailable") : localFiles(rooted, Path.of(root));
         }
         if ("SSH".equalsIgnoreCase(type)) {
-            return backend.getFeature(RemoteShellFeature.class)
-                    .<FileAccess>map(shell -> sshFiles(shell, shell.toRemote(Path.of(root))))
-                    .orElseGet(() -> FileAccess.unavailable("Canonical SSH File Access Is Unavailable"));
+            return FileAccess.unavailable("Shared SSH Files Require The Server Controller");
         }
         return FileAccess.unavailable("Canonical File Access Is Unavailable For This Backend");
     }
 
     public static FileAccess localFiles(RootedFileSystem files, Path root) {
         return CollaborationNativeFiles.local(files, root);
-    }
-
-    public static FileAccess sshFiles(RemoteShellFeature shell, String root) {
-        return CollaborationNativeFiles.ssh(shell, root, Executors.get());
     }
 
     @Override
