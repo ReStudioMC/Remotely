@@ -106,6 +106,7 @@ import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import restudio.rebase.reproxy.ReProxyModels.Binding;
 import restudio.rebase.reproxy.ReProxyModels.AddressSpec;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
+import restudio.rebase.reproxy.ReProxyModels.Operation;
 import restudio.rebase.reproxy.ReProxyModels.Suffix;
 import restudio.rebase.restudio.ReStudioEnvironment;
 import restudio.rebase.restudio.api.ReStudioApiClient;
