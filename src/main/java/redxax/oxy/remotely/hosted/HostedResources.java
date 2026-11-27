@@ -493,8 +493,8 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     @Override
-    public List<String> localBaseVersionIds() {
-        return version == null || version.isBlank() ? List.of() : List.of(version);
+    public Async<String> defaultGameVersion() {
+        return Async.completed(ResourceBrowserContext.concreteGameVersion(version) ? version : "any");
     }
 
     @Override
@@ -2262,7 +2262,8 @@ public class HostedResources implements ResourceBrowserContext {
         JsonArray conflicts = new JsonArray();
         preserved.forEach(conflicts::add);
         root.add("preservedConflicts", conflicts);
-        return new ModpackProfile(name, provider, projectId, versionId, version, owned, preserved, root.toString());
+        return new ModpackProfile(name, provider, projectId, versionId, version, owned, preserved, root.toString(),
+                HostedJson.string(root, "author"), HostedJson.string(root, "iconUrl"));
     }
 
     private Async<List<String>> resourceDirectoriesAsync() {
@@ -2947,7 +2948,7 @@ public class HostedResources implements ResourceBrowserContext {
     }
 
     public record ModpackProfile(String name, String provider, String projectId, String versionId, String version,
-                                 Set<String> ownedPaths, Set<String> preservedPaths, String json) {
+                                 Set<String> ownedPaths, Set<String> preservedPaths, String json, String author, String iconUrl) {
         public ModpackProfile {
             ownedPaths = ownedPaths == null ? Set.of() : Set.copyOf(ownedPaths);
             preservedPaths = preservedPaths == null ? Set.of() : Set.copyOf(preservedPaths);
@@ -2968,7 +2969,7 @@ public class HostedResources implements ResourceBrowserContext {
             JsonArray values = new JsonArray();
             preserved.stream().sorted().forEach(values::add);
             root.add("preservedConflicts", values);
-            return new ModpackProfile(name, provider, projectId, versionId, version, owned, preserved, root.toString());
+            return new ModpackProfile(name, provider, projectId, versionId, version, owned, preserved, root.toString(), author, iconUrl);
         }
     }
 

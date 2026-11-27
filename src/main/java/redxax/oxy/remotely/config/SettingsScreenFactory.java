@@ -44,18 +44,18 @@ public final class SettingsScreenFactory {
     }
 
     public static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers, String initialTab) {
-        Objects.requireNonNull(parent, "parent");
         return createGlobalSettingsScreen(parent, config, providers, initialTab, false);
     }
 
     static SettingsScreen createGlobalSettingsScreen(ReScreen parent, RemotelyConfigStore config, GlobalSettingsProviders providers, String initialTab, boolean regenAvailable) {
+        Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(providers, "providers");
         SettingsScreenRuntime runtime = Objects.requireNonNull(providers.runtime(), "providers.runtime");
         List<ConfigOption<?>> miscellaneousOptions = regenAvailable ? List.of(ConfigOption.<Boolean>builder(SHOW_REGEN_BUTTONS)
                 .description("Show The Regen Button In Server Details, ReSync Studio, And The File Editor")
                 .bind(config::getShowRegenButtons, config::setShowRegenButtons)
-                .defaultValue(true)
+                .defaultValue(config.defaults().getShowRegenButtons())
                 .build()) : List.of();
         AppearanceSettingsController appearance = new AppearanceSettingsController(config, providers.appearance(), miscellaneousOptions);
         ThemeController theme = new ThemeController(providers.theme());

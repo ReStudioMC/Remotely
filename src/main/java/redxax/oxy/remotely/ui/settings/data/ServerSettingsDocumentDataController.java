@@ -338,7 +338,13 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
     }
 
     private Async<Void> prepareLoadedDocument(long generation, LoadedDocument loaded) {
-        if (loadScheduler == null) return onUi(() -> acceptLoadedDocument(generation, loaded, null));
+        if (loadScheduler == null) return Async.supplyAsync(() -> {
+            if (!loaded.available()) return null;
+            DocumentState document = new DocumentState(loaded.definition(), loaded.content(), loaded.exists(),
+                    adapters.get(adapterFormat(loaded.definition().format())));
+            for (ServerSettingsField field : document.definition.fields()) initializeField(document, field);
+            return document;
+        }).thenCompose(document -> onUi(() -> acceptLoadedDocument(generation, loaded, document)));
         Async<Void> result = Async.pending();
         scheduleDocumentStep(generation, loaded, null, 0, result);
         return result;
@@ -385,12 +391,8 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
             if (closed || generation != loadGeneration) return;
             DocumentDefinition definition = loaded.definition();
             if (loaded.available()) {
-                DocumentState state = prepared == null
-                        ? new DocumentState(definition, loaded.content(), loaded.exists(), adapters.get(adapterFormat(definition.format())))
-                        : prepared;
-                if (prepared == null) initializeDocument(state);
-                else if (state.exists && isServerProperties(definition.relativePath())) updateServerProperties(state.baselineContent);
-                documents.put(definition.relativePath(), state);
+                if (prepared.exists && isServerProperties(definition.relativePath())) updateServerProperties(prepared.baselineContent);
+                documents.put(definition.relativePath(), prepared);
                 availableDocumentPaths.add(definition.relativePath());
             } else if (definition.required() && !definition.createIfMissing()) {
                 unavailableDocumentPaths.add(definition.relativePath());
@@ -598,13 +600,6 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
             }
         }
         return List.copyOf(definitions.values());
-    }
-
-    private void initializeDocument(DocumentState document) {
-        if (document.exists && isServerProperties(document.definition.relativePath())) {
-            updateServerProperties(document.baselineContent);
-        }
-        for (ServerSettingsField field : document.definition.fields()) initializeField(document, field);
     }
 
     private void initializeField(DocumentState document, ServerSettingsField field) {

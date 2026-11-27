@@ -2,7 +2,9 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.discord.DesktopDiscordRpcInstanceSettings;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.servers.sync.DesktopServerContentSyncService;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.DesktopHostedSettingsProviders;
 import redxax.oxy.remotely.ui.settings.controllers.DesktopPlayerActionsFileProvider;
@@ -86,6 +88,11 @@ public final class DesktopServerConfigurationUi {
             @Override public PortManagementSettingsProvider portProvider() { return DesktopHostedSettingsProviders.ports(instance); }
             @Override public SubuserSettingsProvider subuserProvider() { return DesktopHostedSettingsProviders.subusers(managed); }
             @Override public ServerCollaborationSettingsProvider collaborationSettingsProvider() { return collaboration; }
+            @Override public ServerContentSyncProvider contentSyncProvider() {
+                return original == null
+                        ? ServerContentSyncProvider.unavailable("Save This Server Before Linking Content Sync")
+                        : DesktopServerContentSyncService.getInstance().providerFor(managed);
+            }
             @Override public PlayerActionsFileProvider playerActionsFileProvider() { return new DesktopPlayerActionsFileProvider(managed); }
             @Override public ServerLiveSettingsProvider liveSettingsProvider() { return new DesktopServerLiveSettingsProvider(managed); }
             @Override public ServerExtraSettingsController.DocumentAccess documentAccess() { return new DesktopServerExtraSettingsDocumentAccess(instance); }

@@ -347,8 +347,7 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         if (poolCreation == null) {
             settingsStamp = currentSettingsStamp();
-            ServerSettingsDataController controller = screenHost().createServerSettingsController(tempInstance.raw(),
-                    settingsStamp.snapshot());
+            ServerSettingsDataController controller = createSettingsController(settingsStamp.snapshot());
             setupSettingsUI(extraFiles, controller);
             if (routeOpened != null && routeOpened.isDone() && routeOpened.failure() != null) return;
             startInitialConfigLoad();
@@ -487,6 +486,8 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private static String configurationFailureMessage(Throwable failure) {
+        String description = NotificationDetails.preferredDescription(failure);
+        if (description != null) return description;
         String message = null;
         Throwable current = failure;
         while (current != null) {
@@ -523,10 +524,12 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         if (!isEditMode) return;
 
+        Object source = originalInstance.raw();
+        Object draft = tempInstance.raw();
         Set<String> propertyCategories = new LinkedHashSet<>(fixedSettingsSuppliers.keySet());
         if (!host.refreshGeneralAfterProperties()) propertyCategories.remove("General");
         observeConfigurationLoad(revision, "Server Properties",
-                host.configurationLoad("Server Properties", host.loadInstanceProperties(tempInstance.raw(), remote), () -> null),
+                host.configurationLoad("Server Properties", host.loadInstanceProperties(source, draft, remote), () -> null),
                 propertyCategories);
 
         if (providerSettings != null) {
@@ -540,7 +543,7 @@ public class ServerConfigurationScreen extends ReScreen {
 
         if (host.usesInstanceMetadataReloads()) {
             if (!isReStudioBackend) {
-                host.configurationLoad("Server Settings", host.reloadInstanceSettings(tempInstance.raw(), remote), () -> null)
+                host.configurationLoad("Server Settings", host.reloadInstanceSettings(source, draft, remote), () -> null)
                         .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                             if (!acceptConfigurationLoad(revision, "Server Settings", failure)) return;
                             configurationUi.startupLoaded().run();
@@ -548,10 +551,10 @@ public class ServerConfigurationScreen extends ReScreen {
                         }));
             }
             observeConfigurationLoad(revision, "Modpack Settings",
-                    host.configurationLoad("Modpack Settings", host.loadInstanceModpack(tempInstance.raw()), () -> null),
+                    host.configurationLoad("Modpack Settings", host.loadInstanceModpack(source, draft), () -> null),
                     Set.of("General"));
         }
-        host.configurationLoad("Server Files", host.listInstanceFiles(tempInstance.raw()), List::of)
+        host.configurationLoad("Server Files", host.listInstanceFiles(source), List::of)
                 .whenComplete((files, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!acceptConfigurationLoad(revision, "Server Files", failure)) return;
                     extraFiles.clear();
@@ -884,7 +887,7 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         long revision = settingsReloadRevision.incrementAndGet();
         requestedSettingsStamp = stamp;
-        ServerSettingsDataController next = screenHost().createServerSettingsController(tempInstance.raw(), stamp.snapshot());
+        ServerSettingsDataController next = createSettingsController(stamp.snapshot());
         next.load().thenRun(() -> ScreenManager.getInstance().execute(() -> applyDataDrivenReload(revision, next, stamp))).exceptionally(error -> {
             next.close();
             ScreenManager.getInstance().execute(() -> {
@@ -893,6 +896,12 @@ public class ServerConfigurationScreen extends ReScreen {
             ReLog.logger(LogTypes.CONFIGURATION).source(LogSource.instance(tempInstance.id(), tempInstance.name())).component(ServerConfigurationScreen.class).operation("Reload Server Settings").error("Could not reload server settings metadata", error);
             return null;
         });
+    }
+
+    private ServerSettingsDataController createSettingsController(ServerSettingsSnapshot snapshot) {
+        ServerScreenHost host = screenHost();
+        return isEditMode ? host.createServerSettingsController(originalInstance.raw(), tempInstance.raw(), snapshot)
+                : host.createServerSettingsController(tempInstance.raw(), snapshot);
     }
 
     private boolean allowServerSoftwareChange(String ignored) {
@@ -1308,6 +1317,10 @@ public class ServerConfigurationScreen extends ReScreen {
             try {
                 installing.set(false);
                 creationInFlight = false;
+                if (failure instanceof Async.Cancellation && createdInstance == null) {
+                    notification.dismiss();
+                    return;
+                }
                 if (failure != null) {
                     String message = configurationFailureMessage(failure);
                     tempInstance.log("Creation Failed: " + message);
@@ -1323,7 +1336,6 @@ public class ServerConfigurationScreen extends ReScreen {
                     return;
                 }
                 Object newInstance = result.instance();
-                if (remote) handleOpMe(newInstance);
                 if (result.terminalFailure() == null) {
                     String targetName = host.configurationTarget(newInstance).name();
                     if (result.postFailure() == null) {
@@ -1641,19 +1653,4 @@ public class ServerConfigurationScreen extends ReScreen {
         super.removed();
     }
 
-    private void handleOpMe(Object instance) {
-        ServerConfigurationTarget target = screenHost().configurationTarget(instance);
-        String json = createOpMeFileContent(target);
-        if (json == null) return;
-
-        screenHost().writeInstanceFile(instance, "ops.json", json).exceptionally(e -> {
-            ReLog.logger(LogTypes.CONFIGURATION).source(LogSource.instance(target.id(), target.name())).component(ServerConfigurationScreen.class).operation("Grant Operator Access").error("Could not update operators", e);
-            return null;
-        });
-    }
-
-    private String createOpMeFileContent(ServerConfigurationTarget instance) {
-        return ServerCreationFiles.operatorFile(instance, RemotelyClient.INSTANCE.getHost().getGameUUID(),
-                RemotelyClient.INSTANCE.getHost().getGameUserName());
-    }
 }

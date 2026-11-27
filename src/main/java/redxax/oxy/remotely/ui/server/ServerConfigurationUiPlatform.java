@@ -3,6 +3,7 @@ package redxax.oxy.remotely.ui.server;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsFileProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PortManagementSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsProvider;
@@ -68,6 +69,10 @@ public interface ServerConfigurationUiPlatform {
 
     default ServerCollaborationSettingsProvider collaborationSettingsProvider() {
         return ServerCollaborationSettingsProvider.unavailable();
+    }
+
+    default ServerContentSyncProvider contentSyncProvider() {
+        return ServerContentSyncProvider.unavailable("Content Sync Requires The Desktop App");
     }
 
     PlayerActionsFileProvider playerActionsFileProvider();

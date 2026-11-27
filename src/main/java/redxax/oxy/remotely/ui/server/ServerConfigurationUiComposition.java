@@ -4,6 +4,7 @@ import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerBackupSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsController;
+import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerFeatureSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerGameRulesSettingsController;
@@ -106,6 +107,12 @@ public final class ServerConfigurationUiComposition {
                 .description(modpackCapability.reason().isBlank() ? "This Server Does Not Expose Modpack Management" : modpackCapability.reason()).build()).build());
         boolean linkedModpack = platform.modpackTarget().linkedModpack();
         if (modpack != null) cleanup.add(modpack::cleanup);
+        ServerContentSyncSettingsController contentSync = state.editMode() && !state.restudioCreation() && !state.resourcePoolCreation()
+                ? new ServerContentSyncSettingsController(
+                        screen instanceof ServerConfigurationScreen configuration ? configuration::settingsOwner : () -> screen,
+                        platform.contentSyncProvider())
+                : null;
+        if (contentSync != null) cleanup.add(contentSync::cleanup);
         ServerPlanSettingsController plan = state.restudioCreation() && !state.resourcePoolCreation()
                 ? new ServerPlanSettingsController(platform.planSettingsProvider()) : null;
         TextInputWidget subdomain = state.resourcePoolCreation() && owner instanceof ServerConfigurationScreen
@@ -157,6 +164,7 @@ public final class ServerConfigurationUiComposition {
             result.addAll(storageSettings);
             if (state.editMode()) {
                 result.addAll(unavailableModpack.isEmpty() ? modpack.getSettings() : unavailableModpack);
+                if (contentSync != null) result.addAll(contentSync.getSettings());
             }
             return result;
         });

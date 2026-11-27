@@ -256,6 +256,19 @@ final class ServerDevelopmentPanel {
 
     private void openWorkspace(Object target, Workspace targetWorkspace) {
         if (!development.available()) return;
+        if (targetWorkspace.twinInstanceId == null || targetWorkspace.twinInstanceId.isBlank()) {
+            if (development.isPreparing(target)) {
+                new Notification("Preparing Development Server", targetWorkspace.name, Notification.Type.INFO);
+                return;
+            }
+            source = target;
+            workspace = targetWorkspace;
+            development.resumeWorkspace(target, targetWorkspace.id, loading("Resuming Development Setup", targetWorkspace.name))
+                    .whenComplete((resumed, error) -> ScreenManager.getInstance().execute(() -> {
+                        if (!disposed && error == null && sameWorkspace(target, targetWorkspace)) openWorkspace(target, resumed);
+                    }));
+            return;
+        }
         Object local = development.developmentServer(targetWorkspace);
         if (local == null) {
             if (targetWorkspace.currentState != null && !targetWorkspace.currentState.isBlank()) {

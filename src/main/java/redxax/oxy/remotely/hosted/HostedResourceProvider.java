@@ -2,6 +2,7 @@ package redxax.oxy.remotely.hosted;
 
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rescreen.platform.Async;
+import restudio.rebase.resource.ModpackProfile;
 import restudio.rebase.resource.ResourceIndexOrchestrator;
 import restudio.rebase.resource.ResourceType;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
@@ -131,6 +132,9 @@ public class HostedResourceProvider implements ResourceContainerProvider {
                 .map(this::resource).toList();
         List<ResourceContainerItem> nested = hierarchy(resources, inventory.modpack());
         HostedResources.ModpackProfile profile = inventory.modpack();
+        if (profile != null && !nested.isEmpty() && nested.getFirst().getIconUrl() != null) {
+            icons.put(key(nested.getFirst()), nested.getFirst().getIconUrl());
+        }
         if (profile != null && !nested.isEmpty() && profile.provider() != null && !profile.provider().isBlank()
                 && profile.projectId() != null && !profile.projectId().isBlank()) {
             ResourceMarketplaceProvider.Card card = new ResourceMarketplaceProvider.Card(profile.provider(), profile.projectId(),
@@ -499,7 +503,10 @@ public class HostedResourceProvider implements ResourceContainerProvider {
         parent.setModpack(true);
         parent.setName(profile.name());
         parent.setDescription(modpackDescription(children));
-        parent.setVersion(profile.version());
+        parent.setVersion(ModpackProfile.displayVersion(profile.provider(), profile.version()));
+        String author = ModpackProfile.displayAuthor(profile.provider(), profile.author());
+        if (author != null) parent.setAuthors(List.of(author));
+        if (ModpackProfile.SYNC_PROVIDER.equals(profile.provider())) parent.setIconUrl(ModpackProfile.syncIcon(profile.iconUrl()));
         parent.setProviderName(profile.provider());
         parent.setProjectId(profile.projectId());
         parent.setVersionId(profile.versionId());

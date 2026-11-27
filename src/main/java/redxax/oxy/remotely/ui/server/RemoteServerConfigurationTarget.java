@@ -132,7 +132,7 @@ public class RemoteServerConfigurationTarget implements ServerConfigurationTarge
 
     @Override
     public Map<String, String> backendCredentials() {
-        return Map.copyOf(credentials);
+        return ServerConfigurationTarget.snapshotCredentials(credentials);
     }
 
     @Override

@@ -23,8 +23,8 @@ public final class DesktopServerConfigurationTarget implements ServerConfigurati
         return instance == null || instance.getBackendConfig() == null ? "LOCAL" : instance.getBackendConfig().type;
     }
     @Override public Map<String, String> backendCredentials() {
-        if (instance == null || instance.getBackendConfig() == null || instance.getBackendConfig().credentials == null) return Map.of();
-        return Map.copyOf(instance.getBackendConfig().credentials);
+        BackendConfig config = instance == null ? null : instance.getBackendConfig();
+        return ServerConfigurationTarget.snapshotCredentials(config == null ? null : config.credentials);
     }
     @Override public void backend(String type, Map<String, String> credentials) {
         if (instance != null) instance.setBackendConfig(new BackendConfig(type, new LinkedHashMap<>(credentials == null ? Map.of() : credentials)));

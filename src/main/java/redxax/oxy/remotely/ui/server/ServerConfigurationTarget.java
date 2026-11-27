@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 public interface ServerConfigurationTarget {
@@ -16,6 +17,15 @@ public interface ServerConfigurationTarget {
     Map<String, String> backendCredentials();
 
     void backend(String type, Map<String, String> credentials);
+
+    static Map<String, String> snapshotCredentials(Map<String, String> credentials) {
+        if (credentials == null || credentials.isEmpty()) return Map.of();
+        Map<String, String> snapshot = new LinkedHashMap<>();
+        credentials.forEach((key, value) -> {
+            if (key != null && value != null) snapshot.put(key, value);
+        });
+        return Map.copyOf(snapshot);
+    }
 
     Object modLoader();
 

@@ -35,6 +35,10 @@ public interface ServerDevelopmentProvider {
         return unavailable("Development Workspace Creation Is Unavailable");
     }
 
+    default Async<Workspace> resumeWorkspace(Object source, String workspaceId, Notification notification) {
+        return unavailable("Development Setup Cannot Be Resumed");
+    }
+
     default Async<Boolean> prepareGitWorkspace(Object source, String workspaceId) {
         return unavailable("Git Workspace Preparation Is Unavailable");
     }

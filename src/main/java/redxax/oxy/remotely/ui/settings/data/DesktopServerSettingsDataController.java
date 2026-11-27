@@ -5,6 +5,9 @@ import redxax.oxy.remotely.metadata.catalog.ServerSettingsCatalogService;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
 import restudio.rebase.api.RebaseAPI;
 import restudio.rebase.api.RebaseApiFactory;
+import restudio.rebase.backend.BackendConfig;
+import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rescreen.platform.Async;
@@ -19,9 +22,8 @@ import java.util.Objects;
 import java.util.Properties;
 
 public class DesktopServerSettingsDataController extends ServerSettingsDocumentDataController {
-    private final Instance source;
     private final Path sourcePath;
-    private final RebaseAPI sourceApi;
+    private final ServerSettingsDocumentStore sourceStore;
     private final boolean installation;
 
     public DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot) {
@@ -58,6 +60,12 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
         return new DesktopServerSettingsDataController(instance, snapshot, api, catalogs, false, true);
     }
 
+    public static DesktopServerSettingsDataController forEdit(Instance source, Instance draft, ServerSettingsSnapshot snapshot,
+                                                               ServerSettingsCatalogService.View catalogs, boolean writeProperties) {
+        return new DesktopServerSettingsDataController(draft, snapshot, catalogs, false, writeProperties, source,
+                store(source, Async.supplyAsync(() -> RebaseApiFactory.get(source))), false);
+    }
+
     private DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot, RebaseAPI api,
                                                 ServerSettingsCatalogService.View catalogs, boolean newServer, boolean writeProperties) {
         this(instance, snapshot, api, catalogs, newServer, writeProperties, null);
@@ -72,21 +80,27 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
     private DesktopServerSettingsDataController(Instance instance, ServerSettingsSnapshot snapshot, RebaseAPI api,
                                                 ServerSettingsCatalogService.View catalogs, boolean newServer, boolean writeProperties,
                                                 ServerSettingsDocumentStore documents, boolean installation) {
-        super(target(instance), snapshot, documents != null ? documents : newServer ? emptyStore() : store(instance, api), writeProperties,
+        this(instance, snapshot, catalogs, newServer, writeProperties, instance,
+                documents != null ? documents : newServer ? emptyStore() : store(instance, Async.completed(api)), installation);
+    }
+
+    private DesktopServerSettingsDataController(Instance draft, ServerSettingsSnapshot snapshot, ServerSettingsCatalogService.View catalogs,
+                                                boolean newServer, boolean writeProperties, Instance source,
+                                                ServerSettingsDocumentStore documents, boolean installation) {
+        super(target(draft), snapshot, documents, writeProperties,
                 new DesktopStructuredDocumentParser(), catalogs, newServer ? ScreenManager.getInstance()::execute : null);
-        source = instance;
-        sourcePath = normalizedPath(instance.getPath());
-        sourceApi = api;
+        sourcePath = normalizedPath(source);
+        sourceStore = newServer ? null : documents;
         this.installation = installation;
     }
 
     @Override
     public Async<Void> save(Object target) {
         if (!(target instanceof Instance instance)) return Async.failed(new IllegalArgumentException("A desktop server instance is required"));
-        if (sourceApi == null && !installation) return Async.failed(new IllegalStateException("New Server Settings Must Be Included In Creation"));
-        boolean sameTarget = sourceApi != null && Objects.equals(sourcePath, normalizedPath(instance.getPath()));
-        return ready().thenCompose(ignored -> saveTo(sameTarget ? store(source, sourceApi)
-                : store(instance, RebaseApiFactory.get(instance)), sameTarget));
+        if (sourceStore == null && !installation) return Async.failed(new IllegalStateException("New Server Settings Must Be Included In Creation"));
+        boolean sameTarget = sourceStore != null && Objects.equals(sourcePath, normalizedPath(instance));
+        return ready().thenCompose(ignored -> saveTo(sameTarget ? sourceStore
+                : store(instance, Async.supplyAsync(() -> RebaseApiFactory.get(instance))), sameTarget));
     }
 
     private static ServerSettingsDocumentTarget target(Instance instance) {
@@ -134,34 +148,46 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
         };
     }
 
-    private static ServerSettingsDocumentStore store(Instance instance, RebaseAPI api) {
+    private static ServerSettingsDocumentStore store(Instance instance, Async<RebaseAPI> api) {
         Objects.requireNonNull(api, "api");
+        String selectedPath = instance.getPath();
+        Path root = normalizedPath(instance);
+        Async<ServerBackend> backend = api.thenApply(ignored -> instance.currentBackend());
         return new ServerSettingsDocumentStore() {
+            private Async<RebaseAPI> current() {
+                return backend.thenCompose(expected -> {
+                    if (expected != instance.currentBackend() || !Objects.equals(selectedPath, instance.getPath())) {
+                        return Async.failed(new IllegalStateException("Server Configuration Changed. Reopen Settings And Try Again"));
+                    }
+                    return api;
+                });
+            }
+
             @Override
             public Async<Document> read(String relativePath) {
-                Path path = resolve(instance, relativePath);
+                Path path = resolve(root, relativePath);
                 if (path == null) {
                     return Async.completed(Document.missing());
                 }
-                return JvmAsyncBridge.fromFuture(api.fileExists(path)).thenCompose(exists -> Boolean.TRUE.equals(exists)
-                        ? JvmAsyncBridge.fromFuture(api.readFile(path)).thenApply(content -> new Document(true, content))
-                        : Async.completed(Document.missing()));
+                return current().thenCompose(selected -> JvmAsyncBridge.fromFuture(selected.fileExists(path)).thenCompose(exists -> Boolean.TRUE.equals(exists)
+                        ? JvmAsyncBridge.fromFuture(selected.readFile(path)).thenApply(content -> new Document(true, content))
+                        : Async.completed(Document.missing())));
             }
 
             @Override
             public Async<Void> write(String relativePath, String content) {
-                Path path = resolve(instance, relativePath);
+                Path path = resolve(root, relativePath);
                 if (path == null) {
                     return Async.failed(new IllegalArgumentException("Configuration path is required"));
                 }
-                return JvmAsyncBridge.fromFuture(api.writeFile(path, content));
+                return current().thenCompose(selected -> JvmAsyncBridge.fromFuture(selected.writeFile(path, content)));
             }
 
             @Override
             public Async<List<Entry>> list(String relativePath) {
-                Path path = resolve(instance, relativePath == null || relativePath.isBlank() ? "." : relativePath);
+                Path path = resolve(root, relativePath == null || relativePath.isBlank() ? "." : relativePath);
                 if (path == null) return Async.completed(List.of());
-                return JvmAsyncBridge.fromFuture(api.listDirectory(path)).thenApply(entries -> entries == null ? List.of()
+                return current().thenCompose(selected -> JvmAsyncBridge.fromFuture(selected.listDirectory(path))).thenApply(entries -> entries == null ? List.of()
                         : entries.stream().filter(Objects::nonNull)
                         .map(entry -> new Entry(entry.displayName != null ? entry.displayName
                                 : entry.path != null && entry.path.getFileName() != null ? entry.path.getFileName().toString() : "", entry.isDirectory))
@@ -189,17 +215,18 @@ public class DesktopServerSettingsDataController extends ServerSettingsDocumentD
         };
     }
 
-    private static Path resolve(Instance instance, String relativePath) {
-        if (relativePath == null || relativePath.isBlank()) return null;
-        String root = instance.getPath();
-        if (root == null || root.isBlank()) return null;
-        Path base = Path.of(root).toAbsolutePath().normalize();
+    private static Path resolve(Path base, String relativePath) {
+        if (base == null || relativePath == null || relativePath.isBlank()) return null;
         Path target = base.resolve(relativePath).normalize();
         if (!target.startsWith(base)) throw new IllegalArgumentException("Configuration path escapes the instance: " + relativePath);
         return target;
     }
 
-    private static Path normalizedPath(String value) {
-        return value == null || value.isBlank() ? null : Path.of(value).toAbsolutePath().normalize();
+    private static Path normalizedPath(Instance instance) {
+        String value = instance.getPath();
+        if (value == null || value.isBlank()) return null;
+        BackendConfig config = instance.getBackendConfig();
+        if (config != null && "SSH".equalsIgnoreCase(config.type)) return Path.of(RemotePath.of(value).asString()).normalize();
+        return Path.of(value).toAbsolutePath().normalize();
     }
 }

@@ -47,12 +47,7 @@ public final class DesktopServerDevelopmentProvider implements ServerDevelopment
 
     @Override
     public Object sourceFor(Workspace workspace) {
-        if (workspace == null || workspace.sourceInstanceId == null || workspace.sourceInstanceId.isBlank() || manager == null) return null;
-        try {
-            return Rebase.get().getInstanceManager().getInstanceById(workspace.sourceInstanceId);
-        } catch (RuntimeException ignored) {
-            return null;
-        }
+        return workspace == null || manager == null ? null : manager.getTwinSource(workspace.id);
     }
 
     @Override
@@ -77,6 +72,13 @@ public final class DesktopServerDevelopmentProvider implements ServerDevelopment
         nativeRequest.initializeGit = request == null || request.initializeGit;
         nativeRequest.scope = scope(request == null ? null : request.scope);
         return JvmAsyncBridge.fromFuture(manager.createTwin(instance, nativeRequest, notification)).thenApply(this::workspace);
+    }
+
+    @Override
+    public Async<Workspace> resumeWorkspace(Object source, String workspaceId, Notification notification) {
+        Instance instance = instance(source);
+        return instance == null || manager == null ? unavailable("Development Setup Cannot Be Resumed")
+                : JvmAsyncBridge.fromFuture(manager.resumeTwin(instance, workspaceId, notification)).thenApply(this::workspace);
     }
 
     @Override

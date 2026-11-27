@@ -94,45 +94,40 @@ final class ServerConfigurationDraft {
         host.applyTargetPreset(target, preset);
         target.name(name);
         if (remoteHost != null) host.configureRemoteTarget(target, remoteHost, null);
-        Async<Void> properties;
+        ServerSettingsDataController settings;
         try {
-            properties = poolView == null ? Objects.requireNonNull(host.loadInstanceProperties(target.raw(), false)) : Async.completed(null);
+            settings = host.createNewServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()));
         } catch (RuntimeException error) {
-            properties = Async.failed(error);
+            return Async.failed(error);
         }
-        return host.configurationLoad("Server Configuration", properties, () -> null).thenCompose(ignored -> {
-            ServerSettingsDataController settings = poolView == null
-                    ? host.createServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()))
-                    : host.createNewServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()));
-            Async<Void> loaded;
-            try {
-                loaded = Objects.requireNonNull(host.configurationLoad("Server Settings", Objects.requireNonNull(settings.load()), () -> null));
-            } catch (RuntimeException error) {
-                settings.close();
-                return Async.failed(error);
-            }
-            Async<ServerConfigurationDraft> result = Async.pending();
-            result.whenComplete((draft, error) -> {
-                if (error != null) settings.close();
-            });
-            ScreenManager.getInstance().execute(() -> {
-                if (result.isDone()) {
-                    settings.close();
-                    return;
-                }
-                ServerConfigurationDraft draft = null;
-                try {
-                    draft = build(owner, host, target, settings, remoteHost, poolView, poolOptions, poolShares, preview);
-                    draft.observeSettings(loaded);
-                    if (!result.complete(draft)) draft.close();
-                } catch (RuntimeException error) {
-                    if (draft == null) settings.close();
-                    else draft.close();
-                    result.completeExceptionally(error);
-                }
-            });
-            return result;
+        Async<Void> loaded;
+        try {
+            loaded = Objects.requireNonNull(host.configurationLoad("Server Settings", Objects.requireNonNull(settings.load()), () -> null));
+        } catch (RuntimeException error) {
+            settings.close();
+            return Async.failed(error);
+        }
+        Async<ServerConfigurationDraft> result = Async.pending();
+        result.whenComplete((draft, error) -> {
+            if (error != null) settings.close();
         });
+        ScreenManager.getInstance().execute(() -> {
+            if (result.isDone()) {
+                settings.close();
+                return;
+            }
+            ServerConfigurationDraft draft = null;
+            try {
+                draft = build(owner, host, target, settings, remoteHost, poolView, poolOptions, poolShares, preview);
+                draft.observeSettings(loaded);
+                if (!result.complete(draft)) draft.close();
+            } catch (RuntimeException error) {
+                if (draft == null) settings.close();
+                else draft.close();
+                result.completeExceptionally(error);
+            }
+        });
+        return result;
     }
 
     private static ServerConfigurationDraft build(ReScreen owner, ServerScreenHost host, ServerConfigurationTarget target,
@@ -157,12 +152,12 @@ final class ServerConfigurationDraft {
             List<Setting> sections = new ArrayList<>();
             add(ui.settings(), "General", sections);
             add(ui.settings(), "Features", sections);
+            ui.startupLoaded().run();
             add(ui.settings(), "Java", sections);
             if (hosted) add(ui.settings(), "Software Settings", sections);
             List<Setting> resources = new ArrayList<>();
             add(ui.settings(), "Resources", resources);
             draft[0] = new ServerConfigurationDraft(host, target, settings, ui, sections, resources, remoteVariables, poolView, poolOptions, preview);
-            ui.startupLoaded().run();
             return draft[0];
         } catch (RuntimeException error) {
             if (ui != null) ui.cleanup().run();
@@ -248,8 +243,7 @@ final class ServerConfigurationDraft {
         if (!allowSoftwareChange()) return;
         ServerSettingsDataController next;
         try {
-            next = hosted() ? host.createNewServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()))
-                    : host.createServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()));
+            next = host.createNewServerSettingsController(target.raw(), ServerSettingsRegistry.getInstance().snapshot(target.raw()));
         } catch (RuntimeException error) {
             failure = loadFailure(error);
             changed.run();
