@@ -241,6 +241,8 @@ if(-not $verified) {
 	return &result, nil
 }
 
+func preflightControllerHostBroker(string) error { return nil }
+
 func startControllerHostBroker(root string, selected *controllerSelection, java string, arguments []string, directory string) error {
 	defer controllerPhase("broker.start")()
 	previous, err := readControllerStartupReceipt(root)

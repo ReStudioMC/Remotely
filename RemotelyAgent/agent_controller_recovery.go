@@ -7,13 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
-
-func controllerLegacyRecoverySupported(original *controllerLegacyInspection) bool {
-	return original.Modern != nil && original.BuildID == "managed-process-controller-d968922bb4aba72e73c0" && original.Modern.ManifestSHA256 == "ee3f97321624ed3792b04d6d24be458c4fe6723a723c9d3cb3e26c510f9bd2ed"
-}
 
 func controllerLegacyRecoveryPending(root string) (bool, error) {
 	raw, err := readControllerBytes(filepath.Join(controllerLegacyEvidence(root), "legacy-retirement.json"), 65536)
@@ -27,86 +26,152 @@ func controllerLegacyRecoveryPending(root string) (bool, error) {
 	return header.Recovery && header.State == "RECOVERY_REQUESTED", nil
 }
 
-func controllerLegacyRecoveryReady(original *controllerLegacyInspection) error {
-	if !controllerLegacyRecoverySupported(original) { return errors.New("Original Controller Has No Qualified Recovery Handoff") }
-	state := filepath.Join(original.Layout.RuntimePath, "controller-state")
-	processes := filepath.Join(state, "processes")
-	if err := controllerPrivateRoot(processes); err != nil { return err }
-	entries, err := os.ReadDir(processes)
-	if err != nil { return err }
-	if len(entries) > 1024 { return errors.New("Original Process Recovery Inventory Is Too Large") }
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".json") { return &controllerLegacyPending{Detail: "Original Managed Processes Must Finish Stopping Before The Update"} }
+func recoverControllerLegacy(root, helperDigest string, original *controllerLegacyInspection, watch controllerProcessWatch, lock *controllerRuntimeLock, handoff func(func() error) error) error {
+	if original.Modern == nil {
+		return errors.New("Original Controller Has No Qualified Recovery Handoff")
 	}
-	raw, err := readControllerBytes(filepath.Join(state, "registry.json"), 16777216)
-	if err != nil { return err }
-	var registry struct {
-		Version int `json:"version"`
-		ServiceID string `json:"serviceId"`
-		Receipts map[string]struct {
-			ClientMutation *struct { State string `json:"state"` } `json:"clientMutation"`
-		} `json:"receipts"`
-	}
-	if err := json.Unmarshal(raw, &registry); err != nil { return err }
-	if registry.Version != 2 || registry.ServiceID != original.Modern.ServiceID || registry.Receipts == nil { return errors.New("Original Recovery Registry Identity Changed") }
-	for _, receipt := range registry.Receipts {
-		if receipt.ClientMutation != nil && receipt.ClientMutation.State != "SETTLED" && receipt.ClientMutation.State != "REJECTED" {
-			return &controllerLegacyPending{Detail: "Original Client Work Must Finish Before The Update"}
+	if watch != nil {
+		terminal, err := watch.terminal()
+		if err != nil {
+			return err
+		}
+		if !terminal {
+			return &controllerLegacyPending{Detail: "Original Recovery Requires A Stopped Controller. Finish Managed Work Before Stopping It And Retrying"}
 		}
 	}
-	return nil
+	gone, err := controllerOriginalProcessGone(original.Process)
+	if err != nil {
+		return err
+	}
+	if !gone {
+		return errors.New("Original Controller Is Still Running")
+	}
+	if err := lock.current(); err != nil {
+		return err
+	}
+	if err := parkStoppedController(root, helperDigest, &original.Layout, original.Modern, original.OperationID, handoff); err != nil {
+		return err
+	}
+	settled, _, err := readControllerRetirement(original.Layout.RuntimePath)
+	if err != nil {
+		return err
+	}
+	return verifyControllerModernSettlement(original, settled)
 }
 
-func recoverControllerLegacy(root, helperDigest string, original *controllerLegacyInspection, watch controllerProcessWatch, lock *controllerRuntimeLock, handoff func(func() error) error) error {
-	if !controllerLegacyRecoverySupported(original) { return errors.New("Original Controller Has No Qualified Recovery Handoff") }
-	if !controllerDigest(helperDigest) { return errors.New("Controller Recovery Release Identity Is Invalid") }
+func stoppedControllerDiscovery(root string, layout *controllerAccountLayout, selected *controllerSelection) (*controllerLegacyDiscovery, error) {
+	discovery, err := readControllerLegacyDiscovery(layout.RuntimePath)
+	if err != nil {
+		return nil, err
+	}
+	if discovery.Protocol != 7 || discovery.ServiceID != selected.ServiceID || discovery.Epoch != selected.Epoch ||
+		discovery.BuildID != selected.BuildID || discovery.LaunchID != selected.LaunchID {
+		return nil, errors.New("Stopped Controller Discovery Does Not Match Its Selected Owner")
+	}
+	idle, err := controllerActivationBrokerIdle(root, selected)
+	if err != nil {
+		return nil, err
+	}
+	if !idle {
+		return nil, errors.New("Original Controller Broker Is Not Proven Stopped")
+	}
+	if runtime.GOOS == "windows" {
+		start := discovery.ProcessStart
+		if start == "" {
+			path := filepath.Join(root, "broker-run.json")
+			if err := controllerSecretPath(path); err != nil {
+				return nil, err
+			}
+			raw, err := readControllerBytes(path, 8192)
+			if err != nil {
+				return nil, err
+			}
+			var prior struct {
+				SchemaVersion  int    `json:"schemaVersion"`
+				ManifestSHA256 string `json:"manifestSha256"`
+				LaunchID       string `json:"launchId"`
+				InstanceGUID   string `json:"instanceGuid"`
+				PID            int64  `json:"pid"`
+				Start          string `json:"start"`
+				Epoch          string `json:"epoch"`
+			}
+			if err := decodeControllerRecord(raw, &prior, []string{"schemaVersion", "manifestSha256", "launchId", "instanceGuid", "pid", "start", "epoch"}); err != nil {
+				return nil, err
+			}
+			if prior.SchemaVersion != 1 || prior.ManifestSHA256 != selected.ManifestSHA256 || prior.LaunchID != selected.LaunchID || prior.InstanceGUID == "" || prior.PID != discovery.PID || prior.Epoch != discovery.Epoch {
+				return nil, errors.New("Stopped Controller Process Evidence Does Not Match Its Broker")
+			}
+			start = prior.Start
+		}
+		ticks, err := strconv.ParseUint(start, 10, 64)
+		if err != nil || ticks == 0 || strconv.FormatUint(ticks, 10) != start {
+			return nil, errors.New("Stopped Controller Process Creation Identity Is Invalid")
+		}
+		gone, err := controllerOriginalProcessGone(controllerProcessIdentity{PID: discovery.PID, Start: start})
+		if err != nil {
+			return nil, err
+		}
+		if !gone {
+			return nil, errors.New("Original Controller Process Is Still Running")
+		}
+	} else {
+		pid := int(discovery.PID)
+		if int64(pid) != discovery.PID {
+			return nil, errors.New("Original Controller Process ID Is Invalid")
+		}
+		process, err := os.FindProcess(pid)
+		if err != nil {
+			return nil, err
+		}
+		defer process.Release()
+		err = process.Signal(syscall.Signal(0))
+		if err == nil {
+			return nil, errors.New("Recorded Controller PID Is Still Occupied")
+		}
+		if !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+			return nil, err
+		}
+	}
+	return discovery, nil
+}
+
+func parkStoppedController(root, helperDigest string, layout *controllerAccountLayout, active *controllerRetirement, operation string, handoff func(func() error) error) error {
+	if !controllerDigest(helperDigest) || !controllerActivationPattern.MatchString(operation) || active == nil || active.State != "ACTIVE" || !controllerRetirementChecksum(active) {
+		return errors.New("Original Controller Recovery Identity Is Invalid")
+	}
+	if err := controllerModernRegistry(layout.RuntimePath, active.ServiceID); err != nil {
+		return err
+	}
+	if err := controllerPrivateRoot(filepath.Join(layout.RuntimePath, "controller-state", "processes")); err != nil {
+		return err
+	}
 	release := filepath.Join(root, "releases", helperDigest)
 	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), helperDigest)
 	if err != nil { return err }
 	if err := verifyControllerRelease(release, manifest, raw); err != nil { return err }
-	java, _, _, err := controllerReleaseJava(release, manifest, nil, "", "", 0)
+	var selected *controllerSelection
+	if manifest.Payload.Format == "jar" {
+		selected, err = readControllerSelection(root)
+		if err != nil { return err }
+	}
+	java, _, _, err := controllerReleaseJava(release, manifest, selected, "", "", 0)
 	if err != nil { return err }
 	environment, err := controllerHostEnvironment(java)
 	if err != nil { return err }
 	if libraries := controllerJavaLibraryPath(root, java); libraries != "" { environment = append(environment, "LD_LIBRARY_PATH="+libraries) }
-	if watch != nil {
-		terminal, err := watch.terminal()
-		if err != nil { return err }
-		if !terminal {
-			if err := watch.current(); err != nil { return err }
-			if err := lock.current(); err != nil { return err }
-			if err := controllerLegacyRecoveryReady(original); err != nil { return err }
-			active, _, err := readControllerRetirement(original.Layout.RuntimePath)
-			if err != nil { return err }
-			if !sameControllerModernActivation(original.Modern, active) { return errors.New("Original Recovery Activation Changed") }
-			if err := watch.terminate(); err != nil { return err }
-			deadline := time.Now().Add(10*time.Second)
-			for {
-				ended, err := watch.terminal()
-				if err != nil { return err }
-				if ended { break }
-				if time.Now().After(deadline) { return errors.New("Original Controller Exit Is Still Pending") }
-				time.Sleep(25*time.Millisecond)
-			}
-		}
-	}
-	gone, err := controllerOriginalProcessGone(original.Process)
-	if err != nil { return err }
-	if !gone { return errors.New("Original Controller Is Still Running") }
-	if err := lock.current(); err != nil { return err }
 	launch, err := controllerUUID()
 	if err != nil { return err }
-	arguments := controllerArguments(release, &original.Layout, manifest, launch)
-	arguments = append(arguments[:len(arguments)-1], "--park-recovery", original.Layout.RuntimePath, original.Modern.RecordSHA256, original.OperationID)
+	arguments := controllerArguments(release, layout, manifest, launch)
+	arguments = append(arguments[:len(arguments)-1], "--park-recovery", layout.RuntimePath, active.RecordSHA256, operation)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, java, arguments...)
-	command.Dir = original.Layout.RuntimePath
+	command.Dir = layout.RuntimePath
 	command.Env = environment
 	var output controllerOutput
 	command.Stdout = &output
 	command.Stderr = &output
-	if err := handoff(func() error {
+	return handoff(func() error {
 		if err := command.Run(); err != nil {
 			if ctx.Err() != nil { return errors.New("Controller Recovery Timed Out") }
 			detail := err.Error()
@@ -120,8 +185,5 @@ func recoverControllerLegacy(root, helperDigest string, original *controllerLega
 			return errors.New("Controller Recovery Failed: " + detail)
 		}
 		return nil
-	}); err != nil { return err }
-	settled, _, err := readControllerRetirement(original.Layout.RuntimePath)
-	if err != nil { return err }
-	return verifyControllerModernSettlement(original, settled)
+	})
 }

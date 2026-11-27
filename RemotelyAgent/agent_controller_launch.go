@@ -87,11 +87,20 @@ func cmdControllerLaunch(args []string) {
 	javaPath := flags.String("java", "", "Explicit existing Java executable")
 	javaDigest := flags.String("java-sha256", "", "Explicit existing Java SHA-256")
 	javaBytes := flags.Int64("java-bytes", 0, "Explicit existing Java bytes")
+	resume := flags.String("resume-selected", "", "Resume The Committed Launch Identity")
 	if err := flags.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	result, err := launchInstalledController(*digest, *javaPath, *javaDigest, *javaBytes)
+	var result map[string]string
+	var err error
+	if *resume == "" {
+		result, err = launchInstalledController(*digest, *javaPath, *javaDigest, *javaBytes)
+	} else if !controllerActivationPattern.MatchString(*resume) || *javaPath != "" || *javaDigest != "" || *javaBytes != 0 {
+		err = errors.New("Committed Controller Resume Identity Is Invalid")
+	} else {
+		result, err = launchControllerSelection(*digest, "", "", 0, *resume)
+	}
 	if err != nil {
 		var unavailable *controllerHostUnavailable
 		if errors.As(err, &unavailable) {
@@ -107,29 +116,25 @@ func cmdControllerLaunch(args []string) {
 	}
 }
 
-type controllerOwnerResume struct{ Selection controllerSelection }
+type controllerActiveOwner struct {
+	Selection controllerSelection
+	Ready     map[string]string
+}
 
-func (resume *controllerOwnerResume) Error() string {
-	return "Previous Controller Must Resume Before Its Effects Can Retire"
+func (owner *controllerActiveOwner) Error() string {
+	return "Existing Controller Must Retire Before Another Release Can Be Selected"
 }
 
 func launchInstalledController(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
 	defer controllerPhase("launch.total")()
 	result, err := launchControllerRelease(digest, selectedJava, selectedJavaDigest, selectedJavaBytes)
-	var resume *controllerOwnerResume
-	if !errors.As(err, &resume) {
+	var owner *controllerActiveOwner
+	if !errors.As(err, &owner) {
 		return result, err
 	}
-	previous := resume.Selection
-	ready, err := launchControllerRelease(previous.ManifestSHA256, previous.JavaPath, previous.JavaSHA256, previous.JavaBytes)
-	if err != nil {
-		return nil, fmt.Errorf("Previous Controller Could Not Resume For Retirement: %w", err)
-	}
-	if ready["state"] != "READY" {
-		return ready, nil
-	}
-	if ready["serviceId"] != previous.ServiceID || ready["buildId"] != previous.BuildID || ready["epoch"] == "" {
-		return nil, errors.New("Resumed Controller Identity Changed Before Retirement")
+	previous, ready := owner.Selection, owner.Ready
+	if ready["state"] != "READY" || ready["serviceId"] != previous.ServiceID || ready["buildId"] != previous.BuildID || ready["epoch"] == "" {
+		return nil, errors.New("Existing Controller Identity Changed Before Retirement")
 	}
 	inspected, err := controllerLegacyAction("inspect", digest, "", 0, "")
 	if err != nil {
@@ -162,7 +167,11 @@ func launchInstalledController(digest, selectedJava, selectedJavaDigest string, 
 }
 
 func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
-	result, err := launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes)
+	return launchControllerSelection(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, "")
+}
+
+func launchControllerSelection(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string) (map[string]string, error) {
+	result, err := launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume)
 	var missing *controllerJavaRequired
 	if !errors.As(err, &missing) {
 		return result, err
@@ -170,10 +179,10 @@ func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, se
 	if err := missing.provision(); err != nil {
 		return nil, err
 	}
-	return launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes)
+	return launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume)
 }
 
-func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
+func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string) (map[string]string, error) {
 	if !controllerDigest(digest) {
 		return nil, errors.New("Installed Controller Identity Is Required")
 	}
@@ -190,7 +199,7 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	}
 	locked := controllerPhase("launch.lock")
 	defer locked()
-	accountUnlock, err := controllerAccountLock(account)
+	accountUnlock, unlock, err := lockControllerInstallation(account, root)
 	if err != nil {
 		return nil, err
 	}
@@ -200,12 +209,35 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 			accountUnlock()
 		}
 	}()
-	unlock, err := controllerFileLock(filepath.Join(root, "install.lock"))
-	if err != nil {
-		return nil, err
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	handoffRecovery := func(work func() error) error {
+		unlock()
+		unlock = nil
+		accountUnlock()
+		accountHeld = false
+		result := work()
+		var lockErr error
+		accountUnlock, unlock, lockErr = lockControllerInstallation(account, root)
+		if lockErr != nil {
+			return lockErr
+		}
+		accountHeld = true
+		return result
 	}
-	defer unlock()
 	locked()
+	if resume != "" {
+		selected, err := readControllerSelection(root)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireControllerResumeSelection(selected, digest, resume); err != nil {
+			return nil, err
+		}
+	}
 	if err := recoverControllerPublications(root, account, func() {
 		accountUnlock()
 		accountHeld = false
@@ -220,9 +252,6 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	retirement, err := readControllerLegacyRetirement(root)
 	if err != nil {
 		return nil, err
-	}
-	if retirement != nil && retirement.State != "TERMINAL" {
-		return nil, errors.New("Original Owner Retirement Requires Recovery Before Controller Launch")
 	}
 	release := filepath.Join(root, "releases", digest)
 	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), digest)
@@ -247,13 +276,84 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	if err != nil {
 		return nil, err
 	}
+	if err := requireControllerResumeSelection(selected, digest, resume); err != nil {
+		return nil, err
+	}
+	if err := preflightControllerHostBroker(account.Home); err != nil {
+		return nil, err
+	}
+	if retirement != nil && retirement.State != "TERMINAL" {
+		original := &retirement.Original
+		if original.Modern == nil || original.Layout != *layout || selected == nil || original.Modern.ServiceID != selected.ServiceID ||
+			original.Modern.ManifestSHA256 != selected.ManifestSHA256 || original.Modern.Epoch != selected.Epoch {
+			return nil, errors.New("Original Owner Retirement Requires Recovery Before Controller Launch")
+		}
+		preparedHandoff := func(work func() error) error {
+			if err := handoffRecovery(work); err != nil {
+				return err
+			}
+			current, err := readControllerSelection(root)
+			if err != nil {
+				return err
+			}
+			currentLayout, err := readControllerAccountLayout(root)
+			if err != nil {
+				return err
+			}
+			retained, err := readControllerLegacyRetirement(root)
+			if err != nil {
+				return err
+			}
+			if retained == nil || retained.State != "RECOVERY_REQUESTED" || !reflect.DeepEqual(retained.Original, *original) ||
+				!reflect.DeepEqual(current, selected) || *currentLayout != *layout {
+				return errors.New("Stopped Controller Recovery Authority Changed During Handoff")
+			}
+			return nil
+		}
+		if err := retireControllerLegacy(root, original.ManifestSHA256, account, original, 0, retirement, true, preparedHandoff); err != nil {
+			var pending *controllerLegacyPending
+			if errors.As(err, &pending) {
+				return map[string]string{"state": "UPDATE_PENDING", "detail": pending.Detail}, nil
+			}
+			return nil, err
+		}
+		current, err := readControllerSelection(root)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(current, selected) {
+			return nil, errors.New("Stopped Controller Selection Changed During Retirement")
+		}
+	}
+	if resume != "" {
+		pending, _, err := readControllerActivation(root)
+		if err != nil {
+			return nil, err
+		}
+		if pending != nil && !sameControllerActivationSelection(pending.Next, selected) {
+			return nil, errors.New("Another Controller Selection Requires Recovery")
+		}
+	}
 	javaChosen := controllerPhase("launch.java")
 	defer javaChosen()
+	if selected.claims() && selectedJava != "" && (selected.JavaPath != selectedJava || selected.JavaSHA256 != selectedJavaDigest || selected.JavaBytes != selectedJavaBytes) {
+		return nil, errors.New("Claim-Capable Controller Java Must Match The Committed Selection")
+	}
 	java, javaDigest, javaBytes, err := controllerReleaseJava(release, manifest, selected, selectedJava, selectedJavaDigest, selectedJavaBytes)
 	if err != nil {
 		return nil, err
 	}
+	if selected.claims() && (selected.JavaPath != java || selected.JavaSHA256 != javaDigest || selected.JavaBytes != javaBytes) {
+		return nil, errors.New("Claim-Capable Controller Java Must Match The Committed Selection")
+	}
 	javaChosen()
+	superseded := false
+	if runtime.GOOS == "linux" && retirement == nil && resume == "" && (selected == nil || selected.ManifestSHA256 != digest) {
+		superseded, err = supersedeControllerActivation(root, runtimeDir, account.Home, digest, selected)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if result, handled, err := resumeControllerActivation(root, layout, selected, func() {
 		if accountHeld {
 			accountUnlock()
@@ -272,13 +372,16 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 				return nil, errors.New("Resumed Controller Selection Is Missing")
 			}
 			if current.ManifestSHA256 != digest || current.JavaPath != java || current.JavaSHA256 != javaDigest || current.JavaBytes != javaBytes {
-				return nil, &controllerOwnerResume{Selection: *current}
+				return nil, &controllerActiveOwner{Selection: *current, Ready: result}
 			}
 		}
 		return result, nil
 	}
 	selected, err = readControllerSelection(root)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireControllerResumeSelection(selected, digest, resume); err != nil {
 		return nil, err
 	}
 	oldEpoch := ""
@@ -293,6 +396,9 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 			}
 			if selected.JavaPath != java || selected.JavaSHA256 != javaDigest || selected.JavaBytes != javaBytes {
 				return nil, errors.New("Active Controller Must Drain And Shut Down Before Changing Java")
+			}
+			if err := requireControllerActiveSelection(runtimeDir, selected, discovery, info); err != nil {
+				return nil, err
 			}
 			selected.ServiceID = info.ServiceID
 			selected.Epoch = info.Epoch
@@ -329,6 +435,9 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	if err != nil {
 		return nil, err
 	}
+	if err := requireControllerResumeSelection(selected, digest, resume); err != nil {
+		return nil, err
+	}
 	if selected != nil && (selected.ManifestSHA256 != digest || selected.JavaPath != java || selected.JavaSHA256 != javaDigest || selected.JavaBytes != javaBytes) {
 		unstarted := false
 		if selected.ServiceID == "" && selected.Epoch == "" && oldEpoch == "" {
@@ -350,34 +459,93 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 					return nil, readErr
 				}
 				if active != nil && active.State == "ACTIVE" && active.ServiceID != "" && active.ServiceID == selected.ServiceID && active.Epoch != "" && active.Epoch == selected.Epoch && (oldEpoch == "" || active.Epoch == oldEpoch) && active.BuildID == selected.BuildID && active.ReleaseID == selected.ReleaseID && active.ManifestSHA256 == selected.ManifestSHA256 && active.OperationID == "" {
-					return nil, &controllerOwnerResume{Selection: *selected}
+					lockPath := filepath.Join(runtimeDir, "service.lock")
+					lockIdentity, err := controllerFileIdentity(lockPath)
+					if err != nil {
+						return nil, err
+					}
+					discovery, err := stoppedControllerDiscovery(root, layout, selected)
+					if err != nil {
+						return nil, err
+					}
+					operation, err := controllerUUID()
+					if err != nil {
+						return nil, err
+					}
+					ownerUnlock()
+					ownerHeld = false
+					if err := parkStoppedController(root, digest, layout, active, operation, handoffRecovery); err != nil {
+						return nil, err
+					}
+					ownerUnlock, err = controllerFileLockWait(lockPath, false)
+					if err != nil {
+						return nil, err
+					}
+					ownerHeld = true
+					current, err := readControllerSelection(root)
+					if err != nil {
+						return nil, err
+					}
+					currentLayout, err := readControllerAccountLayout(root)
+					if err != nil {
+						return nil, err
+					}
+					currentLock, err := controllerFileIdentity(lockPath)
+					if err != nil {
+						return nil, err
+					}
+					currentDiscovery, err := stoppedControllerDiscovery(root, layout, selected)
+					if err != nil {
+						return nil, err
+					}
+					if !reflect.DeepEqual(current, selected) || *currentLayout != *layout || currentLock != lockIdentity || discovery.SHA256 != currentDiscovery.SHA256 {
+						return nil, errors.New("Stopped Controller Identity Changed During Retirement")
+					}
+					settled, _, err := readControllerRetirement(runtimeDir)
+					if err != nil {
+						return nil, err
+					}
+					original := &controllerLegacyInspection{Modern: active, Epoch: active.Epoch, BuildID: active.BuildID, OperationID: operation}
+					if err := verifyControllerModernSettlement(original, settled); err != nil {
+						return nil, err
+					}
+				} else {
+					return nil, err
 				}
-				return nil, err
 			}
 		}
 	}
 	adoptedServiceID := ""
 	if selected == nil {
-		adoptedServiceID, err = controllerAdoptRuntime(root, runtimeDir)
+		if superseded {
+			err = controllerRuntimeWithoutOwner(runtimeDir, true)
+		} else {
+			adoptedServiceID, err = controllerAdoptRuntime(root, runtimeDir)
+		}
 		if err != nil {
 			return nil, err
 		}
 	}
-	retirementStamp, err := controllerRetirementStamp(runtimeDir)
+	retired, retirementStamp, err := readControllerRetirement(runtimeDir)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireControllerRetirementFloor(selected, retired); err != nil {
 		return nil, err
 	}
 	previous := ""
 	serviceID := adoptedServiceID
+	schema := 1
 	if selected != nil {
 		previous = selected.ManifestSHA256
 		serviceID = selected.ServiceID
+		schema = selected.SchemaVersion
 	}
 	launchID, err := controllerUUID()
 	if err != nil {
 		return nil, err
 	}
-	next := controllerSelection{LaunchID: launchID, SchemaVersion: 1, ManifestSHA256: digest, ReleaseID: manifest.ReleaseID, BuildID: manifest.BuildID, ServiceID: serviceID, Previous: previous, CommittedAt: controllerNow(), JavaPath: java, JavaSHA256: javaDigest, JavaBytes: javaBytes}
+	next := controllerSelection{LaunchID: launchID, SchemaVersion: schema, ManifestSHA256: digest, ReleaseID: manifest.ReleaseID, BuildID: manifest.BuildID, ServiceID: serviceID, Previous: previous, CommittedAt: controllerNow(), JavaPath: java, JavaSHA256: javaDigest, JavaBytes: javaBytes}
 	next.Storage, err = controllerSelectionStorage(root, java, release, layout)
 	if err != nil {
 		return nil, err
@@ -385,6 +553,9 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	next.JavaMode = "EXISTING"
 	if strings.HasPrefix(java, filepath.Join(root, "runtimes")+string(os.PathSeparator)) {
 		next.JavaMode = "PRIVATE"
+	}
+	if err := requireControllerSelectionFloor(selected, &next); err != nil {
+		return nil, err
 	}
 	lockIdentity, err := controllerFileIdentity(filepath.Join(runtimeDir, "service.lock"))
 	if err != nil {
@@ -421,8 +592,15 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 	accountUnlock()
 	accountHeld = false
 	if err := startControllerHostBroker(root, &next, java, arguments, release); err != nil {
-		if rollbackErr := rollbackControllerActivation(root, runtimeDir, selected, &next, retirementStamp); rollbackErr != nil {
-			detail := controllerBrokerFailure(err).Error() + ". " + rollbackErr.Error()
+		var rollbackErr error
+		if !superseded {
+			rollbackErr = rollbackControllerActivation(root, runtimeDir, selected, &next, retirementStamp)
+		}
+		if superseded || rollbackErr != nil {
+			detail := controllerBrokerFailure(err).Error()
+			if rollbackErr != nil {
+				detail += ". " + rollbackErr.Error()
+			}
 			pending.Error = detail
 			if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
 				return nil, err
@@ -452,11 +630,21 @@ func launchControllerReleaseLocked(digest, selectedJava, selectedJavaDigest stri
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	pending.Error = "Controller Readiness Is Unconfirmed"
+	pending.Error = controllerReadinessFailure(root, runtimeDir)
 	if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
 		return nil, err
 	}
 	return controllerActivationPending(pending.Next, "SELECTED", pending.Error), nil
+}
+
+func requireControllerResumeSelection(selected *controllerSelection, digest, launchID string) error {
+	if launchID != "" && (selected == nil || selected.ManifestSHA256 != digest || selected.LaunchID != launchID) {
+		return errors.New("Committed Controller Selection Changed Before Restart")
+	}
+	if selected.claims() && selected.ManifestSHA256 != digest {
+		return errors.New("Controller Release Is Outside The Committed Claim-Capable Selection")
+	}
+	return nil
 }
 
 func recoverControllerSelection(root, runtimeDir string, selected *controllerSelection, oldEpoch string) (*controllerSelection, error) {
@@ -533,6 +721,12 @@ func controllerPreviousSelection(raw []byte, selected *controllerSelection, rece
 	}
 	if journal.Previous.ServiceID != selected.ServiceID {
 		return nil, errors.New("Interrupted Controller Service Identity Changed")
+	}
+	if err := requireControllerRetirementFloor(journal.Previous, receipt); err != nil {
+		return nil, err
+	}
+	if err := requireControllerSelectionFloor(selected, journal.Previous); err != nil {
+		return nil, err
 	}
 	return journal.Previous, nil
 }
@@ -677,45 +871,169 @@ func cmdControllerDiscover(args []string) {
 		fmt.Fprintln(os.Stderr, "Controller Discovery Does Not Accept Paths")
 		os.Exit(2)
 	}
-	root, err := controllerInstallRoot()
+	result, err := discoverController()
 	if err != nil {
+		var unavailable *controllerHostUnavailable
+		if !errors.As(err, &unavailable) {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		result = map[string]any{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail}
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func discoverController() (map[string]any, error) {
+	root, err := controllerInstallRoot()
+	if err != nil {
+		return nil, err
 	}
 	runtimeDir, err := controllerRuntimeDirectory(root)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		if runtime.GOOS == "linux" && errors.Is(err, os.ErrNotExist) {
+			return discoverUnstartedController(root)
+		}
+		return nil, err
 	}
 	discovery, err := readControllerDiscovery(runtimeDir)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		if runtime.GOOS == "linux" && errors.Is(err, os.ErrNotExist) {
+			return discoverUnstartedController(root)
+		}
+		return nil, err
 	}
-	if _, err := inspectInstalledController(discovery); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	info, err := inspectInstalledController(discovery)
+	if err != nil {
+		return nil, err
 	}
 	selected, err := readControllerSelection(root)
 	if err != nil || selected == nil {
-		fmt.Fprintln(os.Stderr, "Controller Selection Requires Recovery")
-		os.Exit(1)
+		return nil, errors.New("Controller Selection Requires Recovery")
+	}
+	if err := requireControllerActiveSelection(runtimeDir, selected, discovery, info); err != nil {
+		return nil, err
 	}
 	broker, err := confirmControllerBroker(root, selected, discovery)
 	if err != nil {
-		var unavailable *controllerHostUnavailable
-		if errors.As(err, &unavailable) {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail})
-			return
+		return nil, err
+	}
+	return map[string]any{"state": "READY", "lifetime": "SSH_INDEPENDENT", "broker": broker, "port": discovery.Port, "streamPort": discovery.StreamPort, "token": discovery.Token, "serviceId": discovery.ServiceID, "epoch": discovery.Epoch, "build": discovery.Build, "protocol": discovery.Protocol}, nil
+}
+
+func discoverUnstartedController(root string) (map[string]any, error) {
+	recovery := errors.New("Controller Discovery Is Missing. Preserve Existing Controller Recovery Evidence")
+	account, err := controllerAccount()
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := controllerAccountLock(account)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if root != filepath.Join(account.LocatorDirectory, "installation") {
+		return nil, recovery
+	}
+	selected, err := readControllerSelection(root)
+	if err != nil {
+		return nil, err
+	}
+	if selected != nil {
+		return nil, recovery
+	}
+	_, activation, err := readControllerActivation(root)
+	if err != nil {
+		return nil, err
+	}
+	if len(activation) != 0 {
+		var record controllerActivation
+		if err := json.Unmarshal(activation, &record); err != nil || record.State != "ROLLED_BACK" || record.Previous != nil {
+			return nil, recovery
 		}
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
 	}
-	response := map[string]any{"state": "READY", "lifetime": "SSH_INDEPENDENT", "broker": broker, "port": discovery.Port, "streamPort": discovery.StreamPort, "token": discovery.Token, "serviceId": discovery.ServiceID, "epoch": discovery.Epoch, "build": discovery.Build, "protocol": discovery.Protocol}
-	if err := json.NewEncoder(os.Stdout).Encode(response); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	legacy := controllerLegacyEvidence(root)
+	for _, path := range []string{filepath.Join(root, "startup.json"), filepath.Join(legacy, "legacy-inspection.json"), filepath.Join(legacy, "legacy-retirement.json")} {
+		if _, err := os.Lstat(path); err == nil {
+			return nil, recovery
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
+	claim, err := readControllerLayoutClaim(root)
+	if err != nil {
+		return nil, err
+	}
+	var runtimes []string
+	allowMissing := false
+	if _, err := os.Lstat(filepath.Join(account.LocatorDirectory, "layout.json")); errors.Is(err, os.ErrNotExist) {
+		if claim != nil || len(activation) != 0 {
+			return nil, recovery
+		}
+		runtimes, err = controllerKnownRuntimes(account)
+		if err != nil {
+			return nil, err
+		}
+		allowMissing = true
+	} else if err != nil {
+		return nil, err
+	} else {
+		layout, err := readControllerAccountLayout(root)
+		if err != nil {
+			return nil, fmt.Errorf("Controller Account Layout Requires Recovery: %w", err)
+		}
+		if claim != nil && (claim.Layout != *layout || len(claim.ObservedProcesses) != 0) {
+			return nil, recovery
+		}
+		runtimes = []string{layout.RuntimePath}
+	}
+	for _, runtimeDir := range runtimes {
+		if err := requireControllerUnclaimedRuntime(runtimeDir, allowMissing); err != nil {
+			return nil, fmt.Errorf("Controller Runtime Requires Recovery: %w", err)
+		}
+	}
+	if err := preflightControllerHostBroker(account.Home); err != nil {
+		return nil, err
+	}
+	idle, err := controllerActivationBrokerIdle(root, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !idle {
+		return nil, errors.New("Controller Discovery Is Missing And The User Service Could Not Be Ruled Out")
+	}
+	return map[string]any{"state": "SETUP_PENDING"}, nil
+}
+
+func requireControllerUnclaimedRuntime(runtimeDir string, allowMissing bool) error {
+	if _, err := os.Lstat(runtimeDir); allowMissing && errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := controllerSecurePath(runtimeDir, true); err != nil {
+		return err
+	}
+	path := filepath.Join(runtimeDir, "service.lock")
+	if _, err := os.Lstat(path); err == nil {
+		identity, err := controllerFileIdentity(path)
+		if err != nil {
+			return err
+		}
+		lock, err := retainControllerRuntimeLock(path, identity)
+		if err != nil {
+			return err
+		}
+		defer lock.close()
+		if err := lock.acquire(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return controllerEmptyRuntime(runtimeDir)
 }
 
 func controllerJavaLibraryPath(root, java string) string {
@@ -794,10 +1112,60 @@ func parseControllerSelection(raw []byte) (*controllerSelection, error) {
 			roles[storage.Role] = true
 		}
 	}
-	if selected.SchemaVersion != 1 || !controllerDigest(selected.ManifestSHA256) || !controllerToken(selected.ReleaseID) || !controllerToken(selected.BuildID) {
+	if selected.SchemaVersion != 1 && !selected.claims() || !controllerDigest(selected.ManifestSHA256) || !controllerToken(selected.ReleaseID) || !controllerToken(selected.BuildID) || selected.claims() && !controllerActivationPattern.MatchString(selected.ServiceID) {
 		return nil, errors.New("Installed Controller Selection Is Invalid")
 	}
 	return &selected, nil
+}
+
+const controllerClaimSelection = 3
+const controllerClaimRetirement = 3
+
+func (selected *controllerSelection) claims() bool {
+	return selected != nil && selected.SchemaVersion == controllerClaimSelection
+}
+
+func requireControllerSelectionFloor(current, next *controllerSelection) error {
+	if !current.claims() && !next.claims() {
+		return nil
+	}
+	if !current.claims() || !next.claims() || current.ServiceID != next.ServiceID || current.ManifestSHA256 != next.ManifestSHA256 ||
+		current.ReleaseID != next.ReleaseID || current.BuildID != next.BuildID || current.JavaPath != next.JavaPath ||
+		current.JavaSHA256 != next.JavaSHA256 || current.JavaBytes != next.JavaBytes || current.JavaMode != next.JavaMode ||
+		!reflect.DeepEqual(current.Storage, next.Storage) {
+		return errors.New("Controller Selection Is Outside The Committed Claim-Capable Owner")
+	}
+	return nil
+}
+
+func requireControllerRetirementFloor(selected *controllerSelection, receipt *controllerRetirement) error {
+	if !selected.claims() {
+		if receipt != nil && receipt.SchemaVersion == controllerClaimRetirement {
+			return errors.New("Claim-Capable Controller Runtime Requires Its Committed Selection")
+		}
+		return nil
+	}
+	if receipt == nil || receipt.ManifestSHA256 != selected.ManifestSHA256 || receipt.ServiceID != selected.ServiceID ||
+		receipt.BuildID != selected.BuildID || receipt.ReleaseID != selected.ReleaseID {
+		return errors.New("Claim-Capable Controller Retirement Does Not Match Its Committed Selection")
+	}
+	return nil
+}
+
+func requireControllerActiveSelection(runtimeDir string, selected *controllerSelection, discovery *controllerDiscovery, info *controllerRemoteInfo) error {
+	receipt, _, err := readControllerRetirement(runtimeDir)
+	if err != nil {
+		return err
+	}
+	if err := requireControllerRetirementFloor(selected, receipt); err != nil {
+		return err
+	}
+	if selected.claims() && (receipt.SchemaVersion != controllerClaimRetirement || receipt.State != "ACTIVE" ||
+		receipt.Epoch != info.Epoch || info.ServiceID != selected.ServiceID || info.Build != selected.BuildID ||
+		discovery.LaunchID != selected.LaunchID) {
+		return errors.New("Claim-Capable Controller Has No Matching Active Owner Receipt")
+	}
+	return nil
 }
 
 type controllerPublication struct {
@@ -1099,7 +1467,7 @@ func verifyControllerParkedRecovery(runtimeDir string, receipt *controllerRetire
 }
 
 func controllerRetirementChecksum(receipt *controllerRetirement) bool {
-	if receipt == nil || receipt.SchemaVersion != 2 || !controllerActivationPattern.MatchString(receipt.ActivationID) || !controllerDigest(receipt.RecordSHA256) {
+	if receipt == nil || receipt.SchemaVersion != 2 && receipt.SchemaVersion != controllerClaimRetirement || !controllerActivationPattern.MatchString(receipt.ActivationID) || !controllerDigest(receipt.RecordSHA256) {
 		return false
 	}
 	identity := []string{strconv.Itoa(receipt.SchemaVersion), receipt.ActivationID, receipt.ServiceID, receipt.Epoch, receipt.BuildID, receipt.ReleaseID, receipt.ManifestSHA256, receipt.OperationID, receipt.State, strconv.Itoa(receipt.PendingEffects), strconv.FormatBool(receipt.RecoveryRequired)}
@@ -1273,12 +1641,25 @@ func rollbackControllerActivation(root, runtimeDir string, previous, next *contr
 		return err
 	}
 	defer unlock()
-	pending, _, err := readControllerActivation(root)
+	return rollbackControllerActivationLocked(root, runtimeDir, previous, next, expectedRetirement, nil, nil, "")
+}
+
+func rollbackControllerActivationLocked(root, runtimeDir string, previous, next *controllerSelection, expectedRetirement string, superseded *controllerActivation, expected []byte, home string) error {
+	pending, raw, err := readControllerActivation(root)
 	if err != nil {
 		return err
 	}
+	if superseded != nil {
+		if !bytes.Equal(raw, expected) {
+			return errors.New("Controller Activation Changed Before Replacement")
+		}
+		pending = superseded
+	}
 	if pending == nil || !reflect.DeepEqual(pending.Next, next) || !reflect.DeepEqual(pending.Previous, previous) {
 		return errors.New("Controller Activation Changed Before Rollback")
+	}
+	if err := requireControllerSelectionFloor(next, previous); err != nil {
+		return err
 	}
 	identity, err := controllerFileIdentity(filepath.Join(runtimeDir, "service.lock"))
 	if err != nil {
@@ -1287,11 +1668,24 @@ func rollbackControllerActivation(root, runtimeDir string, previous, next *contr
 	if pending.LockIdentity == "" || pending.LockIdentity != identity {
 		return errors.New("Controller Activation Runtime Lock Changed Before Rollback")
 	}
-	idle, err := controllerActivationBrokerIdle(root, next)
+	if superseded != nil {
+		if err := controllerRuntimeWithoutOwner(runtimeDir, true); err != nil {
+			return err
+		}
+	}
+	var idle bool
+	if superseded == nil {
+		idle, err = controllerActivationBrokerIdle(root, next)
+	} else {
+		idle, err = controllerUnenrolledBrokerIdle(root, home, next)
+	}
 	if err != nil {
 		return err
 	}
 	if !idle {
+		if superseded != nil {
+			return errors.New("Stop The Existing Controller User Service Before Replacing This Build. On The SSH Host, Run systemctl --user stop " + controllerStartupName(root) + ".service")
+		}
 		return errors.New("Controller Broker Start May Still Complete. Preserve Its Activation")
 	}
 	if expectedRetirement != "ABSENT" && !strings.HasPrefix(expectedRetirement, "SETTLED:") && !strings.HasPrefix(expectedRetirement, "PARKED:") {
@@ -1300,16 +1694,30 @@ func rollbackControllerActivation(root, runtimeDir string, previous, next *contr
 	if expectedRetirement == "ABSENT" && previous != nil {
 		return errors.New("Previous Controller Retirement Is Missing. Preserve Owner Recovery")
 	}
-	stamp, err := controllerRetirementStamp(runtimeDir)
+	retired, stamp, err := readControllerRetirement(runtimeDir)
 	if err != nil || stamp != expectedRetirement {
 		return errors.New("Controller Activation May Have Admitted Effects. Preserve Owner Recovery")
+	}
+	if err := requireControllerRetirementFloor(previous, retired); err != nil {
+		return err
 	}
 	current, err := readControllerSelection(root)
 	if err != nil {
 		return err
 	}
+	if superseded != nil && pending.State == "ROLLED_BACK" && current == nil {
+		return nil
+	}
 	if current == nil || !reflect.DeepEqual(current, next) {
 		return errors.New("Controller Selection Changed Before Rollback")
+	}
+	if superseded != nil && pending.State != "ROLLED_BACK" {
+		if err := retainControllerActivation(root, raw); err != nil {
+			return err
+		}
+		if err := writeControllerJSON(root, "activation.pending.json", map[string]any{"schemaVersion": 1, "state": "ROLLED_BACK", "previous": previous, "next": next, "lockIdentity": identity}); err != nil {
+			return err
+		}
 	}
 	if previous == nil {
 		if err := os.Remove(filepath.Join(root, "selected.json")); err != nil {
@@ -1321,6 +1729,9 @@ func rollbackControllerActivation(root, runtimeDir string, previous, next *contr
 	} else if err := writeControllerJSON(root, "selected.json", previous); err != nil {
 		return err
 	}
+	if superseded != nil {
+		return nil
+	}
 	return writeControllerJSON(root, "activation.pending.json", map[string]any{"schemaVersion": 1, "state": "ROLLED_BACK", "previous": previous, "next": next})
 }
 
@@ -1330,6 +1741,10 @@ func controllerRetirementStamp(runtimeDir string) (string, error) {
 }
 
 func controllerEmptyRuntime(runtimeDir string) error {
+	return controllerRuntimeWithoutOwner(runtimeDir, false)
+}
+
+func controllerRuntimeWithoutOwner(runtimeDir string, allowLaunchLog bool) error {
 	entries, err := os.ReadDir(runtimeDir)
 	if err != nil {
 		return err
@@ -1339,6 +1754,12 @@ func controllerEmptyRuntime(runtimeDir string) error {
 			continue
 		}
 		if entry.Name() == "controller-launch.log" {
+			if allowLaunchLog {
+				if err := controllerSecretPath(controllerBrokerLog(runtimeDir)); err != nil {
+					return err
+				}
+				continue
+			}
 			info, err := entry.Info()
 			if err != nil {
 				return err

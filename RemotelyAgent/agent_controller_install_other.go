@@ -16,6 +16,7 @@ func cmdControllerInstall(args []string) { unavailableControllerInstall() }
 func cmdControllerPlan(args []string) { unavailableControllerInstall() }
 func cmdControllerJava(args []string) { unavailableControllerInstall() }
 func cmdControllerLaunch(args []string) { unavailableControllerInstall() }
+func cmdControllerUpdate(args []string) { unavailableControllerInstall() }
 func cmdControllerDiscover(args []string) { unavailableControllerInstall() }
 func cmdControllerStartup(args []string) { unavailableControllerInstall() }
 

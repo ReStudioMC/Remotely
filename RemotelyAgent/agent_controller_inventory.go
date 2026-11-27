@@ -249,6 +249,9 @@ func controllerAdoptRuntime(root, runtimeDir string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if err := requireControllerRetirementFloor(nil, receipt); err != nil {
+			return "", err
+		}
 		if receipt == nil || receipt.State != "SETTLED" && receipt.State != "PARKED" || receipt.ServiceID != serviceID || receipt.OperationID == "" || receipt.Epoch == "" {
 			return "", errors.New("Existing Modern Controller Requires Its Original Settled Retirement And Registry Identity")
 		}

@@ -60,6 +60,7 @@ func configureControllerStartup() error {
 	info, err := inspectInstalledController(discovery)
 	if err != nil { return err }
 	if info.ServiceID != selection.ServiceID || info.Build != selection.BuildID { return errors.New("Controller Startup Identity Changed") }
+	if err := requireControllerActiveSelection(layout.RuntimePath, selection, discovery, info); err != nil { return err }
 	var workspaces []struct {
 		Removing bool `json:"removing"`
 		Features []struct { Owner string `json:"owner"`; Ready string `json:"ready"` } `json:"features"`
@@ -124,13 +125,25 @@ func writeControllerStartupFile(path string, contents []byte, previous *controll
 }
 
 func controllerCreateStartupParents(path string) error {
-	parent := filepath.Dir(path)
-	if info, err := os.Lstat(parent); err == nil {
-		if !info.IsDir() { return errors.New("Controller Startup Parent Is Invalid") }
-		return controllerTrustedAncestors(parent)
-	} else if !os.IsNotExist(err) { return err }
-	if err := controllerCreateStartupParents(parent); err != nil { return err }
-	return controllerPrivateDirectory(parent)
+	return controllerStartupDirectory(filepath.Dir(path), true)
+}
+
+func controllerStartupDirectory(directory string, create bool) error {
+	if info, err := os.Lstat(directory); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("Controller Startup Directory Is Invalid (%q)", directory)
+		}
+		return controllerTrustedAncestors(directory)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := controllerStartupDirectory(filepath.Dir(directory), create); err != nil {
+		return err
+	}
+	if !create {
+		return nil
+	}
+	return controllerPrivateDirectory(directory)
 }
 
 type controllerOutput struct { bytes.Buffer }

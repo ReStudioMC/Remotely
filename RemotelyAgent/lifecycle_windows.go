@@ -8,9 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -43,89 +41,6 @@ type lifecycleStatus struct {
 	ServerPid     string `json:"serverPid"`
 	ExitCode      string `json:"exitCode"`
 	SocketPath    string `json:"socketPath"`
-}
-
-func cmdLifecycleStart(args []string) {
-	fs := flag.NewFlagSet("lifecycle-start", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	command := fs.String("command", "", "Startup command")
-	_ = fs.Parse(args)
-	if *dir == "" || *command == "" {
-		fmt.Fprintln(os.Stderr, "lifecycle-start: --dir and --command are required")
-		os.Exit(2)
-	}
-	if err := lifecycleStart(*dir, *command); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-
-func cmdLifecycleStop(args []string) {
-	fs := flag.NewFlagSet("lifecycle-stop", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	timeout := fs.Int("timeout", 180, "Grace timeout seconds")
-	_ = fs.Parse(args)
-	if *dir == "" {
-		fmt.Fprintln(os.Stderr, "lifecycle-stop: --dir is required")
-		os.Exit(2)
-	}
-	if err := lifecycleStop(*dir, time.Duration(*timeout)*time.Second); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-
-func cmdLifecycleSend(args []string) {
-	fs := flag.NewFlagSet("lifecycle-send", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	command := fs.String("command", "", "Command")
-	_ = fs.Parse(args)
-	if *dir == "" || *command == "" {
-		fmt.Fprintln(os.Stderr, "lifecycle-send: --dir and --command are required")
-		os.Exit(2)
-	}
-	if err := lifecycleSend(*dir, *command); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-
-func cmdLifecycleStatus(args []string) {
-	fs := flag.NewFlagSet("lifecycle-status", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	_ = fs.Parse(args)
-	if *dir == "" {
-		fmt.Fprintln(os.Stderr, "lifecycle-status: --dir is required")
-		os.Exit(2)
-	}
-	status := lifecycleReadStatus(*dir)
-	data, _ := json.Marshal(status)
-	fmt.Println(string(data))
-}
-
-func cmdLifecycleConsole(args []string) {
-	fs := flag.NewFlagSet("lifecycle-console", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	_ = fs.Parse(args)
-	if *dir == "" {
-		fmt.Fprintln(os.Stderr, "lifecycle-console: --dir is required")
-		os.Exit(2)
-	}
-	if err := lifecycleConsole(*dir); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-
-func cmdLifecycleSupervise(args []string) {
-	fs := flag.NewFlagSet("lifecycle-supervise", flag.ExitOnError)
-	dir := fs.String("dir", "", "Instance directory")
-	command := fs.String("command", "", "Startup command")
-	_ = fs.Parse(args)
-	if *dir == "" || *command == "" {
-		os.Exit(2)
-	}
-	os.Exit(lifecycleSupervise(*dir, *command))
 }
 
 func lifecycleStart(dir, command string) error {
@@ -166,7 +81,7 @@ func lifecycleStart(dir, command string) error {
 	if err != nil {
 		return err
 	}
-	child := exec.Command(executable, "lifecycle-supervise", "--dir", dir, "--command", command)
+	child := exec.Command(executable, deviceSupervisorCommand, "--dir", dir, "--command", command)
 	child.Stdout = nil
 	child.Stderr = nil
 	child.Stdin = nil
@@ -251,38 +166,6 @@ func lifecycleReadStatus(dir string) lifecycleStatus {
 		status = "stopped"
 	}
 	return lifecycleStatus{Status: status, Running: running, SupervisorPid: readTrim(paths.SupervisorPid), ServerPid: readTrim(paths.ServerPid), ExitCode: readTrim(paths.ExitCode), SocketPath: paths.SocketPath}
-}
-
-func lifecycleConsole(dir string) error {
-	paths, err := lifecycleResolvePaths(dir)
-	if err != nil {
-		return err
-	}
-	var offset int64
-	for {
-		if data, readErr := os.ReadFile(paths.LogPath); readErr == nil && int64(len(data)) > offset {
-			_, _ = os.Stdout.Write(data[offset:])
-			offset = int64(len(data))
-		}
-		if !lifecycleSocketReady(paths.SocketPath, 100*time.Millisecond) {
-			fmt.Print("\r\nServer Not Running\r\nWaiting For Start\r\n")
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-		reader := bufio.NewReader(os.Stdin)
-		for {
-			line, readErr := reader.ReadString('\n')
-			if len(line) > 0 {
-				if sendErr := lifecycleSend(dir, strings.TrimSpace(line)); sendErr != nil {
-					break
-				}
-			}
-			if readErr != nil {
-				break
-			}
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
 }
 
 func lifecycleSupervise(dir, command string) int {

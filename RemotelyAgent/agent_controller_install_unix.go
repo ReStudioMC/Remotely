@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,15 +19,20 @@ func controllerTrustedAncestors(path string) error {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil { return err }
 	defer func() { unix.Close(fd) }()
+	current := "/"
 	for _, part := range strings.Split(strings.TrimPrefix(absolute, "/"), "/") {
 		if part == "" { continue }
-		if err := controllerTrustedFD(fd, true); err != nil { return err }
+		if err := controllerTrustedFD(fd, true); err != nil { return fmt.Errorf("%w (%q)", err, current) }
 		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil { return err }
 		unix.Close(fd)
 		fd = next
+		current = filepath.Join(current, part)
 	}
-	return controllerTrustedFD(fd, true)
+	if err := controllerTrustedFD(fd, true); err != nil {
+		return fmt.Errorf("%w (%q)", err, current)
+	}
+	return nil
 }
 
 func controllerTrustedFD(fd int, directory bool) error {
@@ -35,8 +41,11 @@ func controllerTrustedFD(fd int, directory bool) error {
 	kind := uint32(unix.S_IFREG)
 	if directory { kind = unix.S_IFDIR }
 	mode := uint32(info.Mode)
-	if mode&unix.S_IFMT != kind || info.Uid != 0 && info.Uid != uint32(os.Geteuid()) || mode&0022 != 0 || !directory && info.Nlink != 1 {
-		return errors.New("Controller Storage Requires Trusted Ownership Without Group Or Other Write Access")
+	if mode&unix.S_IFMT != kind || info.Uid != 0 && info.Uid != uint32(os.Geteuid()) || !directory && info.Nlink != 1 {
+		return errors.New("Controller Storage Ownership Or File Type Is Untrusted")
+	}
+	if mode&0022 != 0 {
+		return errors.New("Remove Group Or Other Write Access From Controller Storage")
 	}
 	return controllerFileACL(fd)
 }
@@ -85,7 +94,7 @@ func controllerFileLockWait(path string, wait bool) (func(), error) {
 	if err := controllerTrustedFD(fd, false); err != nil { unix.Close(fd); return nil, err }
 	deadline := time.Now().Add(10*time.Second)
 	for {
-		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil { break } else if !wait || err != unix.EWOULDBLOCK && err != unix.EAGAIN { unix.Close(fd); return nil, err }
+		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err == nil { break } else if !wait || !controllerFileLockBusy(err) { unix.Close(fd); return nil, err }
 		if time.Now().After(deadline) { unix.Close(fd); return nil, errors.New("Controller Installation Is Busy") }
 		time.Sleep(20*time.Millisecond)
 	}

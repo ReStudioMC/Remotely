@@ -5,6 +5,10 @@ import (
 	"path/filepath"
 )
 
+func controllerUnenrolledBrokerIdle(string, string, *controllerSelection) (bool, error) {
+	return false, nil
+}
+
 func controllerActivationBrokerIdle(root string, next *controllerSelection) (bool, error) {
 	task, err := inspectControllerWindowsTask(root, 0, "")
 	if err != nil {

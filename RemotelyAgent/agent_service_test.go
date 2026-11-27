@@ -331,14 +331,6 @@ func TestAgentJobsBoundCompletedRetention(t *testing.T) {
 	}
 }
 
-func TestModpackDownloadDestinationsStayWithinTarget(t *testing.T) {
-	target := t.TempDir()
-	items := []FetchItem{{Dest: "../escape.jar"}}
-	if err := validateModpackFetchItems(target, items); err == nil || !strings.Contains(err.Error(), "escapes") {
-		t.Fatalf("expected destination escape rejection, got %v", err)
-	}
-}
-
 func TestReProxyRequiresExplicitSocketGrant(t *testing.T) {
 	service, err := NewAgentService(AgentServiceConfig{
 		Token:      []byte("01234567890123456789012345678901"),

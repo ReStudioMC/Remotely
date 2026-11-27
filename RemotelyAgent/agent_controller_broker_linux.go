@@ -2,6 +2,7 @@ package main
 
 import (
     "errors"
+    "fmt"
     "os"
     "strconv"
     "strings"
@@ -11,11 +12,40 @@ import (
 )
 
 func controllerLinuxLifetime() error {
-    value, err := runControllerHostCommand("/usr/bin/loginctl","show-user",strconv.Itoa(os.Getuid()),"--property=Linger","--value")
-    if err != nil || strings.TrimSpace(string(value)) != "yes" {
-        return controllerUnavailable("LINUX_USER_LIFETIME","This SSH User Requires Existing User Lingering To Keep The Controller Running After Logout")
-    }
-    return nil
+	uid := strconv.Itoa(os.Getuid())
+	value, err := runControllerHostCommand("/usr/bin/loginctl", "show-user", uid, "--property=Linger", "--value")
+	if err == nil {
+		switch strings.TrimSpace(string(value)) {
+		case "yes":
+			return nil
+		case "no":
+			return controllerUnavailable("LINUX_USER_LIFETIME", "Enable User Lingering To Keep The Controller Running After Logout. On The SSH Host, Run sudo loginctl enable-linger "+uid)
+		}
+	}
+	return controllerUnavailable("LINUX_USER_LOGIND", "Systemd Logind Could Not Verify User Lingering For SSH Account UID "+uid)
+}
+
+func preflightControllerHostBroker(home string) error {
+	if err := controllerLinuxLifetime(); err != nil {
+		return err
+	}
+	environment, err := controllerHostEnvironment("/usr/bin/systemctl")
+	if err != nil {
+		return err
+	}
+	if _, err := runControllerHostWithEnvironment("/usr/bin/systemctl", environment, "--user", "show", "--property=Version"); err != nil {
+		return controllerUnavailable("LINUX_USER_SERVICE", "Systemd User Manager Could Not Be Queried. "+err.Error())
+	}
+	if home == "" {
+		home, err = controllerAccountHome()
+		if err != nil {
+			return err
+		}
+	}
+	if err := controllerStartupDirectory(controllerSystemdDirectory(home), false); err != nil {
+		return controllerUnavailable("LINUX_USER_SERVICE_DIRECTORY", err.Error())
+	}
+	return nil
 }
 
 func controllerLinuxUnit(root string) (map[string]string,error) {
@@ -41,7 +71,7 @@ func startControllerHostBroker(root string,selected *controllerSelection,java st
         if err != nil || pid != 0 || unit["ActiveState"] == "active" || unit["ActiveState"] == "activating" || unit["ActiveState"] == "deactivating" { return errors.New("Previous Controller Broker Must Become Quiescent Before Launch") }
     }
     if err := registerControllerStartup(root,selected,java,arguments,directory,false); err != nil {
-        return controllerUnavailable("LINUX_USER_SERVICE","A Working Systemd User Manager Is Required For This SSH User")
+        return fmt.Errorf("Could Not Register The Controller User Service: %w", err)
     }
     if _, err := runControllerHostCommand("/usr/bin/systemctl","--user","start",controllerStartupName(root)+".service"); err != nil { return controllerBrokerFailure(err) }
     return nil

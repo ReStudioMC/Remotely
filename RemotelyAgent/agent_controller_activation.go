@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -54,6 +56,8 @@ func readControllerActivation(root string) (*controllerActivation, []byte, error
 	fields := []string{"schemaVersion", "state", "previous", "next"}
 	if header.State == "READY" {
 		fields = []string{"schemaVersion", "state", "next", "epoch"}
+	} else if header.State == "ROLLED_BACK" && values["lockIdentity"] != nil {
+		fields = append(fields, "lockIdentity")
 	} else if !terminal {
 		for _, optional := range []string{"priorRetirementSha256", "error", "owner", "lockIdentity"} {
 			if _, exists := values[optional]; exists {
@@ -143,6 +147,50 @@ func controllerActivationPending(next *controllerSelection, phase, detail string
 	return map[string]string{"state": "ACTIVATION_PENDING", "phase": phase, "launchId": next.LaunchID, "manifestSha256": next.ManifestSHA256, "buildId": next.BuildID, "serviceId": next.ServiceID, "epoch": next.Epoch, "detail": detail}
 }
 
+func supersedeControllerActivation(root, runtimeDir, home, digest string, selected *controllerSelection) (bool, error) {
+	pending, raw, err := readControllerActivation(root)
+	if err != nil {
+		return false, err
+	}
+	if pending == nil && len(raw) != 0 {
+		pending = new(controllerActivation)
+		if err := json.Unmarshal(raw, pending); err != nil {
+			return false, err
+		}
+	}
+	if pending == nil || pending.LockIdentity == "" || pending.Previous != nil || pending.Owner != nil {
+		return false, nil
+	}
+	next := pending.Next
+	if next.ManifestSHA256 == digest || next.SchemaVersion != 1 || next.ServiceID != "" || next.Epoch != "" {
+		return false, nil
+	}
+	switch pending.State {
+	case "SELECTED":
+		if pending.Prior != "ABSENT" || !reflect.DeepEqual(next, selected) {
+			return false, nil
+		}
+	case "ROLLED_BACK":
+		if selected != nil && !reflect.DeepEqual(next, selected) {
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
+	lock, err := retainControllerRuntimeLock(filepath.Join(runtimeDir, "service.lock"), pending.LockIdentity)
+	if err != nil {
+		return false, err
+	}
+	defer lock.close()
+	if err := lock.acquire(); err != nil {
+		return false, err
+	}
+	if err := rollbackControllerActivationLocked(root, runtimeDir, nil, next, "ABSENT", pending, raw, home); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func controllerActivationOwner(root string, layout *controllerAccountLayout, pending *controllerActivation, discovery *controllerDiscovery) (*controllerRemoteInfo, string, error) {
 	next := pending.Next
 	if discovery.LaunchID != next.LaunchID || discovery.Build != next.BuildID || next.ServiceID != "" && discovery.ServiceID != next.ServiceID {
@@ -202,6 +250,12 @@ func controllerActivationOwner(root string, layout *controllerAccountLayout, pen
 	if active == nil || active.State != "ACTIVE" || active.ServiceID != info.ServiceID || active.Epoch != info.Epoch || active.BuildID != next.BuildID || active.ReleaseID != next.ReleaseID || active.ManifestSHA256 != next.ManifestSHA256 || active.OperationID != "" {
 		return nil, "", errors.New("Launched Controller Has No Matching Active Owner Receipt")
 	}
+	if err := requireControllerRetirementFloor(next, active); err != nil {
+		return nil, "", err
+	}
+	if next.claims() && active.SchemaVersion != controllerClaimRetirement {
+		return nil, "", errors.New("Claim-Capable Controller Has No Matching Active Owner Receipt")
+	}
 	admitted := *next
 	admitted.ServiceID, admitted.Epoch = info.ServiceID, info.Epoch
 	broker, err := confirmControllerBroker(root, &admitted, discovery)
@@ -239,6 +293,12 @@ func resumeControllerActivation(root string, layout *controllerAccountLayout, se
 	pending, raw, err := readControllerActivation(root)
 	if err != nil || pending == nil {
 		return nil, false, err
+	}
+	if err := requireControllerSelectionFloor(selected, pending.Next); err != nil {
+		return nil, true, err
+	}
+	if err := requireControllerSelectionFloor(pending.Next, pending.Previous); err != nil {
+		return nil, true, err
 	}
 	if !sameControllerActivationSelection(pending.Next, selected) {
 		if pending.Owner != nil || !reflect.DeepEqual(pending.Previous, selected) {
@@ -310,6 +370,9 @@ func resumeControllerActivation(root string, layout *controllerAccountLayout, se
 	}
 	receipt, stamp, err := readControllerRetirement(layout.RuntimePath)
 	if err != nil {
+		return nil, true, err
+	}
+	if err := requireControllerRetirementFloor(pending.Next, receipt); err != nil {
 		return nil, true, err
 	}
 	discovery, discoveryErr := readControllerDiscovery(layout.RuntimePath)
@@ -430,9 +493,32 @@ func resumeControllerActivation(root string, layout *controllerAccountLayout, se
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	pending.Error = "Controller Readiness Is Unconfirmed"
+	pending.Error = controllerReadinessFailure(root, layout.RuntimePath)
 	if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
 		return nil, true, err
 	}
 	return controllerActivationPending(next, "SELECTED", pending.Error), true, nil
+}
+
+func controllerReadinessFailure(root, runtimeDir string) string {
+	detail := "Controller Did Not Report Ready"
+	if runtime.GOOS == "linux" {
+		output, err := runControllerHostCommand("/usr/bin/systemctl", "--user", "show", controllerStartupName(root)+".service",
+			"--property=Result", "--property=ExecMainStatus")
+		if err == nil {
+			var result, status string
+			for _, line := range strings.Split(string(output), "\n") {
+				if value, found := strings.CutPrefix(line, "Result="); found {
+					result = value
+				}
+				if value, found := strings.CutPrefix(line, "ExecMainStatus="); found {
+					status = value
+				}
+			}
+			if code, err := strconv.Atoi(status); err == nil && code > 0 && result == "exit-code" {
+				detail = fmt.Sprintf("Controller Exited With Status %d Before It Reported Ready", code)
+			}
+		}
+	}
+	return detail + ". See The Startup Log On The SSH Host At " + controllerBrokerLog(runtimeDir)
 }

@@ -13,6 +13,10 @@ import (
 	"strings"
 )
 
+func controllerSystemdDirectory(home string) string {
+	return filepath.Join(home, ".config", "systemd", "user")
+}
+
 func registerControllerStartup(root string, selected *controllerSelection, java string, arguments []string, directory string, login bool) error {
 	previous, err := readControllerStartupReceipt(root)
 	if err != nil { return err }
@@ -26,7 +30,7 @@ func registerControllerStartup(root string, selected *controllerSelection, java 
 	var contents []byte
 	if runtime.GOOS == "linux" {
 		kind = "systemd-user"
-		target = filepath.Join(home, ".config", "systemd", "user", name+".service")
+		target = filepath.Join(controllerSystemdDirectory(home), name+".service")
 		contents = controllerSystemdStartup(java, arguments, directory, controllerBrokerLog(runtimeDir), controllerJavaLibraryPath(root, java))
 	} else if runtime.GOOS == "darwin" {
 		kind = "launch-agent"

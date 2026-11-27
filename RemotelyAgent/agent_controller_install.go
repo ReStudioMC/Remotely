@@ -623,6 +623,33 @@ func controllerInstallRoot() (string, error) {
 	return root, nil
 }
 
+func lockControllerInstallation(account *controllerAccountIdentity, root string) (func(), func(), error) {
+	timeout := 10 * time.Second
+	if runtime.GOOS == "windows" {
+		timeout = 30 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	path := filepath.Join(root, "install.lock")
+	for {
+		gate, err := controllerAccountLock(account)
+		if err != nil {
+			return nil, nil, err
+		}
+		install, err := controllerFileLockWait(path, false)
+		if err == nil {
+			return gate, install, nil
+		}
+		gate()
+		if !controllerFileLockBusy(err) {
+			return nil, nil, err
+		}
+		if time.Now().After(deadline) {
+			return nil, nil, errors.New("Controller Installation Is Busy")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func controllerPrivateDirectory(path string) error {
 	err := os.Mkdir(path, 0700)
 	if err == nil {

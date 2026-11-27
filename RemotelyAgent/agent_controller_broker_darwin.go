@@ -12,7 +12,11 @@ func controllerDarwinDomain() string { return "user/"+strconv.Itoa(os.Getuid()) 
 func controllerDarwinJob(root string) string { return controllerDarwinDomain()+"/"+controllerStartupName(root) }
 
 func controllerDarwinState(root string) (int64,string,error) {
-    raw, err := runControllerHostCommand("/bin/launchctl","print",controllerDarwinJob(root))
+    return controllerDarwinJobState(controllerDarwinJob(root))
+}
+
+func controllerDarwinJobState(job string) (int64,string,error) {
+    raw, err := runControllerHostCommand("/bin/launchctl","print",job)
     if err != nil { return 0,"",err }
     text := string(raw)
     pid := int64(0)
@@ -24,6 +28,8 @@ func controllerDarwinState(root string) (int64,string,error) {
     if len(match) != 2 { return 0,"",errors.New("Controller Launchd Job Path Is Unconfirmed") }
     return pid,strings.TrimSpace(match[1]),nil
 }
+
+func preflightControllerHostBroker(string) error { return nil }
 
 func startControllerHostBroker(root string,selected *controllerSelection,java string,arguments []string,directory string) error {
     if _, err := runControllerHostCommand("/bin/launchctl","print",controllerDarwinDomain()); err != nil { return controllerUnavailable("DARWIN_USER_DOMAIN","A Persistent Launchd User Domain Is Required For This SSH User") }
