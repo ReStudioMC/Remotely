@@ -3156,6 +3156,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             case MODPACK_SERVER -> authenticated && restudioTarget
                     ? ActionAvailability.enabled()
                     : ActionAvailability.disabled(authenticated ? "Choose ReStudio To Browse Modpacks" : "Sign In To Browse Modpacks");
+            case RELAUNCHED_SYNC_SERVER -> ActionAvailability.disabled("Sync From Relaunched Requires The Desktop App");
             case IMPORT_SERVER -> ActionAvailability.disabled("Server Import Requires A Connected Desktop Host");
             case REMOTE_HOST -> ActionAvailability.disabled("Remote Hosts Require A Connected Desktop Host");
             default -> null;
