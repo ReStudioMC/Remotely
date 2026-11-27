@@ -214,9 +214,8 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     public void setData(PlayerData data, long revision, String owner, boolean animate) {
         if (closed) return;
         if (!Objects.equals(admittedOwner, owner)) {
-            boolean paused = suspended;
-            suspend();
-            suspended = paused;
+            resetInteraction();
+            sourceRevision = Long.MIN_VALUE;
             admittedOwner = owner;
             animate = false;
         }
@@ -231,7 +230,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         }
         admittedRevision = revision;
         if (!animate) itemMoves.clear();
-        if (sourceData == data && (owner == null || sourceRevision == revision)) return;
+        if (sourceData == data && sourceRevision == revision) return;
         boolean resident = owner != null && revision >= 0L && sourceRevision == revision && sourceData != null && data != null;
         sourceData = data;
         if (appearance != null) appearance.update(data);
@@ -290,16 +289,33 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
             data = deferredData;
             revision = deferredRevision;
         }
-        suspend();
-        retarget(player);
+        resetInteraction();
+        suspended = false;
+        admittedOwner = owner;
+        sourceRevision = Long.MIN_VALUE;
+        itemMoves.clear();
         setData(data, revision, owner, false);
     }
 
     public void suspend() {
         if (closed) return;
-        clearPaint();
-        targetGeneration++;
+        resetInteraction();
         suspended = true;
+        sourceData = null;
+        sourceRevision = -1L;
+        admittedItems = Map.of();
+        itemMoves.clear();
+        suspendAppearance();
+        stackTags.clear();
+        inventory.clear();
+        enderItems.clear();
+        for (int index = 0; index < armor.length; index++) armor[index] = null;
+        offhand = null;
+        if (appearance != null) appearance.update(null);
+    }
+
+    private void resetInteraction() {
+        targetGeneration++;
         heldItem = null;
         pendingUpdates.clear();
         inFlightSlots.clear();
@@ -318,17 +334,12 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         deferredOwner = null;
         lastMouseX = Integer.MIN_VALUE;
         lastMouseY = Integer.MIN_VALUE;
-        sourceData = null;
-        sourceRevision = -1L;
-        admittedItems = Map.of();
-        itemMoves.clear();
-        itemViews.clear();
-        stackTags.clear();
-        inventory.clear();
-        enderItems.clear();
-        for (int index = 0; index < armor.length; index++) armor[index] = null;
-        offhand = null;
-        if (appearance != null) appearance.update(null);
+    }
+
+    void suspendAppearance() {
+        if (backgroundKnown || slotsKnown || !itemViews.isEmpty()) clearPaint();
+        if (!itemViews.isEmpty()) itemViews.clear();
+        if (appearance != null) appearance.suspend();
     }
 
     public void setSearchQuery(String searchQuery) {

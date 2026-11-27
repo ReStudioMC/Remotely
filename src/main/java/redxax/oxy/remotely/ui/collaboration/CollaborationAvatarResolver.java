@@ -1,7 +1,7 @@
 package redxax.oxy.remotely.ui.collaboration;
 
 import restudio.rebase.collaboration.CollaborationService;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
+import restudio.rescreen.game.PlayerSkins;
 import restudio.rescreen.platform.assets.ImageAssetRegistry;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -9,12 +9,13 @@ import restudio.rescreen.util.Identifier;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 public final class CollaborationAvatarResolver implements CollaborationOverlay.AvatarProvider {
     private static final int MAX_AVATARS = 128;
     private static final int MAX_ATTEMPTS = 3;
     private static final long TIMEOUT = 15000L;
-    private static final Map<String, Avatar> AVATARS = new LinkedHashMap<>(16, 0.75f, true);
+    private static final Map<Source, Avatar> AVATARS = new LinkedHashMap<>(16, 0.75f, true);
     private static ImageAssetRegistry registry;
     private static long revision;
 
@@ -25,8 +26,8 @@ public final class CollaborationAvatarResolver implements CollaborationOverlay.A
     @Override
     public Identifier resolve(CollaborationService.Identity identity) {
         if (identity == null) return null;
-        String source = avatarSource(identity);
-        if (source.isBlank()) return null;
+        Source source = avatarSource(identity);
+        if (source == null) return null;
         ImageAssetRegistry assets = ScreenManager.getInstance().imageAssets();
         synchronized (AVATARS) {
             attach(assets);
@@ -46,7 +47,7 @@ public final class CollaborationAvatarResolver implements CollaborationOverlay.A
         synchronized (AVATARS) {
             attach(assets);
             for (Avatar avatar : AVATARS.values()) if (!avatar.ready) avatar.image(assets, now);
-            return revision;
+            return revision + PlayerSkins.revision();
         }
     }
 
@@ -67,29 +68,43 @@ public final class CollaborationAvatarResolver implements CollaborationOverlay.A
         }
     }
 
-    private static String avatarSource(CollaborationService.Identity identity) {
-        String avatar = identity.avatar() == null ? "" : identity.avatar().trim();
+    private record Source(String value, boolean player) { }
+
+    private static Source avatarSource(CollaborationService.Identity identity) {
+        String avatar = identity.avatar().trim();
         if (avatar.startsWith("https://") || avatar.startsWith("http://") || avatar.startsWith("data:") || avatar.startsWith("blob:")) {
-            return avatar;
+            return new Source(avatar, false);
         }
-        if (!"minecraft".equalsIgnoreCase(identity.source())) {
-            return "";
-        }
-        String subject = avatar.isBlank() ? identity.displayName() : avatar;
-        return PlayerAvatarUrl.resolve(subject, "", 64);
+        if (!"minecraft".equalsIgnoreCase(identity.source())) return null;
+        String subject = PlayerSkins.normalize(avatar.isBlank() ? identity.displayName() : avatar);
+        return subject.isBlank() ? null : new Source(subject, true);
     }
 
     private static final class Avatar {
-        private final String source;
+        private final Source source;
+        private final PlayerSkins.Entry skin;
         private Identifier image;
         private boolean ready;
         private int attempts;
         private long requestedAt;
         private long retryAt;
 
-        private Avatar(String source) { this.source = source; }
+        private Avatar(Source source) {
+            this.source = source;
+            skin = source.player() ? PlayerSkins.acquire(source.value()) : null;
+        }
 
         private Identifier image(ImageAssetRegistry assets, long now) {
+            if (skin != null) {
+                Identifier face = skin.face();
+                if (!Objects.equals(image, face)) {
+                    image = face;
+                    revision++;
+                    FrameSchedule.request();
+                }
+                ready = image != null;
+                return image;
+            }
             if (ready) return image;
             if (image == null && attempts < MAX_ATTEMPTS && now >= retryAt) request(assets, now);
             if (image == null) {
@@ -113,11 +128,11 @@ public final class CollaborationAvatarResolver implements CollaborationOverlay.A
         private void request(ImageAssetRegistry assets, long now) {
             attempts++;
             requestedAt = now;
-            String url = attempts == 1 || source.startsWith("data:") || source.startsWith("blob:") ? source
-                    : source + (source.contains("?") ? "&" : "?") + "avatarRetry=" + attempts;
+            String value = source.value();
+            String url = attempts == 1 || value.startsWith("data:") || value.startsWith("blob:") ? value
+                    : value + (value.contains("?") ? "&" : "?") + "avatarRetry=" + attempts;
             try {
-                image = assets.registerRemoteImage(url);
-                if (image != null) assets.retainImage(image);
+                image = assets.acquireRemoteImage(url);
             } catch (RuntimeException unavailable) {
                 image = null;
                 retryAt = now + TIMEOUT * attempts;
@@ -125,7 +140,8 @@ public final class CollaborationAvatarResolver implements CollaborationOverlay.A
         }
 
         private void release(ImageAssetRegistry assets) {
-            if (image != null) assets.releaseImage(image);
+            if (skin != null) skin.close();
+            else if (image != null) assets.releaseImage(image);
             image = null;
             ready = false;
         }

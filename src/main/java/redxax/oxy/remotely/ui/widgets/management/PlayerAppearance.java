@@ -1,8 +1,9 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
+import restudio.rescreen.game.PlayerSkins;
 import restudio.rebase.minecraft.player.PlayerData;
+import restudio.rebase.minecraft.player.PlayerEffect;
 import restudio.rebase.minecraft.player.PlayerItem;
 import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
@@ -12,19 +13,26 @@ import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 import redxax.restudio.Remodel.minecraft.MinecraftPlayerParticles;
 import restudio.rescreen.platform.IDrawContext;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.List;
 
 final class PlayerAppearance implements AutoCloseable {
+    private static final String[] ARMOR = {"boots", "leggings", "chestplate", "helmet"};
+
+    private record Equipment(PlayerItem source, ItemIconPreview.Projection projection, MinecraftRenderItem rendered) {}
+
     private UnifiedPlayer player;
     private final PlayerManagerController controller;
     private final EntityPreviewWidget model = new EntityPreviewWidget();
     private final Map<String, PlayerItem> items = new LinkedHashMap<>();
-    private final Map<String, ItemIconPreview.Projection> projections = new LinkedHashMap<>();
+    private final Map<String, Equipment> equipment = new LinkedHashMap<>();
     private PlayerData data;
     private String name;
+    private boolean invisible;
+    private boolean presented;
     private boolean dirty = true;
 
     PlayerAppearance(UnifiedPlayer player, PlayerManagerController controller) {
@@ -32,77 +40,107 @@ final class PlayerAppearance implements AutoCloseable {
         this.controller = controller;
         model.setPreviewPadding(0);
         model.setMaximumSize(320);
-        model.setSkinName(PlayerAvatarUrl.identity(player.getName(), player.getUuid()));
+        selectSkin();
     }
 
     void retarget(UnifiedPlayer value) {
-        if (player == value) return;
         boolean changed = !player.getUuid().equals(value.getUuid());
         player = value;
         if (changed) {
-            data = null;
-            name = null;
-            dirty = true;
-            model.setSkinName(PlayerAvatarUrl.identity(value.getName(), value.getUuid()));
-            items.clear();
-            projections.clear();
+            suspend();
+            update(null);
         }
+        if (changed || !Objects.equals(name, value.getName())) selectSkin();
+    }
+
+    private void selectSkin() {
+        name = player.getName();
+        model.setSkinName(PlayerSkins.identity(name, player.getUuid()));
+        dirty = true;
     }
 
     void update(PlayerData value) {
-        if (data == value && Objects.equals(name, player.getName())) return;
+        PlayerData previous = data;
+        if (previous == value) return;
         data = value;
-        dirty = true;
+        if (previous == null || value == null || previous.inventory() != value.inventory()
+                || previous.armor() != value.armor() || previous.offhand() != value.offhand()
+                || previous.selectedSlot() != value.selectedSlot()) selectEquipment(value);
+        if (previous == null || value == null || previous.effects() != value.effects()) updateEffects(value == null ? List.of() : value.effects());
     }
 
     void setAnimation(MinecraftPlayerAnimation animation) { model.setPlayerAnimation(animation); }
 
     private String serverId() { return controller == null ? "" : controller.getReSyncServerId(); }
 
-    private boolean changed() {
-        if (dirty || !Objects.equals(name, player.getName())) return true;
-        for (Map.Entry<String, PlayerItem> entry : items.entrySet()) {
-            if (projections.get(entry.getKey()) != PlayerItemPreview.projection(serverId(), entry.getValue())) return true;
+    private void selectEquipment(PlayerData value) {
+        Map<String, PlayerItem> next = new LinkedHashMap<>();
+        if (value != null) {
+            int ordinal = 0;
+            for (PlayerItem item : value.armor()) {
+                int slot = item.slot();
+                int index = slot >= 100 && slot <= 103 ? slot - 100 : slot >= 0 && slot <= 3 ? slot : ordinal;
+                if (index < ARMOR.length) next.put(ARMOR[index], item);
+                ordinal++;
+            }
+            PlayerItem main = value.mainHand();
+            if (main != null) next.put("mainHand", main);
+            if (!value.offhand().isEmpty()) next.put("offHand", value.offhand().getFirst());
         }
-        return false;
+        if (items.equals(next)) return;
+        next.replaceAll((slot, item) -> item.equals(items.get(slot)) ? items.get(slot) : item);
+        items.clear();
+        items.putAll(next);
+        equipment.keySet().retainAll(items.keySet());
+        dirty = true;
     }
 
-    private void rebuild() {
-        dirty = false;
-        name = player.getName();
-        model.setSkinName(PlayerAvatarUrl.identity(name, player.getUuid()));
-        items.clear();
-        projections.clear();
-        if (data != null) {
-            if (data.armor() != null) {
-                String[] slots = {"boots", "leggings", "chestplate", "helmet"};
-                int next = 0;
-                for (PlayerItem item : data.armor()) {
-                    if (item == null) continue;
-                    int slot = item.slot();
-                    int index = slot >= 100 && slot <= 103 ? slot - 100 : slot >= 0 && slot <= 3 ? slot : next;
-                    if (index >= 0 && index < slots.length) items.put(slots[index], item);
-                    next++;
-                }
-            }
-            PlayerItem mainHand = data.mainHand();
-            if (mainHand != null) items.put("mainHand", mainHand);
-            if (data.offhand() != null && !data.offhand().isEmpty()) items.put("offHand", data.offhand().getFirst());
+    private void updateEffects(List<PlayerEffect> effects) {
+        List<MinecraftPlayerParticles.Effect> particles = new ArrayList<>();
+        boolean hidden = false;
+        for (PlayerEffect effect : effects) {
+            if (effect.duration() == 0) continue;
+            hidden |= effect.id() != null && effect.id().endsWith("invisibility");
+            particles.add(new MinecraftPlayerParticles.Effect(effect.id(), effect.ambient(), effect.showParticles()));
         }
-        Map<String, Object> equipment = new LinkedHashMap<>();
-        model.setPlayerEffects(data == null || data.effects() == null ? List.of() : data.effects().stream()
-                .filter(effect -> effect.duration() != 0)
-                .map(effect -> new MinecraftPlayerParticles.Effect(effect.id(), effect.ambient(), effect.showParticles())).toList());
+        model.setPlayerEffects(particles);
+        if (hidden != invisible) {
+            invisible = hidden;
+            dirty = true;
+        }
+    }
+
+    private void prepareModel() {
+        if (!Objects.equals(name, player.getName())) selectSkin();
+        String server = items.isEmpty() ? "" : serverId();
         for (Map.Entry<String, PlayerItem> entry : items.entrySet()) {
-            ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId(), entry.getValue());
-            projections.put(entry.getKey(), projection);
-            MinecraftRenderItem item = PlayerItemPreview.render(entry.getValue(), projection);
-            if (item != null) equipment.put(entry.getKey(), item);
+            String slot = entry.getKey();
+            PlayerItem source = entry.getValue();
+            ItemIconPreview.Projection projection = PlayerItemPreview.projection(server, source);
+            Equipment current = equipment.get(slot);
+            if (current != null && current.source() == source && current.projection() == projection) continue;
+            equipment.put(slot, new Equipment(source, projection, PlayerItemPreview.render(source, projection)));
+            dirty = true;
         }
+        if (!dirty) return;
+        Map<String, MinecraftRenderItem> visible = new LinkedHashMap<>();
+        equipment.forEach((slot, item) -> {
+            if (item.rendered() != null) visible.put(slot, item.rendered());
+        });
         Map<String, Object> tag = new LinkedHashMap<>();
-        if (!equipment.isEmpty()) tag.put("equipment", Map.copyOf(equipment));
-        if (data != null && data.effects() != null && data.effects().stream().anyMatch(effect -> effect.duration() != 0 && effect.id() != null && effect.id().endsWith("invisibility"))) tag.put("invisible", true);
-        model.setEntity(MinecraftGameEntities.of("minecraft:player", name, null, null, false, false, tag.isEmpty() ? Map.of() : Map.copyOf(tag)));
+        if (!visible.isEmpty()) tag.put("equipment", Map.copyOf(visible));
+        if (invisible) tag.put("invisible", true);
+        model.setEntity(MinecraftGameEntities.of("minecraft:player", name, null, null, false, false, tag));
+        dirty = false;
+    }
+
+    void suspend() {
+        if (!presented) return;
+        presented = false;
+        model.setEntity(null);
+        model.suspendSkin();
+        equipment.clear();
+        dirty = true;
     }
 
     void render(IDrawContext context, float x, float y, float width, float height, float mouseX, float mouseY, float scale) {
@@ -110,7 +148,8 @@ final class PlayerAppearance implements AutoCloseable {
     }
 
     void render(IDrawContext context, float x, float y, float width, float height, float mouseX, float mouseY, float scale, EntityPreviewWidget.Tracking tracking) {
-        if (changed()) rebuild();
+        prepareModel();
+        presented = true;
         model.setPreviewScale(scale);
         context.pushScissorState();
         try {

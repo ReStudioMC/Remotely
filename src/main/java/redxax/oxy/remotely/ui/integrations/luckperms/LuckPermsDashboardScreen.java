@@ -3,7 +3,6 @@ package redxax.oxy.remotely.ui.integrations.luckperms;
 import java.time.Duration;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
-import redxax.oxy.remotely.util.BrowserSafeState;
 
 import redxax.oxy.remotely.data.flow.OptionCatalogItem;
 import redxax.oxy.remotely.data.flow.OptionCatalogLoader;
@@ -12,8 +11,8 @@ import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsNetworkCli
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsNetworkClient.DistributionResult;
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsNetworkClient.Snapshot;
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsNetworkClient.TargetResult;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
 import redxax.oxy.remotely.flow.ui.OptionCatalogSelector;
+import redxax.oxy.remotely.ui.widgets.management.PlayerHeadButton;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -227,6 +226,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
 
     @Override
     public void init() {
+        releaseFaces();
         super.init();
         disposed = false;
         loaded = false;
@@ -243,7 +243,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         auditWidgets.clear();
         previewMatches.clear();
         activeSections = List.of();
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         filter = "";
         treeFilter = "";
@@ -400,7 +400,10 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         if (reset) {
             users.clear();
             userCursor = "";
-            userEntries.values().forEach(entry -> entry.visible = false);
+            userEntries.values().forEach(entry -> {
+                entry.visible = false;
+                entry.onViewportExit();
+            });
         }
         for (UserSummary user : page.items()) {
             int index = findUser(user.uniqueId());
@@ -415,7 +418,6 @@ public final class LuckPermsDashboardScreen extends ReScreen {
                 return created;
             });
             updateUserEntry(user, entry);
-            requestUserFace(user.uniqueId(), user.username(), entry::setGeneratedIcon);
             entry.visible = true;
         }
         userCursor = page.nextCursor();
@@ -507,11 +509,16 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         }, "Could Not Load Tracks", () -> loadingTracks = false);
     }
 
+    private void setActiveSubject(SubjectView next) {
+        if (activeSubject != next && activeSubject != null) activeSubject.summary.onViewportExit();
+        activeSubject = next;
+    }
+
     private void openSubject(SubjectRef subject) {
         routeState(subject.type() == SubjectType.USER ? "user:" + subject.id() : "group:" + subject.id());
         SubjectView cached = subjectViews.get(subject);
         if (cached != null) {
-            activeSubject = cached;
+            setActiveSubject(cached);
             activeTrack = null;
             showSubjectView(cached);
             return;
@@ -520,7 +527,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         complete(client.subject(subject), detail -> {
             SubjectView view = new SubjectView(detail);
             subjectViews.put(subject, view);
-            activeSubject = view;
+            setActiveSubject(view);
             activeTrack = null;
             showSubjectView(view);
             if (subject.type() == SubjectType.GROUP) {
@@ -536,35 +543,35 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         }
         TrackView view = trackViews.computeIfAbsent(name, ignored -> new TrackView(track));
         activeTrack = view;
-        activeSubject = null;
+        setActiveSubject(null);
         routeState("track:" + name);
         show(view.setting);
     }
 
     private void showOverview() {
         routeState("overview");
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         show(overviewView);
     }
 
     private void showPermissionCheck() {
         routeState("check");
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         show(checkView);
     }
 
     private void showGlobalPermissionComposer() {
         routeState("compose");
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         show(addPermissionView);
     }
 
     private void showInheritance() {
         routeState("inheritance");
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         show(inheritanceView);
         loadGroupDetails();
@@ -576,7 +583,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             setStatus("No Permission Network", "This Server Saves Permissions Locally", "calm");
             return;
         }
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         show(networkView);
         refreshNetwork();
@@ -591,7 +598,9 @@ public final class LuckPermsDashboardScreen extends ReScreen {
     }
 
     private void showSections(List<Setting> sections) {
+        List<Setting> previous = activeSections;
         activeSections = sections == null ? List.of() : List.copyOf(sections);
+        if (previous.contains(checkView) && !activeSections.contains(checkView)) previewMatches.forEach(PlayerHeadButton::onViewportExit);
         workspaces.forEach(panel -> panel.visible = activeSections.contains(panel));
         workspace.detachWidgets();
         workspace.beginBatchAdd();
@@ -654,7 +663,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             NodeData node = new NodeData(UUID.randomUUID().toString(), NodeKind.PERMISSION, permission.value(), value.getValue(), null, contexts, null);
             view.mutate(detail -> withNodes(detail, append(detail.directNodes(), node)));
             showSubjectView(view);
-            activeSubject = view;
+            setActiveSubject(view);
         };
         SubjectView view = subjectViews.get(subject);
         if (view != null) {
@@ -687,7 +696,11 @@ public final class LuckPermsDashboardScreen extends ReScreen {
     }
 
     private void applyPreview(MessageWidget result, EffectivePreview preview) {
-        for (int i = 0; i < previewMatches.size(); i++) checkView.setRowVisibility("match:" + i, false);
+        int matches = preview.resolved() ? Math.min(preview.matches().size(), previewMatches.size()) : 0;
+        for (int i = matches; i < previewMatches.size(); i++) {
+            previewMatches.get(i).setHead(null, null);
+            checkView.setRowVisibility("match:" + i, false);
+        }
         if (!preview.resolved()) {
             result.setText("Not Set", "No Direct Or Inherited Permission Matched");
             result.setHiddenText("No Match");
@@ -699,7 +712,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         result.setText(preview.allowed() ? "Allowed" : "Denied", source + " • " + path + " • " + preview.matches().size() + " Matches");
         result.setHiddenText(preview.allowed() ? "Allow" : "Deny");
         result.setAccent(preview.allowed() ? ThemeManager.getAccent("nice") : ThemeManager.getAccent("danger"));
-        for (int i = 0; i < Math.min(preview.matches().size(), previewMatches.size()); i++) {
+        for (int i = 0; i < matches; i++) {
             LuckPermsManagementContract.PreviewMatch match = preview.matches().get(i);
             String matchPath = match.inheritancePath().isEmpty() ? "Direct" : String.join(" › ", match.inheritancePath());
             MessageWidget row = previewMatches.get(i);
@@ -707,9 +720,9 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             row.setHiddenText(match.effective() ? "Winning Match" : "Match");
             row.setAccent(match.effective() ? ThemeManager.getAccent(match.node().value() ? "nice" : "danger") : ThemeManager.getDefaultAccent());
             if (match.source().type() == SubjectType.USER) {
-                row.setIcon((Identifier) null);
-                requestUserFace(match.source().id(), match.source().id(), row::setGeneratedIcon);
+                setUserHead(row, match.source().id(), "");
             } else {
+                row.setHead(null, null);
                 row.setIcon(Identifier.icon("manager.png"));
             }
             checkView.setRowVisibility("match:" + i, true);
@@ -754,7 +767,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
     }
 
     private void createEntity(EntityType type) {
-        activeSubject = null;
+        setActiveSubject(null);
         activeTrack = null;
         Setting create = addWorkspace(new Setting.Builder("New " + entityName(type)).build());
         TextInputWidget name = input(type == EntityType.USER ? "Player Name" : "Name", "", 250);
@@ -792,7 +805,10 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             switch (type) {
                 case USER -> {
                     TreeEntryWidget entry = userEntries.get(id);
-                    if (entry != null) entry.visible = false;
+                    if (entry != null) {
+                        entry.visible = false;
+                        entry.onViewportExit();
+                    }
                     usersTree.setRowVisibility("user:" + id, false);
                     subjectViews.remove(new SubjectRef(SubjectType.USER, id));
                 }
@@ -1012,7 +1028,10 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             SubjectView view = subjectViews.get(new SubjectRef(SubjectType.USER, user.uniqueId()));
             boolean visible = matches(treeFilter, user.username(), user.uniqueId(), user.primaryGroup(), user.prefix(), user.suffix(), view == null ? "" : view.searchText());
             TreeEntryWidget entry = userEntries.get(user.uniqueId());
-            if (entry != null) entry.visible = visible;
+            if (entry != null) {
+                if (entry.visible && !visible) entry.onViewportExit();
+                entry.visible = visible;
+            }
             usersTree.setRowVisibility("user:" + user.uniqueId(), visible);
         }
         for (GroupSummary group : groups) {
@@ -1262,15 +1281,15 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         return values;
     }
 
-    private void requestUserFace(String uniqueId, String username, Consumer<Identifier> consumer) {
-        if (consumer == null) return;
-        String playerId = uniqueId == null ? "" : uniqueId.trim();
-        String playerName = username == null ? "" : username.trim();
-        if (!playerId.isBlank() && (playerName.equalsIgnoreCase(playerId) || playerName.equalsIgnoreCase(shortId(playerId)))) playerName = "";
-        String source = PlayerAvatarUrl.resolve(playerName, playerId, 32);
-        if (source.isBlank()) return;
-        Identifier face = ScreenManager.getInstance().imageAssets().registerRemoteImage(source);
-        if (face != null) consumer.accept(face);
+    private static void setUserHead(PlayerHeadButton widget, String uniqueId, String username) {
+        String id = uniqueId == null ? "" : uniqueId.trim();
+        String name = username == null ? "" : username.trim();
+        if (name.equalsIgnoreCase(id) || !id.isBlank() && name.equalsIgnoreCase(shortId(id))) name = "";
+        UUID uuid = null;
+        if (id.length() == 36) {
+            try { uuid = UUID.fromString(id); } catch (IllegalArgumentException ignored) { }
+        }
+        widget.setHead(name.isBlank() && uuid == null ? id : name, uuid);
     }
 
     private List<SelectorChoice> groupChoices() {
@@ -1505,6 +1524,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         String state = RICH_RESET + (user.online() ? "Online" : "Offline") + " • " + user.primaryGroup();
         entry.setEntry(displayUser(user), (styled.isBlank() ? "" : styled + " • ") + state, directNodes + " Direct");
         entry.setRichText(true);
+        setUserHead(entry, user.uniqueId(), user.username());
     }
 
     private NodeData inheritedMetadata(String group, NodeKind kind) {
@@ -1554,9 +1574,22 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         ScreenManager.getInstance().setScreen(parent);
     }
 
+    private void releaseFaces() {
+        userEntries.values().forEach(PlayerHeadButton::onViewportExit);
+        previewMatches.forEach(PlayerHeadButton::onViewportExit);
+        if (activeSubject != null) activeSubject.summary.onViewportExit();
+    }
+
+    @Override
+    public void onSuspended() {
+        releaseFaces();
+        super.onSuspended();
+    }
+
     @Override
     public void removed() {
         disposed = true;
+        releaseFaces();
         if (subscription != null) {
             subscription.close();
             subscription = null;
@@ -1614,15 +1647,16 @@ public final class LuckPermsDashboardScreen extends ReScreen {
                 choices.get().forEach(choice -> {
                     if (choice.value().startsWith("user:")) {
                         String uniqueId = choice.value().substring(5);
-                        MountableButtonWidget entry = new MountableButtonWidget.Builder(choice.label()).description(choice.description()).onClick(() -> {
+                        PlayerHeadButton entry = new PlayerHeadButton(choice.label(), List.of(), () -> {
                             setValue(choice.value());
                             if (reference[0] != null) reference[0].hide();
-                        }).build();
+                        });
+                        entry.setDescription(choice.description());
                         entry.selectable = true;
                         entry.setSelected(choice.value().equals(value));
                         entry.entranceAnimationEnabled = false;
                         entry.setAnimateLayout(false);
-                        requestUserFace(uniqueId, choice.label(), entry::setGeneratedIcon);
+                        setUserHead(entry, uniqueId, choice.label());
                         builder.addCustomEntry(entry, choice.search());
                     } else {
                         builder.addItem(choice.label(), choice.icon(), choice.description(), choice.search(), () -> setValue(choice.value()));
@@ -1673,7 +1707,6 @@ public final class LuckPermsDashboardScreen extends ReScreen {
             summary = new MessageWidget(contentWidth(), detail.subject().id(), "Loading Permissions");
             summary.setRichText(true);
             addRow(setting, "summary", 30, summary);
-            if (detail.subject().type() == SubjectType.USER) requestUserFace(detail.subject().id(), detail.name(), summary::setGeneratedIcon);
             name = input("Display Name", detail.name(), 220);
             primary = choiceField("Choose Main Group", LuckPermsDashboardScreen.this::groupChoices, detail.primaryGroup());
             weight = input("Priority", detail.weight() == null ? "" : detail.weight().toString(), 100);
@@ -1722,6 +1755,7 @@ public final class LuckPermsDashboardScreen extends ReScreen {
                 if (inheritanceView.visible) refreshInheritanceGraph();
                 refreshUserPresentations();
             }
+            if (detail.subject().type() == SubjectType.USER) setUserHead(summary, detail.subject().id(), detail.name());
             applying = true;
             name.setText(detail.name());
             primary.setValue(detail.primaryGroup());
@@ -2312,9 +2346,10 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         return group == null ? "Group" : group.members() + " Members";
     }
 
-    private static class MessageWidget extends MountableButtonWidget {
+    private static class MessageWidget extends PlayerHeadButton {
         private MessageWidget(int width, String title, String detail) {
-            super(title, "", detail, BrowserSafeState.list(), null);
+            super(title, List.of(), null);
+            setDescription(detail);
             setSize(width, 30);
             animateElevation = false;
             elevateOnFocused = false;

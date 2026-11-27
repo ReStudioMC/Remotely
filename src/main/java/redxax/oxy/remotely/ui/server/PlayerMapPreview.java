@@ -7,6 +7,7 @@ import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import redxax.oxy.remotely.data.player.model.PlayerHead;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.minecraft.player.PlayerLocation;
 import restudio.rebase.ui.worldmap.WorldMapProvider;
@@ -21,6 +22,7 @@ import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.util.Identifier;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,6 +55,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     private float targetZoom = 1;
     private List<MinecraftPlayerLocation> players = List.of();
     private final Map<UUID, WorldMapMarker> markers = new HashMap<>();
+    private final Map<UUID, PlayerHead> faces = new HashMap<>();
+    private final Set<UUID> visibleFaces = new HashSet<>();
 
     PlayerMapPreview(PlayerManagementScreen screen) {
         super(0, 0, 400, 1, "");
@@ -112,6 +116,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         activeMap = value;
         if (live != null) live.setActive(value);
         if (changed && value && session != null) session.renderer().retryPendingTiles();
+        if (!value) onViewportExit();
     }
 
     @Override public void tick() {
@@ -181,11 +186,17 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         context.getMatrices().translate(-getWidth() / 2f + panX, -getHeight() / 2f + panY, 0);
         session.renderer().render(context, panX, panY, zoom, getWidth(), getHeight());
         context.getMatrices().pop();
+        visibleFaces.clear();
         for (MinecraftPlayerLocation nearby : players) {
             if (!matches(nearby)) continue;
-            marker(context, nearby.uuid());
+            marker(context, nearby.uuid(), nearby.name());
         }
-        marker(context, player);
+        marker(context, player, screen.player.getName());
+        faces.entrySet().removeIf(entry -> {
+            if (visibleFaces.contains(entry.getKey())) return false;
+            entry.getValue().close();
+            return true;
+        });
         if (getHeight() >= 24) context.drawText(world + " · X " + Math.round(position.x()) + " · Z " + Math.round(position.z()), getX() + 6, getY() + getHeight() - 14, 0xFFFFFFFF, true);
         context.popScissorState();
     }
@@ -194,15 +205,23 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         return location.uuid() != null && !location.uuid().equals(player) && Objects.equals(location.dimension(), world);
     }
 
-    private void marker(IDrawContext context, UUID id) {
+    private void marker(IDrawContext context, UUID id, String name) {
         WorldMapMarker marker = markers.get(id);
         if (marker == null) return;
         float left = getX() + getWidth() / 2f + (float) (marker.x() - centerX) * zoom() - 6;
         float top = getY() + getHeight() / 2f + (float) (marker.z() - centerZ) * zoom() - 6;
+        if (left + 13 < getX() || left > getX() + getWidth() || top + 13 < getY() || top > getY() + getHeight()) return;
         context.getMatrices().push();
         context.getMatrices().translate(left, top, 0);
         context.fill(-1, -1, 13, 13, 0xAA000000);
-        context.drawPixelArt(screen.playerFace(id), 0, 0, 12, 12);
+        Identifier icon = Identifier.icon("steve.png");
+        if (activeMap) {
+            visibleFaces.add(id);
+            PlayerHead head = faces.computeIfAbsent(id, ignored -> new PlayerHead());
+            head.update(name, id);
+            icon = head.image();
+        }
+        context.drawPixelArt(icon, 0, 0, 12, 12);
         context.getMatrices().pop();
     }
 
@@ -249,7 +268,14 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         return RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();
     }
 
+    @Override public void onViewportExit() {
+        faces.values().forEach(PlayerHead::close);
+        faces.clear();
+        visibleFaces.clear();
+    }
+
     private void release() {
+        onViewportExit();
         generation++;
         reading = false;
         players = List.of();

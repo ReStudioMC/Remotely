@@ -12,7 +12,6 @@ import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.world.WorldMapCoordinate;
 import redxax.oxy.remotely.data.flow.world.WorldMapDrawing;
 import redxax.oxy.remotely.data.flow.world.WorldMapSnapshot;
-import redxax.oxy.remotely.data.player.model.PlayerAvatarUrl;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.ui.worldmap.WorldMapChunkSnapshot;
@@ -21,7 +20,6 @@ import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapOverlay;
 import restudio.rebase.ui.worldmap.WorldMapPoint;
 import restudio.rebase.ui.worldmap.WorldMapWorldSnapshot;
-import restudio.rescreen.util.Identifier;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -162,25 +160,6 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override public long revision() { return epoch; }
-
-    @Override
-    public Async<Identifier> head(MinecraftPlayerLocation player) {
-        if (closed || manager == null || player == null) {
-            return Async.completed(null);
-        }
-        String source = PlayerAvatarUrl.resolve(player.name(), player.uuid(), 64);
-        if (source.isBlank()) {
-            return Async.completed(null);
-        }
-        return Async.completed(manager.getApplicationHost().registerRemoteImage(source));
-    }
-
-    @Override
-    public void releaseImage(Identifier image) {
-        if (manager != null && image != null) {
-            manager.getApplicationHost().releaseRemoteImage(image);
-        }
-    }
 
     @Override
     public synchronized void retry() {

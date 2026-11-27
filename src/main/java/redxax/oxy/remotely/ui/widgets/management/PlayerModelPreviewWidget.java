@@ -85,6 +85,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private int containerMouseX;
     private int containerMouseY;
     private boolean closed;
+    private PlayerManagementSnapshot admitted;
 
     public PlayerModelPreviewWidget(UnifiedPlayer player, PlayerManagerController controller) {
         super(0, 0, 188, 250, "");
@@ -108,7 +109,9 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     public void update(PlayerManagementSnapshot snapshot) {
-        if (closed || snapshot == null || !player.getUuid().equals(snapshot.player().getUuid())) return;
+        if (closed || snapshot == null || admitted == snapshot || !player.getUuid().equals(snapshot.player().getUuid())) return;
+        admitted = snapshot;
+        inventory.retarget(snapshot.player());
         PlayerData data = snapshot.playerData();
         PlayerItem mainHand = data == null ? null : data.mainHand();
         int selectedSlot = data == null ? -1 : data.selectedSlot();
@@ -195,6 +198,15 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     public void setVisualsActive(boolean active) {
         visualsActive = active;
         syncVisuals();
+    }
+
+    public void suspendAppearance() {
+        admitted = null;
+        inventory.suspendAppearance();
+        if (!containerOpen && containerSnapshot != null) {
+            container.clear();
+            containerSnapshot = null;
+        }
     }
 
     @Override public void setVisible(boolean visible) {
@@ -603,6 +615,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public void close() {
         if (closed) return;
         closed = true;
+        admitted = null;
         releaseVisuals();
         inventory.cleanup();
     }

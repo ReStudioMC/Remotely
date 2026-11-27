@@ -1,12 +1,9 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
-import redxax.oxy.remotely.util.BrowserSafeState;
-
 import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import restudio.resync.permissions.LuckPermsManagementContract.PageRequest;
 import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.player.management.PlayerOperation;
-import redxax.oxy.remotely.data.player.model.PlayerHead;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import restudio.rescreen.platform.IDrawContext;
@@ -22,11 +19,10 @@ import java.util.List;
 import java.util.Objects;
 
 
-public class PlayerEntryWidget extends MountableButtonWidget {
+public class PlayerEntryWidget extends PlayerHeadButton {
 
     private UnifiedPlayer player;
     private final PlayerManagerController controller;
-    private final PlayerHead head;
 
     private String cachedPrefix = "";
     private String cachedSuffix = "";
@@ -44,19 +40,15 @@ public class PlayerEntryWidget extends MountableButtonWidget {
     private int controlsStamp = Integer.MIN_VALUE;
 
     public PlayerEntryWidget(UnifiedPlayer player, PlayerManagerController controller) {
-        super(player.getName(), "", "", BrowserSafeState.list(), null);
+        super(player.getName(), List.of(), null);
         setRichText(true);
         setCursorHoverReactive(true);
         this.player = player;
         this.controller = controller;
-        this.head = new PlayerHead();
-        this.head.update(player.getName(), player.getUuid());
-        setIcon(Identifier.icon("steve.png"));
+        setHead(player.getName(), player.getUuid());
         this.ClickableWhenInactive = true;
         setHeight(30);
         iconSize = 26;
-
-        setupButtons();
     }
 
     private void setupButtons() {
@@ -72,10 +64,8 @@ public class PlayerEntryWidget extends MountableButtonWidget {
     public void update(UnifiedPlayer newPlayerState) {
         this.player = newPlayerState;
         this.name = player.getName() != null ? player.getName() : "Unknown";
-        head.update(player.getName(), player.getUuid());
-        setIcon(head.image());
-        boolean serverRunning = controller.isServerRunning();
-        updateButtonsState(serverRunning);
+        setHead(player.getName(), player.getUuid());
+        if (buttonsInitialized) updateButtonsState(controller.isServerRunning());
     }
 
     private void updateButtonsState(boolean serverRunning) {
@@ -130,22 +120,27 @@ public class PlayerEntryWidget extends MountableButtonWidget {
     @Override
     public void tick() {
         super.tick();
-        if (controlsStamp != PlayerActionMenu.stamp(player, controller)) updateButtonsState(controller.isServerRunning());
-        head.update(player.getName(), player.getUuid());
-        Identifier face = head.image();
-        if (!Objects.equals(getIconId(), face)) setIcon(face);
+        if (buttonsInitialized && controlsStamp != PlayerActionMenu.stamp(player, controller)) updateButtonsState(controller.isServerRunning());
+    }
 
+    @Override
+    protected void preparePaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        super.preparePaint(context, mouseX, mouseY, delta);
+        if (!inViewport() || ScreenManager.getInstance().isWidgetCaptureRendering()) return;
+        if (!buttonsInitialized) setupButtons();
         if (!lpDataRequested) {
             ReSyncLuckPermsClient lp = controller.getLuckPermsClient();
             if (lp != null && lp.isAvailable()) {
                 lpDataRequested = true;
                 lp.users(new PageRequest("", 1, player.getUuid().toString())).thenAccept(page -> {
-                    if (!page.items().isEmpty()) {
-                        var user = page.items().getFirst();
+                    if (page.items().isEmpty()) return;
+                    var user = page.items().getFirst();
+                    ScreenManager.getInstance().execute(() -> {
                         cachedPrefix = user.prefix();
                         cachedSuffix = user.suffix();
                         cachedGroup = user.primaryGroup();
-                    }
+                        invalidatePaint();
+                    });
                 });
             }
         }
@@ -192,12 +187,6 @@ public class PlayerEntryWidget extends MountableButtonWidget {
         if (controller.isWhitelistEnabled() && controller.isWhitelisted(player)) description += " | Whitelisted";
 
         super.drawContent(ctx, mouseX, mouseY);
-    }
-
-    @Override
-    public void cleanup() {
-        head.close();
-        super.cleanup();
     }
 
     private void openPlayerData() {

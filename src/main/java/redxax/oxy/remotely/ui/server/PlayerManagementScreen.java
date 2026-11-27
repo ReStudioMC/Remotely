@@ -24,6 +24,7 @@ import redxax.oxy.remotely.ui.server.management.PlayerInventorySections;
 import redxax.oxy.remotely.ui.widgets.management.InventoryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerActionMenu;
 import redxax.oxy.remotely.ui.widgets.management.PlayerDetails;
+import redxax.oxy.remotely.ui.widgets.management.PlayerHeadButton;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.ui.widgets.management.PlayerModelPreviewWidget;
 import restudio.rebase.ui.widgets.ViewSwitcherWidget;
@@ -54,7 +55,6 @@ import restudio.rescreen.util.Identifier;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -73,14 +73,16 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private final Object parent;
     private final String appId;
     private final Consumer<PlayerManagerController.PlayerListSnapshot> rosterListener = this::acceptRoster;
-    private final Map<UUID, MountableButtonWidget> rosterRows = new LinkedHashMap<>();
+    private final Map<UUID, PlayerHeadButton> rosterRows = new LinkedHashMap<>();
     private final Map<UUID, IconButton> rosterStatus = new LinkedHashMap<>();
     private final Map<UUID, PlayerModelPreviewWidget> rosterPreviews = new LinkedHashMap<>();
     private UUID expandedPlayer;
     private boolean serverSelected;
     private final Map<UUID, Container> playerTabs = new LinkedHashMap<>();
     private Identifier serverIcon = Identifier.icon("server.png");
-    private final Map<UUID, PlayerHead> faces = new LinkedHashMap<>();
+    private static final int DETAIL_FACES = 64;
+    private final Map<UUID, PlayerHead> faces = new LinkedHashMap<>(DETAIL_FACES, 0.75f, true);
+    private Map<UUID, UnifiedPlayer> playersById = Map.of();
     private final Map<String, Setting> facets = new LinkedHashMap<>();
     private final Map<String, MountableButtonWidget> facetRows = new LinkedHashMap<>();
     private final Map<String, PopupWidget.PopupRow> facetEntries = new LinkedHashMap<>();
@@ -305,7 +307,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         PlayerManagementService nextOwner = controller.getPlayerManagementService();
         boolean nextConnected = controller.isReSyncPlayerManagementAvailable();
         if (subscription != null && owner == nextOwner && player.getUuid().equals(boundPlayer)) {
-            closeWatch();
+            if (connected != nextConnected || serverSelected) closeWatch();
             if (connected != nextConnected && inventorySections != null) {
                 inventorySections.suspend();
                 inventorySections.retarget(player);
@@ -314,7 +316,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 enderOwner = null;
             }
             connected = nextConnected;
-            if (connected && !serverSelected) watch = controller.watchPlayer(player.getUuid());
+            if (connected && !serverSelected && watch == null) watch = controller.watchPlayer(player.getUuid());
             if (inventorySections != null) inventorySections.updateFeedback();
             owner.refresh(player, true);
             return;
@@ -377,8 +379,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 rosterDeliveryQueued = false;
             }
             if (disposed || !uiActive || latest == null || source != controller.getPlayerManagementService()) return;
-            players = latest.players().stream().sorted(Comparator.comparing(UnifiedPlayer::isOnline).reversed().thenComparing(entry -> entry.getName() == null ? "" : entry.getName(), String.CASE_INSENSITIVE_ORDER).thenComparing(entry -> entry.getUuid().toString())).toList();
-            UnifiedPlayer current = players.stream().filter(valuePlayer -> valuePlayer.getUuid().equals(player.getUuid())).findFirst().orElse(player);
+            players = latest.players();
+            playersById = players.stream().collect(Collectors.toUnmodifiableMap(UnifiedPlayer::getUuid, valuePlayer -> valuePlayer));
+            UnifiedPlayer current = playersById.getOrDefault(player.getUuid(), player);
             if (current != player) adoptPlayer(current);
             else renderRoster();
             if (analyticsTab()) dashboard.refresh(false);
@@ -392,11 +395,12 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         serverOverview.setSelected(serverSelected);
         List<AnimatedWidget> entries = new ArrayList<>(List.of(rosterSearch, serverOverview));
         for (UnifiedPlayer current : players) {
-            MountableButtonWidget row = rosterRows.computeIfAbsent(current.getUuid(), id -> {
+            PlayerHeadButton row = rosterRows.computeIfAbsent(current.getUuid(), id -> {
                 IconButton status = new IconButton.Builder().label("Offline").transparent(true).enableHoverColors(false).centered(true)
                         .animateElevation(false).size(38, 14).onClick(() -> selectPlayer(id)).build();
                 rosterStatus.put(id, status);
-                MountableButtonWidget entry = new MountableButtonWidget.Builder(PlayerDetails.name(current)).iconPath("steve.png").headerPadding(2).mountedGap(2).addWidget(status).onClick(() -> selectPlayer(id)).build();
+                PlayerHeadButton entry = new PlayerHeadButton(PlayerDetails.name(current), List.of(status), () -> selectPlayer(id));
+                entry.headerPadding(2).mountedGap(2);
                 entry.setHeight(18);
                 entry.selectable = true;
                 return entry;
@@ -413,16 +417,13 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 preview.setWidth(Math.max(1, roster.getConfiguredWidth() - 16));
                 if (snapshot != null && snapshot.player().getUuid().equals(current.getUuid())) preview.update(snapshot);
             }
-            if (rosterPreviews.containsKey(current.getUuid())) row.setEmbeddedBody(null, expanded);
+            if (row.isEmbeddedBodyVisible() != expanded) row.setEmbeddedBody(null, expanded);
             PlayerModelPreviewWidget preview = rosterPreviews.get(current.getUuid());
             if (preview != null) preview.setVisualsActive(previewActive(current.getUuid()));
             rosterStatus.get(current.getUuid()).setLabelParts(List.of(new IconButton.LabelPart(current.isOnline() ? "Online" : "Offline", true)));
             row.setAccent(!serverSelected && current.getUuid().equals(player.getUuid()) ? ThemeManager.getDefaultAccent() : null);
             row.setSelected(!serverSelected && current.getUuid().equals(player.getUuid()));
-            PlayerHead head = faces.computeIfAbsent(current.getUuid(), id -> new PlayerHead());
-            head.update(current.getName(), current.getUuid());
-            Identifier face = head.image();
-            if (!Objects.equals(row.getIconId(), face)) row.setIcon(face);
+            row.setHead(current.getName(), current.getUuid());
             row.setVisible(rosterQuery.isBlank() || (PlayerDetails.name(current) + " " + current.getUuid()).toLowerCase(Locale.ROOT).contains(rosterQuery));
             entries.add(row);
         }
@@ -542,8 +543,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     private boolean previewActive(UUID id) {
-        MountableButtonWidget row = rosterRows.get(id);
-        return uiActive && !disposed && !serverSelected && connected && roster != null && roster.isVisible() && row != null && row.isVisible()
+        PlayerHeadButton row = rosterRows.get(id);
+        return uiActive && !disposed && !serverSelected && connected && roster != null && roster.isVisible()
+                && row != null && row.isVisible() && row.inViewport()
                 && id.equals(expandedPlayer) && id.equals(player.getUuid()) && (window == null || !window.isMinimized());
     }
 
@@ -661,20 +663,17 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private void updatePresentation() {
         if (owner == null) return;
         if (owner != controller.getPlayerManagementService() || connected != controller.isReSyncPlayerManagementAvailable()) bind();
-        rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
+        rosterPreviews.forEach((id, preview) -> {
+            PlayerHeadButton row = rosterRows.get(id);
+            preview.setVisualsActive(previewActive(id));
+            if (row == null || !row.isVisible() || !row.inViewport() || !row.hasVisibleEmbeddedBody()) preview.suspendAppearance();
+        });
         refreshInventoryWhenDue();
         boolean analyticsVisible = analyticsTab();
         dashboard.active(analyticsVisible);
         if (analyticsVisible && System.currentTimeMillis() >= analyticsAt) { analyticsAt = System.currentTimeMillis() + 2000; dashboard.refresh(false); }
         updateHistorySize();
-        boolean changedFace = false;
-        for (Map.Entry<UUID, PlayerHead> entry : faces.entrySet()) {
-            MountableButtonWidget row = rosterRows.get(entry.getKey());
-            Identifier face = entry.getValue().image();
-            if (row != null && !Objects.equals(row.getIconId(), face)) { row.setIcon(face); changedFace = true; }
-            if (entry.getKey().equals(player.getUuid()) && !serverSelected && !Objects.equals(title.getIconId(), face)) changedFace = true;
-        }
-        if (changedFace) updateTitle();
+        if (!serverSelected && !Objects.equals(title.getIconId(), playerFace(player.getUuid()))) updateTitle();
         if (inventorySections != null) inventorySections.updateFeedback();
         if (profile != null) {
             profile.active(overviewActive());
@@ -761,7 +760,12 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             }
             if (profile != null) profile.active(false);
             if (dashboard != null) dashboard.active(false);
-            rosterPreviews.values().forEach(preview -> preview.setVisualsActive(false));
+            rosterRows.values().forEach(PlayerHeadButton::onViewportExit);
+            faces.values().forEach(PlayerHead::release);
+            rosterPreviews.values().forEach(preview -> {
+                preview.setVisualsActive(false);
+                preview.suspendAppearance();
+            });
         }
     }
 
@@ -936,12 +940,21 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
     List<UnifiedPlayer> players() { return players; }
     Identifier playerFace(UUID id) {
-        PlayerHead resident = faces.get(id);
-        if (resident != null && !player.getUuid().equals(id)) return resident.image();
-        UnifiedPlayer current = player.getUuid().equals(id) ? player : players.stream().filter(value -> value.getUuid().equals(id)).findFirst().orElse(null);
+        if (id == null) return Identifier.icon("steve.png");
+        UnifiedPlayer current = player.getUuid().equals(id) ? player : playersById.get(id);
         if (current == null) return Identifier.icon("steve.png");
         PlayerHead head = faces.computeIfAbsent(id, ignored -> new PlayerHead());
         head.update(current.getName(), id);
+        if (faces.size() > DETAIL_FACES) {
+            var entries = faces.entrySet().iterator();
+            while (entries.hasNext()) {
+                Map.Entry<UUID, PlayerHead> oldest = entries.next();
+                if (player.getUuid().equals(oldest.getKey())) continue;
+                oldest.getValue().close();
+                entries.remove();
+                break;
+            }
+        }
         return head.image();
     }
     boolean disposed() { return disposed; }
