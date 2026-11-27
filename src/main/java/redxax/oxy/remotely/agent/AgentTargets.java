@@ -27,13 +27,21 @@ public final class AgentTargets implements AgentServerRegistry {
 
     public record Stamp(String revision) { }
 
+    static final class SelectionScope {
+        private final List<String> ids;
+        private String catalogRevision;
+        private Selection resident;
+
+        SelectionScope(Set<String> ids) {
+            this.ids = ids.stream().sorted().toList();
+        }
+    }
+
     private final AgentServerRegistry source;
     private Availability availability;
     private Snapshot resident;
     private Map<String, Server> servers = Map.of();
     private Map<String, AgentTarget> targets = Map.of();
-    private Set<String> selectedIds = Set.of();
-    private Selection selection;
 
     public AgentTargets(AgentServerRegistry source) {
         this.source = Objects.requireNonNull(source, "source");
@@ -46,7 +54,6 @@ public final class AgentTargets implements AgentServerRegistry {
         if (detail.isBlank() && admission != Admission.READY) detail = "Server Catalog Is Unavailable";
         if (availability == null || !availability.revision().equals(snapshot.revision()) || availability.admission() != admission || !availability.detail().equals(detail)) {
             availability = new Availability(snapshot.revision(), admission, detail);
-            selection = null;
         }
         return availability;
     }
@@ -75,43 +82,35 @@ public final class AgentTargets implements AgentServerRegistry {
     @Override
     public synchronized Snapshot snapshot() {
         Snapshot next = Objects.requireNonNull(source.snapshot(), "server snapshot");
-        synchronized (this) {
-            if (resident != null && resident.revision().equals(next.revision())) return resident;
-            Map<String, Server> entries = new LinkedHashMap<>();
-            Map<String, AgentTarget> identities = new LinkedHashMap<>();
-            for (Server server : next.servers()) {
-                entries.put(server.id(), server);
-                identities.put(server.id(), new AgentTarget(server.id(), "server", server.generation(), server.revision(), server.name()));
-            }
-            servers = Map.copyOf(entries);
-            targets = Map.copyOf(identities);
-            resident = next;
-            selection = null;
-            return resident;
+        if (resident != null && resident.revision().equals(next.revision())) return resident;
+        Map<String, Server> entries = new LinkedHashMap<>();
+        Map<String, AgentTarget> identities = new LinkedHashMap<>();
+        for (Server server : next.servers()) {
+            entries.put(server.id(), server);
+            identities.put(server.id(), new AgentTarget(server.id(), "server", server.generation(), server.revision(), server.name()));
         }
+        servers = Map.copyOf(entries);
+        targets = Map.copyOf(identities);
+        resident = next;
+        return resident;
     }
 
-    public List<AgentTarget> selected(Set<String> ids) {
-        return select(ids).targets();
-    }
-
-    public Selection select(Set<String> ids) {
+    synchronized Selection select(SelectionScope scope) {
         Snapshot admitted = snapshot();
-        synchronized (this) {
-            Availability state = availability();
-            if (!state.available() || !state.revision().equals(admitted.revision())) {
-                throw new IllegalStateException(state.detail().isBlank() ? "Server Catalog Is Changing. Try Again" : state.detail());
-            }
-            if (selection != null && selectedIds.equals(ids)) return selection;
-            List<AgentTarget> selected = ids.stream().sorted().map(targets::get).filter(Objects::nonNull).toList();
-            selectedIds = Set.copyOf(ids);
-            selection = new Selection(CanonicalDigests.hex(CanonicalDigests.sha256((admitted.revision() + "\n" + String.join("\n", ids.stream().sorted().toList())).getBytes(StandardCharsets.UTF_8))), selected);
-            return selection;
+        Availability state = availability();
+        if (!state.available() || !state.revision().equals(admitted.revision())) {
+            throw new IllegalStateException(state.detail().isBlank() ? "Server Catalog Is Changing. Try Again" : state.detail());
         }
+        if (admitted.revision().equals(scope.catalogRevision)) return scope.resident;
+        List<AgentTarget> selected = scope.ids.stream().map(targets::get).filter(Objects::nonNull).toList();
+        String identity = admitted.revision() + "\n" + String.join("\n", scope.ids);
+        scope.resident = new Selection(CanonicalDigests.hex(CanonicalDigests.sha256(identity.getBytes(StandardCharsets.UTF_8))), selected);
+        scope.catalogRevision = admitted.revision();
+        return scope.resident;
     }
 
-    public synchronized Stamp stamp(AgentContext context, Set<String> ids) {
-        Selection admitted = select(ids);
+    synchronized Stamp stamp(AgentContext context, SelectionScope scope) {
+        Selection admitted = select(scope);
         if (!admitted.revision().equals(context.stamp().targetRevision()) || !admitted.targets().equals(context.targets())) {
             throw new IllegalStateException("Agent Selection Changed Before Sending");
         }

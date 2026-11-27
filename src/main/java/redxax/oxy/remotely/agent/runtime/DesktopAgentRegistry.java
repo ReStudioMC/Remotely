@@ -21,6 +21,8 @@ import restudio.rebase.settings.ControllerSettingsClient;
 import restudio.rebase.settings.ControllerSettingsModels;
 import restudio.rebase.agent.server.AgentServerLogs;
 import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.backend.CapabilityIds;
+import restudio.rebase.backend.ExecutionProvider;
 import restudio.rebase.backend.ExecutionStatus;
 import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.FileSystemProvider;
@@ -263,10 +265,11 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             refreshed = admissionRefresh;
         }
         try {
-            await(isolated(refreshed), ticket, System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            await(isolated(refreshed), ticket, deadline);
             observeControllers(catalog, ticket);
             requireAdmission(ticket, catalog);
-            Prepared prepared = prepare(catalog, previous, ticket);
+            Prepared prepared = prepare(catalog, previous, ticket, deadline);
             if (prepared.entries().values().stream().anyMatch(entry -> !entry.controllerCurrent())) {
                 throw new IllegalStateException("Server Controller Publication Changed");
             }
@@ -393,14 +396,15 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         observations.forEach(ControllerObservation::close);
     }
 
-    private Prepared prepare(InstanceManager.Catalog catalog, Prepared previous, long ticket) {
+    private Prepared prepare(InstanceManager.Catalog catalog, Prepared previous, long ticket, long deadline) {
         AgentFileDisclosure disclosure = AgentConfigurationDisclosure.prepare();
         Map<String, Entry> next = new LinkedHashMap<>();
         Map<String, ResourceAgentTarget> markets = new LinkedHashMap<>();
         for (Instance.Binding binding : catalog.bindings()) {
             requireAdmission(ticket, catalog);
             Entry prior = previous.entries().get(binding.metadata().id());
-            Entry entry = prior != null && prior.binding.equals(binding) && prior.controllerCurrent() ? prior : new Entry(binding, disclosure, prior, ticket);
+            Entry entry = prior != null && prior.binding.equals(binding) && prior.controllerCurrent() ? prior : new Entry(binding, disclosure, prior, ticket, deadline);
+            requireAdmission(ticket, catalog);
             next.put(entry.server.id(), entry);
             if (entry.marketplace != null) {
                 AgentTarget target = new AgentTarget(entry.server.id(), "server", entry.server.generation(), entry.server.revision(), entry.server.name());
@@ -719,22 +723,23 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         private final ControllerUiAccess controllerAccess;
         private final AgentControllerTools.Target controller;
 
-        private Entry(Instance.Binding binding, AgentFileDisclosure disclosure, Entry previous, long ticket) {
+        private Entry(Instance.Binding binding, AgentFileDisclosure disclosure, Entry previous, long ticket, long deadline) {
             this.binding = binding;
             Instance.Metadata metadata = binding.metadata();
             backend = binding.backend();
             connection = supported(binding) && backend instanceof SshBackend ssh ? ssh.captureConnection() : null;
             boolean supported = supported(binding) && connectionCurrent();
             controllerAccess = supported ? backend.getFeature(ControllerUiAccess.class).orElse(null) : null;
-            ControllerCatalogue catalogue = controllerAccess == null ? null : controllerAccess.catalogue();
-            if (controllerAccess != null && (catalogue == null || !catalogue.binding().equals(controllerAccess.binding()))) {
+            ControllerBinding owner = controllerAccess == null ? null : controllerAccess.binding();
+            ControllerCatalogue catalogue = controllerAccess == null ? null : await(controllerAccess.catalogueAsync(), ticket, deadline);
+            if (controllerAccess != null && (catalogue == null || !owner.equals(catalogue.binding()) || !owner.equals(controllerAccess.binding())
+                    || !binding.current() || !connectionCurrent())) {
                 throw new IllegalStateException("Server Controller Catalog Is Unavailable");
             }
             controller = catalogue == null ? null : new AgentControllerTools.Target(controllerAccess, AgentControllerTools.admit(catalogue));
             Software software = new Software(text(metadata.software()), text(metadata.version()), text(metadata.build()), text(metadata.loader()), text(metadata.loaderVersion()));
             softwareBinding = controllerAccess != null && controllerAccess.owner("settings") == ControllerOwner.SERVICE ? controllerAccess.binding() : null;
             if (softwareBinding != null) {
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
                 await(controllerAccess.ready("settings"), ticket, deadline);
                 softwareRevision = controllerAccess.revision("settings");
                 if (previous != null && softwareBinding.equals(previous.softwareBinding) && softwareRevision.equals(previous.softwareRevision)) {
@@ -830,13 +835,20 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
         @Override
         public CapabilityDescriptor statusAvailability() {
-            return connected() && backend.getExecution() != null ? CapabilityDescriptor.supported("server.status")
-                    : CapabilityDescriptor.unavailable("server.status", "The Server Has No Current Registered Connection Binding");
+            if (!connected()) {
+                return CapabilityDescriptor.unavailable("server.status", "The Server Has No Current Registered Connection Binding");
+            }
+            ExecutionProvider execution = backend.getExecution();
+            if (execution == null) return CapabilityDescriptor.unavailable("server.status", "Server Execution Is Unavailable");
+            CapabilityDescriptor available = execution.capability(CapabilityIds.EXECUTION);
+            return available.available() ? CapabilityDescriptor.supported("server.status")
+                    : CapabilityDescriptor.unavailable("server.status", available.detail());
         }
 
         @Override
         public Async<ExecutionStatus> status() {
-            if (!statusAvailability().available()) return Async.failed(new IllegalStateException("The Server Connection Changed"));
+            CapabilityDescriptor available = statusAvailability();
+            if (!available.available()) return Async.failed(new IllegalStateException(available.detail()));
             return JvmAsyncBridge.fromFuture(backend.getExecution().getStatus());
         }
 

@@ -144,7 +144,7 @@ final class AgentThreads implements AutoCloseable {
                 admitted = projection;
                 history = projection.updates();
             }
-            int queued = readable ? owner.queue().messages().size() : 0;
+            int queued = readable ? owner.queuedCount() : 0;
             String activity = running ? "Running" : switch (snapshot.state()) {
                 case CONNECTING -> "Connecting";
                 case READY -> "Ready";

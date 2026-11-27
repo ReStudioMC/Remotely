@@ -236,7 +236,8 @@ final class AgentConnectionPanel {
         syncingAccess = true;
         try {
             AgentProfile profile = owner != null ? owner.snapshot().profile() : service == null ? null : service.directory().snapshot().selectedProfile();
-            accessMode.setSelectedItem(profile == null ? AgentProfile.Access.FULL_ACCESS : profile.access());
+            AgentProfile.Access access = profile == null ? AgentProfile.Access.FULL_ACCESS : profile.access();
+            if (accessMode.getSelectedItem() != access) accessMode.setSelectedItem(access);
             accessMode.setActive(profile != null);
             accessMode.setHint("Full Access Auto Approves Actions Allowed By Your Account. Ask Waits For Each Tool Decision");
         } finally { syncingAccess = false; }
@@ -256,8 +257,8 @@ final class AgentConnectionPanel {
         updateLogin(owner, captured, nextGeneration);
         if (owner == session && generation == nextGeneration && revision == controls.revision() && Objects.equals(captured, contextStamp) && failure.equals(unavailableDetail)
                 && (captured == null || captured.authority().current())) return;
-        closeAuthReview();
         if (owner != session) modelPicker.dismiss();
+        closeAuthReview();
         session = owner;
         generation = nextGeneration;
         revision = controls.revision();
@@ -689,25 +690,25 @@ final class AgentConnectionPanel {
             return Async.failed(new IllegalStateException("Agent Context Changed"));
         }
         try {
-            operation.get().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             Async<Void> result = Async.pending();
+            operation.get().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                 if (!active || session != owner || owner.snapshot().generation() != expected) {
                     result.fail(new Async.Cancellation());
                     return;
                 }
                 revision = -1;
-            }));
                 if (failure == null) result.complete(null);
                 else {
                     Notification.error("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", failure);
                     result.fail(failure);
                 }
-        } catch (RuntimeException failure) {
+            }));
             return result;
+        } catch (RuntimeException failure) {
             Notification.error("Agent Control Failed", "The Agent Control Is No Longer Available", failure);
             revision = -1;
-        }
             return Async.failed(failure);
+        }
     }
 
     private static MountableButtonWidget card(String title, String detail) {

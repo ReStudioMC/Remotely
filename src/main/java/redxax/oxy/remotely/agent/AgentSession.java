@@ -181,6 +181,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
     private AutoCloseable connection;
     private Settings settings;
     private AgentTargets targets;
+    private AgentTargets.SelectionScope targetSelection;
     private AgentAccess access;
     private AuthorityFence fence;
     private String userId;
@@ -222,6 +223,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         this(id, profile, dispatch);
         this.settings = Objects.requireNonNull(settings, "settings");
         this.targets = Objects.requireNonNull(targets, "targets");
+        targetSelection = new AgentTargets.SelectionScope(settings.targets());
         this.access = Objects.requireNonNull(access, "access");
         fence = Objects.requireNonNull(access.fence(), "fence");
         userId = access.identity().userId();
@@ -671,18 +673,20 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         AgentThreadStore.Owner admittedOwner = historyIdentity();
         if (!userId.equals(identity.userId())) throw new IllegalStateException("Agent Account Changed");
         Settings capturedSettings;
+        AgentTargets.SelectionScope capturedSelection;
         long capturedRevision;
         long capturedGeneration;
         AgentProfile capturedProfile;
         String capturedProtocol;
         synchronized (this) {
             capturedSettings = settings;
+            capturedSelection = targetSelection;
             capturedRevision = policyRevision;
             capturedGeneration = generation;
             capturedProfile = profile;
             capturedProtocol = protocol == null ? "unavailable" : protocol.identity();
         }
-        AgentTargets.Selection selection = targets.select(capturedSettings.targets());
+        AgentTargets.Selection selection = targets.select(capturedSelection);
         synchronized (this) {
             if (!retiring && state != State.CLOSED && policyRevision == capturedRevision && generation == capturedGeneration && profile.equals(capturedProfile)
                     && capturedProtocol.equals(protocol == null ? "unavailable" : protocol.identity()) && settings.equals(capturedSettings) && context != null && Objects.equals(contextOwner, admittedOwner)
@@ -709,7 +713,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
             capturedAuthority.requireCurrent();
             if (policyRevision != capturedRevision || generation != capturedGeneration || !profile.equals(capturedProfile)
                     || !capturedProtocol.equals(protocol == null ? "unavailable" : protocol.identity()) || !settings.equals(capturedSettings)
-                    || !selection.equals(targets.select(capturedSettings.targets()))) throw new IllegalStateException("Agent Selection Changed");
+                    || !selection.equals(targets.select(capturedSelection))) throw new IllegalStateException("Agent Selection Changed");
             AgentContext.Stamp stamp = new AgentContext.Stamp(settings.application(), protocol == null ? "unavailable" : protocol.identity(),
                     profile.id() + ":" + policyRevision, Long.toString(generation), Long.toString(policyRevision),
                     identity.grantRevision(), identity.policyRevision(), selection.revision());
@@ -892,6 +896,13 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
     public synchronized boolean startupMessage(long messageId) {
         Queued entry = queued.get(messageId);
         return entry != null && entry.turnId != 0 && entry.view.state() == QueueState.WAITING;
+    }
+
+    public int queuedCount() {
+        synchronized (this) {
+            if (queued.isEmpty()) return 0;
+        }
+        return queue().messages().size();
     }
 
     public Queue queue() {
@@ -1251,7 +1262,9 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
         AgentTargets.Stamp selection;
         try {
             captured = context();
-            selection = targets.stamp(captured, settings().targets());
+            AgentTargets.SelectionScope scope;
+            synchronized (this) { scope = targetSelection; }
+            selection = targets.stamp(captured, scope);
         } catch (RuntimeException unavailable) {
             return Async.failed(unavailable);
         }
@@ -1694,6 +1707,7 @@ public final class AgentSession implements AgentAuthority, AutoCloseable {
             boolean policyChanged = !profile.toggles().equals(nextProfile.toggles()) || profile.access() != nextProfile.access() || !settings.equals(nextSettings);
             if (policyChanged && policyRevision == Long.MAX_VALUE) throw new IllegalStateException("Agent Policy Identity Is Exhausted");
             profile = nextProfile;
+            if (!settings.targets().equals(nextSettings.targets())) targetSelection = new AgentTargets.SelectionScope(nextSettings.targets());
             settings = nextSettings;
             journalRevision++;
             if (policyChanged) {

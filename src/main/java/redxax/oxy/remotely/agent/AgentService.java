@@ -697,7 +697,7 @@ public final class AgentService implements AutoCloseable {
                 AgentProfile saved = next.profiles().stream().filter(value -> value.id().equals(captured.profile().id())).findFirst().orElse(null);
                 if (!sameConnection(captured.profile(), saved)) {
                     removeIntent(captured.id());
-                    disconnect(current, "Saved Agent Launch Changed. Open A New Conversation To Continue");
+                    disconnect(current, "Saved Agent Launch Changed. Use Connect To Apply The Saved Profile");
                 } else if (!captured.profile().equals(saved)) current.configure(saved, current.settings());
             }
             synchronized (this) {
@@ -902,7 +902,7 @@ public final class AgentService implements AutoCloseable {
             if (retry != null && (!recoveryCurrent(retry) || captured.state() != AgentSession.State.DISCONNECTED && captured.state() != AgentSession.State.FAILED)) {
                 throw new IllegalStateException("Agent Recovery Request Was Retired");
             }
-            if (!savedPolicy(captured.profile())) throw new IllegalStateException("Agent Profile Changed Or Was Removed. Open A New Conversation");
+            if (!savedPolicy(captured.profile())) throw new IllegalStateException("Agent Profile Changed Or Was Removed. Select A Saved Profile And Connect");
             if (connectSequence == Long.MAX_VALUE || captured.generation() == Long.MAX_VALUE) throw new IllegalStateException("Agent Connection Identity Is Exhausted");
             intent = new ConnectIntent(++connectSequence, captured.id(), current, captured.generation(), captured.profile(), authority);
             Map<String, ConnectIntent> next = new LinkedHashMap<>(connectIntents);

@@ -44,10 +44,34 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentSessionTurnTest {
+    @Test
+    void targetSelectionsStayResidentAcrossConversations() {
+        Registry registry = new Registry();
+        AgentTargets targets = new AgentTargets(registry);
+        var server = new AgentTargets.SelectionScope(Set.of("server"));
+        var missing = new AgentTargets.SelectionScope(Set.of("missing"));
+        var first = targets.select(server);
+        var second = targets.select(missing);
+        assertSame(first, targets.select(server));
+        assertSame(second, targets.select(missing));
+        assertTrue(second.targets().isEmpty());
+        registry.loading = true;
+        assertThrows(IllegalStateException.class, () -> targets.select(server));
+        registry.loading = false;
+        assertSame(first, targets.select(server));
+        registry.snapshot = registry.snapshot("updated");
+        var refreshed = targets.select(server);
+        assertNotEquals(first.revision(), refreshed.revision());
+        assertEquals("updated", refreshed.targets().getFirst().revision());
+        assertNotEquals(second.revision(), targets.select(missing).revision());
+        assertSame(refreshed, targets.select(server));
+    }
+
     @Test
     void relayAdmissionCompletesDuringSessionAuthorityRead() throws Exception {
         AuthorityFence fence = new AuthorityFence();

@@ -73,7 +73,7 @@ public final class DesktopAgentRuntime {
             AgentConsent access = new AgentConsent(identity::principal, registry::owned, registry::taskOwned, fence, connectionFence);
             AgentDirectory[] owner = new AgentDirectory[1];
             Path agents = applicationDirectory.resolve("agents");
-            DesktopAgentDiscovery discovery = new DesktopAgentDiscovery(worker, agents,
+            DesktopAgentDiscovery discovery = new DesktopAgentDiscovery(Executors.IO, agents,
                     () -> owner[0] == null ? null : owner[0].snapshot());
             DesktopAgentSetup setup = new DesktopAgentSetup(Executors.IO, agents,
                     () -> owner[0] == null ? null : owner[0].snapshot(), providerId -> client.getHost().execute(() -> {
