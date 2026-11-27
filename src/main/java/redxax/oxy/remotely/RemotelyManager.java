@@ -249,6 +249,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             instanceManager.sshServerRemoval(this::removeSshServer);
             controller.serverAvailabilityChanged(this::controllerProjectionChanged);
             controller.projection().addChangeListener(controllerChanges);
+            DesktopServerContentSyncService.reclaimScratch(applicationDir);
             if (bootstrap.start()) start();
             StartupTiming.mark("remotely.manager.ready");
         } catch (RuntimeException | Error failure) {

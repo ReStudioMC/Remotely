@@ -5,58 +5,60 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.google.gson.reflect.TypeToken;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider.LinkConfig;
 import restudio.rebase.IRebaseManager;
 import restudio.rebase.Rebase;
-import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.BackendUnavailable;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.ExecutionProvider;
-import restudio.rebase.backend.ExecutionStatus;
+import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.PathSelection;
 import restudio.rebase.backend.ServerBackend;
-import restudio.rebase.backend.impl.ControllerTrashFileSystem;
-import restudio.rebase.backend.impl.LocalBackend;
-import restudio.rebase.backend.impl.ReStudioBackend;
-import restudio.rebase.backend.impl.SshBackend;
+import restudio.rebase.backend.TreeEntry;
+import restudio.rebase.backend.TreeEvidence;
+import restudio.rebase.backend.TreeSelection;
+import restudio.rebase.backend.TreeSnapshot;
+import restudio.rebase.cache.ResourceCache;
+import restudio.rebase.content.TreeCommit;
+import restudio.rebase.content.app.DesktopPackEnvironment;
 import restudio.rebase.content.jvm.BackendSyncTarget;
-import restudio.rebase.content.jvm.ContentFiles;
+import restudio.rebase.content.jvm.ContentSyncScratch;
 import restudio.rebase.content.jvm.DesiredServerState;
+import restudio.rebase.content.jvm.InstallerProcesses;
+import restudio.rebase.content.jvm.JvmPackResolver;
+import restudio.rebase.content.jvm.JvmTreeIndex;
 import restudio.rebase.content.jvm.LocalInstanceSyncSource;
-import restudio.rebase.content.jvm.PackPaths;
-import restudio.rebase.content.jvm.ResourceSideClassifier;
+import restudio.rebase.content.jvm.PackEngine;
 import restudio.rebase.content.jvm.ServerContentSync;
 import restudio.rebase.content.jvm.SyncLinkConfig;
+import restudio.rebase.content.jvm.SyncTreeApply;
 import restudio.rebase.content.jvm.SyncSource;
-import restudio.rebase.content.jvm.TrackedPackSyncSource;
 import restudio.rebase.content.jvm.VerifiedTransfer;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.instance.InstanceEdit;
 import restudio.rebase.instance.InstanceManager;
+import restudio.rebase.instance.InstanceProfile;
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.instance.JvmInstancePaths;
+import restudio.rebase.localcontrol.LifecycleManager;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.resource.InstalledResource;
+import restudio.rebase.resource.PackOriginRef;
+import restudio.rebase.resource.PackProfiles;
 import restudio.rebase.resource.ResourceMetadata;
 import restudio.rebase.resource.ResourceMetadataManager;
 import restudio.rebase.resource.ResourceType;
-import restudio.rebase.resource.provider.AsyncContentProvider;
-import restudio.rebase.resource.provider.AsyncCurseForgeProvider;
-import restudio.rebase.resource.provider.AsyncResourceProvider;
+import restudio.rebase.resource.provider.ClientContentEnvironment;
 import restudio.rebase.resource.provider.ContentProvider;
-import restudio.rebase.resource.provider.CurseForgeContent;
 import restudio.rebase.resource.provider.IResourceProvider;
 import restudio.rebase.resource.provider.JvmAsyncResourceProviderAdapter;
 import restudio.rebase.resource.provider.OnlineResourceVersion;
-import restudio.rebase.platform.jvm.JvmHttpTransport;
-import restudio.rebase.resource.provider.ResourceProviderTransport;
-import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.resource.provider.TrackedModpackProvider;
 import restudio.rebase.restudio.ReStudio;
-import restudio.rebase.restudio.modpack.TrackedModpackManifest;
 import restudio.rebase.ui.widgets.PathSelectionPopup;
 import restudio.rebase.util.Executors;
 import restudio.rebase.util.UserDataPaths;
@@ -72,13 +74,7 @@ import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Notification;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.Reader;
-import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -87,11 +83,16 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchEvent;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -104,6 +105,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -111,18 +113,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 public final class DesktopServerContentSyncService implements AutoCloseable, ServerContentSyncProvider.InstanceSource {
     private static final long WATCH_POLL_SECONDS = 2L;
     private static final long WATCH_DEBOUNCE_NANOS = TimeUnit.MILLISECONDS.toNanos(1500L);
+    private static final long COMMIT_RETRY_NANOS = TimeUnit.SECONDS.toNanos(10L);
+    private static final long COMMIT_STATUS_TIMEOUT_SECONDS = 15L;
+    private static final long RESTART_TIMEOUT_SECONDS = 60L;
+    private static final int PENDING_COMMIT_VERSION = 1;
     private static final Set<String> WATCH_FOLDERS = Set.of("mods", "config");
     private static final Set<String> DEFAULT_INCLUDED_FOLDERS = Set.copyOf(SyncLinkConfig.DEFAULT_SYNC_FOLDERS);
-    private static final int MAX_FINGERPRINT_DEPTH = 16;
-    private static final int MAX_FINGERPRINT_FILES = 50_000;
+    private static final Executor SYNC_WORKER = task -> Thread.ofVirtual().name("Remotely Content Sync").start(task);
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final Type HASH_CACHE_TYPE = new TypeToken<Map<String, CachedHashEntry>>() { }.getType();
 
     private static volatile DesktopServerContentSyncService instance;
 
@@ -134,18 +136,19 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
     private final Object watcherLock = new Object();
     private final Object providerCacheLock = new Object();
     private final Object externalMetadataLock = new Object();
-    private final Map<String, SyncLinkConfig> persistedLinks = new LinkedHashMap<>();
+    private final Map<String, StoredLink> persistedLinks = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, ServerSyncState> states = new ConcurrentHashMap<>();
+    private final Map<Path, WatchedRoot> watchedRoots = new HashMap<>();
     private ScheduledExecutorService watcher;
     private volatile boolean closed;
     private Map<String, ContentProvider> cachedContentProviders;
-    private long relaunchedMetadataMtime = Long.MIN_VALUE;
-    private Map<String, ExternalMetadataEntry> relaunchedMetadata = Map.of();
+    private VerifiedTransfer.Stamp relaunchedMetadataStamp;
+    private ResourceMetadataManager relaunchedMetadata;
 
     private DesktopServerContentSyncService() {
         this(
                 AppStoragePaths.meta(DesktopRemotelyPaths.appDir()).resolve("content-sync-links.json"),
-                DesktopRemotelyPaths.appDir().resolve("tmp").resolve("content-sync"),
+                scratchRoot(DesktopRemotelyPaths.appDir()),
                 new DesktopRelaunchedInstanceDiscovery()
         );
     }
@@ -154,7 +157,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         this.linksFile = Objects.requireNonNull(linksFile, "linksFile").toAbsolutePath().normalize();
         this.tempRoot = Objects.requireNonNull(tempRoot, "tempRoot").toAbsolutePath().normalize();
         this.discovery = Objects.requireNonNull(discovery, "discovery");
-        this.syncEngine = new ServerContentSync();
+        this.syncEngine = new ServerContentSync(SYNC_WORKER, Duration.ofSeconds(60), Duration.ofMillis(500));
         loadLinks();
     }
 
@@ -180,6 +183,14 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         if (current != null) {
             current.close();
         }
+    }
+
+    public static void reclaimScratch(Path applicationDir) {
+        SYNC_WORKER.execute(() -> ContentSyncScratch.reclaim(scratchRoot(applicationDir)));
+    }
+
+    private static Path scratchRoot(Path applicationDir) {
+        return AppStoragePaths.temp(applicationDir).resolve("content-sync");
     }
 
     public ServerContentSyncProvider providerFor(Instance managed) {
@@ -252,6 +263,8 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 watcher.shutdownNow();
                 watcher = null;
             }
+            watchedRoots.values().forEach(WatchedRoot::stopWatching);
+            watchedRoots.clear();
         }
         for (ServerSyncState state : states.values()) {
             state.clearPlan(true);
@@ -265,17 +278,19 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         return states.computeIfAbsent(serverId, id -> {
             ServerSyncState created = new ServerSyncState(id);
             synchronized (storeLock) {
-                created.link = persistedLinks.get(id);
-            }
-            if (created.link != null) {
-                created.statusMessage = "Linked";
+                StoredLink stored = persistedLinks.get(id);
+                if (stored != null) {
+                    created.link = stored.config();
+                    created.pendingCommit = stored.pendingCommit();
+                    created.statusMessage = created.pendingCommit == null ? "Linked" : "Sync Commit Awaiting Settlement";
+                }
             }
             return created;
         });
     }
 
     private void loadLinks() {
-        boolean hasLiveLink = false;
+        boolean needsWatcher = false;
         synchronized (storeLock) {
             persistedLinks.clear();
             if (!Files.isRegularFile(linksFile)) {
@@ -312,13 +327,10 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                         if (!parsed.isConfigured()) {
                             continue;
                         }
-                        persistedLinks.put(serverId.trim(), parsed);
-                        ServerSyncState state = stateFor(serverId.trim());
-                        state.link = parsed;
-                        state.statusMessage = "Linked";
-                        if (parsed.syncMode() == SyncLinkConfig.SyncMode.LIVE) {
-                            hasLiveLink = true;
-                        }
+                        PendingCommit pending = GSON.fromJson(value.getAsJsonObject().get("pendingCommit"), PendingCommit.class);
+                        persistedLinks.put(serverId.trim(), new StoredLink(parsed, pending));
+                        stateFor(serverId.trim());
+                        needsWatcher |= pending != null || parsed.syncMode() == SyncLinkConfig.SyncMode.LIVE;
                     } catch (RuntimeException failure) {
                         ReLog.logger(LogTypes.FILESYSTEM)
                                 .source(LogSource.application("Remotely"))
@@ -336,20 +348,26 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                         .warn("Could Not Load Content Sync Links", failure);
             }
         }
-        if (hasLiveLink) {
+        if (needsWatcher) {
             ensureWatcherStarted();
         }
     }
 
-    private void saveLinks() throws IOException {
+    private void saveLinkState(ServerSyncState state, SyncLinkConfig config, PendingCommit pending) throws IOException {
         synchronized (storeLock) {
+            Map<String, StoredLink> links = new LinkedHashMap<>(persistedLinks);
+            if (config == null) links.remove(state.serverId);
+            else links.put(state.serverId, new StoredLink(config, pending));
             Path parent = linksFile.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
             JsonObject root = new JsonObject();
-            for (Map.Entry<String, SyncLinkConfig> entry : persistedLinks.entrySet()) {
-                root.add(entry.getKey(), JsonParser.parseString(entry.getValue().toJson()));
+            for (Map.Entry<String, StoredLink> entry : links.entrySet()) {
+                StoredLink link = entry.getValue();
+                JsonObject value = JsonParser.parseString(link.config().toJson()).getAsJsonObject();
+                if (link.pendingCommit() != null) value.add("pendingCommit", GSON.toJsonTree(link.pendingCommit()));
+                root.add(entry.getKey(), value);
             }
             String content = GSON.toJson(root);
             Path temporary = Files.createTempFile(parent, ".content-sync-links-", ".pending");
@@ -363,6 +381,10 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             } finally {
                 Files.deleteIfExists(temporary);
             }
+            persistedLinks.clear();
+            persistedLinks.putAll(links);
+            state.link = config;
+            state.pendingCommit = pending;
         }
     }
 
@@ -390,6 +412,10 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             if (closed) {
                 return;
             }
+            if (state.pendingCommit != null) {
+                retryPendingCommit(state);
+                continue;
+            }
             SyncLinkConfig config = state.link;
             if (config == null || !config.isConfigured() || config.syncMode() != SyncLinkConfig.SyncMode.LIVE) {
                 continue;
@@ -403,51 +429,60 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             }
             if (state.lastApplyStatus == ServerContentSync.Status.DEFERRED_SERVER_RUNNING
                     && config.applyPolicy() == SyncLinkConfig.ApplyPolicy.AUTO_WHEN_STOPPED) {
-                if (isServerStoppedQuickly(managed)) {
-                    triggerWatcherApply(state, managed);
-                }
+                checkForStoppedServer(state, config, managed);
                 continue;
             }
             if (config.sourceKind() != SyncLinkConfig.SourceKind.LOCAL_INSTANCE) {
                 continue;
             }
-            Path sourceRoot = watcherRoot(state, config);
-            if (sourceRoot == null) {
-                continue;
-            }
-            String fingerprint = computeMetadataFingerprint(sourceRoot, config.effectiveFiles());
-            if (fingerprint == null) {
-                continue;
-            }
-            if (state.lastFingerprint == null) {
-                state.lastFingerprint = fingerprint;
-                state.pendingFingerprint = null;
-                continue;
-            }
-            if (fingerprint.equals(state.lastFingerprint)) {
-                state.pendingFingerprint = null;
+            WatchSource source = watchSource(state, config);
+            if (source == null) continue;
+            TreeSnapshot tree = captureWatched(source);
+            if (tree == null || state.link != config) continue;
+            List<WatchFile> files = source.observe(tree);
+            if (source.baseline == null || files.equals(source.baseline)) {
+                source.baseline = files;
+                source.pending = null;
                 continue;
             }
             long now = System.nanoTime();
-            if (!fingerprint.equals(state.pendingFingerprint)) {
-                state.pendingFingerprint = fingerprint;
-                state.fingerprintChangedAtNanos = now;
+            if (!files.equals(source.pending)) {
+                source.pending = files;
+                source.changedAt = now;
                 continue;
             }
-            if (now - state.fingerprintChangedAtNanos < WATCH_DEBOUNCE_NANOS) {
-                continue;
-            }
-            if (state.link != config) continue;
-            String previousFingerprint = state.lastFingerprint;
-            state.lastFingerprint = fingerprint;
-            state.pendingFingerprint = null;
+            if (now - source.changedAt < WATCH_DEBOUNCE_NANOS || state.link != config) continue;
+            List<WatchFile> previous = source.baseline;
+            source.baseline = files;
+            source.pending = null;
             CompletableFuture<?> work = config.applyPolicy() == SyncLinkConfig.ApplyPolicy.MANUAL
                     ? triggerWatcherCheck(state, managed) : triggerWatcherApply(state, managed);
             work.exceptionally(failure -> {
-                if (isAlreadyRunningFailure(failure) && state.link == config && fingerprint.equals(state.lastFingerprint)) {
-                    state.lastFingerprint = previousFingerprint;
-                }
+                if (isAlreadyRunningFailure(failure) && state.link == config && source.baseline == files) source.baseline = previous;
                 return null;
+            });
+        }
+        pruneSourceRoots();
+    }
+
+    private void pruneSourceRoots() {
+        synchronized (watcherLock) {
+            Set<WatchedRoot> active = new HashSet<>();
+            Map<WatchedRoot, Set<TreeSelection>> live = new HashMap<>();
+            for (ServerSyncState state : states.values()) {
+                WatchSource source = state.watchSource;
+                SyncLinkConfig config = state.link;
+                if (source == null || config == null) continue;
+                active.add(source.root);
+                if (config.syncMode() == SyncLinkConfig.SyncMode.LIVE) {
+                    live.computeIfAbsent(source.root, ignored -> new HashSet<>()).add(source.treeSelection);
+                }
+            }
+            watchedRoots.values().removeIf(root -> {
+                Set<TreeSelection> selections = live.get(root);
+                if (selections == null) root.stopWatching();
+                else root.retainSelections(selections);
+                return !active.contains(root);
             });
         }
     }
@@ -495,13 +530,13 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         if (closed) {
             return CompletableFuture.failedFuture(new IllegalStateException("Content Sync Service Is Closed"));
         }
-        SyncLinkConfig config = state.link;
-        if (config == null || !config.isConfigured()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("No Content Source Is Linked"));
-        }
         if (!state.inFlight.compareAndSet(false, true)) {
             return CompletableFuture.failedFuture(new AlreadyRunningException(silentInFlight
                     ? "Sync Already Running" : "A Sync Operation Is Already Running For This Server"));
+        }
+        if (state.link == null) {
+            state.inFlight.set(false);
+            return CompletableFuture.failedFuture(new IllegalStateException("No Content Source Is Linked"));
         }
 
         state.syncing = true;
@@ -509,35 +544,33 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         state.statusMessage = "Checking For Changes";
         state.notifyListeners();
 
-        return CompletableFuture.supplyAsync(() -> {
-            Instance managed = requireInstance(state);
-            BackendSyncTarget target = buildTarget(managed);
-            BiConsumer<String, Integer> progress = (message, percent) -> {
-                if (message != null && !message.isBlank()) {
-                    state.statusMessage = message;
-                    state.notifyListeners();
-                }
-            };
-            SyncSource source = buildSource(config, progress);
-            return syncEngine.plan(source, target, tempRoot, progress).join();
-        }, Executors.IO).handle((plan, failure) -> {
+        BiConsumer<String, Integer> progress = (message, percent) -> {
+            if (message != null && !message.isBlank()) {
+                state.statusMessage = message;
+                state.notifyListeners();
+            }
+        };
+        return CompletableFuture.supplyAsync(() -> requireInstance(state), SYNC_WORKER)
+                .thenComposeAsync(managed -> prepareTarget(state, managed), SYNC_WORKER)
+                .thenComposeAsync(target -> preparePlan(state, state.link, target, progress), SYNC_WORKER).handleAsync((prepared, failure) -> {
             try {
                 if (failure != null) {
                     logSyncFailure(state, "Check Server Content Sync", failure);
                     String message = cleanErrorMessage(failure);
                     state.lastError = message;
-                    state.statusMessage = "Check Failed";
+                    state.statusMessage = state.pendingCommit == null ? "Check Failed" : "Sync Commit Awaiting Settlement";
                     state.syncing = false;
                     state.notifyListeners();
                     throw failure instanceof CompletionException completion ? completion : new CompletionException(failure);
                 }
-                if (closed || !Objects.equals(state.link, config)) {
-                    plan.close();
+                if (closed) {
+                    prepared.close();
                     state.syncing = false;
                     state.notifyListeners();
-                    throw new CompletionException(new IllegalStateException("Sync Link Changed While Checking"));
+                    throw new CompletionException(new IllegalStateException("Content Sync Service Is Closed"));
                 }
-                state.replacePlan(plan);
+                state.replacePlan(prepared);
+                ServerContentSync.SyncPlan plan = prepared.plan();
                 state.lastCheckedAt = System.currentTimeMillis();
                 state.lastError = null;
                 state.statusMessage = plan.hasChanges() ? plan.summary() : "Up To Date";
@@ -547,7 +580,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             } finally {
                 state.inFlight.set(false);
             }
-        });
+        }, SYNC_WORKER);
     }
 
     private CompletableFuture<ServerContentSyncProvider.ApplyOutcome> runApplyFuture(ServerSyncState state, boolean explicitUserAction) {
@@ -561,12 +594,12 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         if (closed) {
             return CompletableFuture.failedFuture(new IllegalStateException("Content Sync Service Is Closed"));
         }
-        SyncLinkConfig config = state.link;
-        if (config == null || !config.isConfigured()) {
-            return CompletableFuture.failedFuture(new IllegalStateException("No Content Source Is Linked"));
-        }
         if (!state.inFlight.compareAndSet(false, true)) {
             return CompletableFuture.failedFuture(new AlreadyRunningException("A Sync Operation Is Already Running For This Server"));
+        }
+        if (state.link == null) {
+            state.inFlight.set(false);
+            return CompletableFuture.failedFuture(new IllegalStateException("No Content Source Is Linked"));
         }
 
         state.syncing = true;
@@ -577,57 +610,33 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             externalProgress.accept("Preparing Server Sync", 10);
         }
 
-        return CompletableFuture.supplyAsync(() -> {
-            ServerContentSync.SyncPlan activePlan = null;
-            try {
-                Instance managed = requireInstance(state);
-                BackendSyncTarget target = buildTarget(managed);
-                BiConsumer<String, Integer> progress = (message, percent) -> forwardProgress(state, externalProgress, message, percent, 10, 65);
-                if (explicitUserAction) {
-                    activePlan = state.takeReusablePlan(config);
-                } else {
-                    state.clearPlan(false);
-                }
-                if (activePlan == null) {
-                    SyncSource source = buildSource(config, progress);
-                    activePlan = syncEngine.plan(source, target, tempRoot, progress).join();
-                }
-                ServerContentSyncProvider.PlanPreview preview = toPreview(activePlan);
-                state.pendingPreview = preview;
-                state.lastCheckedAt = System.currentTimeMillis();
-                String applyStep = activePlan.hasChanges() ? "Copying Server Files" : "Up To Date";
-                state.statusMessage = activePlan.hasChanges() ? "Applying Server Changes" : "Up To Date";
-                state.notifyListeners();
-                if (externalProgress != null) {
-                    externalProgress.accept(applyStep, activePlan.hasChanges() ? 80 : 100);
-                }
-
-                ServerContentSync.SyncResult result = syncEngine.apply(
-                        activePlan,
-                        target,
-                        config.applyPolicy(),
-                        explicitUserAction,
-                        tempRoot,
-                        (message, percent) -> forwardProgress(state, externalProgress, message, percent, 80, 19)
-                ).join();
-                if (externalProgress != null) {
-                    boolean ready = result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES;
-                    externalProgress.accept(ready ? "Server Content Ready" : toOutcome(result).message(), ready ? 100 : -1);
-                }
-                return new ApplyRecord(result, preview);
-            } finally {
-                if (activePlan != null) {
-                    activePlan.close();
-                }
-            }
-        }, Executors.IO).handle((record, failure) -> {
+        return CompletableFuture.supplyAsync(() -> requireInstance(state), SYNC_WORKER)
+                .thenComposeAsync(managed -> prepareTarget(state, managed).thenComposeAsync(target -> {
+                    SyncLinkConfig config = state.link;
+                    PreparedPlan reusable = explicitUserAction ? state.takeReusablePlan(config) : null;
+                    if (!explicitUserAction) state.clearPlan(false);
+                    BiConsumer<String, Integer> progress = (message, percent) -> forwardProgress(state, externalProgress, message, percent, 10, 65);
+                    CompletableFuture<PreparedPlan> plan = reusable == null ? preparePlan(state, config, target, progress)
+                            : CompletableFuture.completedFuture(reusable);
+                    return plan.thenComposeAsync(prepared -> applyPrepared(state, managed, target, config, prepared, explicitUserAction, externalProgress),
+                            SYNC_WORKER);
+                }, SYNC_WORKER), SYNC_WORKER).handleAsync((record, failure) -> {
             try {
                 if (failure != null) {
                     logSyncFailure(state, "Apply Server Content Sync", failure);
+                    TreeCommit.Rejected rejected = TreeCommit.Rejected.find(failure);
+                    PendingCommit pending = state.pendingCommit;
+                    if (rejected != null && pending != null && pending.operationId().equals(rejected.operationId())) {
+                        try {
+                            finishPendingCommit(state, false);
+                        } catch (RuntimeException settlementFailure) {
+                            failure.addSuppressed(settlementFailure);
+                        }
+                    }
                     String message = cleanErrorMessage(failure);
                     state.clearPlan(false);
                     state.lastError = message;
-                    state.statusMessage = "Sync Failed";
+                    state.statusMessage = state.pendingCommit == null ? "Sync Failed" : "Sync Commit Awaiting Settlement";
                     state.syncing = false;
                     state.notifyListeners();
                     throw failure instanceof CompletionException completion ? completion : new CompletionException(failure);
@@ -640,7 +649,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 if (result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES) {
                     state.clearPlan(true);
                     if (result.appliedRevision() != null && !result.appliedRevision().isBlank()) {
-                        updateLastSyncedRevision(state, config, result.appliedRevision());
+                        updateLastSyncedRevision(state, result.appliedRevision());
                     }
                 } else {
                     state.clearPlan(false);
@@ -652,7 +661,35 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             } finally {
                 state.inFlight.set(false);
             }
-        });
+        }, SYNC_WORKER);
+    }
+
+    private CompletableFuture<ApplyRecord> applyPrepared(ServerSyncState state, Instance managed, BackendSyncTarget target, SyncLinkConfig config,
+                                                         PreparedPlan prepared, boolean explicitUserAction, BiConsumer<String, Integer> progress) {
+        return CompletableFuture.completedFuture(prepared.plan()).thenCompose(plan -> {
+            if (closed) throw new IllegalStateException("Content Sync Service Is Closed");
+            ServerContentSyncProvider.PlanPreview preview = toPreview(plan);
+            state.pendingPreview = preview;
+            state.lastCheckedAt = System.currentTimeMillis();
+            state.statusMessage = plan.hasChanges() ? "Applying Server Changes" : "Up To Date";
+            state.notifyListeners();
+            if (progress != null) progress.accept(plan.hasChanges() ? "Copying Server Files" : "Up To Date", plan.hasChanges() ? 80 : 100);
+
+            return syncEngine.apply(plan, target, config.applyPolicy(), explicitUserAction, tempRoot,
+                    (message, percent) -> forwardProgress(state, progress, message, percent, 80, 19),
+                    (operationId, restart) -> rememberCommit(state, target, operationId, restart, plan.desired().revision())
+            ).thenApplyAsync(result -> {
+                if (result.status() == ServerContentSync.Status.APPLIED) {
+                    invalidateCommittedRoot(managed);
+                    if (state.pendingCommit != null) finishPendingCommit(state, true);
+                }
+                if (progress != null) {
+                    boolean ready = result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES;
+                    progress.accept(ready ? "Server Content Ready" : toOutcome(result).message(), ready ? 100 : -1);
+                }
+                return new ApplyRecord(result, preview);
+            }, SYNC_WORKER);
+        }).whenCompleteAsync((result, failure) -> prepared.close(), SYNC_WORKER);
     }
 
     private static void forwardProgress(ServerSyncState state, BiConsumer<String, Integer> progress,
@@ -668,19 +705,10 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         }
     }
 
-    private void updateLastSyncedRevision(ServerSyncState state, SyncLinkConfig previous, String revision) {
-        if (!Objects.equals(state.link, previous)) {
-            return;
-        }
-        SyncLinkConfig updated = previous.withLastSyncedRevision(revision);
-        state.link = updated;
-        synchronized (storeLock) {
-            if (persistedLinks.containsKey(state.serverId)) {
-                persistedLinks.put(state.serverId, updated);
-            }
-        }
+    private void updateLastSyncedRevision(ServerSyncState state, String revision) {
+        if (Objects.equals(state.link.lastSyncedRevision(), revision)) return;
         try {
-            saveLinks();
+            saveLinkState(state, state.link.withLastSyncedRevision(revision), null);
         } catch (IOException failure) {
             ReLog.logger(LogTypes.FILESYSTEM)
                     .source(LogSource.application("Remotely"))
@@ -688,6 +716,121 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                     .operation("Save Sync Revision")
                     .warn("Could Not Persist Last Synced Revision", failure);
         }
+    }
+
+    private CompletableFuture<BackendSyncTarget> prepareTarget(ServerSyncState state, Instance managed) {
+        BackendSyncTarget target = buildTarget(managed);
+        if (state.pendingCommit == null) return CompletableFuture.completedFuture(target);
+        state.statusMessage = "Settling Previous Sync Commit";
+        state.notifyListeners();
+        return settlePendingCommit(state, managed, target).thenApply(receipt -> target);
+    }
+
+    private void rememberCommit(ServerSyncState state, BackendSyncTarget target, String operationId, boolean restartAfterCommit, String revision) {
+        if (state.pendingCommit != null) throw new IllegalStateException("Previous Sync Commit Still Needs Settlement");
+        PendingCommit pending = new PendingCommit(PENDING_COMMIT_VERSION, operationId, target.root().asString(),
+                target.fileSystem().fileSpace(), restartAfterCommit, revision);
+        ensureWatcherStarted();
+        try {
+            saveLinkState(state, state.link, pending);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could Not Save Sync Commit Before Submitting It", failure);
+        }
+        state.lastCommitCheck = 0L;
+    }
+
+    private CompletableFuture<TreeCommit.CommitReceipt> settlePendingCommit(ServerSyncState state, Instance managed, BackendSyncTarget target) {
+        PendingCommit pending = state.pendingCommit;
+        if (target.root() == null || !pending.root().equals(target.root().asString())
+                || !Objects.equals(pending.fileSpace(), target.fileSystem().fileSpace())) {
+            throw new IllegalStateException("The Original Sync Target Changed");
+        }
+        String reference = " (" + pending.operationId() + ")";
+        return JvmAsyncBridge.toFuture(SyncTreeApply.status(target, pending.operationId()))
+                .orTimeout(COMMIT_STATUS_TIMEOUT_SECONDS, TimeUnit.SECONDS).exceptionally(failure -> {
+                    throw new IllegalStateException("Could Not Read Sync Commit " + pending.operationId(), failure);
+                }).thenComposeAsync(receipt -> {
+                    switch (receipt.state()) {
+                        case PENDING -> throw new IllegalStateException("Previous Sync Commit Is Still Pending" + reference);
+                        case MISSING -> throw new IllegalStateException("Previous Sync Commit Could Not Be Confirmed" + reference);
+                        case RECOVERY -> throw new IllegalStateException("Server Sync Requires Recovery" + reference + receiptDetail(receipt));
+                        case COMMITTED -> invalidateCommittedRoot(managed);
+                        case CONFLICT, FAILED -> { }
+                    }
+                    CompletableFuture<Void> restart = pending.restartAfterCommit() ? restartAfterSettlement(target)
+                            : CompletableFuture.completedFuture(null);
+                    return restart.thenApplyAsync(ignored -> {
+                        finishPendingCommit(state, receipt.state() == TreeCommit.State.COMMITTED);
+                        state.clearPlan(true);
+                        return receipt;
+                    }, SYNC_WORKER);
+                }, SYNC_WORKER);
+    }
+
+    private static String receiptDetail(TreeCommit.CommitReceipt receipt) {
+        return receipt.detail() == null || receipt.detail().isBlank() ? "" : ": " + receipt.detail();
+    }
+
+    private static CompletableFuture<Void> restartAfterSettlement(BackendSyncTarget target) {
+        return CompletableFuture.completedFuture(target).thenCompose(current -> {
+            current.requireConnected();
+            if (!current.supportsLifecycleControl()) throw new IllegalStateException("Server Execution Control Is Unavailable");
+            return current.backend().getExecution().getStatus().orTimeout(COMMIT_STATUS_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }).<Void>thenComposeAsync(status -> {
+            if (status == null) throw new IllegalStateException("Server State Is Unavailable");
+            return switch (status.state()) {
+                case STOPPED -> target.startServer().orTimeout(RESTART_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                case RUNNING, STARTING, SAVING -> CompletableFuture.completedFuture(null);
+                default -> throw new IllegalStateException("Server State Is " + status.state());
+            };
+        }, SYNC_WORKER).exceptionally(failure -> {
+            throw new IllegalStateException("Sync Commit Settled But Server Restart Is Unconfirmed: " + cleanErrorMessage(failure), failure);
+        });
+    }
+
+    private void finishPendingCommit(ServerSyncState state, boolean committed) {
+        SyncLinkConfig config = committed ? state.link.withLastSyncedRevision(state.pendingCommit.appliedRevision()) : state.link;
+        try {
+            saveLinkState(state, config, null);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could Not Save Sync Commit Settlement", failure);
+        }
+    }
+
+    private void retryPendingCommit(ServerSyncState state) {
+        long lastCheck = state.lastCommitCheck;
+        long now = System.nanoTime();
+        if (state.inFlight.get() || lastCheck != 0L && now - lastCheck < COMMIT_RETRY_NANOS) return;
+        Instance managed = resolveInstance(state);
+        ServerBackend backend = managed == null ? null : managed.currentBackend();
+        if (backend == null || !backend.isConnected() || !state.inFlight.compareAndSet(false, true)) return;
+        state.lastCommitCheck = now;
+        CompletableFuture.completedFuture(backend).thenComposeAsync(current -> {
+            if (closed || state.pendingCommit == null || managed.currentBackend() != current || !current.isConnected()) {
+                return CompletableFuture.<TreeCommit.CommitReceipt>completedFuture(null);
+            }
+            return settlePendingCommit(state, managed, syncTarget(managed, current));
+        }, SYNC_WORKER).whenComplete((receipt, failure) -> {
+            try {
+                if (closed) return;
+                if (failure != null) {
+                    String message = cleanErrorMessage(failure);
+                    if (!Objects.equals(state.lastError, message)) {
+                        state.lastError = message;
+                        state.statusMessage = "Sync Commit Awaiting Settlement";
+                        state.notifyListeners();
+                    }
+                } else if (receipt != null) {
+                    boolean committed = receipt.state() == TreeCommit.State.COMMITTED;
+                    state.lastApplyStatus = committed ? ServerContentSync.Status.APPLIED : null;
+                    state.lastError = committed ? null : "Previous Sync Commit Failed" + receiptDetail(receipt);
+                    state.statusMessage = committed ? "Server Content Synced" : "Sync Ready To Retry";
+                    state.notifyListeners();
+                }
+            } finally {
+                state.inFlight.set(false);
+            }
+        });
     }
 
     private BackendSyncTarget buildTarget(Instance managed) {
@@ -701,42 +844,79 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         if (!backend.isConnected()) {
             throw new IllegalStateException("Server Backend Could Not Connect");
         }
+        return syncTarget(managed, backend);
+    }
+
+    private BackendSyncTarget syncTarget(Instance managed, ServerBackend backend) {
         if (!supportsFileSync(backend)) {
             throw new UnsupportedOperationException("This Server Backend Does Not Support File Sync");
         }
-        FileSystemProvider fileSystem = backend.getFileSystem();
-        boolean needsServerRoot = (backend instanceof LocalBackend
-                || (backend instanceof SshBackend && !(backend instanceof ReStudioBackend)))
-                && !(fileSystem instanceof ControllerTrashFileSystem);
-        if (needsServerRoot && managed.getPath() != null && !managed.getPath().isBlank()) {
-            return new BackendSyncTarget(managed.getInstanceId(), backend, Path.of(managed.getPath()));
-        }
-        return new BackendSyncTarget(managed.getInstanceId(), backend);
+        Path root = managed.getPath() == null || managed.getPath().isBlank() ? null : Path.of(managed.getPath());
+        return new BackendSyncTarget(managed.getInstanceId(), backend, root);
     }
 
-    private SyncSource buildSource(SyncLinkConfig config, BiConsumer<String, Integer> progress) {
-        if (config.sourceKind() == SyncLinkConfig.SourceKind.TRACKED_PACK) {
-            return buildTrackedPackSource(config, progress);
+    private void invalidateCommittedRoot(Instance managed) {
+        if (!LifecycleManager.isLocal(managed) || managed.getPath() == null || managed.getPath().isBlank()) return;
+        try {
+            Path root = Path.of(managed.getPath()).toRealPath();
+            WatchedRoot watched;
+            synchronized (watcherLock) {
+                watched = watchedRoots.get(root);
+            }
+            if (watched != null) watched.committedMutation();
+        } catch (IOException | InvalidPathException ignored) {
         }
-        Path sourceRoot = resolveLocalInstanceRoot(config.sourceId());
-        if (sourceRoot == null || !Files.isDirectory(sourceRoot, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(sourceRoot)) {
-            throw new IllegalStateException("Linked Relaunched Instance Folder Is Unavailable: " + config.sourceId());
+    }
+
+    private CompletableFuture<PreparedPlan> preparePlan(ServerSyncState state, SyncLinkConfig config, BackendSyncTarget target,
+                                                         BiConsumer<String, Integer> progress) {
+        if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Content Sync Service Is Closed"));
+        if (config.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE) {
+            SyncSource source = buildLocalInstanceSource(state, config, progress);
+            return syncEngine.plan(source, target, tempRoot, progress).thenApply(plan -> new PreparedPlan(plan, null));
         }
+
+        return trackedRelease(config, progress).thenComposeAsync(release -> stageTrackedRelease(release, progress)
+                .thenComposeAsync(stage -> CompletableFuture.completedFuture(stage).thenCompose(open ->
+                        syncEngine.plan(open.source(release.trackedManifest), target, tempRoot, progress))
+                        .thenApply(plan -> new PreparedPlan(plan, stage))
+                        .whenCompleteAsync((plan, failure) -> {
+                            if (failure != null) stage.close();
+                        }, SYNC_WORKER), SYNC_WORKER), SYNC_WORKER);
+    }
+
+    private SyncSource buildLocalInstanceSource(ServerSyncState state, SyncLinkConfig config, BiConsumer<String, Integer> progress) {
+        WatchSource source = watchSource(state, config);
+        if (source == null) throw new IllegalStateException("Linked Relaunched Instance Folder Is Unavailable: " + config.sourceId());
+        Path root = source.root.path;
         String displayName = config.sourceName().isBlank()
-                ? (sourceRoot.getFileName() == null ? sourceRoot.toString() : sourceRoot.getFileName().toString())
+                ? (root.getFileName() == null ? root.toString() : root.getFileName().toString())
                 : config.sourceName();
-        return new LocalInstanceSyncSource(
-                sourceRoot,
-                config.sourceId(),
-                displayName,
-                () -> CompletableFuture.supplyAsync(() -> readLocalInstanceInventory(sourceRoot), Executors.IO),
-                this::contentProvider,
-                config.effectiveFiles(),
-                Executors.IO
-        );
+        if (progress != null) progress.accept("Scanning Instance Files", 10);
+        TreeSnapshot snapshot;
+        try {
+            Files.createDirectories(tempRoot);
+            snapshot = source.root.capture(source.treeSelection, config.syncMode() == SyncLinkConfig.SyncMode.LIVE);
+        } catch (IOException failure) {
+            throw new CompletionException(failure);
+        }
+        ResourceCache cache = Rebase.get().getCacheManager();
+        PackOriginRef origin = externalPackOrigin(config.sourceId(), root);
+        return new LocalInstanceSyncSource(root, config.sourceId(), displayName,
+                () -> CompletableFuture.completedFuture(readLocalInstanceInventory(root, snapshot)),
+                this::contentProvider, config.effectiveFiles(), SYNC_WORKER, tempRoot, cache, source.root.tree,
+                () -> CompletableFuture.completedFuture(snapshot), origin, source.root.resolver(cache));
     }
 
-    private SyncSource buildTrackedPackSource(SyncLinkConfig config, BiConsumer<String, Integer> progress) {
+    private PackOriginRef externalPackOrigin(String sourceId, Path root) {
+        if (!Files.notExists(root.resolve("instance.properties"), LinkOption.NOFOLLOW_LINKS)
+                || !Files.notExists(PackProfiles.profilePath(root), LinkOption.NOFOLLOW_LINKS)) return null;
+        return discovery.findDetails(sourceId)
+                .filter(details -> DesktopRelaunchedInstanceDiscovery.sameInstance(details.option().path(), root.toString()))
+                .map(DesktopRelaunchedInstanceDiscovery.DiscoveredInstance::externalPackOrigin).orElse(null);
+    }
+
+    private CompletableFuture<OnlineResourceVersion> trackedRelease(SyncLinkConfig config, BiConsumer<String, Integer> progress) {
         ReStudio reStudio;
         try {
             reStudio = ReStudio.getInstance();
@@ -753,284 +933,64 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         if (progress != null) {
             progress.accept("Fetching Tracked Pack Release", 10);
         }
-        TrackedModpackProvider trackedProvider = resolveTrackedModpackProvider();
-        Optional<OnlineResourceVersion> latest = trackedProvider.getLatestCompatibleVersion(slug, null, ResourceType.MODPACK).join();
-        if (latest == null || latest.isEmpty() || latest.get().trackedManifest == null) {
-            throw new IllegalStateException("Tracked Pack Not Found Or Has No Published Version: " + slug);
-        }
-        OnlineResourceVersion version = latest.get();
-        TrackedModpackManifest manifest = version.trackedManifest;
-        Map<String, Path> localSources = materializeTrackedPackFiles(trackedProvider, version, manifest, progress);
-        return new TrackedPackSyncSource(manifest, localSources, Executors.IO);
+        ContentProvider trackedProvider = contentProvider("ReStudio");
+        if (trackedProvider == null) throw new IllegalStateException("Tracked Pack Provider Is Unavailable");
+        return trackedProvider.getLatestCompatibleVersion(slug, null, ResourceType.MODPACK).thenApply(latest -> {
+            if (latest == null || latest.isEmpty() || latest.get().trackedManifest == null) {
+                throw new IllegalStateException("Tracked Pack Not Found Or Has No Published Version: " + slug);
+            }
+            return latest.get();
+        });
     }
 
-    private Map<String, Path> materializeTrackedPackFiles(
-            TrackedModpackProvider trackedProvider,
-            OnlineResourceVersion version,
-            TrackedModpackManifest manifest,
-            BiConsumer<String, Integer> progress) {
+    private CompletableFuture<PackEngine.TrackedSyncStage> stageTrackedRelease(OnlineResourceVersion version, BiConsumer<String, Integer> progress) {
+        if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Content Sync Service Is Closed"));
         try {
-            Path cacheRoot = tempRoot.resolve("tracked-cache");
-            Path blobsDir = cacheRoot.resolve("blobs");
-            Files.createDirectories(blobsDir);
-            Map<String, Path> localSources = new LinkedHashMap<>();
-
-            List<TrackedModpackManifest.TrackedResource> resources = manifest.resources == null ? List.of() : manifest.resources;
-            int totalResources = Math.max(1, resources.size());
-            for (int index = 0; index < resources.size(); index++) {
-                TrackedModpackManifest.TrackedResource resource = resources.get(index);
-                if (resource == null || resource.fileName == null || resource.fileName.isBlank()) {
-                    continue;
-                }
-                String relativePath = trackedResourceRelativePath(resource);
-                if (isClientOnlyTrackedResource(relativePath, resource)) {
-                    continue;
-                }
-                Path cached = findVerifiedBlob(blobsDir, resource.sha256);
-                if (cached == null) {
-                    ContentProvider provider = contentProvider(resource.providerName);
-                    if (provider == null) {
-                        if (resource.optional) {
-                            continue;
-                        }
-                        throw new IOException("Resource Provider Is Unavailable: " + resource.providerName);
-                    }
-                    if (progress != null) {
-                        int percent = 15 + (int) (((index + 1L) * 45L) / totalResources);
-                        progress.accept("Downloading " + resource.fileName, Math.min(60, percent));
-                    }
-                    cached = downloadTrackedResource(provider, resource, blobsDir);
-                }
-                if (cached != null) {
-                    localSources.put(relativePath, cached);
-                }
-            }
-
-            if (manifest.bundledFiles != null && !manifest.bundledFiles.isEmpty()) {
-                materializeBundledFiles(trackedProvider, version, manifest, blobsDir, localSources, progress);
-            } else if (manifest.overrides != null && manifest.overrides.files != null && !manifest.overrides.files.isEmpty()) {
-                materializeOverrideFiles(trackedProvider, version, manifest, cacheRoot, localSources, progress);
-            }
-            return localSources;
-        } catch (IOException failure) {
-            throw new CompletionException(failure);
-        }
-    }
-
-    private Path downloadTrackedResource(
-            ContentProvider provider,
-            TrackedModpackManifest.TrackedResource resource,
-            Path blobsDir) throws IOException {
-        OnlineResourceVersion version = resource.projectId != null && !resource.projectId.isBlank()
-                ? provider.getResourceVersion(resource.projectId, resource.versionId, List.of()).join()
-                : provider.getResourceVersion(resource.versionId).join();
-        if (version == null || version.files == null || version.files.isEmpty()) {
-            if (resource.optional) {
-                return null;
-            }
-            throw new IOException("Tracked Pack Resource Has No Downloadable File: " + resource.fileName);
-        }
-        OnlineResourceVersion.VersionFile selected = version.files.stream()
-                .filter(file -> file != null && resource.fileName.equals(file.filename))
-                .findFirst()
-                .orElseGet(() -> version.files.stream()
-                        .filter(file -> file != null && file.primary)
-                        .findFirst()
-                        .orElse(version.files.getFirst()));
-        Path tempFile = Files.createTempFile(blobsDir, ".dl-", ".part");
-        try {
-            provider.download(selected, tempFile, null).join();
-            return commitBlob(tempFile, blobsDir, resource.sha256, resource.fileName);
-        } catch (RuntimeException | IOException failure) {
-            Files.deleteIfExists(tempFile);
-            if (resource.optional) {
-                return null;
-            }
-            throw failure instanceof IOException io ? io : new IOException("Could Not Download " + resource.fileName, failure);
-        }
-    }
-
-    private void materializeBundledFiles(
-            TrackedModpackProvider trackedProvider,
-            OnlineResourceVersion version,
-            TrackedModpackManifest manifest,
-            Path blobsDir,
-            Map<String, Path> localSources,
-            BiConsumer<String, Integer> progress) throws IOException {
-        List<TrackedModpackManifest.BundledFile> needed = new ArrayList<>();
-        Set<String> missingHashes = new LinkedHashSet<>();
-        for (TrackedModpackManifest.BundledFile bundled : manifest.bundledFiles) {
-            if (bundled == null || bundled.path() == null || bundled.path().isBlank()) {
-                continue;
-            }
-            if (ResourceSideClassifier.isClientOnlyPath(bundled.path())) {
-                continue;
-            }
-            Path existing = findVerifiedBlob(blobsDir, bundled.sha256());
-            if (existing != null) {
-                localSources.put(bundled.path().replace('\\', '/'), existing);
-            } else {
-                needed.add(bundled);
-                if (bundled.sha256() != null && !bundled.sha256().isBlank()) {
-                    missingHashes.add(bundled.sha256().trim().toLowerCase(Locale.ROOT));
-                }
-            }
-        }
-        if (needed.isEmpty()) {
-            return;
-        }
-        if (progress != null) {
-            progress.accept("Downloading Bundled Pack Files", 70);
-        }
-        ContentProvider contentProvider = wrapContentProvider(trackedProvider);
-        Map<String, String> links = contentProvider.getPackFileLinks(manifest.slug, version.id, List.copyOf(missingHashes)).join();
-        for (TrackedModpackManifest.BundledFile bundled : needed) {
-            String hash = bundled.sha256() == null ? "" : bundled.sha256().trim().toLowerCase(Locale.ROOT);
-            Path cached = findVerifiedBlob(blobsDir, hash);
-            if (cached == null) {
-                String url = links == null ? null : links.get(hash);
-                if (url == null || url.isBlank()) {
-                    throw new IOException("Bundled Pack File Link Is Unavailable: " + bundled.path());
-                }
-                Path tempFile = Files.createTempFile(blobsDir, ".bundle-", ".part");
-                try {
-                    contentProvider.download(url, tempFile, null).join();
-                    cached = commitBlob(tempFile, blobsDir, hash, bundled.path());
-                } catch (RuntimeException | IOException failure) {
-                    Files.deleteIfExists(tempFile);
-                    throw failure instanceof IOException io ? io : new IOException("Could Not Download Bundled File: " + bundled.path(), failure);
-                }
-            }
-            localSources.put(bundled.path().replace('\\', '/'), cached);
-        }
-    }
-
-    private void materializeOverrideFiles(
-            TrackedModpackProvider trackedProvider,
-            OnlineResourceVersion version,
-            TrackedModpackManifest manifest,
-            Path cacheRoot,
-            Map<String, Path> localSources,
-            BiConsumer<String, Integer> progress) throws IOException {
-        if (progress != null) {
-            progress.accept("Downloading Pack Overrides", 70);
-        }
-        String safeSlug = manifest.slug.replaceAll("[^a-zA-Z0-9._-]", "_");
-        String safeVersion = (version.id == null ? "latest" : version.id).replaceAll("[^a-zA-Z0-9._-]", "_");
-        Path extractDir = cacheRoot.resolve("overrides").resolve(safeSlug + "-" + safeVersion);
-        Path marker = extractDir.resolve(".complete");
-        if (!Files.isRegularFile(marker)) {
-            ContentFiles.deleteDirectory(extractDir);
-            Files.createDirectories(extractDir);
-            Path archive = Files.createTempFile(cacheRoot, ".overrides-", ".zip");
-            try {
-                trackedProvider.download(version, archive, null).join();
-                try (ZipFile zip = new ZipFile(archive.toFile())) {
-                    Enumeration<? extends ZipEntry> entries = zip.entries();
-                    while (entries.hasMoreElements()) {
-                        ZipEntry entry = entries.nextElement();
-                        if (entry.isDirectory()) {
-                            continue;
-                        }
-                        String entryName = entry.getName().replace('\\', '/');
-                        if (entryName.startsWith("overrides/")) {
-                            entryName = entryName.substring("overrides/".length());
-                        }
-                        if (entryName.isBlank()) {
-                            continue;
-                        }
-                        Path destination = PackPaths.contained(extractDir, entryName);
-                        if (destination.getParent() != null) {
-                            Files.createDirectories(destination.getParent());
-                        }
-                        try (InputStream input = zip.getInputStream(entry)) {
-                            Files.copy(input, destination, StandardCopyOption.REPLACE_EXISTING);
-                        }
-                    }
-                }
-                Files.writeString(marker, "ok", StandardCharsets.UTF_8);
-            } finally {
-                Files.deleteIfExists(archive);
-            }
-        }
-        for (TrackedModpackManifest.OverrideFile override : manifest.overrides.files) {
-            if (override == null || override.path == null || override.path.isBlank()) {
-                continue;
-            }
-            if (ResourceSideClassifier.isClientOnlyPath(override.path)) {
-                continue;
-            }
-            Path extracted = PackPaths.contained(extractDir, override.path);
-            if (Files.isRegularFile(extracted, LinkOption.NOFOLLOW_LINKS)) {
-                localSources.put(override.path.replace('\\', '/'), extracted);
-            }
-        }
-    }
-
-    private static Path findVerifiedBlob(Path blobsDir, String expectedSha256) throws IOException {
-        if (expectedSha256 == null || !expectedSha256.trim().matches("(?i)[0-9a-f]{64}")) {
-            return null;
-        }
-        String normalized = expectedSha256.trim().toLowerCase(Locale.ROOT);
-        Path candidate = blobsDir.resolve(normalized);
-        if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
-            return null;
-        }
-        String actual = VerifiedTransfer.read(candidate, "sha256").bytes().digest("sha256");
-        if (normalized.equalsIgnoreCase(actual)) {
-            return candidate;
-        }
-        Files.deleteIfExists(candidate);
-        return null;
-    }
-
-    private static Path commitBlob(Path tempFile, Path blobsDir, String expectedSha256, String label) throws IOException {
-        String actual = VerifiedTransfer.read(tempFile, "sha256").bytes().digest("sha256");
-        if (expectedSha256 != null && !expectedSha256.isBlank() && !expectedSha256.trim().equalsIgnoreCase(actual)) {
-            Files.deleteIfExists(tempFile);
-            throw new IOException("Downloaded File Digest Does Not Match Manifest: " + label);
-        }
-        Path destination = blobsDir.resolve(actual.toLowerCase(Locale.ROOT));
-        try {
-            Files.move(tempFile, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException ignored) {
-            Files.move(tempFile, destination, StandardCopyOption.REPLACE_EXISTING);
-        }
-        return destination;
-    }
-
-    private static String trackedResourceRelativePath(TrackedModpackManifest.TrackedResource resource) {
-        String rawName = resource.fileName.trim().replace('\\', '/');
-        if (rawName.contains("/")) {
-            return rawName;
-        }
-        ResourceType type = resource.type == null ? null : ResourceType.getTypeFromString(resource.type.trim());
-        String dir = type != null && type.getDirectoryName() != null && !type.getDirectoryName().isBlank()
-                ? type.getDirectoryName() : "mods";
-        return dir + "/" + rawName;
-    }
-
-    private static boolean isClientOnlyTrackedResource(String relativePath, TrackedModpackManifest.TrackedResource resource) {
-        if (ResourceSideClassifier.isClientOnlyPath(relativePath)) {
-            return true;
-        }
-        String side = resource.side == null ? "" : resource.side.trim().toUpperCase(Locale.ROOT);
-        return "CLIENT".equals(side) || "CLIENT_ONLY".equals(side);
-    }
-
-    private TrackedModpackProvider resolveTrackedModpackProvider() {
-        try {
+            Path work = Files.createDirectories(ContentSyncScratch.work(tempRoot).resolve("tracked-work")).toRealPath();
+            List<ContentProvider> providers = List.copyOf(resolveContentProviders().values());
             IRebaseManager manager = Rebase.get();
-            if (manager != null && manager.getResourceProviders() != null) {
-                for (IResourceProvider provider : manager.getResourceProviders()) {
-                    if (provider instanceof TrackedModpackProvider tracked) {
-                        return tracked;
-                    }
-                }
-            }
-        } catch (IllegalStateException ignored) {
+            PackEngine.TrackedSyncCache cache = new PackEngine.TrackedSyncCache(tempRoot.resolve("tracked-cache").resolve("blobs"), manager.getCacheManager());
+            DesktopPackEnvironment environment = new DesktopPackEnvironment(work, work, true,
+                    ClientContentEnvironment.network(Executors.IO), SYNC_WORKER, providers,
+                    manager.getResourceMetadataManager(), SyncPackRegistry.INSTALLERS, JvmInstancePaths.INSTANCE, new SyncPackRegistry());
+            return CompletableFuture.completedFuture(environment).thenCompose(open ->
+                    new PackEngine(open).stageTrackedModpack(contentProvider("ReStudio"), version, true, cache, progress))
+                    .whenCompleteAsync((stage, failure) -> {
+                        try {
+                            environment.close();
+                        } catch (IOException | RuntimeException cleanup) {
+                            if (stage != null) stage.close();
+                            if (failure != null) failure.addSuppressed(cleanup);
+                            else throw new CompletionException(cleanup);
+                        }
+                    }, SYNC_WORKER);
+        } catch (IOException failure) {
+            return CompletableFuture.failedFuture(failure);
         }
-        return new TrackedModpackProvider();
+    }
+
+    private final class SyncPackRegistry implements DesktopPackEnvironment.Registry {
+        private static final InstallerProcesses INSTALLERS = new InstallerProcesses() {
+            @Override public int run(Kind kind, List<String> command, Path directory, Consumer<String> output) { throw unavailable(); }
+            @Override public boolean unresolved() { return false; }
+        };
+
+        @Override public void requireCurrent() throws IOException {
+            if (closed) throw new IOException("Content Sync Service Is Closed");
+        }
+        @Override public void requireProfileClient() { throw unavailable(); }
+        @Override public void requireClient(InstanceProfile profile) { throw unavailable(); }
+        @Override public InstanceEdit edit(Instance instance) { throw unavailable(); }
+        @Override public Instance resolve(InstanceProfile profile) { throw unavailable(); }
+        @Override public FileSystemProvider files(InstanceEdit instance) { throw unavailable(); }
+        @Override public CompletableFuture<Void> save(InstanceEdit instance) { throw unavailable(); }
+        @Override public void publish(InstanceEdit instance, Path stage, String leaf) { throw unavailable(); }
+        @Override public boolean publicationSettled() { return true; }
+        @Override public void close() { }
+
+        private static UnsupportedOperationException unavailable() {
+            return new UnsupportedOperationException("Tracked Sync Only Stages Pack Files");
+        }
     }
 
     private ContentProvider contentProvider(String name) {
@@ -1043,180 +1003,73 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
 
     private Map<String, ContentProvider> resolveContentProviders() {
         synchronized (providerCacheLock) {
-            if (cachedContentProviders != null) {
-                return cachedContentProviders;
-            }
+            if (cachedContentProviders != null) return cachedContentProviders;
+            IRebaseManager manager = Rebase.get();
+            if (manager == null || manager.getResourceProviders() == null) return Map.of();
+            List<IResourceProvider> adapters = new ArrayList<>();
+            adapters.add(manager.getResourceProviders().stream().filter(TrackedModpackProvider.class::isInstance)
+                    .map(TrackedModpackProvider.class::cast).findFirst().orElseGet(TrackedModpackProvider::new));
+            manager.getResourceProviders().stream().filter(JvmAsyncResourceProviderAdapter.class::isInstance)
+                    .filter(provider -> !(provider instanceof TrackedModpackProvider)).forEach(adapters::add);
             Map<String, ContentProvider> mapped = new LinkedHashMap<>();
-            try {
-                IRebaseManager manager = Rebase.get();
-                if (manager != null && manager.getResourceProviders() != null) {
-                    for (IResourceProvider provider : manager.getResourceProviders()) {
-                        ContentProvider adapted = wrapContentProvider(provider);
-                        if (adapted != null && adapted.getName() != null) {
-                            mapped.putIfAbsent(adapted.getName().trim().toLowerCase(Locale.ROOT), adapted);
-                        }
-                    }
-                }
-            } catch (IllegalStateException ignored) {
+            for (ContentProvider provider : ClientContentEnvironment.providers(adapters)) {
+                mapped.putIfAbsent(provider.getName().toLowerCase(Locale.ROOT), provider);
             }
             cachedContentProviders = Map.copyOf(mapped);
             return cachedContentProviders;
         }
     }
 
-    private static ContentProvider wrapContentProvider(IResourceProvider provider) {
-        if (provider instanceof JvmAsyncResourceProviderAdapter adapter) {
-            ResourceProviderTransport transport = new ResourceProviderTransport(
-                    new JvmHttpTransport(),
-                    TaskScheduler.direct()
-            );
-            AsyncResourceProvider source = adapter.source();
-            if (source instanceof AsyncCurseForgeProvider curseForge) {
-                return new CurseForgeContent(curseForge, transport);
-            }
-            return new AsyncContentProvider(source, transport);
-        }
-        return null;
-    }
-
-    private List<InstalledResource> readLocalInstanceInventory(Path instanceRoot) {
-        Path hashesFile = instanceRoot.resolve(".meta").resolve("hashes.json");
-        if (!Files.isRegularFile(hashesFile, LinkOption.NOFOLLOW_LINKS)) {
-            return List.of();
-        }
-        Map<String, CachedHashEntry> hashes;
-        try (Reader reader = Files.newBufferedReader(hashesFile, StandardCharsets.UTF_8)) {
-            hashes = GSON.fromJson(reader, HASH_CACHE_TYPE);
-        } catch (IOException | RuntimeException failure) {
-            return List.of();
-        }
-        if (hashes == null || hashes.isEmpty()) {
-            return List.of();
-        }
-
-        ResourceMetadataManager localMetadata = null;
-        try {
-            IRebaseManager manager = Rebase.get();
-            if (manager != null) {
-                localMetadata = manager.getResourceMetadataManager();
-            }
-        } catch (IllegalStateException ignored) {
-        }
-        Map<String, ExternalMetadataEntry> relaunchedMeta = loadRelaunchedMetadata();
-
-        List<InstalledResource> results = new ArrayList<>();
-        for (Map.Entry<String, CachedHashEntry> entry : hashes.entrySet()) {
-            String key = entry.getKey();
-            CachedHashEntry hashEntry = entry.getValue();
-            if (key == null || key.isBlank() || hashEntry == null || hashEntry.hash == null || hashEntry.hash.isBlank()) {
-                continue;
-            }
-            String sha1 = hashEntry.hash.trim();
-            String providerName = null;
-            String projectId = null;
-            String versionId = null;
-
-            ExternalMetadataEntry external = relaunchedMeta.get(sha1);
-            if (external != null && external.providerName != null && external.projectId != null) {
-                providerName = external.providerName;
-                projectId = external.projectId;
-                versionId = external.versionId;
-            } else if (localMetadata != null) {
-                ResourceMetadata found = localMetadata.get(sha1);
-                if (found != null && found.providerName != null && found.projectId != null) {
-                    providerName = found.providerName;
-                    projectId = found.projectId;
-                    versionId = found.versionId;
+    private List<InstalledResource> readLocalInstanceInventory(Path root, TreeSnapshot snapshot) {
+        ResourceMetadataManager external = relaunchedMetadata();
+        IRebaseManager manager = Rebase.get();
+        ResourceMetadataManager local = manager == null ? null : manager.getResourceMetadataManager();
+        List<InstalledResource> resources = new ArrayList<>();
+        for (TreeEntry entry : snapshot.entries()) {
+            String hash = entry.sha1();
+            if (hash == null) continue;
+            ResourceMetadata found = external == null ? null : external.get(hash);
+            if ((found == null || found.providerName == null || found.projectId == null) && local != null) found = local.get(hash);
+            if (found == null || found.providerName == null || found.projectId == null) continue;
+            Path relative = Path.of(entry.path());
+            String directory = relative.getName(0).toString();
+            ResourceType type = ResourceType.MOD;
+            for (ResourceType candidate : ResourceType.values()) {
+                if (directory.equalsIgnoreCase(candidate.getDirectoryName())) {
+                    type = candidate;
+                    break;
                 }
             }
-            if (providerName == null || projectId == null) {
-                continue;
-            }
-            Path resolvedPath = resolveHashCachePath(instanceRoot, key);
-            if (resolvedPath == null) {
-                continue;
-            }
-            String fileName = resolvedPath.getFileName() == null ? key : resolvedPath.getFileName().toString();
-            boolean enabled = !fileName.toLowerCase(Locale.ROOT).endsWith(".disabled");
-            InstalledResource installed = new InstalledResource(resolvedPath, resourceTypeForPath(key), fileName, enabled);
-            installed.setFileHash(sha1);
-            installed.setProviderName(providerName);
-            installed.setProjectId(projectId);
-            installed.setVersionId(versionId);
-            results.add(installed);
+            String name = relative.getFileName().toString();
+            InstalledResource resource = new InstalledResource(root.resolve(relative), type, name, !name.toLowerCase(Locale.ROOT).endsWith(".disabled"));
+            resource.setFileHash(hash);
+            resource.setProviderName(found.providerName);
+            resource.setProjectId(found.projectId);
+            resource.setVersionId(found.versionId);
+            resources.add(resource);
         }
-        return results;
+        return resources;
     }
 
-    private Map<String, ExternalMetadataEntry> loadRelaunchedMetadata() {
-        Path metadataFile = AppStoragePaths.state(UserDataPaths.appDir("relaunched")).resolve("resource-metadata.json");
+    private ResourceMetadataManager relaunchedMetadata() {
+        Path root = UserDataPaths.appDir("relaunched");
+        Path file = AppStoragePaths.state(root).resolve("resource-metadata.json");
         synchronized (externalMetadataLock) {
-            if (!Files.isRegularFile(metadataFile, LinkOption.NOFOLLOW_LINKS)) {
-                relaunchedMetadataMtime = Long.MIN_VALUE;
-                relaunchedMetadata = Map.of();
-                return relaunchedMetadata;
-            }
             try {
-                long mtime = Files.getLastModifiedTime(metadataFile, LinkOption.NOFOLLOW_LINKS).toMillis();
-                if (mtime == relaunchedMetadataMtime) {
-                    return relaunchedMetadata;
-                }
-                if (Files.size(metadataFile) > 64L * 1024L * 1024L) {
-                    return relaunchedMetadata;
-                }
-                JsonObject root = JsonParser.parseString(Files.readString(metadataFile, StandardCharsets.UTF_8)).getAsJsonObject();
-                JsonObject mapObject = root.has("metadata") && root.get("metadata").isJsonObject()
-                        ? root.getAsJsonObject("metadata") : root;
-                Map<String, ExternalMetadataEntry> parsed = new HashMap<>();
-                for (Map.Entry<String, JsonElement> entry : mapObject.entrySet()) {
-                    if (!entry.getValue().isJsonObject()) {
-                        continue;
-                    }
-                    ExternalMetadataEntry value = GSON.fromJson(entry.getValue(), ExternalMetadataEntry.class);
-                    if (value != null && value.providerName != null && value.projectId != null) {
-                        parsed.put(entry.getKey(), value);
+                VerifiedTransfer.Stamp stamp = VerifiedTransfer.witness(file);
+                if (!stamp.equals(relaunchedMetadataStamp)) {
+                    ResourceMetadataManager fresh = new ResourceMetadataManager(root);
+                    if (stamp.equals(VerifiedTransfer.witness(file))) {
+                        relaunchedMetadata = fresh;
+                        relaunchedMetadataStamp = stamp;
                     }
                 }
-                relaunchedMetadataMtime = mtime;
-                relaunchedMetadata = Map.copyOf(parsed);
-                return relaunchedMetadata;
             } catch (IOException | RuntimeException ignored) {
-                return relaunchedMetadata;
+                relaunchedMetadata = null;
+                relaunchedMetadataStamp = null;
             }
+            return relaunchedMetadata;
         }
-    }
-
-    private static Path resolveHashCachePath(Path instanceRoot, String key) {
-        try {
-            String normalized = key.replace('\\', '/').trim();
-            while (normalized.startsWith("./")) {
-                normalized = normalized.substring(2);
-            }
-            Path candidate = Path.of(normalized);
-            Path resolved = candidate.isAbsolute()
-                    ? candidate.toAbsolutePath().normalize()
-                    : instanceRoot.resolve(candidate).toAbsolutePath().normalize();
-            return resolved.startsWith(instanceRoot) ? resolved : null;
-        } catch (InvalidPathException ignored) {
-            return null;
-        }
-    }
-
-    private static ResourceType resourceTypeForPath(String key) {
-        String normalized = key.replace('\\', '/').toLowerCase(Locale.ROOT);
-        if (normalized.startsWith("plugins/") || normalized.contains("/plugins/")) {
-            return ResourceType.PLUGIN;
-        }
-        if (normalized.startsWith("datapacks/") || normalized.contains("/datapacks/")) {
-            return ResourceType.DATA_PACK;
-        }
-        if (normalized.startsWith("resourcepacks/") || normalized.contains("/resourcepacks/")) {
-            return ResourceType.RESOURCE_PACK;
-        }
-        if (normalized.startsWith("shaderpacks/") || normalized.contains("/shaderpacks/")) {
-            return ResourceType.SHADER_PACK;
-        }
-        return ResourceType.MOD;
     }
 
     private Path resolveLocalInstanceRoot(String sourceId) {
@@ -1226,136 +1079,281 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         try {
             Path direct = Path.of(sourceId.trim()).toAbsolutePath().normalize();
             if (Files.isDirectory(direct, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(direct)) {
-                return direct;
+                return direct.toRealPath();
             }
-        } catch (InvalidPathException ignored) {
+        } catch (IOException | InvalidPathException ignored) {
         }
-        return discovery.find(sourceId)
-                .map(option -> {
-                    try {
-                        return Path.of(option.path()).toAbsolutePath().normalize();
-                    } catch (InvalidPathException ignored) {
-                        return null;
-                    }
-                })
-                .orElse(null);
+        return discovery.find(sourceId).map(option -> {
+            try {
+                return Path.of(option.path()).toRealPath();
+            } catch (IOException | InvalidPathException ignored) {
+                return null;
+            }
+        }).orElse(null);
     }
 
-    private Path watcherRoot(ServerSyncState state, SyncLinkConfig config) {
+    private WatchSource watchSource(ServerSyncState state, SyncLinkConfig config) {
         WatchSource source = state.watchSource;
-        Path root = source != null && config.sourceId().equals(source.id()) ? source.root() : null;
-        if (root != null && Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return root;
-        root = resolveLocalInstanceRoot(config.sourceId());
-        if (root == null || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return null;
-        state.watchSource = new WatchSource(config.sourceId(), root);
-        return root;
+        if (source != null && config.sourceId().equals(source.id) && config.effectiveFiles().equals(source.selection)
+                && Files.isDirectory(source.root.path, LinkOption.NOFOLLOW_LINKS)) return source;
+        return watchSource(state, config, resolveLocalInstanceRoot(config.sourceId()));
     }
 
-    private record WatchSource(String id, Path root) { }
-
-    private static String computeMetadataFingerprint(Path instanceRoot, PathSelection selection) {
-        Set<String> roots = WATCH_FOLDERS;
-        if (!selection.included().isEmpty() && !selection.included().equals(DEFAULT_INCLUDED_FOLDERS)) {
-            roots = new LinkedHashSet<>();
-            for (String included : selection.included()) {
-                if (".".equals(included)) {
-                    roots.addAll(WATCH_FOLDERS);
-                } else {
-                    roots.add(included);
+    private WatchSource watchSource(ServerSyncState state, SyncLinkConfig config, Path path) {
+        if (path == null || !Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return null;
+        synchronized (watcherLock) {
+            if (closed) return null;
+            try {
+                WatchedRoot root = watchedRoots.get(path);
+                if (root == null) {
+                    root = new WatchedRoot(path);
+                    watchedRoots.put(path, root);
                 }
-            }
-        }
-        List<String> sortedRoots = new ArrayList<>(roots);
-        Collections.sort(sortedRoots);
-
-        List<String> entries = new ArrayList<>();
-        int[] fileCount = {0};
-        for (String relativeRoot : sortedRoots) {
-            Path target;
-            try {
-                target = instanceRoot.resolve(relativeRoot).toAbsolutePath().normalize();
-            } catch (InvalidPathException ignored) {
-                continue;
-            }
-            if (!target.startsWith(instanceRoot) || !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                continue;
-            }
-            try {
-                Files.walkFileTree(target, Set.of(), MAX_FINGERPRINT_DEPTH, new SimpleFileVisitor<>() {
-                    @Override
-                    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                        if (attrs.isSymbolicLink() || isTemporarySyncPath(dir)) {
-                            return FileVisitResult.SKIP_SUBTREE;
-                        }
-                        if (!dir.equals(instanceRoot) && selection != null && !selection.includes(instanceRoot.relativize(dir), true)) {
-                            return FileVisitResult.SKIP_SUBTREE;
-                        }
-                        return FileVisitResult.CONTINUE;
-                    }
-
-                    @Override
-                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                        if (!attrs.isRegularFile() || isTemporarySyncPath(file)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        Path relative = instanceRoot.relativize(file);
-                        if (selection != null && !selection.includes(relative, true)) {
-                            return FileVisitResult.CONTINUE;
-                        }
-                        if (++fileCount[0] > MAX_FINGERPRINT_FILES) {
-                            return FileVisitResult.TERMINATE;
-                        }
-                        entries.add(relative.toString().replace('\\', '/')
-                                + "|" + attrs.size()
-                                + "|" + attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS)
-                                + "|" + Objects.hashCode(attrs.fileKey()));
-                        return FileVisitResult.CONTINUE;
-                    }
-                });
-            } catch (IOException ignored) {
+                WatchSource source = new WatchSource(config.sourceId(), root, config.effectiveFiles());
+                state.watchSource = source;
+                return source;
+            } catch (RuntimeException failure) {
+                logSyncFailure(state, "Watch Relaunched Instance", failure);
                 return null;
             }
         }
-        Collections.sort(entries);
+    }
+
+    private static TreeSnapshot captureWatched(WatchSource source) {
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            for (String entry : entries) {
-                digest.update(entry.getBytes(StandardCharsets.UTF_8));
-                digest.update((byte) '\n');
-            }
-            return entries.size() + ":" + HexFormat.of().formatHex(digest.digest());
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException(failure);
+            return source.capture();
+        } catch (IOException | RuntimeException ignored) {
+            return null;
         }
     }
 
-    private static boolean isTemporarySyncPath(Path path) {
-        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
-        return name.contains(".incoming-") || name.endsWith(".tmp") || name.endsWith(".temp")
-                || name.endsWith(".part") || name.endsWith(".partial") || name.endsWith(".crdownload")
-                || name.endsWith(".download") || name.endsWith(".lock") || name.endsWith(".lck");
+    private record WatchFile(String witness, String sha256) { }
+
+    private static final class WatchSource {
+        private final String id;
+        private final WatchedRoot root;
+        private final PathSelection selection;
+        private final TreeSelection treeSelection;
+        private final TreeSelection triggers;
+        private TreeSnapshot observed;
+        private List<WatchFile> files;
+        private volatile List<WatchFile> baseline;
+        private List<WatchFile> pending;
+        private long changedAt;
+
+        private WatchSource(String id, WatchedRoot root, PathSelection selection) {
+            this.id = id;
+            this.root = root;
+            this.selection = selection;
+            this.treeSelection = LocalInstanceSyncSource.treeSelection(selection);
+            Set<String> includes = new HashSet<>(selection.included());
+            if (includes.isEmpty() || includes.equals(DEFAULT_INCLUDED_FOLDERS)) includes = WATCH_FOLDERS;
+            else if (includes.remove(".")) includes.addAll(WATCH_FOLDERS);
+            this.triggers = new TreeSelection(includes, Set.of(), treeSelection.maxEntries(), treeSelection.maxDepth());
+        }
+
+        private TreeSnapshot capture() throws IOException {
+            return root.capture(treeSelection, true);
+        }
+
+        private List<WatchFile> observe(TreeSnapshot snapshot) {
+            if (observed != snapshot) {
+                files = snapshot.entries().stream().filter(entry -> entry.kind() == TreeEntry.Kind.FILE && triggers.includes(entry.path()))
+                        .filter(entry -> {
+                            Path path = Path.of(entry.path());
+                            return selection.includes(path, true) && !LocalInstanceSyncSource.isTemporaryOrPartialFile(path);
+                        }).map(entry -> new WatchFile(entry.witness(), entry.sha256())).toList();
+                observed = snapshot;
+            }
+            return files;
+        }
     }
 
-    private static boolean isServerStoppedQuickly(Instance managed) {
-        if (managed.getState() == InstanceState.RUNNING
-                || managed.getState() == InstanceState.STARTING
-                || managed.getState() == InstanceState.STOPPING) {
-            return false;
+    private final class WatchedRoot {
+        private record DirectoryIdentity(Object key, FileTime created) { }
+
+        private final Path path;
+        private final JvmTreeIndex tree;
+        private final Map<Path, WatchKey> directories = new HashMap<>();
+        private final Set<TreeSelection> registered = new HashSet<>();
+        private final Set<Path> pendingDirectories = new LinkedHashSet<>();
+        private WatchService events;
+        private JvmPackResolver resolver;
+        private DirectoryIdentity identity;
+
+        private WatchedRoot(Path path) {
+            this.path = path;
+            this.tree = new JvmTreeIndex("relaunched:" + path, path, Runnable::run);
+        }
+
+        private synchronized JvmPackResolver resolver(ResourceCache cache) {
+            if (resolver == null) {
+                resolver = new JvmPackResolver(tree, path, tempRoot, null, false, JvmInstancePaths.INSTANCE,
+                        DesktopServerContentSyncService.this::contentProvider, cache, SYNC_WORKER);
+            }
+            return resolver;
+        }
+
+        private synchronized TreeSnapshot capture(TreeSelection selection, boolean live) throws IOException {
+            if (closed) throw new IOException("Relaunched Instance Watch Is Closed");
+            if (events == null && live) events = path.getFileSystem().newWatchService();
+            if (events == null) return completedSnapshot(tree.refresh(selection, TreeEvidence.DIGESTS));
+            BasicFileAttributes attributes = tree.rootAttributes();
+            DirectoryIdentity current = new DirectoryIdentity(attributes.fileKey(), attributes.creationTime());
+            if (!current.equals(identity)) {
+                resetRegistration();
+                tree.watcherEvent();
+                identity = current;
+            }
+            drain();
+            if (!registered.contains(selection)) {
+                register(path, selection);
+                registered.add(selection);
+            }
+            TreeSnapshot snapshot = completedSnapshot(tree.capture(selection, TreeEvidence.DIGESTS));
+            if (drain()) throw new IOException("Relaunched Instance Changed During Capture");
+            return snapshot;
+        }
+
+        private static TreeSnapshot completedSnapshot(Async<TreeSnapshot> capture) throws IOException {
+            TreeSnapshot snapshot = JvmAsyncBridge.toFuture(capture).getNow(null);
+            if (snapshot == null) throw new IOException("Relaunched Instance Capture Did Not Complete");
+            return snapshot;
+        }
+
+        private boolean drain() throws IOException {
+            boolean changed = false;
+            Set<Path> removed = new HashSet<>();
+            for (WatchKey key; (key = events.poll()) != null; ) {
+                Path directory = (Path) key.watchable();
+                if (directories.get(directory) != key) continue;
+                for (WatchEvent<?> event : key.pollEvents()) {
+                    if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
+                        resetRegistration();
+                        tree.watcherEvent();
+                        return true;
+                    }
+                    if (!(event.context() instanceof Path child) || LocalInstanceSyncSource.isTemporaryOrPartialFile(child)) continue;
+                    Path target = directory.resolve(child);
+                    if (registered.stream().noneMatch(selection -> selection.traverses(relative(target)))) continue;
+                    changed = true;
+                    if (event.kind() != StandardWatchEventKinds.ENTRY_MODIFY) {
+                        if (directories.containsKey(target)) removed.add(target);
+                        if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) pendingDirectories.add(target);
+                    }
+                }
+                if (!key.reset()) {
+                    removed.add(directory);
+                    pendingDirectories.add(directory);
+                    changed = true;
+                }
+            }
+            if (changed) tree.watcherEvent();
+            if (!removed.isEmpty()) {
+                directories.entrySet().removeIf(entry -> {
+                    for (Path folder = entry.getKey(); folder != null; folder = folder.getParent()) {
+                        if (removed.contains(folder)) {
+                            entry.getValue().cancel();
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+            }
+            for (var iterator = pendingDirectories.iterator(); iterator.hasNext(); ) {
+                Path directory = iterator.next();
+                if (Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+                    for (TreeSelection selection : registered) register(directory, selection);
+                }
+                iterator.remove();
+            }
+            return changed;
+        }
+
+        private void resetRegistration() {
+            directories.values().forEach(WatchKey::cancel);
+            directories.clear();
+            registered.clear();
+            pendingDirectories.clear();
+        }
+
+        private void register(Path start, TreeSelection selection) throws IOException {
+            int depth = start.equals(path) ? 0 : path.relativize(start).getNameCount();
+            if (depth > selection.maxDepth() || depth != 0 && !selection.traverses(relative(start))) return;
+            Files.walkFileTree(start, Set.of(), selection.maxDepth() - depth + 1, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path folder, BasicFileAttributes attributes) throws IOException {
+                    if (!folder.equals(path) && (!selection.traverses(relative(folder))
+                            || LocalInstanceSyncSource.isTemporaryOrPartialFile(folder))) return FileVisitResult.SKIP_SUBTREE;
+                    WatchKey key = directories.get(folder);
+                    if (key == null || !key.isValid()) {
+                        key = folder.register(events, StandardWatchEventKinds.ENTRY_CREATE,
+                                StandardWatchEventKinds.ENTRY_DELETE, StandardWatchEventKinds.ENTRY_MODIFY);
+                        if (!folder.equals(key.watchable())) throw new IOException("Relaunched Instance Watch Path Changed: " + folder);
+                        directories.put(folder, key);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        }
+
+        private String relative(Path child) {
+            return path.relativize(child).toString().replace('\\', '/');
+        }
+
+        private synchronized void committedMutation() {
+            tree.committedMutation();
+        }
+
+        private synchronized void retainSelections(Set<TreeSelection> selections) {
+            if (!registered.retainAll(selections)) return;
+            directories.entrySet().removeIf(entry -> {
+                Path folder = entry.getKey();
+                if (folder.equals(path) || registered.stream().anyMatch(selection -> selection.traverses(relative(folder)))) return false;
+                entry.getValue().cancel();
+                return true;
+            });
+            tree.watcherEvent();
+        }
+
+        private synchronized void stopWatching() {
+            if (events == null) return;
+            resetRegistration();
+            try {
+                events.close();
+            } catch (IOException ignored) {
+            }
+            events = null;
+            identity = null;
+            committedMutation();
+        }
+    }
+
+    private void checkForStoppedServer(ServerSyncState state, SyncLinkConfig config, Instance managed) {
+        if (!state.stopCheckPending.compareAndSet(false, true)) return;
+        CompletableFuture.completedFuture(managed).thenComposeAsync(DesktopServerContentSyncService::isServerStoppedQuickly, SYNC_WORKER)
+                .whenComplete((stopped, failure) -> {
+                    try {
+                        if (Boolean.TRUE.equals(stopped) && !closed && state.link == config
+                                && state.lastApplyStatus == ServerContentSync.Status.DEFERRED_SERVER_RUNNING) {
+                            triggerWatcherApply(state, managed);
+                        }
+                    } finally {
+                        state.stopCheckPending.set(false);
+                    }
+                });
+    }
+
+    private static CompletableFuture<Boolean> isServerStoppedQuickly(Instance managed) {
+        InstanceState state = managed.getState();
+        if (state == InstanceState.RUNNING || state == InstanceState.STARTING || state == InstanceState.STOPPING) {
+            return CompletableFuture.completedFuture(false);
         }
         ServerBackend backend = managed.currentBackend();
-        if (backend == null || !backend.isConnected()) {
-            return managed.getState() == InstanceState.STOPPED;
-        }
+        if (backend == null || !backend.isConnected()) return CompletableFuture.completedFuture(state == InstanceState.STOPPED);
         ExecutionProvider execution = backend.getExecution();
-        if (execution == null) {
-            return true;
-        }
-        try {
-            ExecutionStatus status = execution.getStatus().orTimeout(5, TimeUnit.SECONDS).join();
-            return status == null || status.state() == InstanceState.STOPPED;
-        } catch (RuntimeException ignored) {
-            return false;
-        }
+        if (execution == null) return CompletableFuture.completedFuture(true);
+        return execution.getStatus().orTimeout(5, TimeUnit.SECONDS).thenApply(status -> status == null || status.state() == InstanceState.STOPPED);
     }
 
     private static Instance resolveInstance(ServerSyncState state) {
@@ -1386,10 +1384,6 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
     }
 
     private static boolean backendPotentiallySupportsSync(Instance managed) {
-        BackendConfig backendConfig = managed.getBackendConfig();
-        if (backendConfig != null && "CRAFTY".equalsIgnoreCase(backendConfig.type)) {
-            return false;
-        }
         try {
             ServerBackend backend = managed.getBackend();
             if (backend != null) {
@@ -1675,60 +1669,55 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         @Override
         public Async<LinkConfig> saveLink(LinkConfig config) {
             return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
-                if (closed) {
-                    throw new IllegalStateException("Content Sync Service Is Closed");
-                }
-                SyncLinkConfig converted = toInternal(config, state.link);
-                Path watchedRoot = converted.syncMode() == SyncLinkConfig.SyncMode.LIVE
-                        && converted.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE
-                        ? resolveLocalInstanceRoot(converted.sourceId()) : null;
-                String initialFingerprint = watchedRoot == null ? null : computeMetadataFingerprint(watchedRoot, converted.effectiveFiles());
-                state.clearPlan(true);
-                state.lastError = null;
-                state.lastApplyStatus = null;
-                state.watchSource = watchedRoot == null ? null : new WatchSource(converted.sourceId(), watchedRoot);
-                state.lastFingerprint = initialFingerprint;
-                state.pendingFingerprint = null;
-                state.link = converted;
-                state.statusMessage = "Linked";
-                synchronized (storeLock) {
-                    persistedLinks.put(state.serverId, converted);
-                }
+                state.beginLinkChange();
                 try {
-                    saveLinks();
+                    SyncLinkConfig converted = toInternal(config, state.link);
+                    Path watchedRoot = converted.syncMode() == SyncLinkConfig.SyncMode.LIVE
+                            && converted.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE
+                            ? resolveLocalInstanceRoot(converted.sourceId()) : null;
+                    saveLinkState(state, converted, null);
+                    state.clearPlan(true);
+                    state.lastError = null;
+                    state.lastApplyStatus = null;
+                    state.watchSource = null;
+                    WatchSource source = watchSource(state, converted, watchedRoot);
+                    if (source != null) {
+                        TreeSnapshot initial = captureWatched(source);
+                        if (initial != null) source.baseline = source.observe(initial);
+                    }
+                    state.statusMessage = "Linked";
+                    if (converted.syncMode() == SyncLinkConfig.SyncMode.LIVE) ensureWatcherStarted();
+                    pruneSourceRoots();
+                    state.notifyListeners();
+                    return toPublic(converted);
                 } catch (IOException failure) {
                     throw new CompletionException(failure);
+                } finally {
+                    state.inFlight.set(false);
                 }
-                if (converted.syncMode() == SyncLinkConfig.SyncMode.LIVE) {
-                    ensureWatcherStarted();
-                }
-                state.notifyListeners();
-                return toPublic(converted);
-            }, Executors.IO));
+            }, SYNC_WORKER));
         }
 
         @Override
         public Async<Void> unlink() {
             return JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
-                state.clearPlan(true);
-                state.link = null;
-                state.lastError = null;
-                state.lastApplyStatus = null;
-                state.watchSource = null;
-                state.lastFingerprint = null;
-                state.pendingFingerprint = null;
-                state.lastCheckedAt = 0L;
-                state.statusMessage = "Not Linked";
-                synchronized (storeLock) {
-                    persistedLinks.remove(state.serverId);
-                }
+                state.beginLinkChange();
                 try {
-                    saveLinks();
+                    saveLinkState(state, null, null);
+                    state.clearPlan(true);
+                    state.lastError = null;
+                    state.lastApplyStatus = null;
+                    state.watchSource = null;
+                    state.lastCheckedAt = 0L;
+                    state.statusMessage = "Not Linked";
+                    pruneSourceRoots();
+                    state.notifyListeners();
                 } catch (IOException failure) {
                     throw new CompletionException(failure);
+                } finally {
+                    state.inFlight.set(false);
                 }
-                state.notifyListeners();
-            }, Executors.IO));
+            }, SYNC_WORKER));
         }
 
         @Override
@@ -1746,32 +1735,41 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
     private final class ServerSyncState {
         private final String serverId;
         private final AtomicBoolean inFlight = new AtomicBoolean(false);
+        private final AtomicBoolean stopCheckPending = new AtomicBoolean();
         private final CopyOnWriteArrayList<Consumer<ServerContentSyncProvider.StateSnapshot>> listeners = new CopyOnWriteArrayList<>();
         private final Object planLock = new Object();
         private volatile Instance managed;
         private volatile SyncLinkConfig link;
+        private volatile PendingCommit pendingCommit;
+        private volatile long lastCommitCheck;
         private volatile boolean syncing;
         private volatile String statusMessage = "Not Linked";
-        private ServerContentSync.SyncPlan pendingPlan;
+        private PreparedPlan pendingPlan;
         private volatile ServerContentSyncProvider.PlanPreview pendingPreview;
         private volatile String lastError;
         private volatile long lastCheckedAt;
         private volatile ServerContentSync.Status lastApplyStatus;
         private volatile WatchSource watchSource;
-        private volatile String lastFingerprint;
-        private volatile String pendingFingerprint;
-        private volatile long fingerprintChangedAtNanos;
 
         private ServerSyncState(String serverId) {
             this.serverId = serverId;
         }
 
-        private void replacePlan(ServerContentSync.SyncPlan next) {
-            ServerContentSync.SyncPlan previous;
+        private void beginLinkChange() {
+            if (closed) throw new IllegalStateException("Content Sync Service Is Closed");
+            if (!inFlight.compareAndSet(false, true)) throw new AlreadyRunningException("A Sync Operation Is Already Running For This Server");
+            if (pendingCommit != null) {
+                inFlight.set(false);
+                throw new IllegalStateException("Previous Sync Commit Must Settle Before Changing The Link");
+            }
+        }
+
+        private void replacePlan(PreparedPlan next) {
+            PreparedPlan previous;
             synchronized (planLock) {
                 previous = pendingPlan;
                 pendingPlan = next;
-                pendingPreview = next == null ? null : toPreview(next);
+                pendingPreview = next == null ? null : toPreview(next.plan());
             }
             if (previous != null && previous != next) {
                 previous.close();
@@ -1779,7 +1777,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         }
 
         private void clearPlan(boolean clearPreview) {
-            ServerContentSync.SyncPlan previous;
+            PreparedPlan previous;
             synchronized (planLock) {
                 previous = pendingPlan;
                 pendingPlan = null;
@@ -1792,8 +1790,8 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             }
         }
 
-        private ServerContentSync.SyncPlan takeReusablePlan(SyncLinkConfig config) {
-            ServerContentSync.SyncPlan candidate;
+        private PreparedPlan takeReusablePlan(SyncLinkConfig config) {
+            PreparedPlan candidate;
             synchronized (planLock) {
                 candidate = pendingPlan;
                 pendingPlan = null;
@@ -1801,11 +1799,11 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             if (candidate == null) {
                 return null;
             }
-            Path stage = candidate.stageDir();
+            Path stage = candidate.plan().stageDir();
             boolean validStage = stage != null && Files.isDirectory(stage, LinkOption.NOFOLLOW_LINKS);
-            boolean sameSource = config.sourceId().equals(candidate.desired().sourceId())
+            boolean sameSource = config.sourceId().equals(candidate.plan().desired().sourceId())
                     || (config.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE
-                    && DesktopRelaunchedInstanceDiscovery.sameInstance(config.sourceId(), candidate.desired().sourceId()));
+                    && DesktopRelaunchedInstanceDiscovery.sameInstance(config.sourceId(), candidate.plan().desired().sourceId()));
             if (validStage && sameSource) {
                 return candidate;
             }
@@ -1844,7 +1842,29 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         }
     }
 
+    private record PreparedPlan(ServerContentSync.SyncPlan plan, PackEngine.TrackedSyncStage tracked) implements AutoCloseable {
+        @Override public void close() {
+            try {
+                plan.close();
+            } finally {
+                if (tracked != null) tracked.close();
+            }
+        }
+    }
+
     private record ApplyRecord(ServerContentSync.SyncResult result, ServerContentSyncProvider.PlanPreview preview) { }
+
+    private record StoredLink(SyncLinkConfig config, PendingCommit pendingCommit) { }
+
+    private record PendingCommit(int version, String operationId, String root, FileSpace fileSpace,
+                                 boolean restartAfterCommit, String appliedRevision) {
+        private PendingCommit {
+            if (version != PENDING_COMMIT_VERSION || operationId == null || root == null || root.isBlank()
+                    || appliedRevision == null || appliedRevision.isBlank()) {
+                throw new IllegalArgumentException("Invalid Pending Sync Commit");
+            }
+        }
+    }
 
     private static final class AlreadyRunningException extends IllegalStateException {
         private AlreadyRunningException(String message) {
@@ -1852,13 +1872,4 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         }
     }
 
-    private static final class CachedHashEntry {
-        String hash;
-    }
-
-    private static final class ExternalMetadataEntry {
-        String providerName;
-        String projectId;
-        String versionId;
-    }
 }

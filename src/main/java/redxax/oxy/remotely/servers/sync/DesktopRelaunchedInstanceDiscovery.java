@@ -1,6 +1,13 @@
 package redxax.oxy.remotely.servers.sync;
 
 import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider;
+import restudio.rebase.instance.InstanceEdit;
+import restudio.rebase.instance.InstanceProfileCodec;
+import restudio.rebase.instance.JvmInstancePaths;
+import restudio.rebase.resource.ModpackProfile;
+import restudio.rebase.resource.PackOriginRef;
+import restudio.rebase.resource.PackProfiles;
+import restudio.rebase.resource.provider.ResourceProviderNames;
 import restudio.rebase.util.UserDataPaths;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -39,7 +46,16 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
     private static final long CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final int ICON_SIZE = 64;
 
-    public record DiscoveredInstance(ServerContentSyncProvider.InstanceOption option, String modLoaderRaw, String modLoaderVersion) {
+    public record DiscoveredInstance(ServerContentSyncProvider.InstanceOption option, String modLoaderRaw, String modLoaderVersion,
+                                     PackOriginRef packOrigin, PackOriginRef externalPackOrigin) {
+        public DiscoveredInstance(ServerContentSyncProvider.InstanceOption option, String modLoaderRaw, String modLoaderVersion,
+                                  PackOriginRef packOrigin) {
+            this(option, modLoaderRaw, modLoaderVersion, packOrigin, null);
+        }
+        public DiscoveredInstance(ServerContentSyncProvider.InstanceOption option, String modLoaderRaw, String modLoaderVersion) {
+            this(option, modLoaderRaw, modLoaderVersion, null);
+        }
+
         public DiscoveredInstance {
             Objects.requireNonNull(option, "option");
             modLoaderRaw = modLoaderRaw == null ? "" : modLoaderRaw.trim();
@@ -124,9 +140,10 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
         return findDetails(idOrPath).map(DiscoveredInstance::option);
     }
 
-    public Optional<DiscoveredInstance> findCachedDetails(String id) {
+    public Optional<DiscoveredInstance> findCachedDetails(String idOrPath) {
+        if (idOrPath == null || idOrPath.isBlank()) return Optional.empty();
         synchronized (cacheLock) {
-            return cachedDetails.stream().filter(entry -> entry.option().id().equals(id)).findFirst();
+            return matchCachedDetails(cachedDetails, idOrPath.trim());
         }
     }
 
@@ -159,12 +176,8 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
 
     private Optional<DiscoveredInstance> matchDetails(List<DiscoveredInstance> entries, String idOrPath) {
         String target = idOrPath.trim();
-        for (DiscoveredInstance entry : entries) {
-            ServerContentSyncProvider.InstanceOption option = entry.option();
-            if (option.id().equals(target) || option.path().equals(target)) {
-                return Optional.of(entry);
-            }
-        }
+        Optional<DiscoveredInstance> exact = matchCachedDetails(entries, target);
+        if (exact.isPresent()) return exact;
         Path normalizedTarget = tryCanonical(target);
         if (normalizedTarget == null) return Optional.empty();
         for (DiscoveredInstance entry : entries) {
@@ -173,6 +186,10 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
             }
         }
         return Optional.empty();
+    }
+
+    private static Optional<DiscoveredInstance> matchCachedDetails(List<DiscoveredInstance> entries, String target) {
+        return entries.stream().filter(entry -> entry.option().id().equals(target) || entry.option().path().equals(target)).findFirst();
     }
 
     private List<DiscoveredInstance> scan(Set<Path> seenInstances) {
@@ -231,30 +248,49 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
             return Optional.empty();
         }
 
-        if (isTrue(properties.getProperty("isServer")) || isTrue(properties.getProperty("isTemporary"))) {
+        if (Boolean.parseBoolean(properties.getProperty("isTemporary", "").trim())) {
             return Optional.empty();
         }
 
         Path instanceDir = resolveInstanceDirectory(entryDir, properties.getProperty("path"));
         Path dedupeKey = canonicalPath(instanceDir);
-        if (dedupeKey == null || !seenInstances.add(dedupeKey)) {
-            return Optional.empty();
-        }
-
-        String resolvedPath = instanceDir.toAbsolutePath().normalize().toString();
+        String resolvedPath = instanceDir.toString();
         String fallbackName = instanceDir.getFileName() == null ? resolvedPath : instanceDir.getFileName().toString();
-        String name = firstNonBlank(properties.getProperty("name"), fallbackName);
-        String id = firstNonBlank(properties.getProperty("instanceId"), resolvedPath);
-        String minecraftVersion = firstNonBlank(properties.getProperty("version"), properties.getProperty("versionId"), "");
+        Map<String, String> values = new HashMap<>();
+        properties.stringPropertyNames().forEach(key -> values.put(key, properties.getProperty(key).trim()));
+        values.put("path", resolvedPath);
+        values.put("name", firstNonBlank(values.get("name"), fallbackName));
+        values.put("version", firstNonBlank(values.get("version"), values.get("versionId")));
+        values.put("instanceId", firstNonBlank(values.get("instanceId"), resolvedPath));
+        try {
+            Long.parseLong(values.getOrDefault("lastPlayed", "0"));
+        } catch (NumberFormatException ignored) {
+            values.remove("lastPlayed");
+        }
+        InstanceEdit profile = InstanceProfileCodec.load(values, false, resolvedPath, JvmInstancePaths.INSTANCE);
+        if (profile == null || profile.isServer() || !seenInstances.add(dedupeKey)) return Optional.empty();
+
         String modLoaderRaw = firstNonBlank(properties.getProperty("modLoader"), "VANILLA").toUpperCase(Locale.ROOT);
-        String modLoaderVersion = firstNonBlank(properties.getProperty("modLoaderVersion"), "");
-        String loader = formatLoader(modLoaderRaw);
+        PackOriginRef origin = packOrigin(profile.getModpackProvider(), profile.getModpackProjectId(), profile.getModpackVersionId());
+        PackOriginRef externalOrigin = dedupeKey.equals(canonicalPath(entryDir)) ? null : origin;
+        if (origin == null) {
+            ModpackProfile pack = PackProfiles.loadState(dedupeKey).profile();
+            if (pack != null) origin = packOrigin(pack.provider, pack.projectId, pack.versionId);
+        }
 
         Identifier customIcon = loadIcon(dedupeKey);
         ServerContentSyncProvider.InstanceOption option = new ServerContentSyncProvider.InstanceOption(
-                id, name, resolvedPath, minecraftVersion, loader,
+                profile.getInstanceId(), profile.getName(), profile.getPath(), profile.getVersionId(), formatLoader(modLoaderRaw),
                 customIcon != null ? customIcon : loaderIcon(modLoaderRaw), customIcon != null);
-        return Optional.of(new DiscoveredInstance(option, modLoaderRaw, modLoaderVersion));
+        return Optional.of(new DiscoveredInstance(option, modLoaderRaw, profile.getModLoaderVersion(), origin, externalOrigin));
+    }
+
+    private static PackOriginRef packOrigin(String provider, String project, String version) {
+        String canonical = ResourceProviderNames.canonicalModpack(provider);
+        if (canonical != null) provider = canonical;
+        if (firstNonBlank(provider).isEmpty() || firstNonBlank(project).isEmpty() || firstNonBlank(version).isEmpty()
+                || ModpackProfile.SYNC_PROVIDER.equals(provider)) return null;
+        return new PackOriginRef(provider, project, version, null);
     }
 
     private Identifier loadIcon(Path instanceDir) {
@@ -354,10 +390,6 @@ public final class DesktopRelaunchedInstanceDiscovery implements AutoCloseable {
         } catch (InvalidPathException ignored) {
             return null;
         }
-    }
-
-    private static boolean isTrue(String value) {
-        return value != null && Boolean.parseBoolean(value.trim());
     }
 
     private static String firstNonBlank(String... values) {
