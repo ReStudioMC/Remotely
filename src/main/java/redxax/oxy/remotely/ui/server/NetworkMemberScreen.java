@@ -430,7 +430,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 }).thenCompose(value -> {
                     requireCurrent(request);
                     if (savedConfiguration) return Async.completed(null);
-                    return host.saveInstanceConfiguration(value, draft.settings()).thenCompose(ignored -> onUi(request, () -> {
+                    return host.finishCreatedNetworkServer(plan, value).thenCompose(ignored -> onUi(request, () -> {
                         savedConfiguration = true;
                         return null;
                     }));

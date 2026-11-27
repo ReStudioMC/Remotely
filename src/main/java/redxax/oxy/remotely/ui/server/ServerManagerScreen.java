@@ -5,6 +5,7 @@ import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.developer.search.WorkspaceFileIndex;
 import restudio.rebase.developer.search.WorkspaceFileCatalog;
 import restudio.rebase.developer.search.LogStartSearch;
@@ -13,6 +14,7 @@ import restudio.rebase.resource.marketplace.ResourceStartSearch;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
+import restudio.rebase.ui.controller.ControllerRecoveryReview;
 import restudio.rebase.ui.widgets.LifecycleButtonWidget;
 import restudio.rebase.ui.widgets.StartCommandTerminal;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
@@ -25,6 +27,7 @@ import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkDissolvePending;
@@ -40,6 +43,7 @@ import restudio.rebase.restudio.api.ReStudioAdminClient;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -67,10 +71,13 @@ import restudio.rescreen.ui.rescreen.layout.FreeLayout;
 import restudio.rescreen.ui.widgets.*;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
+import restudio.rescreen.util.NotificationDetails;
 import restudio.rescreen.util.Sound;
 
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -79,6 +86,7 @@ import java.util.stream.Stream;
 import static restudio.rescreen.util.SoundUtils.playSound;
 
 public class ServerManagerScreen extends DesktopShellScreen {
+    private static WeakReference<ControllerPicker> controllerPicker = new WeakReference<>(null);
     @Override
     protected HttpTransport desktopWeatherTransport() { return serverHost().weatherTransport(); }
     private final RemotelyClient remotelyClient;
@@ -133,6 +141,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private static final String ROW_REMOTE_HOST_KEY_PATH = "remoteHostKeyPath";
     private static final String ROW_REMOTE_HOST_PASSPHRASE = "remoteHostPassphrase";
     private static final String ROW_REMOTE_HOST_REGISTRY_PATH = "remoteHostRegistryPath";
+    private static final String ROW_REMOTE_HOST_CONTROLLER_UPDATE = "remoteHostControllerUpdate";
     private static final String ROW_REMOTE_HOST_HOME = "remoteHostHome";
 
     private enum RemoteHostType {
@@ -192,7 +201,18 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private long lastPersistentLocalProcessPollMs;
     private volatile boolean persistentLocalProcessPollInFlight;
     private static final long PERSISTENT_LOCAL_PROCESS_POLL_MS = 2000;
+    private final Runnable statusPresentation = this::scheduleStatusPolling;
+    private boolean watchingStatus;
+    private Object statusScope;
+    private TaskScheduler.ScheduledTask statusTimer;
+    private boolean restoringHostTab;
     private List<String> hostTabOrder = List.of();
+    private TabsManager.Tab localStatusTab;
+    private List<StatusCard> localStatusCards = List.of();
+    private long localStatusRevision;
+    private final Map<TabsManager.Tab, List<StatusCard>> sshStatusCards = new IdentityHashMap<>();
+    private List<StatusCard> observedCards = List.of();
+    private final List<AutoCloseable> stateSubscriptions = new ArrayList<>();
     private final Runnable instanceChangeListener = this::queueStartSourceRefresh;
     private final Runnable networkChangeListener = this::queueServerRefresh;
     private final Runnable runtimeChangeListener = this::queueServerRefresh;
@@ -219,9 +239,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> pendingServerViews = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> directInventory = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> visibleInventory = new IdentityHashMap<>();
-    private final Map<TabsManager.Tab, List<StatusCard>> sshStatusCards = new IdentityHashMap<>();
-    private List<StatusCard> observedCards = List.of();
-    private final List<AutoCloseable> stateSubscriptions = new ArrayList<>();
     private static final int SERVER_ICON_BATCH = 12;
     private static final long SERVER_ICON_BUDGET_NANOS = 2_000_000L;
     private final Map<TabsManager.Tab, ServerLoad> serverLoads = new IdentityHashMap<>();
@@ -494,6 +511,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         DesktopBounds.Bounds contentBounds = desktopBounds().content();
         Container desktopContainer = createContainer("desktop", contentBounds.x(), contentBounds.y(), contentBounds.width(), contentBounds.height());
+        desktopContainer.scheduleHiddenChildrenOnly();
         DesktopLayout localLayout = new DesktopLayout();
         localLayout.setOnReorder(() -> saveServerOrder(desktopContainer, null));
         configureNetworkDrop(localLayout);
@@ -602,8 +620,79 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (serverHost().supports(ServerScreenHost.Action.SIGN_OUT)) {
             builder.addConfirmHeaderButton("close.png", () -> serverHost().signOut(this), "Sign Out", ThemeManager.getAccent("danger"));
         }
+        builder.addIconItem("Controller Recovery", "history.png", this::showControllerRecovery, RemotelyClient.RECOVERY_SHORTCUT.display());
 
         showContextMenu(userButton.getX(), desktopBounds().taskbar().y(), builder);
+    }
+
+    private void showControllerRecovery() {
+        showControllerRecovery(serverHost());
+    }
+
+    public static void showControllerRecovery(ServerScreenHost serverHost) {
+        ScreenManager screens = ScreenManager.getInstance();
+        var owner = screens.getCurrentScreen();
+        ControllerPicker current = controllerPicker.get();
+        if (current != null && current.popup.isVisible() && current.popup.isActive()) {
+            current.popup.show();
+            return;
+        }
+        serverHost.remoteHosts().whenComplete((remoteHosts, failure) -> screens.execute(() -> {
+            if (screens.getCurrentScreen() != owner) return;
+            ControllerPicker open = controllerPicker.get();
+            if (open != null && open.popup.isVisible() && open.popup.isActive()) return;
+            if (failure != null) {
+                Notification.error("Controller Recovery Unavailable", failure);
+                return;
+            }
+            List<ServerScreenHost.HostView> hosts = remoteHosts.stream().filter(host -> !host.panel()).toList();
+            if (hosts.isEmpty()) {
+                serverHost.recoveryTransport(null).whenComplete((transport, problem) -> screens.execute(() -> {
+                    if (screens.getCurrentScreen() == owner) browseRecovery("Local", transport, problem);
+                }));
+                return;
+            }
+            ControllerPicker picker = new ControllerPicker(serverHost, hosts);
+            controllerPicker = new WeakReference<>(picker);
+            picker.popup.show();
+        }));
+    }
+
+    private static void browseRecovery(String name, ControllerTransport transport, Throwable failure) {
+        if (failure == null) {
+            ControllerRecoveryReview.browse(transport, name);
+        } else if (!(failure instanceof Async.Cancellation)) {
+            Notification.error(name + " · Controller Recovery Unavailable", failure);
+        }
+    }
+
+    private static final class ControllerPicker {
+        private final ServerScreenHost host;
+        private final PopupWidget popup;
+        private boolean connecting;
+
+        private ControllerPicker(ServerScreenHost host, List<ServerScreenHost.HostView> remotes) {
+            this.host = host;
+            popup = new PopupWidget.Builder("Choose Controller").width(300).setAntiOutOfBound(true).virtualizeRows(true).build();
+            popup.addRow("", new MountableButtonWidget.Builder("Local").description("Controller On This Device").onClick(() -> choose(null)).build());
+            for (ServerScreenHost.HostView remote : remotes) {
+                popup.addRow("", new MountableButtonWidget.Builder(remote.name()).description("SSH Controller").onClick(() -> choose(remote)).build());
+            }
+        }
+
+        private void choose(ServerScreenHost.HostView remote) {
+            if (connecting) return;
+            connecting = true;
+            String name = remote == null ? "Local" : remote.name();
+            if (remote != null) popup.setTitle("Connecting To " + name);
+            host.recoveryTransport(remote).whenComplete((transport, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (controllerPicker.get() != this || !popup.isVisible() || !popup.isActive()) return;
+                connecting = false;
+                if (failure == null) popup.hide();
+                else popup.setTitle("Choose Controller");
+                browseRecovery(name, transport, failure);
+            }));
+        }
     }
 
     private boolean isMouseOverServerManagerContextMenu(double mouseX, double mouseY) {
@@ -1158,54 +1247,33 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
     }
 
-    private boolean refreshVisibleServerWidget(ServerModels.ClientServerView instance) {
-        TabsManager.Tab activeTab = tabs().getActiveTab();
-        if (activeTab == null || activeTab.getContainer() == null || instance == null) {
-            return false;
-        }
-        String key = getWidgetKey(instance);
-        List<AnimatedWidget> icons = activeTab.getContainer().getWidgets().stream()
-                .<AnimatedWidget>flatMap(widget -> widget instanceof DesktopGroupWidget<?> group ? group.getMembers().stream() : Stream.of(widget))
-                .toList();
-        for (AnimatedWidget widget : icons) {
-            if (!(widget instanceof DesktopIconWidget<?> rawWidget) || !(rawWidget.getItem() instanceof ServerModels.ClientServerView item)) {
-                continue;
-            }
-            @SuppressWarnings("unchecked")
-            DesktopIconWidget<ServerModels.ClientServerView> desktopIcon = (DesktopIconWidget<ServerModels.ClientServerView>) rawWidget;
-            if (!key.equals(getWidgetKey(item))) {
-                continue;
-            }
-            contextMenuRequestGeneration++;
-            desktopIcon.setItem(instance);
-            desktopIcon.accentType = getDesktopIconAccent(instance, false);
-            refreshServerIcon(desktopIcon);
-            return true;
-        }
-        return false;
-    }
-
     private boolean isPersistentLocalInstance(ServerModels.ClientServerView instance) {
         return instance != null && instance.environment != null && "LOCAL".equalsIgnoreCase(instance.environment.get("backend"));
     }
 
-    private void pollPersistentLocalServerStates(List<ServerModels.ClientServerView> visibleInstances, boolean force) {
-        if (visibleInstances == null || visibleInstances.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        if (persistentLocalProcessPollInFlight || !force && now - lastPersistentLocalProcessPollMs < PERSISTENT_LOCAL_PROCESS_POLL_MS) return;
-        List<ServerModels.ClientServerView> targets = visibleInstances.stream().filter(this::isPersistentLocalInstance).toList();
-        if (targets.isEmpty()) return;
-        lastPersistentLocalProcessPollMs = now;
+    private void pollPersistentLocalServerStates() {
+        TabsManager.Tab tab = tabs().getActiveTab();
+        List<StatusCard> cards = localStatusCards;
+        if (serverLoadsSuspended || tab != localStatusTab || cards.isEmpty()) return;
+        if (persistentLocalProcessPollInFlight) return;
+        lastPersistentLocalProcessPollMs = System.currentTimeMillis();
         persistentLocalProcessPollInFlight = true;
         long generation = callbackGeneration;
-        int[] remaining = {targets.size()};
-        for (ServerModels.ClientServerView target : targets) {
-            serverHost().localStatus(target).whenComplete((status, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (isCurrentCallback(generation) && failure == null && status != null) {
-                    serverHost().applyLocalStatus(target, status, null);
-                    refreshVisibleServerWidget(target);
+        long revision = localStatusRevision;
+        ServerScreenHost host = serverHost();
+        List<Async<ServerScreenHost.LocalStatus>> statuses = host.localStatuses(cards.stream().map(card -> card.target).toList());
+        int[] remaining = {cards.size()};
+        for (int index = 0; index < cards.size(); index++) {
+            StatusCard card = cards.get(index);
+            statuses.get(index).whenComplete((status, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
+                try {
+                    if (!isCurrentCallback(generation) || failure != null || status == null) return;
+                    host.applyLocalStatus(card.target, status, null);
+                    if (revision != localStatusRevision || tab != tabs().getActiveTab()) return;
+                    updateStatusCard(card, host.state(card.target));
+                } finally {
+                    if (--remaining[0] == 0) persistentLocalProcessPollInFlight = false;
                 }
-                if (--remaining[0] == 0) persistentLocalProcessPollInFlight = false;
             }));
         }
     }
@@ -1227,7 +1295,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         stateSubscriptions.clear();
         ServerScreenHost host = serverHost();
         for (StatusCard card : cards) {
-            stateSubscriptions.add(host.observeState(card.target, state -> ScreenManager.getInstance().execute(() -> {
+            stateSubscriptions.add(host.observeState(card.target, state -> ScreenManager.getInstance().executeQuiet(() -> {
                 if (observedCards == cards && tabs().getActiveTab() == tab) updateStatusCard(card, state);
             })));
             updateStatusCard(card, host.state(card.target));
@@ -1472,21 +1540,23 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
 
         List<AnimatedWidget> toKeep = new ArrayList<>();
+        List<StatusCard> localCards = tabData == null ? new ArrayList<>() : List.of();
         boolean ssh = tabData instanceof ServerScreenHost.HostView host && "SSH".equalsIgnoreCase(host.type());
         List<StatusCard> remoteCards = ssh ? new ArrayList<>() : List.of();
         Map<ServerModels.ClientServerView, StatusCard> previousCards = new IdentityHashMap<>();
         if (ssh) for (StatusCard card : sshStatusCards.getOrDefault(tab, List.of())) previousCards.put(card.target, card);
         for (ServerModels.ClientServerView server : instances) {
-            DesktopIconWidget<ServerModels.ClientServerView> widget;
+            ServerScreenHost.ServerState localState = tabData == null && isPersistentLocalInstance(server) ? load.host.state(server) : null;
             DesktopIconWidget<ServerModels.ClientServerView> existing = existingWidgets.get(getWidgetKey(server));
+            DesktopIconWidget<ServerModels.ClientServerView> widget;
             if (existing != null) {
                 existing.setItem(server);
                 existing.setMessage(serverDisplayLabel(server));
                 existing.setHint(serverDisplayHint(server));
                 existing.accentType = getDesktopIconAccent(server, false);
                 refreshServerIcon(existing);
-                widget = existing;
                 existingWidgets.remove(getWidgetKey(server));
+                widget = existing;
             } else {
                 widget = load.prepared.remove(getWidgetKey(server));
                 if (widget == null) {
@@ -1501,6 +1571,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
             }
             toKeep.add(widget);
+            if (localState != null) {
+                localCards.add(new StatusCard(server, widget, localState));
+            }
             if (ssh) {
                 StatusCard previous = previousCards.get(server);
                 remoteCards.add(previous != null && previous.widget == widget ? previous : new StatusCard(server, widget, load.host.state(server)));
@@ -1529,14 +1602,21 @@ public class ServerManagerScreen extends DesktopShellScreen {
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
+        if (tabData == null) {
+            boolean pollingChanged = localStatusTab != tab || localStatusCards.isEmpty() != localCards.isEmpty();
+            localStatusTab = tab;
+            localStatusCards = List.copyOf(localCards);
+            localStatusRevision++;
+            if (pollingChanged && tab == tabs().getActiveTab()) scheduleStatusPolling();
+        }
         if (ssh) {
             sshStatusCards.put(tab, List.copyOf(remoteCards));
-            if (tab == tabs().getActiveTab()) observeStatusCards(tab, sshStatusCards.get(tab));
+            if (tab == tabs().getActiveTab()) scheduleStatusPolling();
         }
         if (tab == tabs().getActiveTab()) {
             updateNoServersOverlayVisibility(instances.isEmpty());
             if (tabData == null) {
-                pollPersistentLocalServerStates(instances, true);
+                pollPersistentLocalServerStates();
             }
         }
     }
@@ -1560,7 +1640,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
         directInventory.remove(tab);
         visibleInventory.remove(tab);
         sshStatusCards.remove(tab);
-        if (tab == tabs().getActiveTab()) observeStatusCards(null, List.of());
     }
 
     private static HostResult hostResult(ServerScreenHost host, List<ServerModels.ClientServerView> values,
@@ -1596,11 +1675,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void clearLoadedTabs() {
-        sshStatusCards.clear();
-        observeStatusCards(null, List.of());
         loadedTabs.clear();
         loadedHostVersions.clear();
         hostRows.clear();
+        localStatusTab = null;
+        localStatusCards = List.of();
+        localStatusRevision++;
+        sshStatusCards.clear();
+        observeStatusCards(null, List.of());
     }
 
     private final class ServerLoad implements Runnable {
@@ -2063,6 +2145,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private String rootMessage(Throwable throwable) {
+        String description = NotificationDetails.preferredDescription(throwable);
+        if (description != null) return description;
         if (throwable == null) return "Unknown Error";
         Throwable current = throwable;
         while (current.getCause() != null && current != current.getCause()) {
@@ -2073,7 +2157,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void restoreHostTab() {
-        if (!selectHostTab(remotelyClient.getSavedHostTab())) selectHostTab("local");
+        restoringHostTab = true;
+        try {
+            if (!selectHostTab(remotelyClient.getSavedHostTab())) selectHostTab("local");
+        } finally {
+            restoringHostTab = false;
+        }
     }
 
     private void onHostTabSelected(TabsManager.Tab tab) {
@@ -2097,12 +2186,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
             handleRemoteHostTabSelected(tab, host, selectionToken);
         } else if ("RESTUDIO_MARKER".equals(data)) {
             fetchReStudioServers();
+        } else if (data == null && !restoringHostTab) {
+            serverHost().localTabSelected();
         }
 
         ensureCurrentRestudioInventory();
         if (tabStamp(tab).equals(loadedTabs.get(tab))) restoreCurrentTab(tab);
-        observeStatusCards(tab, sshStatusCards.getOrDefault(tab, List.of()));
         loadServersForTab(tab);
+        scheduleStatusPolling();
     }
 
     private void handleRemoteHostTabSelected(TabsManager.Tab tab, ServerScreenHost.HostView host, int selectionToken) {
@@ -2121,7 +2212,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         Object refresh = beginHostRefresh(tab);
         connection.thenCompose(ignored -> {
                     if (!connected) tab.setData(target);
-                    return serverHost().refreshRemoteInstance(target);
+                    if (target.panel() || !"SSH".equalsIgnoreCase(target.type())) return serverHost().refreshRemoteInstance(target);
+                    return serverHost().hostAction(target, "connect-controller").handle((ready, failure) -> null)
+                            .thenCompose(ready -> serverHost().refreshRemoteInstance(target));
                 })
                 .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                     endHostRefresh(tab, refresh);
@@ -2131,6 +2224,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     if (tab.getWidget() != null) {
                         tab.getWidget().setAccent(failure == null ? ThemeManager.getDefaultAccent() : ThemeManager.getAccent("danger"));
                     }
+                    Throwable connectFailure = connected || target.panel() || connection.isCancelled() ? null : connection.failure();
+                    if (connectFailure != null) {
+                        Notification.error("Host Connection Failed", rootMessage(connectFailure), connectFailure);
+                    }
+                    if (!connected && failure == null) scheduleStatusPolling();
                     loadServersForTab(tab);
                 }));
     }
@@ -2999,10 +3097,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
 
-    private List<ServerModels.ClientServerView> getCurrentServers() {
-        return currentServerViews;
-    }
-
     private void openFileExplorer() {
         serverHost().openGlobalFileExplorer(this);
     }
@@ -3033,6 +3127,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         addStartAction(entries, "terminal", "Terminal", "Open Terminal", ServerScreenHost.Action.GLOBAL_TERMINAL, () -> serverHost().openGlobalTerminal(this));
         addStartAction(entries, "create", "Create Server", "Create, Install Or Import A Server", ServerScreenHost.Action.CREATE_SERVER, this::showCreateChoice);
         addStartAction(entries, "host", "Connect Host", "Connect A Remote Server Host", ServerScreenHost.Action.REMOTE_HOST, () -> serverHost().openRemoteHost(this));
+        entries.add(new StartEntry("action:controller-recovery", "Controller Recovery", "Review Interrupted Operations", StartEntry.Category.ACTIONS,
+                Identifier.icon("history.png"), this::showControllerRecovery, List.of("Review", "Interrupted", RemotelyClient.RECOVERY_SHORTCUT.display())));
         setStartEntries(entries);
     }
 
@@ -3225,6 +3321,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private record ServerDeletion(ServerModels.ClientServerView server, String id, String name, String backend, String path, boolean hosted) {}
+    private record ServerDeletionKey(String id, String backend, String path) {}
 
     private void showDeleteServerPopup(ServerModels.ClientServerView server) {
         if (!ensureServerManagerAction(server, ServerScreenHost.Action.DELETE_SERVER, "server.delete")) return;
@@ -3232,11 +3329,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void showDeleteServersPopup(List<ServerModels.ClientServerView> servers) {
-        List<ServerDeletion> selected = servers.stream().distinct()
-                .map(server -> new ServerDeletion(server, serverId(server), serverName(server), serverHost().identity(server).backendType(),
-                        serverHost().identity(server).path(), isRestudioServer(server))).toList();
-        if (selected.isEmpty()) return;
         ServerScreenHost host = serverHost();
+        Map<ServerDeletionKey, ServerDeletion> unique = new LinkedHashMap<>();
+        for (ServerModels.ClientServerView server : servers) {
+            ServerScreenHost.ServerIdentity identity = host.identity(server);
+            ServerDeletion target = new ServerDeletion(server, serverId(server), serverName(server), identity.backendType(), identity.path(), isRestudioServer(server));
+            unique.putIfAbsent(new ServerDeletionKey(target.id(), target.backend(), target.path()), target);
+        }
+        List<ServerDeletion> selected = List.copyOf(unique.values());
+        if (selected.isEmpty()) return;
         var api = remotelyClient.getApiClient();
         String account = accountKey(host.accountIdentity());
         long generation = callbackGeneration;
@@ -3263,10 +3364,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             entries.add(DeletionPopup.entry("All Server Files And Worlds Will Be Deleted", "explorer.png"));
         }
         List<DeletionPopup.Action> actions = new ArrayList<>();
-        BooleanSupplier current = () -> isCurrentCallback(generation) && host == serverHost()
-                && api == remotelyClient.getApiClient() && account.equals(accountKey(host.accountIdentity()));
+        BooleanSupplier sameOwner = () -> host == serverHost() && api == remotelyClient.getApiClient() && account.equals(accountKey(host.accountIdentity()));
+        BooleanSupplier current = () -> isCurrentCallback(generation) && sameOwner.getAsBoolean();
         Consumer<PopupWidget> permanent = popup -> {
-            if (!current.getAsBoolean() || !validateServerTargets(selected, true)) return;
+            if (!current.getAsBoolean()) return;
             for (Map.Entry<ServerDeletion, TextInputWidget> confirmation : confirmations.entrySet()) {
                 if (!confirmation.getKey().name().equals(confirmation.getValue().getText())) {
                     new Notification("Name Does Not Match", "Enter The Name Of " + confirmation.getKey().name() + " Exactly To Delete It", Notification.Type.WARN);
@@ -3274,14 +3375,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
             }
             popup.hide();
-            deleteServers(selected, 0, true, current);
+            deleteServers(selected, true, sameOwner);
         };
         if (canDelete) {
             if (confirmations.isEmpty() && host.serverManagerMode() != ServerScreenHost.ServerManagerMode.REACTOR_ONLY) {
                 actions.add(DeletionPopup.Action.trash(popup -> {
-                    if (!current.getAsBoolean() || !validateServerTargets(selected, true)) return;
+                    if (!current.getAsBoolean()) return;
                     popup.hide();
-                    deleteServers(selected, 0, false, current);
+                    deleteServers(selected, false, sameOwner);
                 }));
             }
             actions.add(DeletionPopup.Action.permanent(permanent));
@@ -3304,7 +3405,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     || target.hosted() != isRestudioServer(target.server())
                     || known != null && (!target.name().equals(serverName(known)) || !target.backend().equals(knownIdentity.backendType())
                             || !target.path().equals(knownIdentity.path()))) {
-                new Notification("Server Changed", "Reopen Deletion Options Before Continuing", Notification.Type.WARN);
+                new Notification("Server Changed", target.name() + "\nReopen Deletion Options To Review This Server", Notification.Type.WARN);
                 return false;
             }
             if (deleting && !ensureServerManagerAction(target.server(), ServerScreenHost.Action.DELETE_SERVER, "server.delete")) return false;
@@ -3312,14 +3413,34 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return true;
     }
 
-    private void deleteServers(List<ServerDeletion> selected, int index, boolean permanent, BooleanSupplier current) {
-        if (index == selected.size() || !current.getAsBoolean()) return;
-        ServerDeletion target = selected.get(index);
-        if (!validateServerTargets(List.of(target), true)) return;
-        deleteServer(target.server(), permanent).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (failure == null) deleteServers(selected, index + 1, permanent, current);
-            else if (selected.size() > 1) new Notification.Builder().message("Deletion Stopped").description("Remaining Servers Were Not Deleted").type(Notification.Type.WARN).cause(failure).build();
+    private void deleteServers(List<ServerDeletion> selected, boolean permanent, BooleanSupplier sameOwner) {
+        Iterator<ServerDeletion> pending = selected.iterator();
+        Async<?>[] lanes = new Async<?>[Math.min(4, selected.size())];
+        for (int index = 0; index < lanes.length; index++) {
+            Async<Void> done = Async.pending();
+            lanes[index] = done;
+            deleteServerLane(pending, permanent, sameOwner, done);
+        }
+        Async.allOf(lanes).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (!sameOwner.getAsBoolean() || !isActiveScreen()) return;
+            if (selected.stream().anyMatch(ServerDeletion::hosted)) fetchReStudioServers();
+            loadServersForAllTabs();
         }));
+    }
+
+    private void deleteServerLane(Iterator<ServerDeletion> pending, boolean permanent, BooleanSupplier sameOwner, Async<Void> done) {
+        while (sameOwner.getAsBoolean() && pending.hasNext()) {
+            ServerDeletion target = pending.next();
+            try {
+                if (!validateServerTargets(List.of(target), true)) continue;
+                deleteServer(target.server(), permanent).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() ->
+                        deleteServerLane(pending, permanent, sameOwner, done)));
+                return;
+            } catch (RuntimeException failure) {
+                Notification.error(permanent ? "Delete Failed" : "Move To Trash Failed", target.name() + "\n" + rootMessage(failure), failure);
+            }
+        }
+        done.complete(null);
     }
 
     private void hideServer(ServerModels.ClientServerView server) {
@@ -3366,7 +3487,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         var api = remotelyClient.getApiClient();
         String account = accountKey(host.accountIdentity());
         String deletion = account + ":" + serverId(server);
-        if (!deletingServers.add(deletion)) return Async.failed(new IllegalStateException("Server Deletion Is Already In Progress"));
+        if (deletingServers.contains(deletion)) {
+            new Notification("Server Deletion Is Already In Progress", serverName(server), Notification.Type.INFO);
+            return Async.failed(new IllegalStateException("Server Deletion Is Already In Progress"));
+        }
         Runnable closeDeletedTabs = host.captureDeletedServerTabs(server);
         Async<Void> result = Async.pending();
         playSound(Sound.DELETE);
@@ -3377,7 +3501,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 .loading(true)
                 .autoSlideOut(false)
                 .build();
-        long generation = callbackGeneration;
+        deletingServers.add(deletion);
         Async.supply(() -> host.serverAction(server, permanent ? "delete" : "trash")).thenCompose(operation -> operation).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             deletingServers.remove(deletion);
             if (host != serverHost() || api != remotelyClient.getApiClient() || !account.equals(accountKey(host.accountIdentity()))) {
@@ -3386,24 +3510,25 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                notification.update().message(permanent ? "Delete Failed" : "Move Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message(permanent ? "Delete Failed" : "Move To Trash Failed").description(serverName(server) + "\n" + rootMessage(failure))
+                        .cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 result.fail(failure);
                 return;
             }
-            closeDeletedTabs.run();
-            notification.update().message(permanent ? "Server Deleted" : "Moved To Trash").description(serverName(server)).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
-            boolean managed = isRestudioServer(server);
-            if (managed) {
-                restudioFetchGeneration++;
-                restudioFetchInFlight = false;
-                restudioFetchAccount = "";
-                restudioInstances.removeIf(value -> serverId(server).equals(serverId(value)));
-                restudioServerViews.values().removeIf(value -> serverId(server).equals(serverId(value)));
-                remotelyClient.cacheReStudioServerViews(restudioServerViews);
-                if (isActiveScreen()) fetchReStudioServers();
+            try {
+                notification.update().message(permanent ? "Server Deleted" : "Moved To Trash").description(serverName(server)).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
+                if (isRestudioServer(server)) {
+                    restudioFetchGeneration++;
+                    restudioFetchInFlight = false;
+                    restudioFetchAccount = "";
+                    restudioInstances.removeIf(value -> serverId(server).equals(serverId(value)));
+                    restudioServerViews.values().removeIf(value -> serverId(server).equals(serverId(value)));
+                    remotelyClient.cacheReStudioServerViews(restudioServerViews);
+                }
+                closeDeletedTabs.run();
+            } finally {
+                result.complete(null);
             }
-            if (isCurrentCallback(generation) || managed && isActiveScreen()) loadServersForAllTabs();
-            result.complete(null);
         }));
         return result;
     }
@@ -3683,6 +3808,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         builder.addRow(ROW_REMOTE_HOST_HOME, "Home Directory", remoteHostHomeInput);
         remoteHostRegistryPathInput = new TextInputWidget.Builder().size(18, 18).placeholder("Optional File Path For Multiple Users").build();
         builder.addRow(ROW_REMOTE_HOST_REGISTRY_PATH, "Shared Registry File", remoteHostRegistryPathInput);
+        builder.addRow(ROW_REMOTE_HOST_CONTROLLER_UPDATE, "", new MountableButtonWidget.Builder("Update Controller")
+                .description("Install The Current Controller Release On This Host")
+                .onClick(() -> setupHostController(remoteHostEditTab, true)).build());
 
         remoteHostPopup = builder.build();
         remoteHostPopup.hide();
@@ -3805,7 +3933,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostPopup.clearTitleActions();
             remoteHostPopup.addTitleAction(editing ? "Save" : "Test & Add", this::onConfirmRemoteHost, PopupWidget.TitleActionRole.PRIMARY);
             if (editing) {
-                remoteHostPopup.addTitleAction("Controller", () -> openHostController(remoteHostEditTab), PopupWidget.TitleActionRole.SECONDARY);
+                remoteHostPopup.addTitleAction("Connect Controller", () -> setupHostController(remoteHostEditTab, false), PopupWidget.TitleActionRole.SECONDARY);
                 remoteHostPopup.addTitleAction("Delete", this::onDeleteRemoteHost, PopupWidget.TitleActionRole.DESTRUCTIVE);
             } else {
                 remoteHostPopup.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
@@ -3820,26 +3948,19 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostPopup.show();
     }
 
-    private void openHostController(TabsManager.Tab tab) {
+    private void setupHostController(TabsManager.Tab tab, boolean update) {
         if (tab == null || !(tab.getData() instanceof ServerScreenHost.HostView host) || host.panel() || !"SSH".equalsIgnoreCase(host.type())) {
             new Notification("Controller Unavailable", "Choose An SSH Host", Notification.Type.WARN);
             return;
         }
-        remoteHostPopup.hide();
-        PopupWidget[] popup = new PopupWidget[1];
-        PopupWidget.Builder builder = new PopupWidget.Builder("SSH Controller").width(360).setResizable(false);
-        for (String action : List.of("connect-controller", "install-controller")) {
-            builder.addTitleAction(action.equals("connect-controller") ? "Connect Controller" : "Install Controller", () -> {
-                popup[0].hide();
-                serverHost().hostAction(host, action).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (failure != null) Notification.error("Controller Setup Failed", rootMessage(failure), failure);
-                    else new Notification("Controller Ready", "Background Services Are Connected", Notification.Type.SUCCESS);
-                }));
-            }, PopupWidget.TitleActionRole.PRIMARY);
-        }
-        popup[0] = builder.build();
-        addDrawableChild(popup[0]);
-        popup[0].show();
+        closeRemoteHostPopup();
+        if (update) {
+            serverHost().hostAction(host, "update-controller").whenComplete((ignored, failure) -> {
+                if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder()
+                        .message(host.name() + " · SSH Controller Update Unavailable").description(rootMessage(failure)).cause(failure)
+                        .collapsedLines(1).type(Notification.Type.ERROR).build());
+            });
+        } else serverHost().hostAction(host, "setup-controller");
     }
 
     private void onConfirmRemoteHost() {
@@ -3875,7 +3996,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                notification.update().message("Host Connection Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                notification.update().message(isEditing ? "Host Save Failed" : "Host Connection Failed").description(rootMessage(failure)).cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
             if (!isEditing) {
@@ -3889,6 +4010,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (tabs().getTabs().contains(editTab)) {
                 editTab.setName(host.name());
                 editTab.setData(host);
+                if (editTab == tabs().getActiveTab()) scheduleStatusPolling();
             }
             if (formGeneration == remoteHostFormGeneration) closeRemoteHostPopup();
         }));
@@ -3909,6 +4031,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSPHRASE, useKey);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_REGISTRY_PATH, !usePanel);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_HOME, !usePanel);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_CONTROLLER_UPDATE, !usePanel && remoteHostEditTab != null);
         }
         if (remoteHostUserInput != null) {
             remoteHostUserInput.setActive(!usePanel);
@@ -4038,6 +4161,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void removed() {
+        watchStatus(false);
         clearRefreshFailures();
         StartSources sources = searchSources;
         searchSources = null;
@@ -4082,6 +4206,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void onSuspended() {
+        watchStatus(false);
         StartSources sources = searchSources;
         searchSources = null;
         if (sources != null) sources.detach(this);
@@ -4100,6 +4225,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         playSound(Sound.SERVERMANAGER);
         applyDesktopContentBounds();
         refreshDisplayedInventory();
+        watchStatus(true);
     }
 
     @Override
@@ -4108,15 +4234,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverLoadsSuspended = false;
         super.onResumed();
         refreshDisplayedInventory();
+        watchStatus(true);
     }
 
     private void refreshDisplayedInventory() {
         if (displayedOnce && instanceRefresh.refresh()) refreshInventoryViews();
         displayedOnce = true;
         ensureCurrentRestudioInventory();
-        TabsManager.Tab tab = tabs().getActiveTab();
-        observeStatusCards(tab, sshStatusCards.getOrDefault(tab, List.of()));
-        loadServersForTab(tab);
+        loadServersForTab(tabs().getActiveTab());
     }
 
     @Override
@@ -4158,25 +4283,50 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
         if (reactiveRefreshEnabled && !remotelyClient.getComposition().searchClosed()) startSources().refresh();
         if (networkRefreshRequired && isActiveScreen()) refreshNetworks();
-        Object data = tabs().getActiveTab() != null ? tabs().getActiveTab().getData() : null;
-        if (data == null) {
-            pollPersistentLocalServerStates(getCurrentServers(), false);
-        } else if (data instanceof ServerScreenHost.HostView host && host.panel()) {
-            pollPteroServerStates(host, false);
-        }
     }
 
-    private void pollPteroServerStates(ServerScreenHost.HostView host, boolean force) {
-        if (host == null) return;
-        long now = System.currentTimeMillis();
-        if (pteroStatePollInFlight || (!force && now - lastPteroStatePollMs < PTERO_STATE_POLL_MS)) {
-            return;
-        }
-        lastPteroStatePollMs = now;
+    private void watchStatus(boolean active) {
+        if (watchingStatus == active) return;
+        watchingStatus = active;
+        ScreenManager manager = ScreenManager.getInstance();
+        if (active) manager.addPresentationListener(statusPresentation);
+        else manager.removePresentationListener(statusPresentation);
+        scheduleStatusPolling();
+    }
+
+    private void scheduleStatusPolling() {
+        statusScope = null;
+        if (statusTimer != null) statusTimer.cancel();
+        statusTimer = null;
+        ScreenManager manager = ScreenManager.getInstance();
+        TabsManager.Tab tab = tabs().getActiveTab();
+        observeStatusCards(tab, watchingStatus && manager.presentationActive() && tab != null
+                ? sshStatusCards.getOrDefault(tab, List.of()) : List.of());
+        if (!watchingStatus || !manager.presentationActive()) return;
+        if (tab == null) return;
+        Object data = tab.getData();
+        ServerScreenHost.HostView panel = data instanceof ServerScreenHost.HostView host && host.panel() ? host : null;
+        if (data != null && panel == null) return;
+        if (panel == null && (tab != localStatusTab || localStatusCards.isEmpty())) return;
+        long period = panel == null ? PERSISTENT_LOCAL_PROCESS_POLL_MS : PTERO_STATE_POLL_MS;
+        long last = panel == null ? lastPersistentLocalProcessPollMs : lastPteroStatePollMs;
+        Object scope = new Object();
+        statusScope = scope;
+        long generation = callbackGeneration;
+        statusTimer = TaskSchedulers.current().scheduleAtFixedRate(() -> manager.executeQuiet(() -> {
+            if (statusScope != scope || !isCurrentCallback(generation) || tab != tabs().getActiveTab() || tab.getData() != data) return;
+            if (panel == null) pollPersistentLocalServerStates();
+            else pollPteroServerStates(panel);
+        }), Duration.ofMillis(Math.max(0, last + period - System.currentTimeMillis())), Duration.ofMillis(period));
+    }
+
+    private void pollPteroServerStates(ServerScreenHost.HostView host) {
+        if (pteroStatePollInFlight) return;
+        lastPteroStatePollMs = System.currentTimeMillis();
         pteroStatePollInFlight = true;
         TabsManager.Tab activeTab = tabs().getActiveTab();
         long generation = callbackGeneration;
-        serverHost().refreshRemoteInstance(host).whenComplete((v, e) -> ScreenManager.getInstance().execute(() -> {
+        serverHost().refreshRemoteInstance(host).whenComplete((v, e) -> ScreenManager.getInstance().executeQuiet(() -> {
             pteroStatePollInFlight = false;
             if (isCurrentCallback(generation) && tabs().getActiveTab() == activeTab && activeTab != null && activeTab.getData() == host) {
                 hostVersions.merge(activeTab, 1L, Long::sum);
@@ -4198,7 +4348,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (reactorPlanSelectionVisible) {
             return true;
         }
-        if (event.key() == ReKey.R && event.modifiers().control()) {
+        if (event.key() == ReKey.R && event.modifiers().control() && !event.modifiers().alt()) {
             reloadInstancesSmartly();
             return true;
         }

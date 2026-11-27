@@ -160,6 +160,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private boolean backgroundLifecycleOwner;
     private final Map<TabContext, DevelopmentTabState> developmentTabs = new IdentityHashMap<>();
     private TaskScheduler.ScheduledTask statusScheduler;
+    private Object statusSchedulerOwner;
+    private final Runnable statusPresentation = this::updateStatusScheduler;
     private ResourcePoolController resourcePoolController;
     private IconButton resourcePoolButton;
     private ResourcePoolModels.Allocation activePoolAllocation;
@@ -642,10 +644,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (resourcePoolController != null) {
             resourcePoolController.listen(snapshot -> screenHost().application().execute(() -> applyResourcePool(snapshot)));
         }
-        if (statusScheduler != null) {
-            statusScheduler.cancel();
-            statusScheduler = null;
-        }
+        stopStatusScheduler();
         for (TabContext context : new ArrayList<>(tabContexts.values())) {
             removeViewSwitcher(context);
             if (context instanceof ServerTabStatusContext statusContext) statusContext.invalidateMetricsRequest();
@@ -691,7 +690,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             return new AgentFocus("server", target.id(), "", "", "", target.name().isBlank() ? "Server" : target.name());
         }).bounds(() -> 60, () -> 20 + getTotalBottomSidePanelHeight());
         applyStatusBarForActiveTab();
-        startStatusScheduler();
+        ScreenManager.getInstance().addPresentationListener(statusPresentation);
+        updateStatusScheduler();
         initializing = false;
         finishTabRestore();
         TabContext context = getActiveContext();
@@ -888,6 +888,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             TabContext context = getActiveContext();
             if (context != null) stopReProxy(context);
         }, "Stop ReProxy");
+        applyProxyButtons(proxyContext == null ? null : proxyContext.proxyView);
         header().addLeft("download.png", () -> {
             TerminalSession info = getCurrentInfo();
             if (info != null && info.getResourceContainer() != null) info.getResourceContainer().showUpdateAllDialog();
@@ -1316,7 +1317,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             terminal.entranceAnimationEnabled = false;
             info.setTerminalWidget(terminal);
             bindImportOperation(terminal, server);
-            if (terminal instanceof ServerTerminal serverTerminal) serverTerminal.bindLease(lease);
+            if (terminal instanceof ServerTerminal serverTerminal) {
+                serverTerminal.ownMaintenance();
+                serverTerminal.bindLease(lease);
+            }
             lease.observation().refreshOutput();
             terminal.start();
             if (server != null) {
@@ -2143,8 +2147,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void applyProxyButtons(ProxyView view) {
+        if (reProxyStartButton == null || reProxyStartProgress == null || reProxyStopProgress == null) return;
         String key = view == null ? null : view.key();
-        boolean available = key != null;
+        boolean available = key != null && view.status() != null;
         boolean enabled = available && view.status().enabled();
         ProxyChange change = available ? proxyChanges.get(key) : null;
         header().setButtonVisible(reProxyStartButton, available && change == null && !enabled);
@@ -3726,7 +3731,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             close();
             return true;
         }
-        if (event.key() == ReKey.R && event.modifiers().control()) {
+        if (event.key() == ReKey.R && event.modifiers().control() && !event.modifiers().alt()) {
             TerminalSession info = getCurrentInfo();
             if (info != null && info.getResourceContainer() != null) info.getResourceContainer().loadResources(true);
             return true;
@@ -3746,7 +3751,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void tick() {
         super.tick();
-        if (presentationDirty && ScreenManager.getInstance().presentationActive()) {
+        if (assistantPanel != null) assistantPanel.tick();
+        if (developmentPanel != null) developmentPanel.tick();
+    }
+
+    private void refreshPresentedTerminal() {
+        if (!shouldRefreshStatusResources()) return;
+        if (presentationDirty) {
             presentationDirty = false;
             TabContext context = getActiveContext();
             ViewEntry active = context == null || context.views.isEmpty() ? null
@@ -3760,12 +3771,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             TabContext context = getActiveContext();
             updateStartButton(context, context == null ? null : contextInfos.get(context));
         }
-        long now = System.currentTimeMillis();
-        for (ViewLease lease : new ArrayList<>(viewLeases.values())) if (lease.current()) lease.observation().tick(now);
-        if (assistantPanel != null) assistantPanel.tick();
-        if (developmentPanel != null) {
-            developmentPanel.tick();
+        TabContext context = getActiveContext();
+        TerminalSession session = contextInfos.get(context);
+        if (context != null && session != null && session.current() && context.selectedViewIndex >= 0 && context.selectedViewIndex < context.views.size()
+                && context.views.get(context.selectedViewIndex).widget() == session.getTerminalWidget()
+                && session.getTerminalWidget() instanceof ServerTerminal terminal) {
+            terminal.pollMaintenance(System.currentTimeMillis());
         }
+        refreshActiveStatusBarResources();
     }
 
     private void bindImportOperation(TerminalWidget terminal, ServerModels.ClientServerView server) {
@@ -3901,13 +3914,26 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         return ctx == null ? null : contextInfos.get(ctx);
     }
 
-    private void startStatusScheduler(){
+    private void updateStatusScheduler() {
+        if (closed || proxySuspended || !Presentation.active()) {
+            stopStatusScheduler();
+            return;
+        }
         if (statusScheduler != null) return;
         TaskScheduler scheduler = remotelyClient == null || remotelyClient.getComposition() == null
                 ? TaskScheduler.direct() : remotelyClient.getComposition().scheduler();
         if (scheduler == null) scheduler = TaskScheduler.direct();
-        statusScheduler = scheduler.scheduleAtFixedRate(() -> screenHost().application().execute(this::refreshActiveStatusBarResources),
-                Duration.ZERO, Duration.ofSeconds(1));
+        Object owner = new Object();
+        statusSchedulerOwner = owner;
+        statusScheduler = scheduler.scheduleAtFixedRate(() -> ScreenManager.getInstance().executeQuiet(() -> {
+            if (statusSchedulerOwner == owner) refreshPresentedTerminal();
+        }), Duration.ZERO, Duration.ofSeconds(1));
+    }
+
+    private void stopStatusScheduler() {
+        statusSchedulerOwner = null;
+        if (statusScheduler != null) statusScheduler.cancel();
+        statusScheduler = null;
     }
 
     private void applyStatusBarForActiveTab() {
@@ -3939,7 +3965,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         long generation = terminalViewGeneration;
         readServer(() -> screenHost().serverView(target) == null ? Async.completed(null)
                 : screenHost().metrics(remotelyClient.getApiClient(), target)).whenComplete((metrics, failure) ->
-                screenHost().application().execute(() -> {
+                ScreenManager.getInstance().executeQuiet(() -> {
                     if (terminalViewGeneration != generation || ctx.instance != target || !isCurrentStatusContext(ctx) || !statusCtx.isCurrentRequest(request)) {
                         reportSharedMetrics(target, statusCtx.isCurrentRequest(request) ? "Dropped: View Changed" : "Dropped: Request Replaced");
                         statusCtx.finishRequest(request);
@@ -3957,7 +3983,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     }
                     TerminalSession info = contextInfos.get(ctx);
                     if (isLocalInstance(ctx.instance) && info != null && info.current()) {
-                        readServer(() -> info.lease().observation().localStatus()).whenComplete((status, localFailure) -> screenHost().application().execute(() -> {
+                        readServer(() -> info.lease().observation().localStatus()).whenComplete((status, localFailure) -> ScreenManager.getInstance().executeQuiet(() -> {
                             if (terminalViewGeneration != generation || ctx.instance != target || !isCurrentStatusContext(ctx)
                                     || contextInfos.get(ctx) != info || !info.current()) return;
                             if (localFailure != null) {
@@ -4551,7 +4577,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             connectionRequestInFlight = true;
             long requestId = ++connectionRequestSequence;
             Object target = target();
-            readServer(() -> screenHost().connectionInfo(target)).whenComplete((value, failure) -> screenHost().application().execute(() -> {
+            readServer(() -> screenHost().connectionInfo(target)).whenComplete((value, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
                 if (requestId != connectionRequestSequence) return;
                 connectionRequestInFlight = false;
                 if (closed || target() != target || !tabContexts.containsValue(this)) return;
@@ -4738,6 +4764,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void onSuspended() {
         proxySuspended = true;
+        stopStatusScheduler();
         closeProxyObservation();
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
                 .with("terminalViews", viewLeases.size()).debug("Server Details Suspended With Sessions Retained");
@@ -4748,6 +4775,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     public void onResumed() {
         super.onResumed();
         proxySuspended = false;
+        updateStatusScheduler();
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
                 .with("terminalViews", viewLeases.size()).debug("Server Details Resumed");
         refreshTerminalViews(true);
@@ -4772,6 +4800,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void removed(){
+        stopStatusScheduler();
+        ScreenManager.getInstance().removePresentationListener(statusPresentation);
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
                 .with("terminalViews", viewLeases.size()).debug("Server Details Removed And Terminal Views Released");
         terminalScrollbarController.handleMouseReleased();
@@ -4812,10 +4842,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         serverHealthChecksInFlight.clear();
         serverHealthRepairRequests.invalidate();
-        if (statusScheduler != null) {
-            statusScheduler.cancel();
-            statusScheduler = null;
-        }
         if (resourcePoolController != null) {
             resourcePoolController.dispose();
             resourcePoolController = null;

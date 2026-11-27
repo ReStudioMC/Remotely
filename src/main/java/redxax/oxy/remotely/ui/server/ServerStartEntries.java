@@ -39,7 +39,7 @@ final class ServerStartEntries {
             new Section("Logs", "logs logging debug diagnostics"),
             new Section("Development", "developer testing debugging"));
     private static final List<Section> SERVER = List.of(
-            new Section("General", "name version software loader location modpack updates resources memory cpu disk"),
+            new Section("General", "name version software loader location modpack updates resources memory cpu disk relaunched sync content"),
             new Section("Features", "keep running auto restart restart delay restart attempts auto start reproxy player data interval"),
             new Section("Java", "jvm java runtime memory ram xmx xms arguments garbage collector executable"),
             new Section("Discord", "discord presence privacy rpc"),

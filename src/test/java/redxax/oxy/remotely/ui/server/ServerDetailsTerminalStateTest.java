@@ -13,6 +13,7 @@ import redxax.oxy.remotely.session.TerminalSessionManager.TerminalPartition;
 import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.session.TerminalObservation;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistryStorage;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.health.ServerHealth;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.game.MinecraftGameAssets;
@@ -50,6 +51,8 @@ class ServerDetailsTerminalStateTest {
     void fifteenOverlappingTerminalWindowsKeepIdlePaintWhileEveryOwnerAdvances() {
         ScreenManager manager = ScreenManager.getInstance();
         ScreenManager.Snapshot snapshot = manager.snapshot();
+        TaskScheduler previousScheduler = TaskSchedulers.current();
+        TaskScheduler scheduler = TaskScheduler.direct();
         ITextRenderer renderer = TextRenderer.getTextRendererAdapter();
         boolean desktop = Config.desktopMode, animations = Config.animationsEnabled;
         float delta = Config.deltaTime, scale = manager.getGuiScale();
@@ -60,6 +63,7 @@ class ServerDetailsTerminalStateTest {
         List<CountingTerminal> terminals = new ArrayList<>();
         List<String> submitted = new ArrayList<>();
         try {
+            TaskSchedulers.configure(scheduler);
             ThemeManager.initBrowserDefaults();
             Config.desktopMode = false;
             Config.animationsEnabled = false;
@@ -112,7 +116,7 @@ class ServerDetailsTerminalStateTest {
             for (int index = 0; index < 15; index++) {
                 RemotelyComposition composition = RemotelyComposition.builder(host)
                         .environment(RemotelyComposition.Environment.DESKTOP).configManager(config)
-                        .scheduler(TaskScheduler.direct()).serverSettingsRegistryStorage(ignored -> ServerSettingsRegistryStorage.unavailable()).build();
+                        .scheduler(scheduler).serverSettingsRegistryStorage(ignored -> ServerSettingsRegistryStorage.unavailable()).build();
                 compositions.add(composition);
                 TerminalSessionManager sessions = new TerminalSessionManager();
                 RemotelyClient client = new RemotelyClient(composition) {
@@ -244,16 +248,20 @@ class ServerDetailsTerminalStateTest {
                         "Unchanged terminal " + index + " recorded its content again across five idle desktop frames");
             }
         } finally {
-            manager.clearDesktopWindows();
-            terminals.forEach(CountingTerminal::shutdown);
-            compositions.forEach(RemotelyComposition::closeResources);
-            manager.restore(snapshot);
-            manager.setGuiScale(scale, false);
-            manager.updateDimensions(width, height);
-            TextRenderer.restoreTextRendererAdapter(renderer);
-            Config.desktopMode = desktop;
-            Config.animationsEnabled = animations;
-            Config.deltaTime = delta;
+            try {
+                manager.clearDesktopWindows();
+                terminals.forEach(CountingTerminal::shutdown);
+                compositions.forEach(RemotelyComposition::closeResources);
+                manager.restore(snapshot);
+                manager.setGuiScale(scale, false);
+                manager.updateDimensions(width, height);
+                TextRenderer.restoreTextRendererAdapter(renderer);
+                Config.desktopMode = desktop;
+                Config.animationsEnabled = animations;
+                Config.deltaTime = delta;
+            } finally {
+                TaskSchedulers.configure(previousScheduler);
+            }
         }
     }
 

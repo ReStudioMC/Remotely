@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.collaboration.ServerCollaborationModels;
@@ -78,6 +79,10 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 public interface ServerScreenHost {
+    default Async<ControllerTransport> recoveryTransport(HostView host) {
+        return Async.failed(new UnsupportedOperationException("Open The Remotely App Or Mod To Review Local Or SSH Controller Recovery"));
+    }
+
     default CollaborationComposition collaboration() { return null; }
 
     default CollaborationGuestTarget collaborationGuest(Object target) {
@@ -137,6 +142,12 @@ public interface ServerScreenHost {
     }
 
     default Object fileSourceOwner(Object target) { return application(); }
+
+    default void addFileSourceChangeListener(Runnable listener) {
+    }
+
+    default void removeFileSourceChangeListener(Runnable listener) {
+    }
 
     default BackupStartSearch.Backend startBackups(ReScreen owner, Object target) {
         return BackupStartSearch.Backend.unavailable("Backups Are Unavailable For This Server");
@@ -1477,7 +1488,7 @@ public interface ServerScreenHost {
         return rollback;
     }
 
-    private Async<Void> rollbackPartialNetworkServer(NetworkCreationPlan.Server plan, Throwable failure) {
+    default Async<Void> rollbackPartialNetworkServer(NetworkCreationPlan.Server plan, Throwable failure) {
         Async<Void> removal;
         try {
             removal = Objects.requireNonNull(discardPartialNetworkServer(plan), "Partial server rollback result is required");
@@ -1688,6 +1699,10 @@ public interface ServerScreenHost {
         return Async.completed(null);
     }
 
+    default List<Async<LocalStatus>> localStatuses(List<?> targets) {
+        return targets.stream().map(this::localStatus).toList();
+    }
+
     default TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (CollaborationComposition.isGuest(server)) return size -> {
             CollaborationGuestTarget guest = collaborationGuest(server);
@@ -1821,12 +1836,20 @@ public interface ServerScreenHost {
         return Async.completed(null);
     }
 
+    default Async<Void> loadInstanceProperties(Object source, Object draft, boolean remote) {
+        return loadInstanceProperties(draft, remote);
+    }
+
     default <T> Async<T> configurationLoad(String operation, Async<T> load, Supplier<T> fallback) {
         return load;
     }
 
     default Async<Void> reloadInstanceSettings(Object instance, boolean remote) {
         return Async.completed(null);
+    }
+
+    default Async<Void> reloadInstanceSettings(Object source, Object draft, boolean remote) {
+        return reloadInstanceSettings(draft, remote);
     }
 
     default boolean usesInstanceMetadataReloads() {
@@ -1843,6 +1866,10 @@ public interface ServerScreenHost {
 
     default Async<Void> loadInstanceModpack(Object instance) {
         return Async.completed(null);
+    }
+
+    default Async<Void> loadInstanceModpack(Object source, Object draft) {
+        return loadInstanceModpack(draft);
     }
 
     default String defaultInstanceLocation() {
@@ -1877,6 +1904,10 @@ public interface ServerScreenHost {
 
     default ServerSettingsDataController createServerSettingsController(Object instance, ServerSettingsSnapshot snapshot) {
         return ServerSettingsDataController.unavailable();
+    }
+
+    default ServerSettingsDataController createServerSettingsController(Object source, Object draft, ServerSettingsSnapshot snapshot) {
+        return createServerSettingsController(draft, snapshot);
     }
 
     default ServerSettingsDataController createNewServerSettingsController(Object instance, ServerSettingsSnapshot snapshot) {

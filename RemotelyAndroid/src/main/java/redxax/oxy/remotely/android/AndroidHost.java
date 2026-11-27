@@ -901,7 +901,8 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
                     if (!available.available()) return Async.<T>failed(new UnsupportedOperationException(available.reason()));
                     return operation.get();
                 }).thenApply(value -> {
-                    if (!current(captured) || !currentTerminalSource(id, source) || !key.equals(provider.observationKey(server))) {
+                    if (!current(captured) || (!"server.delete".equals(action)
+                            && (!currentTerminalSource(id, source) || !key.equals(provider.observationKey(server))))) {
                         throw new SecurityException("The Selected Server Changed");
                     }
                     return value;

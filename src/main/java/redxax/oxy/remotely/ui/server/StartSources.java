@@ -32,6 +32,7 @@ import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +79,7 @@ public final class StartSources implements AutoCloseable {
     private boolean loading;
     private final Runnable inventoryChanged = () -> changed(true);
     private final Runnable authorityChanged = () -> changed(true);
+    private final Runnable fileSourcesChanged = this::changed;
     private final Consumer<ServerSettingsSnapshot> settingsChanged = ignored -> changed(false);
     private WorkspaceFileCatalog startFileIndex;
     private ResourceStartSearch startResourceSearch;
@@ -174,6 +176,7 @@ public final class StartSources implements AutoCloseable {
         host.addInstanceChangeListener(inventoryChanged);
         host.addNetworkChangeListener(inventoryChanged);
         host.addRuntimeChangeListener(inventoryChanged);
+        host.addFileSourceChangeListener(fileSourcesChanged);
         ServerSettingsRegistry.getInstance().addListener(settingsChanged);
     }
 
@@ -519,6 +522,7 @@ public final class StartSources implements AutoCloseable {
             host.removeInstanceChangeListener(inventoryChanged);
             host.removeNetworkChangeListener(inventoryChanged);
             host.removeRuntimeChangeListener(inventoryChanged);
+            host.removeFileSourceChangeListener(fileSourcesChanged);
             ServerSettingsRegistry.getInstance().removeListener(settingsChanged);
         }
         manager = null;
@@ -534,7 +538,7 @@ public final class StartSources implements AutoCloseable {
             for (ServerModels.ClientServerView server : inventory.servers()) {
                 servers.putIfAbsent(inventory.context() + ":" + host.serverOrderKey(server), server);
             }
-            startServers = Map.copyOf(servers);
+            startServers = Collections.unmodifiableMap(servers);
             CatalogStamp stamp = catalogStamp(servers);
             if (!stamp.equals(startStamp) && !stamp.equals(pendingStamp)) rebuildCatalog(servers, stamp);
             else if (stamp.equals(startStamp) && pendingStamp != null) {
@@ -699,7 +703,8 @@ public final class StartSources implements AutoCloseable {
                 closeStartIndex(binding);
                 ServerScreenHost.ServerIdentity identity = host.identity(server);
                 Object source = host.iconTarget(server);
-                if (source == null) {
+                Object owner = source == null ? null : host.fileSourceOwner(source);
+                if (owner == null) {
                     startBindings.remove(scope);
                     continue;
                 }
@@ -708,7 +713,6 @@ public final class StartSources implements AutoCloseable {
                 FileIndex index = files.provider().fileIndex();
                 LiveFileIndex owned = null;
                 Map<String, String> credentials = Map.copyOf(host.configurationTarget(source).backendCredentials());
-                Object owner = host.fileSourceOwner(source);
                 String authority = startAuthority;
                 Object api = startApi;
                 long generation = lifetimeGeneration;
@@ -716,7 +720,7 @@ public final class StartSources implements AutoCloseable {
                 String serverId = reactor ? credentials.getOrDefault("identifier", "") : host.detailsTarget(server).id();
                 if (reactor && serverId.isBlank()) serverId = Objects.requireNonNullElse(server.identifier, "");
                 ReactorSessions sessions = remotelyClient.getApiClient() == null ? null : remotelyClient.getApiClient().reactorSessions();
-                if (reactor && owner != null && sessions != null && index == null && !serverId.isBlank()) {
+                if (reactor && sessions != null && index == null && !serverId.isBlank()) {
                     String target = serverId;
                     owned = new LiveFileIndex(() -> {
                         if (closed || generation != lifetimeGeneration || !authority.equals(currentStartAuthority())

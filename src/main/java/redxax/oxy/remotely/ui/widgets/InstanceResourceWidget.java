@@ -33,7 +33,6 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
     private String forwardName;
     private boolean forwardBusy;
     private boolean forwardStateBusy;
-    private String forwardWaitingHint = "";
     private boolean cleanedUp;
     private long forwardGeneration;
     private Async<Void> toggleRequest;
@@ -78,23 +77,21 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
         forwardStateBusy = forwardBusy;
         boolean busy = state.busy() || forwardBusy;
         forwardButton.setVisible(state.visible() || busy);
-        forwardButton.setActive(state.visible() || busy);
+        forwardButton.setActive(state.visible() && !busy);
         forwardButton.setIcon(busy ? LOADING_ICON : state.connected() ? DISCONNECT_ICON : CONNECT_ICON);
         String hint = forwardBusy && !state.busy() ? "Updating Connection"
                 : state.hint().isBlank() ? (state.connected() ? "Disconnect " : "Connect ") + name : state.hint();
         if (!state.address().isBlank() && !hint.contains(state.address())) hint += " | " + state.address();
         forwardButton.setHint(hint);
-        notifyForwardingWait(state);
     }
 
     private void toggleForwarding() {
         if (cleanedUp || forwardBusy) return;
         ResourceForwarding forwarding = provider.forwarding();
         ResourceForwarding.State state = forwarding.state(resource);
-        if (!state.visible()) return;
+        if (!state.visible() || state.busy()) return;
         long generation = ++forwardGeneration;
         forwardBusy = true;
-        forwardWaitingHint = "";
         refreshForwarding();
         try {
             forwarding.toggle(resource).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> finishForwarding(generation, failure)));
@@ -107,18 +104,13 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
     private void finishForwarding(long generation, Throwable failure) {
         if (cleanedUp || generation != forwardGeneration) return;
         if (failure != null && !cancelled(failure)) Notification.error("Plugin Connection Failed", forwardingFailure(failure), failure);
-        if (failure == null) new Notification("Plugin Settings Applied", provider.forwarding().state(resource).hint(), Notification.Type.INFO);
+        if (failure == null) {
+            String notice = provider.forwarding().state(resource).notice();
+            if (!notice.isBlank()) new Notification("Plugin Settings Saved", notice, Notification.Type.INFO);
+        }
         forwardBusy = false;
         refresh();
         if (failure == null && refreshCallback != null) refreshCallback.run();
-    }
-
-    private void notifyForwardingWait(ResourceForwarding.State state) {
-        String hint = state.hint();
-        if (!forwardBusy || !state.busy() || !(hint.startsWith("Stop ") || hint.startsWith("Start ") || hint.startsWith("Choose ") || hint.startsWith("Enable "))
-                || hint.equals(forwardWaitingHint)) return;
-        forwardWaitingHint = hint;
-        new Notification("Plugin Connection Queued", hint, Notification.Type.INFO);
     }
 
     private static boolean cancelled(Throwable failure) {
@@ -160,11 +152,12 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
             toggleRequest.cancel();
             toggleRequest = null;
         }
+        if (cleanedUp || !ResourceContainerItem.FileIdentity.of(this.resource).matchesFile(resource)) {
+            forwardGeneration++;
+            forwardBusy = false;
+            forwardState = null;
+        }
         cleanedUp = false;
-        forwardGeneration++;
-        forwardBusy = false;
-        forwardWaitingHint = "";
-        forwardState = null;
         super.setResource(resource);
     }
 

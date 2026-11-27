@@ -12,6 +12,7 @@ import restudio.rebase.backend.player.PlayerDetails;
 
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.data.player.IPlayerHistoryCollector;
 import redxax.oxy.remotely.data.player.PlayerService;
 import redxax.oxy.remotely.data.player.source.IPlayerSource;
@@ -35,6 +36,7 @@ import restudio.rebase.api.RebaseApiFactory;
 import restudio.rebase.api.RebaseAPI;
 import restudio.rebase.backend.feature.DataStreamFeature;
 import restudio.rebase.backend.CapabilityIds;
+import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.feature.PlayerManagementFeature;
 import restudio.rebase.backend.feature.ResourceUsageFeature;
 import restudio.rebase.backend.feature.ServerHealthFeature;
@@ -912,6 +914,19 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
             } catch (RuntimeException failure) { return Async.failed(failure); }
         }
 
+        private static <T> Async<T> executionRequest(Instance instance, Function<ServerBackend, Async<T>> request) {
+            if (!DesktopServerHost.isSshInstance(instance)) return backendRequest(instance, request);
+            try {
+                ServerBackend backend = DesktopServerHost.connectedSshBackend(instance);
+                if (backend != null) return request.apply(backend);
+                RemotelyClient client = RemotelyClient.INSTANCE;
+                if (client != null && client.getHost().serverScreenHost(client) instanceof DesktopServerHost host) {
+                    return host.readySshServer(instance).thenCompose(request);
+                }
+                return Async.failed(new IllegalStateException("Connect This Server To Its Controller First"));
+            } catch (RuntimeException failure) { return Async.failed(failure); }
+        }
+
         @Override
         public DeveloperCapabilityProvider developer(Instance instance) {
             return new JvmDeveloperCapabilityProvider(instance);
@@ -1000,22 +1015,22 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override
         public Async<Void> sendCommand(Instance instance, String command) {
-            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().sendCommand(command)));
+            return executionRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().sendCommand(command)));
         }
 
         @Override
         public Async<String> startServer(Instance instance) {
-            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().startServer()));
+            return executionRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().startServer()));
         }
 
         @Override
         public Async<Void> stopServer(Instance instance) {
-            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().stopServer()));
+            return executionRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().stopServer()));
         }
 
         @Override
         public Async<Void> killServer(Instance instance) {
-            return backendRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().killServer()));
+            return executionRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().killServer()));
         }
 
         @Override
@@ -1078,6 +1093,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                 case "start" -> startServer(instance).thenApply(ignored -> null);
                 case "stop" -> stopServer(instance);
                 case "kill" -> killServer(instance);
+                case "restart" -> executionRequest(instance, backend -> JvmAsyncBridge.fromFuture(backend.getExecution().restartServer()));
                 default -> Async.failed(new IllegalArgumentException("Unknown server power signal: " + signal));
             };
         }
@@ -1224,9 +1240,12 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                 case RESOURCES -> backend.getFeature(ResourceUsageFeature.class).isPresent()
                         ? Availability.supported()
                         : Availability.missing("Resource Usage Is Unavailable");
-                case TERMINAL -> backend.getFeature(TerminalFeature.class).isPresent()
-                        ? Availability.supported()
-                        : Availability.missing("Terminal Attach Is Unavailable");
+                case TERMINAL -> {
+                    TerminalFeature terminal = backend.getFeature(TerminalFeature.class).orElse(null);
+                    if (terminal == null) yield Availability.missing("Terminal Attach Is Unavailable");
+                    CapabilityDescriptor descriptor = terminal.capability(CapabilityIds.TERMINAL);
+                    yield descriptor.available() ? Availability.supported() : Availability.missing(descriptor.detail());
+                }
                 case LOCAL_LIFECYCLE -> Availability.supported();
                 case RESYNC -> Availability.supported();
             };

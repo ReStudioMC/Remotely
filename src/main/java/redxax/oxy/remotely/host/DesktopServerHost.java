@@ -51,9 +51,12 @@ import restudio.rebase.collaboration.LoadingCollaborationOwner;
 import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
+import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.controller.ControllerLocalWorkspace;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.ControllerUpdateNotice;
 import restudio.rebase.controller.jvm.DesktopControllerSession;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rescreen.platform.Clock;
@@ -193,18 +196,26 @@ import restudio.rebase.instance.InstanceOperation;
 import restudio.rebase.health.ServerHealth;
 import restudio.rebase.instance.InstanceFactory;
 import restudio.rebase.instance.InstanceManager;
+import restudio.rebase.instance.InstanceProfile;
 import restudio.rebase.instance.InstanceRepairer;
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.instance.JvmInstancePaths;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.resource.InstanceDropImporter;
 import restudio.rebase.util.Executors;
 import restudio.rebase.util.ssh.SSHManager;
-import restudio.rebase.util.ssh.SshControllerInstaller;
+import restudio.rebase.util.ssh.SshControllerConnection;
+import restudio.rebase.util.ssh.SshControllerInstaller.ControllerAbsent;
+import restudio.rebase.util.ssh.SshControllerInstaller.UpdatePaused;
+import restudio.rebase.util.ssh.SshOriginalAdmission.StorageRefused;
 import restudio.rebase.controller.jvm.DesktopSshController;
+import restudio.rebase.controller.jvm.DesktopSshController.ControllerBuilds;
+import restudio.rebase.controller.jvm.DesktopSshController.ProfileRequired;
 import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.backup.ControllerBackupManager;
 import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.logging.LogTypes;
@@ -235,9 +246,11 @@ import restudio.rebase.ui.screens.resources.DesktopResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.controller.ControllerOperation;
+import restudio.rebase.controller.ControllerRecovery;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.java.JvmProcessorCount;
 import restudio.rebase.settings.ControllerSettingsClient;
+import restudio.rebase.settings.ControllerSettingsRules;
 import restudio.rebase.settings.ControllerSettingsModels.Change;
 import restudio.rebase.settings.ControllerSettingsModels.Snapshot;
 import restudio.rebase.settings.ControllerSettingsModels.Values;
@@ -263,7 +276,9 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.BrowserUtils;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.util.ResourceManager;
 
+import java.awt.image.BufferedImage;
 import java.time.Instant;
 import java.time.Duration;
 import java.time.ZoneId;
@@ -281,7 +296,6 @@ import java.util.Map;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.concurrent.CompletableFuture;
@@ -313,6 +327,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     public HttpTransport weatherTransport() { return weatherTransport; }
     private static final String DESKTOP_HOST_ID = "remotely.desktopHostId";
     private static final String HOSTED_NETWORK_PREFIX = "hosted:";
+    private static final String SSH_UPDATE_DETAIL = "Servers Stop Gracefully And Restart.";
     private final RemotelyClient client;
     private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
@@ -446,9 +461,11 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private List<Instance> preparedServers;
     private final RemotelyManager.RestoreConsent restoreConsent = (host, controller, request, bound, install) ->
-            JvmAsyncBridge.toFuture(controllerConsent(host, install, request, bound));
+            JvmAsyncBridge.toFuture(restoreControllerConsent(host, install, request, bound));
     private volatile boolean installed;
     private volatile boolean closed;
+    private final InstanceManager.SshPackCreation sshPackCreation = this::installSshPack;
+    private final Map<String, SshControllerStatus> sshControllers = new ConcurrentHashMap<>();
 
     public DesktopServerHost(RemotelyClient client) {
         this.client = Objects.requireNonNull(client, "client");
@@ -462,6 +479,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (closed) throw new IllegalStateException("Server Host Is Closed");
         if (installed) return;
         installed = true;
+        Rebase.get().getInstanceManager().sshPackCreation(sshPackCreation);
         ReStudio.getInstance().configureLiveSessions(client.getComposition().scheduler());
         addAuthStateListener(restudioInventoryAuth);
         addAuthStateListener(this::clearHostedRefresh);
@@ -555,6 +573,8 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void detachUi() {
         closed = true;
+        sshControllers.values().forEach(status -> status.notice.dismiss());
+        sshControllers.clear();
         jvmSettingsEdits.values().forEach(edit -> edit.settings().close());
         jvmSettingsEdits.clear();
         clearHostedRefresh();
@@ -579,6 +599,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void close() {
         if (!closed) detachUi();
+        Rebase.get().getInstanceManager().clearSshPackCreation(sshPackCreation);
         if (Rebase.get() instanceof RemotelyManager manager) manager.clearRestoreConsent(restoreConsent);
         unwatchCollaboration(null);
         closeLocalSharing();
@@ -701,6 +722,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                 ControllerAssociation association = access.binding().association();
                 if (association.state() == ControllerAssociation.State.LINKED && association.ownerId().equals(composition.accountSubject().get())) controllerOwner(instance, access, composition);
             }
+        } catch (ControllerProjection.Unavailable reconnecting) {
+            return;
         } catch (RuntimeException failure) {
             ReLog.logger(LogTypes.APPLICATION).component(DesktopServerHost.class).warn("Collaboration View Refresh Failed", failure);
         }
@@ -754,6 +777,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
             return controllerOwner(instance, access, composition);
         }
+        if (isSshInstance(instance)) return ServerCollaborationSettingsProvider.unavailable("Connect This Server To Its Controller First");
         LocalSharing waiting;
         synchronized (localSharing) { waiting = localSharing.get(source); }
         if (composition.runtime() == null || waiting != null && waiting.matches(composition, instance)) {
@@ -841,17 +865,23 @@ public final class DesktopServerHost implements ServerScreenHost {
         ServerBackend backend = selected.currentBackend();
         if (backend == null) return;
         ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
-        if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
-            ControllerAssociation association = access.binding().association();
-            if (association.state() != ControllerAssociation.State.LINKED || !association.ownerId().equals(composition.accountSubject().get())) return;
-            String account = composition.accountAuthority().get();
-            synchronized (controllerOwners) {
-                OwnerView current = controllerOwners.get(source);
-                if (current != null && current.access() == access && current.composition() == composition && current.control().current() && current.target().current() && current.binding().equals(access.binding()) && current.account().equals(account)) return;
+        try {
+            if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
+                ControllerBinding binding = access.binding();
+                ControllerAssociation association = binding.association();
+                if (association.state() != ControllerAssociation.State.LINKED || !association.ownerId().equals(composition.accountSubject().get())) return;
+                String account = composition.accountAuthority().get();
+                synchronized (controllerOwners) {
+                    OwnerView current = controllerOwners.get(source);
+                    if (current != null && current.access() == access && current.composition() == composition && current.control().current() && current.target().current() && current.binding().equals(binding) && current.account().equals(account)) return;
+                }
+                controllerOwner(selected, access, composition);
+                return;
             }
-            controllerOwner(selected, access, composition);
+        } catch (ControllerProjection.Unavailable reconnecting) {
             return;
         }
+        if (isSshInstance(selected)) return;
         if (composition.resourceId(source).isBlank()) return;
         composition.owner(source, selected);
         if (composition.runtime() == null || composition.runtime().collaboration(composition.resourceId(source)) == null) waitingCollaboration(composition, selected, source);
@@ -1126,6 +1156,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private Async<Server> bindCollaboration(Instance instance, String source) {
+        if (isSshInstance(instance)) return Async.failed(new IllegalStateException("Shared SSH Servers Require Their Controller"));
         CollaborationComposition composition = collaboration();
         ServerCollaborationRuntime runtime = composition == null ? null : composition.runtime();
         if (closed || runtime == null) return Async.failed(new IllegalStateException("Collaboration Is Unavailable. Retry To Open Recovery Storage"));
@@ -1248,7 +1279,6 @@ public final class DesktopServerHost implements ServerScreenHost {
         String source = collaborationSource(instance);
         CollaborationComposition composition = collaboration();
         String resource = composition == null ? "" : composition.resourceId(source);
-        if (!resource.isBlank()) prepareCollaboration(instance);
         return resource.isBlank() ? restudioIdentifier(instance) : resource;
     }
 
@@ -1438,23 +1468,46 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<ServerScreenHost.LocalStatus> localStatus(Object value) {
+        Instance target = localStatusTarget(value);
+        if (target == null) return Async.completed(null);
+        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> localStatus(target, LocalServerControllerClient.status(target)), Executors.IO));
+    }
+
+    @Override
+    public List<Async<ServerScreenHost.LocalStatus>> localStatuses(List<?> targets) {
+        List<Instance> owners = targets.stream().map(this::localStatusTarget).toList();
+        List<Instance> requested = owners.stream().filter(Objects::nonNull).toList();
+        var batch = CompletableFuture.supplyAsync(() -> LocalServerControllerClient.statuses(requested, Executors.IO), Executors.IO);
+        List<Async<ServerScreenHost.LocalStatus>> results = new ArrayList<>(owners.size());
+        int index = 0;
+        for (Instance owner : owners) {
+            if (owner == null) {
+                results.add(Async.completed(null));
+                continue;
+            }
+            int request = index++;
+            results.add(JvmAsyncBridge.fromFuture(batch.thenCompose(statuses -> statuses.get(request)).thenApply(status -> localStatus(owner, status))));
+        }
+        return results;
+    }
+
+    private Instance localStatusTarget(Object value) {
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) {
             instance = resolve(server);
         }
-        if (instance == null || !isLocalInstance(instance)) return Async.completed(null);
-        Instance target = instance;
-        return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
-            LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(target);
-            if (status == null) return null;
-            LocalServerControllerModels.Observation observation = status.observation();
-            return new ServerScreenHost.LocalStatus(status.ok, status.knownSession, status.ready, status.state,
-                    status.desiredState, status.exitCode, status.lastError, status.pid, status.wrapperPid,
-                    status.serverPid, status.pids, status.startTimeMs,
-                    observation == null ? null : observation.owner(), observation == null ? "" : observation.epoch(),
-                    observation == null ? 0 : observation.generation(), observation == null ? 0 : observation.revision(),
-                    () -> status.current(target), action -> status.apply(target, action));
-        }, Executors.IO));
+        return instance != null && isLocalInstance(instance) ? instance : null;
+    }
+
+    private static ServerScreenHost.LocalStatus localStatus(Instance target, LocalServerControllerModels.StatusResponse status) {
+        if (status == null) return null;
+        LocalServerControllerModels.Observation observation = status.observation();
+        return new ServerScreenHost.LocalStatus(status.ok, status.knownSession, status.ready, status.state,
+                status.desiredState, status.exitCode, status.lastError, status.pid, status.wrapperPid,
+                status.serverPid, status.pids, status.startTimeMs,
+                observation == null ? null : observation.owner(), observation == null ? "" : observation.epoch(),
+                observation == null ? 0 : observation.generation(), observation == null ? 0 : observation.revision(),
+                () -> status.current(target), action -> status.apply(target, action));
     }
 
     @Override
@@ -2008,19 +2061,6 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public Runnable observeInstallationProgress(Object value, Consumer<InstallationProgress> listener) {
-        Instance instance = instance(value);
-        if (instance == null) return () -> {};
-        Consumer<InstanceOperation> progress = operation -> {
-            if (operation != null && operation.type() == InstanceOperation.Type.INSTALL && operation.isActive()) {
-                listener.accept(new InstallationProgress(operation.message(), operation.progress()));
-            }
-        };
-        instance.addOperationListener(progress);
-        return () -> instance.removeOperationListener(progress);
-    }
-
-    @Override
     public void completeOperation(Object value, String operationId, Object state) {
         completeOperation(instance(value), operationId, state);
     }
@@ -2056,8 +2096,39 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public Async<Void> loadInstanceProperties(Object source, Object draft, boolean remote) {
+        Instance owner = instance(source);
+        Instance target = instance(draft);
+        if (owner == null || target == null) return Async.failed(new IllegalStateException("Server Configuration Is Unavailable"));
+        Properties properties = target.getServerProperties();
+        Properties before = new Properties();
+        before.putAll(properties);
+        return JvmAsyncBridge.fromFuture(CompletableFuture.completedFuture(owner)
+                .thenComposeAsync(Instance::loadRemoteServerProperties, Executors.IO)).thenRun(() -> {
+            Properties loaded = new Properties();
+            loaded.putAll(owner.getServerProperties());
+            Set<String> keys = new HashSet<>(before.stringPropertyNames());
+            keys.addAll(loaded.stringPropertyNames());
+            synchronized (properties) {
+                for (String key : keys) {
+                    if (!Objects.equals(properties.getProperty(key), before.getProperty(key))) continue;
+                    String value = loaded.getProperty(key);
+                    if (value != null) properties.setProperty(key, value);
+                    else properties.remove(key);
+                }
+            }
+        });
+    }
+
+    @Override
     public Async<Void> reloadInstanceSettings(Object value, boolean remote) {
         return reloadInstanceSettings(instance(value), remote);
+    }
+
+    @Override
+    public Async<Void> reloadInstanceSettings(Object source, Object draft, boolean remote) {
+        Instance target = instance(draft);
+        return target == null ? Async.completed(null) : projectJvmSettings(target, Async.completed(null));
     }
 
     @Override
@@ -2071,9 +2142,15 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public Async<Void> loadInstanceModpack(Object source, Object draft) {
+        Instance owner = instance(source);
+        Instance target = instance(draft);
+        return owner == null || target == null ? Async.completed(null) : loadInstanceModpack(owner, target);
+    }
+
+    @Override
     public Async<Object> createLocalInstance(Object template, String location) {
-        ServerConfigurationTarget target = configurationTarget(template);
-        return createLocalInstance(template, location, ServerCreationFiles.localFiles(target, ServerSettingsDataController.unavailable(), null, null), null);
+        return createLocalInstance(template, location, defaultCreationFiles(template), null);
     }
 
     @Override
@@ -2083,14 +2160,10 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (!(Rebase.get() instanceof RemotelyManager manager)) return Async.failed(new IllegalStateException("The Local Controller Is Unavailable"));
         try {
             Path root = (location == null || location.isBlank() ? manager.getInstancesDir() : Path.of(location)).toAbsolutePath().normalize();
-            Map<String, String> profile = new LinkedHashMap<>();
-            Properties properties = value.toProperties();
-            properties.stringPropertyNames().forEach(key -> profile.put(key, properties.getProperty(key)));
-            profile.remove("path");
-            profile.keySet().removeIf(key -> key.startsWith("backend.cred."));
-            ContentModels.ServerCreation creation = new ContentModels.ServerCreation(profile, files, root.toString());
-            return manager.contentPacks().createServer(creation, progress == null ? null :
-                    (message, percent) -> progress.accept(new InstallationProgress(message, percent))).thenApply(result -> (Object) result);
+            ContentModels.ServerCreation creation = serverCreation(value, files, root.toString());
+            return JvmAsyncBridge.fromFuture(manager.readyLocalProfile()).thenCompose(ignored ->
+                    manager.contentPacks().createServer(creation, progress == null ? null :
+                            (message, percent) -> progress.accept(new InstallationProgress(message, percent)))).thenApply(result -> (Object) result);
         } catch (RuntimeException failure) {
             return Async.failed(failure);
         }
@@ -2252,12 +2325,48 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openModpackBrowser(Screen current, ServerScreenHost.HostView host, boolean reStudioContext) {
-        openModpackBrowser(current, findHost(host), reStudioContext);
+        RemoteHost remoteHost = findHost(host);
+        if (host != null && remoteHost == null && !reStudioContext) {
+            unavailable(Action.MODPACK_SERVER);
+            return;
+        }
+        openModpackBrowser(current, remoteHost, reStudioContext);
     }
 
     @Override
     public ApplicationHost application() {
         return client.getHost();
+    }
+
+    @Override
+    public Async<ControllerTransport> recoveryTransport(HostView host) {
+        try {
+            if (closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) {
+                return Async.failed(new IllegalStateException("Controller Recovery Is Unavailable In This Session"));
+            }
+            if (host == null) return Async.completed(manager.controller().projection().transport());
+            RemoteHost remote = findHost(host);
+            if (remote == null || !"SSH".equalsIgnoreCase(remote.getType())) return Async.failed(new IllegalStateException("The SSH Host Is Unavailable"));
+            DesktopSshController connected = manager.connectedSshController(remote);
+            if (connected != null) return Async.completed(connected.projection().transport());
+            return connectSshHost(remote).thenCompose(ignored -> {
+                if (closed || impersonating() || findHost(host) != remote) {
+                    return Async.failed(new IllegalStateException("The SSH Host Is Unavailable"));
+                }
+                DesktopSshController selected = manager.sshController(remote, progress -> { });
+                return JvmAsyncBridge.fromFuture(selected.connectProfile(null, Map.of(), Instant.now().plusSeconds(300)))
+                        .exceptionallyCompose(failure -> Async.failed(failure instanceof ControllerAbsent || failure instanceof ProfileRequired
+                                ? new IOException("Choose Connect Controller In The SSH Host Settings To Finish Setup", failure) : failure))
+                        .thenApply(ready -> {
+                            if (closed || impersonating() || manager.connectedSshController(remote) != selected) {
+                                throw new IllegalStateException("The SSH Controller Connection Changed");
+                            }
+                            return selected.projection().transport();
+                        });
+            });
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
     }
 
     @Override
@@ -2556,7 +2665,9 @@ public final class DesktopServerHost implements ServerScreenHost {
                 SSHManager manager = activeSessions.get(host.hostId);
                 if (manager == null) continue;
                 RemoteHost previous = manager.getRemoteHost();
-                if (previous != null && Objects.equals(host.getIp(), previous.getIp()) && Objects.equals(host.getUser(), previous.getUser()) && host.getPort() == previous.getPort()) {
+                if (previous == host) {
+                    activeSessions.remove(host.hostId);
+                } else if (previous != null && Objects.equals(host.getIp(), previous.getIp()) && Objects.equals(host.getUser(), previous.getUser()) && host.getPort() == previous.getPort()) {
                     manager.updateHostReference(host);
                     host.setSshManager(manager);
                     activeSessions.remove(host.hostId);
@@ -2628,9 +2739,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public Async<Void> reloadInstanceSettings(Instance instance, boolean remote) {
         if (instance == null) return Async.completed(null);
+        Async<Void> base = remote ? JvmAsyncBridge.fromFuture(CompletableFuture.completedFuture(instance)
+                .thenComposeAsync(Instance::reloadSettingsFromBackend, Executors.IO)) : Async.completed(null);
+        return projectJvmSettings(instance, base);
+    }
+
+    private Async<Void> projectJvmSettings(Instance instance, Async<Void> base) {
         JvmSettingsEdit edit = jvmSettingsEdits.get(instance);
         int initial = JvmProcessorCount.value(instance.getJvmArgs());
-        Async<Void> base = remote ? JvmAsyncBridge.fromFuture(instance.reloadSettingsFromBackend()) : Async.completed(null);
         if (edit == null || initial != edit.projectedCount().get()) return base;
         return base.thenCompose(ignored -> {
             int loaded = JvmProcessorCount.value(instance.getJvmArgs());
@@ -2649,7 +2765,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null || instance.getPath() == null || instance.getPath().isBlank()) {
             return Async.completed(List.of());
         }
-        return JvmAsyncBridge.fromFuture(RebaseApiFactory.get(instance).listDirectory(Path.of(instance.getPath()))
+        return JvmAsyncBridge.fromFuture(CompletableFuture.completedFuture(instance)
+                .thenComposeAsync(owner -> RebaseApiFactory.get(owner).listDirectory(Path.of(owner.getPath())), Executors.IO)
                 .thenApply(entries -> {
                     List<String> result = new ArrayList<>();
                     if (entries != null) {
@@ -2661,34 +2778,32 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     public Async<Void> loadInstanceModpack(Instance instance) {
-        BackendConfig backendConfig = instance == null ? null : instance.getBackendConfig();
+        return instance == null ? Async.completed(null) : loadInstanceModpack(instance, instance);
+    }
+
+    private Async<Void> loadInstanceModpack(Instance owner, Instance draft) {
+        BackendConfig backendConfig = owner.getBackendConfig();
         if (backendConfig == null || "LOCAL".equalsIgnoreCase(backendConfig.type)) {
             return Async.completed(null);
         }
-        var backend = instance.getBackend();
-        if (backend == null) {
-            return Async.completed(null);
-        }
-        return backend.getFeature(ModpackManagementFeature.class)
-                .map(feature -> JvmAsyncBridge.fromFuture(feature.getInstalledModpackInfo().thenAccept(info -> info.ifPresent(modpack -> {
-                    instance.setModpackProvider(modpack.provider());
-                    instance.setModpackProjectId(modpack.projectId());
-                    instance.setModpackVersionId(modpack.versionId());
-                    instance.setModpackVersionNumber(modpack.versionNumber());
-                })).exceptionally(ignored -> null)))
-                .orElseGet(() -> Async.completed(null));
+        return JvmAsyncBridge.fromFuture(CompletableFuture.completedFuture(owner).thenComposeAsync(instance -> {
+            ServerBackend backend = instance.getBackend();
+            ModpackManagementFeature feature = backend == null ? null : backend.getFeature(ModpackManagementFeature.class).orElse(null);
+            if (feature == null) return CompletableFuture.completedFuture(null);
+            String stamp = instance.backendStamp();
+            return feature.getInstalledModpackInfo().thenAccept(info -> info.ifPresent(modpack -> {
+                if (instance.currentBackend() != backend || !stamp.equals(instance.backendStamp())) return;
+                draft.setModpackProvider(modpack.provider());
+                draft.setModpackProjectId(modpack.projectId());
+                draft.setModpackVersionId(modpack.versionId());
+                draft.setModpackVersionNumber(modpack.versionNumber());
+            }));
+        }, Executors.IO));
     }
 
     @Override
     public String defaultInstanceLocation() {
         return Rebase.get().getInstancesDir().toString();
-    }
-
-    public Async<Instance> createRemoteInstance(Instance template, RemoteHost remoteHost) {
-        if (template == null || remoteHost == null) {
-            return Async.failed(new IllegalArgumentException("Remote Server Details Are Unavailable"));
-        }
-        return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().createRemoteInstanceWithLogger(template, remoteHost));
     }
 
     @Override
@@ -2708,6 +2823,18 @@ public final class DesktopServerHost implements ServerScreenHost {
             return DesktopServerSettingsDataController.forProvider(value, snapshot, RebaseApiFactory.get(value), view);
         }
         return new ServerSettingsController(value, snapshot, RebaseApiFactory.get(value), view);
+    }
+
+    @Override
+    public ServerSettingsDataController createServerSettingsController(Object source, Object draft, ServerSettingsSnapshot snapshot) {
+        if (!(source instanceof Instance owner) || !(draft instanceof Instance value)) return ServerSettingsDataController.unavailable();
+        var catalogs = client.getComposition().serverSettingsCatalogService();
+        var token = client.getFlowManager() == null ? null : client.getFlowManager().currentServerConnectionToken(owner.getInstanceId());
+        var view = catalogs == null ? null : catalogs.open(owner.getInstanceId(), token == null ? 0L : token.generation(), value.getVersionId());
+        if (owner.getPath() == null || owner.getPath().isBlank()) return DesktopServerSettingsDataController.forInstallation(value, snapshot, view);
+        ServerBackend backend = owner.currentBackend();
+        boolean provider = backend != null && backend.configurationAccess() == ServerSettingsFeature.Access.PROVIDER;
+        return DesktopServerSettingsDataController.forEdit(owner, value, snapshot, view, provider);
     }
 
     @Override
@@ -2745,6 +2872,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         template.getSettings().stringPropertyNames().stream().filter(key -> key.startsWith("reproxy.")).forEach(retained::add);
         JvmSettingsEdit edit = jvmSettingsEdits.get(template);
         boolean repair = repairStartScript && (reinstallSoftware || !sameJvmArgumentsExceptProcessorCount(original, template));
+        ControllerUiAccess access = jvmSettingsAccess(original);
+        if (access == null && isSshInstance(original)) {
+            return Async.failed(new IllegalStateException("Reconnect The SSH Controller And Reopen Server Settings"));
+        }
+        if ((repair || reinstallSoftware) && access != null) {
+            if (edit != null && edit.access() != access) return Async.failed(new IllegalStateException("Server Settings Owner Changed. Reopen Settings And Try Again"));
+            return updateManagedSettings(original, template, newName, reinstallSoftware, notification, settingsController, retained, access, edit);
+        }
         int count = JvmProcessorCount.value(template.getJvmArgs());
         if (edit != null && count != edit.projectedCount().get()) {
             return edit.baseline().thenCompose(snapshot -> {
@@ -2769,6 +2904,132 @@ public final class DesktopServerHost implements ServerScreenHost {
         return persistInstanceEdit(original, template, newName, repair, reinstallSoftware, notification, settingsController, retained);
     }
 
+    private record ManagedSettingsTarget(Instance instance, String path, RemoteHost host, TerminalHost hostIdentity,
+                                         ControllerProjection projection, ControllerBinding binding) { }
+
+    private Async<Void> updateManagedSettings(Instance original, Instance draft, String name, boolean reinstall, Notification notification,
+                                               ServerSettingsDataController documents, Set<String> retained, ControllerUiAccess access, JvmSettingsEdit edit) {
+        if (name == null || name.isBlank()) return Async.failed(new IllegalArgumentException("Server Name Is Required"));
+        Instance proposed = new Instance(draft, name.trim());
+        ControllerSettingsClient settings = edit == null ? managedSettingsClient(access) : edit.settings();
+        Async<Void> work = Async.supplyAsync(() -> managedSettingsTarget(original, access)).thenCompose(target -> {
+            Async<Snapshot> baseline = edit == null ? access.ready("settings").thenCompose(ignored -> settings.snapshot()) : edit.baseline();
+            return baseline.thenCompose(snapshot -> {
+                requireManagedSettingsTarget(target, snapshot.binding());
+                Values before = snapshot.values();
+                Map<String, String> values = new LinkedHashMap<>(before.settings());
+                for (String key : ControllerSettingsRules.KEYS) {
+                    String requested = proposed.getSettings().getProperty(key);
+                    if (!retained.contains(key) && requested != null && !Objects.equals(requested, original.getSettings().getProperty(key))) values.put(key, requested);
+                }
+                Values after = new Values(proposed.getName(), reinstall ? proposed.getVersionId() : before.version(),
+                        reinstall ? proposed.getServerSoftwareType() : before.software(), reinstall ? Objects.toString(proposed.getServerBuildNumber(), "") : before.build(),
+                        reinstall ? proposed.getModLoader().name() : before.loader(), reinstall ? Objects.toString(proposed.getModLoaderVersion(), "") : before.loaderVersion(), values);
+                return commitManagedSettings(access, settings, snapshot.binding(), new Change(snapshot.revision(), before, after, true, reinstall), notification)
+                        .thenCompose(committed -> mirrorManagedSettings(target, access, committed, proposed, retained, documents)
+                                .thenCompose(saved -> refreshManagedSettingsStatus(target, access))
+                                .exceptionallyCompose(failure -> Async.failed(new IllegalStateException(
+                                        "The Controller Updated The Server. Its Saved Details Could Not Be Refreshed.", failure))));
+            });
+        });
+        if (edit == null) return work.whenComplete((ignored, failure) -> settings.close());
+        return work.thenCompose(ignored -> advanceJvmSettingsEdit(draft, edit, JvmProcessorCount.value(proposed.getJvmArgs())));
+    }
+
+    private static ControllerSettingsClient managedSettingsClient(ControllerUiAccess access) {
+        return new ControllerSettingsClient(access.transport(), access::binding, () -> access.revision("settings"));
+    }
+
+    private ManagedSettingsTarget managedSettingsTarget(Instance instance, ControllerUiAccess access) {
+        if (closed || !(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Server Settings Are Unavailable");
+        ControllerBinding binding = access.binding();
+        boolean ssh = binding.association().source() == ControllerAssociation.Source.SSH;
+        RemoteHost host = ssh ? findHost(instance) : null;
+        if (ssh && host == null || !binding.instanceId().equals(instance.getInstanceId())) throw new IllegalStateException("Server Settings Owner Changed");
+        ControllerProjection projection = ssh ? manager.existingSshController(instance).projection() : manager.controller().projection();
+        ManagedSettingsTarget target = new ManagedSettingsTarget(instance, instance.getPath(), host, host == null ? null : terminalHost(host), projection, binding);
+        requireManagedSettingsTarget(target, binding);
+        return target;
+    }
+
+    private void requireManagedSettingsTarget(ManagedSettingsTarget target, ControllerBinding expected) {
+        Instance instance = target.instance();
+        ServerBackend backend = instance.getBackend();
+        ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        if (closed || access == null || access.transport() != target.projection().transport() || !target.binding().sameOwner(expected)
+                || !expected.equals(access.binding()) || access.owner("settings") != ControllerOwner.SERVICE
+                || !Objects.equals(target.path(), instance.getPath()) || !registeredTerminal(instance, target.host())
+                || target.host() != null && !Objects.equals(target.hostIdentity(), terminalHost(target.host()))) {
+            throw new IllegalStateException("Server Settings Owner Changed. Reopen Settings And Try Again");
+        }
+    }
+
+    private Async<ControllerBinding> commitManagedSettings(ControllerUiAccess access, ControllerSettingsClient settings, ControllerBinding expected,
+                                                           Change change, Notification notification) {
+        return settings.commit(expected, change, access.operations(), access::refresh, receipt -> {
+            if (notification != null) application().execute(() ->
+                    notification.update().description(receipt.detail()).progress(receipt.progress(), 1000).commit());
+        });
+    }
+
+    private Async<Void> mirrorManagedSettings(ManagedSettingsTarget target, ControllerUiAccess access, ControllerBinding committed, Instance proposed,
+                                               Set<String> retained, ServerSettingsDataController documents) {
+        return access.ready("content-v1").thenCompose(ignored -> {
+            requireManagedSettingsTarget(target, committed);
+            ControllerProjection projection = target.projection();
+            return projection.client().local(committed.scope(), projection.clientId());
+        }).thenCompose(local -> Async.supplyAsync(() -> committedSettings(target, local))).thenCompose(profile -> {
+            Instance original = target.instance();
+            proposed.setName(profile.getName());
+            proposed.setVersionId(profile.getVersionId());
+            proposed.applyServerSoftware(profile.getConfiguredServerSoftwareType(), profile.getServerSoftwareCategories(), profile.getServerSoftwareCompatibility());
+            proposed.setModLoader(profile.getModLoader());
+            proposed.setModLoaderVersion(profile.getModLoaderVersion());
+            proposed.setServerBuildNumber(profile.getServerBuildNumber());
+            proposed.setServerJarPath(profile.getServerJarPath());
+            proposed.setStartupScriptPath(profile.getStartupScriptPath());
+            for (String key : ControllerSettingsRules.KEYS) {
+                String value = profile.getSettings().get(key);
+                if (value != null) proposed.getSettings().setProperty(key, value);
+                else proposed.getSettings().remove(key);
+            }
+            return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().applyInstanceEdit(original, proposed, profile.getName(),
+                    false, false, null, retained, selected -> {
+                        if (selected != original) throw new IllegalStateException("The Saved Server Changed During Update");
+                        requireManagedSettingsTarget(target, profile.binding());
+                        selected.setServerJarPath(profile.getServerJarPath());
+                        selected.setStartupScriptPath(profile.getStartupScriptPath());
+                        for (String key : ControllerSettingsRules.KEYS) {
+                            if (!retained.contains(key) && !profile.getSettings().containsKey(key)) selected.getSettings().remove(key);
+                        }
+                    }, documents != null)).thenCompose(ignored -> documents == null ? Async.completed(null) : documents.save(original));
+        });
+    }
+
+    private InstanceProfile committedSettings(ManagedSettingsTarget target, ControllerLocalWorkspace local) {
+        ControllerBinding binding = local.workspace().binding();
+        requireManagedSettingsTarget(target, binding);
+        try {
+            boolean rootMatches = target.host() == null ? Path.of(target.path()).toRealPath().equals(Path.of(local.root()))
+                    : RemotePath.of(target.path()).equals(RemotePath.of(local.root()));
+            if (!rootMatches || !target.projection().clientId().equals(local.clientId())) throw new IllegalStateException("The Committed Server Folder Changed");
+            return InstanceProfile.from(binding, local.profile(), local.root(), JvmInstancePaths.INSTANCE);
+        } catch (IOException failure) { throw new CompletionException(failure); }
+    }
+
+    private Async<Void> refreshManagedSettingsStatus(ManagedSettingsTarget target, ControllerUiAccess access) {
+        return access.ready("server-execution").thenCompose(ignored -> {
+            ControllerBinding binding = access.binding();
+            requireManagedSettingsTarget(target, binding);
+            Instance instance = target.instance();
+            return JvmAsyncBridge.fromFuture(instance.currentBackend().getExecution().getStatus()).thenAccept(status -> {
+                requireManagedSettingsTarget(target, binding);
+                InstanceOperation active = instance.getOperation();
+                if (active == null || !active.isActive()) instance.setState(status.state());
+            });
+        });
+    }
+
     private Async<Void> persistInstanceEdit(Instance original, Instance template, String newName, boolean repairStartScript, boolean reinstallSoftware,
                                             Notification notification, ServerSettingsDataController settingsController, Set<String> retained) {
         return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().applyInstanceEdit(original, template, newName,
@@ -2783,7 +3044,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private static boolean sameExceptProcessorCount(Instance original, Instance template, String newName, Set<String> retained) {
-        if (!Objects.equals(original.getName(), newName == null ? null : newName.trim()) || !original.getServerProperties().equals(template.getServerProperties())) return false;
+        if (original.hasUnsavedConfiguration() || !Objects.equals(original.getName(), newName == null ? null : newName.trim())
+                || !original.getServerProperties().equals(template.getServerProperties())) return false;
         Set<String> keys = new HashSet<>(original.getSettings().stringPropertyNames());
         keys.addAll(template.getSettings().stringPropertyNames());
         keys.removeAll(retained);
@@ -2797,18 +3059,12 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private static Async<Void> saveJvmProcessorCount(JvmSettingsEdit edit, Snapshot snapshot, int count) {
-        return Async.supply(() -> {
-            if (!snapshot.binding().equals(edit.access().binding())) throw new IllegalStateException("Server Settings Changed. Reopen Settings And Try Again");
-            Values before = snapshot.values();
-            Map<String, String> settings = new LinkedHashMap<>(before.settings());
-            settings.put("jvmArgs", JvmProcessorCount.withValue(settings.get("jvmArgs"), count));
-            Values after = new Values(before.name(), before.version(), before.software(), before.build(), before.loader(), before.loaderVersion(), settings);
-            return edit.settings().save(UUID.randomUUID().toString(), new Change(snapshot.revision(), before, after, false, false));
-        }).thenCompose(operation -> operation).thenCompose(operation -> {
-            ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), operation.id());
-            return edit.access().operations().await(operation.scope(), operation, request, ignored -> {});
-        }).thenCompose(operation -> operation.state() == ControllerOperation.State.SUCCEEDED
-                ? edit.access().refresh() : Async.failed(new IllegalStateException(operation.detail())));
+        Values before = snapshot.values();
+        Map<String, String> settings = new LinkedHashMap<>(before.settings());
+        settings.put("jvmArgs", JvmProcessorCount.withValue(settings.get("jvmArgs"), count));
+        Values after = new Values(before.name(), before.version(), before.software(), before.build(), before.loader(), before.loaderVersion(), settings);
+        return edit.settings().commit(snapshot.binding(), new Change(snapshot.revision(), before, after, false, false),
+                edit.access().operations(), edit.access()::refresh, ignored -> {}).thenApply(ignored -> null);
     }
 
     private Async<Void> advanceJvmSettingsEdit(Instance draft, JvmSettingsEdit edit, int count) {
@@ -2949,6 +3205,11 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null || instance.isHidden() || !instance.isServer()) return null;
         BackendConfig config = instance.getBackendConfig();
         return config == null || config.type == null || config.type.isBlank() || "LOCAL".equalsIgnoreCase(config.type) ? desktopServerView(instance) : null;
+    }
+
+    @Override
+    public void localTabSelected() {
+        if (Rebase.get() instanceof RemotelyManager manager) manager.readyLocalProfile();
     }
 
     @Override
@@ -3729,18 +3990,26 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Object> createNetworkServer(NetworkCreationPlan.Server server) {
+        return createNetworkServer(server, null);
+    }
+
+    @Override
+    public Async<Object> createNetworkServer(NetworkCreationPlan.Server server, Consumer<InstallationProgress> progress) {
         if (server == null || server.existing()) return Async.failed(new IllegalArgumentException("New Server Configuration Is Required"));
-        if (server.host() != null) return ServerScreenHost.super.createNetworkServer(server);
         Instance template = instance(server.template());
         if (template == null || server.settings() == null) return Async.failed(new IllegalArgumentException("Server Configuration Is Unavailable"));
         ApplicationHost app = application();
-        return server.settings().ready().thenCompose(ignored -> createLocalInstance(template, server.location(),
-                ServerCreationFiles.localFiles(configurationTarget(template), server.settings(), app.getGameUUID(), app.getGameUserName()), null));
+        return server.settings().ready().thenCompose(ignored -> {
+            Map<String, String> files = ServerCreationFiles.controllerFiles(configurationTarget(template), server.settings(), app.getGameUUID(), app.getGameUserName());
+            Async<Object> creation = server.host() == null ? createLocalInstance(template, server.location(), files, progress)
+                    : createRemoteInstance(template, server.host(), files, progress);
+            return creation.exceptionallyCompose(failure -> rollbackPartialNetworkServer(server, failure)
+                    .thenCompose(unused -> Async.failed(failure)));
+        });
     }
 
     @Override
     public Async<Void> finishCreatedNetworkServer(NetworkCreationPlan.Server plan, Object server) {
-        if (plan.host() != null) return ServerScreenHost.super.finishCreatedNetworkServer(plan, server);
         return readyCreatedServer(server).thenCompose(ignored -> prepareCreatedNetworkServer(server));
     }
 
@@ -3954,7 +4223,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     || plan.host().id().isBlank() || !plan.host().id().equals(config.credentials.get("hostId"))) {
                 return Async.failed(new IllegalStateException("Created Remote Server Host Cannot Be Verified"));
             }
-            return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().discardRemoteCreation(instance));
+            return removeSavedServer(instance, true);
         }
         Path root;
         Path target;
@@ -3966,7 +4235,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         } catch (RuntimeException error) {
             return Async.failed(error);
         }
-        if (!Files.isDirectory(root) || !target.startsWith(root) || !Objects.equals(target.getParent(), root) || !target.equals(actual)) {
+        if (!isLocalInstance(instance) || !Files.isDirectory(root) || !target.startsWith(root) || !Objects.equals(target.getParent(), root) || !target.equals(actual)) {
             return Async.failed(new IllegalStateException("Created Server Folder Cannot Be Verified"));
         }
         return JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance, true));
@@ -3974,8 +4243,19 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> discardPartialNetworkServer(NetworkCreationPlan.Server plan) {
-        if (plan == null || plan.host() == null) return Async.completed(null);
-        return discardCreatedServer(plan, plan.template());
+        if (plan == null || plan.existing()) return Async.completed(null);
+        Instance template = instance(plan.template());
+        if (template == null) return Async.failed(new IllegalStateException("Created Server Identity Cannot Be Verified"));
+        InstanceManager instances = Rebase.get().getInstanceManager();
+        if (plan.host() == null) {
+            Instance saved = instances.getInstanceById(template.getInstanceId());
+            return saved == null ? Async.completed(null) : discardCreatedServer(plan, saved);
+        }
+        RemoteHost host = findHost(plan.host());
+        if (host == null) return Async.failed(new IllegalStateException("Created Remote Server Host Cannot Be Verified"));
+        List<Instance> saved = instances.getRemoteInstancesById(host, template.getInstanceId());
+        if (saved.size() > 1) return Async.failed(new IllegalStateException("Created Remote Server Identity Is Ambiguous"));
+        return saved.isEmpty() ? Async.completed(null) : discardCreatedServer(plan, saved.getFirst());
     }
 
     @Override
@@ -4252,15 +4532,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null) {
             return Async.failed(new IllegalStateException("Server Is Unavailable"));
         }
-        InstanceManager instances = Rebase.get().getInstanceManager();
         if (("duplicate".equals(normalized) && !canMutateStandalone(instance))
                 || (("trash".equals(normalized) || "delete".equals(normalized)) && !canDeleteStandalone(instance))) {
             return Async.failed(new UnsupportedOperationException("Server Ownership Does Not Allow This Action"));
         }
         return switch (normalized) {
             case "duplicate" -> duplicateLocalInstance(instance);
-            case "trash" -> JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, false));
-            case "delete" -> JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, true));
+            case "trash" -> removeSavedServer(instance, false);
+            case "delete" -> removeSavedServer(instance, true);
             case "install-resync" -> ((DesktopServerUiCapabilities) capabilities(server)).provisionReSync(instance).thenApply(ignored -> null);
             default -> Async.failed(new UnsupportedOperationException("Server Action Is Unavailable"));
         };
@@ -4297,16 +4576,36 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> hostAction(ServerScreenHost.HostView view, String action) {
+        String normalized = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
+        if ("update-controller".equals(normalized)) {
+            RemoteHost host = view == null ? null : findHostById(Rebase.get().getInstanceManager(), view.id());
+            if (closed || host == null || !"SSH".equalsIgnoreCase(host.getType())) return Async.failed(new IllegalStateException("SSH Host Is Unavailable"));
+            application().execute(() -> offerSshUpdate(host));
+            return Async.completed(null);
+        }
         RemoteHost remoteHost = findHost(view);
         if (remoteHost == null) {
             return Async.failed(new IllegalStateException("Remote Host Is Unavailable"));
         }
-        String normalized = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
-        if ("install-controller".equals(normalized) || "connect-controller".equals(normalized)) {
+        if ("connect-controller".equals(normalized) || "setup-controller".equals(normalized)) {
             if (remoteHost.isPanelHost()) return Async.failed(new IllegalArgumentException("Choose An SSH Host"));
-            return controllerConsent(remoteHost, "install-controller".equals(normalized));
+            Async<Void> connection = Async.pending();
+            application().execute(() -> {
+                if (connection.isCancelled()) return;
+                SshControllerStatus status = sshControllerStatus(remoteHost);
+                if (status == null) {
+                    connection.cancel();
+                    return;
+                }
+                status.connect("setup-controller".equals(normalized)).whenComplete((ignored, failure) -> {
+                    if (failure == null) connection.complete(null);
+                    else connection.fail(failure);
+                });
+            });
+            return connection;
         }
         if ("delete".equals(normalized)) {
+            forgetSshControllerStatus(remoteHost.hostId);
             Rebase.get().getInstanceManager().removeRemoteHost(remoteHost);
             return Async.completed(null);
         }
@@ -4319,46 +4618,306 @@ public final class DesktopServerHost implements ServerScreenHost {
         return Async.failed(new UnsupportedOperationException("Host Action Is Unavailable"));
     }
 
-    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install) { return controllerConsent(remoteHost, install, null, null); }
+    private void forgetSshControllerStatus(String id) {
+        SshControllerStatus old = sshControllers.remove(id);
+        if (old != null) old.notice.dismiss();
+    }
 
-    private Async<Void> controllerConsent(RemoteHost remoteHost, boolean install, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
+    private SshControllerStatus sshControllerStatus(RemoteHost host) {
+        if (closed || findHostById(Rebase.get().getInstanceManager(), host.hostId) != host || !"SSH".equalsIgnoreCase(host.getType())) return null;
+        SshControllerStatus prior = sshControllers.get(host.hostId);
+        if (prior != null && prior.host != host) forgetSshControllerStatus(host.hostId);
+        return sshControllers.computeIfAbsent(host.hostId, ignored -> new SshControllerStatus(host));
+    }
+
+    private void offerSshUpdate(RemoteHost host) {
+        SshControllerStatus status = sshControllerStatus(host);
+        if (status != null) status.offerUpdate();
+    }
+
+    private void checkSshUpdate(RemoteHost host, DesktopSshController controller) {
+        if (closed) return;
+        ControllerBuilds builds = controller.controllerBuilds();
+        if (builds == null) return;
+        SshControllerStatus retained = sshControllers.get(host.hostId);
+        if (!builds.updateAvailable() && (retained == null || retained.host != host)) return;
+        SshUpdateCheck previous = retained == null || retained.host != host ? null : retained.checked;
+        if (previous != null && previous.controller() == controller && previous.builds().equals(builds)) return;
+        SshUpdateCheck check = new SshUpdateCheck(controller, builds);
+        application().execute(() -> {
+            if (!check.current()) return;
+            SshControllerStatus status = sshControllerStatus(host);
+            if (status != null) status.observe(check);
+        });
+    }
+
+    private record SshUpdateCheck(DesktopSshController controller, ControllerBuilds builds) {
+        private boolean current() { return builds.equals(controller.controllerBuilds()); }
+    }
+
+    private enum SshNotice { CONNECTING, CONNECTION, OFFER, UPDATE }
+
+    private final class SshControllerStatus {
+        private final RemoteHost host;
+        private final ControllerUpdateNotice notice;
+        private volatile SshUpdateCheck checked;
+        private Async<Void> connection;
+        private SshNotice presentation = SshNotice.CONNECTION;
+        private ControllerBuilds offered;
+        private String detail;
+        private volatile Object attempt;
+
+        private SshControllerStatus(RemoteHost host) {
+            this.host = host;
+            this.notice = new ControllerUpdateNotice("SSH", host.name, action -> { if (current()) action.run(); });
+        }
+
+        private boolean current() {
+            return !closed && sshControllers.get(host.hostId) == this && "SSH".equalsIgnoreCase(host.getType())
+                    && findHostById(Rebase.get().getInstanceManager(), host.hostId) == host;
+        }
+
+        private Async<Void> connect(boolean showImmediately) {
+            if (showImmediately && canShowConnection() && (presentation != SshNotice.CONNECTING || !notice.visible())) showConnecting();
+            if (connection != null) return connection;
+            Async<Void> pending = Async.pending();
+            connection = pending;
+            Consumer<InstallationProgress> report = progress -> application().execute(() -> {
+                if (!current() || connection != pending || !canShowConnection()) return;
+                if (presentation != SshNotice.CONNECTING || !notice.visible()) showConnecting();
+                notice.progress(progress.message(), progress.percent());
+            });
+            Async.supply(() -> readySshController(host, report, null)).thenCompose(ready -> ready).whenComplete((controller, failure) -> {
+                ControllerBuilds builds = failure == null ? controller.controllerBuilds() : null;
+                application().execute(() -> {
+                    connection = null;
+                    if (!current()) {
+                        pending.cancel();
+                    } else if (failure instanceof Async.Cancellation) {
+                        if (presentation == SshNotice.CONNECTING) {
+                            presentation = SshNotice.CONNECTION;
+                            notice.dismiss();
+                        }
+                        pending.cancel();
+                    } else if (failure != null) {
+                        if (canShowConnection()) {
+                            presentation = SshNotice.CONNECTION;
+                            notice.show("SSH Controller Connection Failed", NotificationDetails.describe(failure),
+                                    Notification.Type.ERROR, false, null, failure, null);
+                        }
+                        pending.fail(failure);
+                    } else {
+                        if (builds != null) observe(new SshUpdateCheck(controller, builds));
+                        if (presentation == SshNotice.CONNECTING) {
+                            presentation = SshNotice.CONNECTION;
+                            if (notice.visible()) notice.show("SSH Controller Connected", "", Notification.Type.SUCCESS, false);
+                        }
+                        pending.complete(null);
+                    }
+                });
+            });
+            return pending;
+        }
+
+        private boolean canShowConnection() {
+            return attempt == null && (presentation == SshNotice.CONNECTING || presentation == SshNotice.CONNECTION || !notice.visible());
+        }
+
+        private void showConnecting() {
+            presentation = SshNotice.CONNECTING;
+            notice.show("Connecting SSH Controller", "", Notification.Type.INFO, true);
+        }
+
+        private void offerUpdate() {
+            if (attempt != null || notice.visible() && presentation == SshNotice.UPDATE) return;
+            presentation = SshNotice.UPDATE;
+            notice.show("Update SSH Controller", SSH_UPDATE_DETAIL,
+                    Notification.Type.WARN, false, "Update", null, () -> start(null));
+        }
+
+        private void observe(SshUpdateCheck check) {
+            checked = check;
+            ControllerBuilds builds = check.builds();
+            if (attempt != null) return;
+            if (!builds.updateAvailable()) {
+                offered = null;
+                if (presentation == SshNotice.OFFER) notice.dismiss();
+                return;
+            }
+            if (builds.equals(offered)) return;
+            offered = builds;
+            if (notice.visible() && presentation == SshNotice.UPDATE) return;
+            presentation = SshNotice.OFFER;
+            notice.show("SSH Controller Connected · Update Available", SSH_UPDATE_DETAIL,
+                    Notification.Type.WARN, false, "Update", null, () -> start(builds));
+        }
+
+        private boolean admits(ControllerBuilds expected) {
+            SshUpdateCheck check = checked;
+            return current() && (expected == null || check != null && expected.equals(check.builds()) && check.current());
+        }
+
+        private void start(ControllerBuilds expected) {
+            if (attempt != null || !current()) return;
+            presentation = SshNotice.UPDATE;
+            if (!admits(expected)) {
+                notice.paused("The SSH Controller Connection Changed. Retry To Check The Current Controller.", null, () -> start(null));
+                return;
+            }
+            Object started = new Object();
+            attempt = started;
+            detail = "Waiting For Current Tasks To Finish Before Installing.";
+            notice.updating(detail);
+            readySshController(host, progress -> application().execute(() -> {
+                if (!current() || attempt != started) return;
+                detail = progress.message();
+                notice.progress(detail, progress.percent());
+            }), () -> attempt == started && admits(expected)).whenComplete((controller, failure) -> application().execute(() -> {
+                if (!current() || attempt != started) return;
+                attempt = null;
+                if (failure == null) {
+                    ControllerBuilds builds = controller.controllerBuilds();
+                    if (builds != null && !builds.updateAvailable()) {
+                        checked = new SshUpdateCheck(controller, builds);
+                        offered = null;
+                    }
+                    notice.updated(detail);
+                } else if (failure instanceof Async.Cancellation) {
+                    notice.dismiss();
+                } else {
+                    Throwable cause = failure;
+                    while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+                    notice.paused(NotificationDetails.describe(cause), cause instanceof UpdatePaused ? null : failure, () -> start(null));
+                }
+            }));
+        }
+    }
+
+    private void showSshEnrollmentIssues(RemoteHost host, List<DesktopSshController.EnrollmentIssue> issues) {
+        if (issues.isEmpty()) return;
+        application().execute(() -> {
+            if (closed) return;
+            List<StorageRefused> repairs = issues.stream().map(DesktopSshController.EnrollmentIssue::cause)
+                    .filter(StorageRefused.class::isInstance).map(StorageRefused.class::cast)
+                    .filter(refusal -> !refusal.repairFolders().isEmpty()).toList();
+            Notification.Builder notice = new Notification.Builder().type(Notification.Type.WARN);
+            if (!repairs.isEmpty()) notice.action("Fix Folder Permissions", () -> confirmSshFolderRepair(host, repairs));
+            if (issues.size() == 1) {
+                var issue = issues.getFirst();
+                boolean typedRecovery = ControllerRecovery.find(issue.cause()) != null;
+                if (typedRecovery) notice.cause(issue.cause()).autoSlideOut(false);
+                boolean recovery = typedRecovery || issue.cause() instanceof DesktopSshController.TransferRecovery;
+                String message = recovery ? "SSH Server Needs Recovery" : "SSH Server Needs Attention";
+                String detail = Notification.actionFor(issue.cause()) == null ? NotificationDetails.describe(issue.cause()) : "Resolve The Interrupted Operation To Reconnect";
+                notice.message(issue.server() + " · " + message)
+                        .description(detail + "\n" + issue.folder())
+                        .collapsedLines(1).build();
+                return;
+            }
+            List<Notification.Item> items = issues.stream().map(issue -> {
+                boolean typedRecovery = ControllerRecovery.find(issue.cause()) != null;
+                Notification.Action action = typedRecovery ? Notification.actionFor(issue.cause()) : null;
+                boolean recovery = typedRecovery || issue.cause() instanceof DesktopSshController.TransferRecovery;
+                String detail = (action == null ? NotificationDetails.describe(issue.cause()) : "Resolve The Interrupted Operation To Reconnect") + "\n" + issue.folder();
+                return new Notification.Item(issue.server(), recovery ? "Needs Recovery" : "Could Not Connect", detail, 0, Notification.Type.WARN, action);
+            }).toList();
+            String detail = issues.size() + " Servers On " + host.name + " Could Not Connect. Open Details To See Which Ones.";
+            if (items.stream().anyMatch(item -> item.action() != null)) notice.deduplicate(false).autoSlideOut(false);
+            notice.message("SSH Servers Need Attention").description(detail).items(items).build();
+        });
+    }
+
+    private void confirmSshFolderRepair(RemoteHost host, List<StorageRefused> repairs) {
+        Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        if (closed || screen == null || !(Rebase.get() instanceof RemotelyManager manager)) return;
+        PopupWidget.Builder builder = new PopupWidget.Builder("Fix SSH Folder Permissions").width(465);
+        consentText(builder, "Remove Group Write Access From These Folders On " + host.name + ".", 435);
+        repairs.stream().flatMap(repair -> repair.repairFolders().stream()).distinct()
+                .forEach(folder -> consentText(builder, folder, 435));
+        PopupWidget[] popup = new PopupWidget[1];
+        builder.addTitleAction("Fix And Retry", () -> {
+            popup[0].hide();
+            manager.repairSshFolders(host, repairs).whenComplete((ignored, failure) -> application().execute(() -> {
+                if (closed) return;
+                if (failure != null) application().notify("SSH Folder Repair Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.WARN, failure);
+                else new Notification.Builder().message("SSH Folder Permissions Repaired")
+                        .description("Retrying Server Connection On " + host.name).type(Notification.Type.SUCCESS).build();
+            }));
+        }, PopupWidget.TitleActionRole.PRIMARY);
+        popup[0] = builder.build();
+        screen.addDrawableChild(popup[0]);
+        popup[0].show();
+    }
+
+    private Async<DesktopSshController> readySshController(RemoteHost host, Consumer<InstallationProgress> progress) {
+        return readySshController(host, progress, null).whenComplete((controller, failure) -> {
+            if (failure == null) checkSshUpdate(host, controller);
+        });
+    }
+
+    private Async<DesktopSshController> readySshController(RemoteHost host, Consumer<InstallationProgress> progress, BooleanSupplier updateAdmitted) {
+        boolean update = updateAdmitted != null;
+        return connectSshHost(host).thenCompose(ignored -> {
+            if (closed || !(Rebase.get() instanceof RemotelyManager manager)) {
+                return Async.failed(new IllegalStateException("Controller Services Are Unavailable"));
+            }
+            if (update && !updateAdmitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            return JvmAsyncBridge.fromFuture(manager.readySshController(host, update,
+                    () -> update ? CompletableFuture.completedFuture(updateAdmitted.getAsBoolean()) : confirmControllerUpdate(host),
+                    progress == null ? null : (message, percent) -> progress.accept(new InstallationProgress(message, percent)),
+                    issues -> showSshEnrollmentIssues(host, issues)));
+        });
+    }
+
+    private Async<Void> connectSshHost(RemoteHost host) {
+        SSHManager ssh = host.getExistingSshManager();
+        return ssh != null && ssh.captureConnection().current() ? Async.completed(null) : testRemoteHost(host);
+    }
+
+    private CompletableFuture<Instance> installSshPack(RemoteHost host, ContentModels.PackInstall selection, String title) {
+        return JvmAsyncBridge.toFuture(readySshController(host, null).thenCompose(controller ->
+                JvmAsyncBridge.fromFuture(controller.installPack(selection, title))));
+    }
+
+    private Async<Void> restoreControllerConsent(RemoteHost remoteHost, boolean install, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
         Async<Void> result = Async.pending();
         testRemoteHost(remoteHost).whenComplete((ignored, failure) -> {
             if (failure != null) { result.fail(failure); return; }
             application().execute(() -> {
                 try {
                     if (!(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Controller Services Are Unavailable");
-                    DesktopSshController controller = manager.sshController(remoteHost, progress -> application().execute(() ->
-                            application().notify("Controller Setup", progress.featureId() + " " + progress.phase(), ReSyncNotificationLevel.INFO)));
-                    if (restore != null) manager.requireRestore(restore);
+                    DesktopSshController controller = manager.sshController(remoteHost, ignoredProgress -> { });
+                    manager.requireRestore(restore);
                     String home = remoteHost.getExistingSshManager().getHome();
                     RemotePath root = home == null || home.isBlank() ? null : RemotePath.of(home).resolve("remotely/instances");
-                    if (restore != null && restore.profileRoot() != null) root = RemotePath.of(restore.profileRoot());
-                    TextInputWidget folder = new TextInputWidget.Builder().text(root == null ? "" : root.asString()).placeholder("Folder Containing Saved Servers").build();
+                    if (restore.profileRoot() != null) root = RemotePath.of(restore.profileRoot());
+                    TextInputWidget folder = new TextInputWidget.Builder().size(18, 18).text(root == null ? "" : root.asString()).placeholder("Folder Containing Saved Servers").build();
                     PopupWidget[] popup = new PopupWidget[1];
                     boolean[] submitted = {false};
-                    PopupWidget.Builder builder = new PopupWidget.Builder(install ? restore != null && restore.installManifest() != null ? "Resume Setup" : "Install Controller" : "Connect Controller")
-                            .width(480).setResizable(false).onClose(() -> { if (!submitted[0]) result.fail(restore == null ? new IllegalStateException("Controller Setup Closed") : new ControllerBackupManager.SetupCancelled()); })
+                    PopupWidget.Builder builder = new PopupWidget.Builder("Choose Server Folder")
+                            .width(340).setResizable(false).onClose(() -> { if (!submitted[0]) result.fail(new ControllerBackupManager.SetupCancelled()); })
                             .addRow("Server Folder", folder);
-                    builder.addTitleAction(install ? "Install" : "Connect", () -> {
+                    builder.addTitleAction("Continue", () -> {
                         RemotePath selected;
-                        try { selected = RemotePath.of(folder.getText()); }
-                        catch (RuntimeException invalid) { result.fail(invalid); popup[0].hide(); return; }
-                        if (restore != null) {
-                            try { if (install) manager.requireRestoreInstall(restore); else manager.requireRestore(restore); manager.restoreFolder(restore, selected); }
-                            catch (RuntimeException problem) { result.fail(problem); return; }
-                        }
+                        try {
+                            selected = RemotePath.of(folder.getText());
+                            if (install) manager.requireRestoreInstall(restore);
+                            else manager.requireRestore(restore);
+                            manager.restoreFolder(restore, selected);
+                        } catch (RuntimeException problem) { result.fail(problem); popup[0].hide(); return; }
                         submitted[0] = true;
                         popup[0].hide();
-                        if (install) (restore == null ? controller.prepareInstall() : controller.prepareRestoreInstall(restore)).whenComplete((prepared, problem) -> application().execute(() -> {
-                            if (problem != null) { result.fail(problem); return; }
-                            activateController(controller, prepared, selected, result, restore, bound);
-                        }));
-                        else JvmAsyncBridge.fromFuture(restore == null ? controller.connectExisting(selected, Map.of(), Instant.now().plusSeconds(300))
-                                : controller.connectRestore(selected, restore, bound, false, Instant.now().plusSeconds(300)))
-                                .whenComplete((value, problem) -> { if (problem == null) result.complete(null); else result.fail(problem); });
+                        CompletableFuture<Void> setup = install ? controller.prepareRestoreInstall(restore).thenCompose(prepared -> {
+                            boolean retire = "LEGACY".equals(prepared.legacy().state());
+                            CompletableFuture<Boolean> approval = retire ? confirmControllerUpdate(remoteHost) : CompletableFuture.completedFuture(true);
+                            return approval.thenCompose(approved -> {
+                                if (!approved) return CompletableFuture.failedFuture(new ControllerBackupManager.SetupCancelled());
+                                manager.requireRestoreInstall(restore);
+                                return controller.activateRestore(prepared, retire, selected, restore, bound, Instant.now().plusSeconds(300));
+                            });
+                        }) : controller.connectRestore(selected, restore, bound, false, Instant.now().plusSeconds(300));
+                        JvmAsyncBridge.fromFuture(setup).whenComplete((value, problem) -> { if (problem == null) result.complete(null); else result.fail(problem); });
                     }, PopupWidget.TitleActionRole.PRIMARY);
-                    builder.addTitleAction("Cancel", () -> { result.fail(restore == null ? new IllegalStateException("Controller Setup Cancelled") : new ControllerBackupManager.SetupCancelled()); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
                     popup[0] = builder.build();
                     Screen screen = ScreenManager.getInstance().getCurrentScreen();
                     if (screen == null) throw new IllegalStateException("Open The Server Manager First");
@@ -4370,49 +4929,22 @@ public final class DesktopServerHost implements ServerScreenHost {
         return result;
     }
 
-    private void activateController(DesktopSshController controller, DesktopSshController.Prepared prepared, RemotePath root, Async<Void> result, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
-        SshControllerInstaller.LegacyInspection legacy = prepared.legacy();
-        if ("RECOVERY".equals(legacy.state())) { result.fail(new IllegalStateException("The Existing Controller Requires Recovery")); return; }
-        boolean retire = "LEGACY".equals(legacy.state());
-        PopupWidget[] popup = new PopupWidget[1];
-        boolean[] submitted = {false};
-        PopupWidget.Builder builder = new PopupWidget.Builder(retire ? "Update Controller" : "Install Controller").width(480).setResizable(false)
-                .onClose(() -> { if (!submitted[0]) result.fail(restore == null ? new IllegalStateException("Controller Activation Closed") : new ControllerBackupManager.SetupCancelled()); });
-        builder.addRow(new PopupWidget.PopupRow.Builder(retire ? "Stop And Update" : "Run Background Services")
-                .description(retire ? "Stops The Existing Background Controller Before Starting The Update" : "Runs Background Services On This Host").build());
-        builder.addTitleAction("Details", () -> controllerDetails(legacy), PopupWidget.TitleActionRole.SECONDARY);
-        builder.addTitleAction(retire ? "Stop And Update" : "Install", () -> {
-            if (restore != null) {
-                try { ((RemotelyManager) Rebase.get()).requireRestoreInstall(restore); }
-                catch (RuntimeException failure) { result.fail(failure); return; }
-            }
-            submitted[0] = true;
-            popup[0].hide();
-            JvmAsyncBridge.fromFuture(restore == null ? controller.activate(prepared, retire, root, Map.of(), Instant.now().plusSeconds(300))
-                    : controller.activateRestore(prepared, retire, root, restore, bound, Instant.now().plusSeconds(300)))
-                    .whenComplete((ignored, failure) -> { if (failure == null) result.complete(null); else result.fail(failure); });
-        }, PopupWidget.TitleActionRole.PRIMARY);
-        builder.addTitleAction("Cancel", () -> { result.fail(restore == null ? new IllegalStateException("Controller Activation Cancelled") : new ControllerBackupManager.SetupCancelled()); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
-        popup[0] = builder.build();
-        Screen screen = ScreenManager.getInstance().getCurrentScreen();
-        if (screen == null) { result.fail(new IllegalStateException("Open The Server Manager First")); return; }
-        screen.addDrawableChild(popup[0]);
-        popup[0].show();
-    }
-
-    private void controllerDetails(SshControllerInstaller.LegacyInspection legacy) {
-        PopupWidget.Builder builder = new PopupWidget.Builder("Controller Details").width(560).setResizable(false);
-        builder.addRow(new PopupWidget.PopupRow.Builder("State").description(legacy.state()).build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Build").description(legacy.buildId()).build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Epoch").description(legacy.epoch()).build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Runtime").description(legacy.runtimePath()).build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Host Identity").description(legacy.fingerprint()).build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Manifest").description(legacy.manifestSha256()).build());
-        PopupWidget popup = builder.build();
-        Screen current = ScreenManager.getInstance().getCurrentScreen();
-        if (current == null) return;
-        current.addDrawableChild(popup);
-        popup.show();
+    private CompletableFuture<Boolean> confirmControllerUpdate(RemoteHost host) {
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        application().execute(() -> {
+            Screen current = ScreenManager.getInstance().getCurrentScreen();
+            if (closed || current == null) { result.complete(false); return; }
+            PopupWidget[] popup = new PopupWidget[1];
+            popup[0] = new PopupWidget.Builder("Update Controller").width(340).setResizable(false)
+                    .onClose(() -> result.complete(false))
+                    .addRow("", new MountableButtonWidget.Builder(host.name)
+                            .description("Stop The Existing Controller Before Updating").build())
+                    .addTitleAction("Stop And Update", () -> { result.complete(true); popup[0].hide(); }, PopupWidget.TitleActionRole.DESTRUCTIVE)
+                    .build();
+            current.addDrawableChild(popup[0]);
+            popup[0].show();
+        });
+        return result;
     }
 
     @Override
@@ -4448,6 +4980,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (remoteHost == null) {
                 remoteHost = new RemoteHost();
             }
+            forgetSshControllerStatus(remoteHost.hostId);
             applyRemoteHostDraft(remoteHost, draft, false);
             if (draft.id().isBlank()) {
                 instances.addRemoteHost(remoteHost);
@@ -4505,8 +5038,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (!remoteHost.getSshManager().connect()) {
                     throw new IllegalStateException("Remote Host Connection Failed");
                 }
-            } catch (Exception exception) {
-                throw new IllegalStateException("Remote Host Connection Failed", exception);
+            } catch (IOException exception) {
+                throw new CompletionException(exception);
             }
         }));
     }
@@ -4534,18 +5067,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     public Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
         if (CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
         Instance instance = resolve(server);
-        if (instance == null) {
-            return ServerScreenHost.super.setServerPower(api, server, signal);
-        }
-        String normalized = signal == null ? "" : signal.trim().toLowerCase(Locale.ROOT);
-        ServerUiCapabilityProvider provider = capabilities(server);
-        return switch (normalized) {
-            case "start" -> provider.setPower(server, "start");
-            case "stop" -> provider.setPower(server, "stop");
-            case "kill" -> provider.setPower(server, "kill");
-            case "restart" -> provider.setPower(server, "stop").thenCompose(ignored -> provider.setPower(server, "start"));
-            default -> Async.failed(new IllegalArgumentException("Unknown server power signal: " + signal));
-        };
+        return instance == null ? ServerScreenHost.super.setServerPower(api, server, signal)
+                : DesktopServerUiCapabilities.desktop().setPower(instance, signal);
     }
 
     @Override
@@ -4555,6 +5078,10 @@ public final class DesktopServerHost implements ServerScreenHost {
             return Async.failed(new IllegalStateException("Server Is Unavailable"));
         }
         String normalized = repair == null ? "" : repair.trim().toLowerCase(Locale.ROOT);
+        return isSshInstance(instance) ? readySshServer(instance).thenCompose(ignored -> repairServer(instance, normalized)) : repairServer(instance, normalized);
+    }
+
+    private Async<Void> repairServer(Instance instance, String normalized) {
         return switch (normalized) {
             case "eula" -> {
                 String previous = instance.getServerProperties().getProperty("eula");
@@ -4567,27 +5094,32 @@ public final class DesktopServerHost implements ServerScreenHost {
             }
             case "server-jar" -> {
                 Notification notification = new Notification.Builder().message("Downloading Server Jar...").type(Notification.Type.INFO).loading(true).build();
-                yield JvmAsyncBridge.fromFuture(new InstanceFactory().downloadMissingServerJar(instance, notification));
+                ControllerUiAccess access = jvmSettingsAccess(instance);
+                if (access == null) yield JvmAsyncBridge.fromFuture(new InstanceFactory().downloadMissingServerJar(instance, notification));
+                yield repairManagedStartup(instance, access, true, notification).whenComplete((ignored, failure) -> application().execute(() -> {
+                    if (failure == null) notification.update().message("Server Jar Installed").description(instance.getName())
+                            .type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
+                    else notification.update().message("Server Jar Installation Failed").description(NotificationDetails.describe(failure))
+                            .type(Notification.Type.ERROR).cause(failure).loading(false).autoSlideOut(true).commit();
+                }));
             }
             case "start-script" -> {
                 ControllerUiAccess access = jvmSettingsAccess(instance);
-                yield access == null ? JvmAsyncBridge.fromFuture(InstanceRepairer.createStartScript(instance)) : repairManagedStartup(access);
+                yield access == null ? JvmAsyncBridge.fromFuture(InstanceRepairer.createStartScript(instance)) : repairManagedStartup(instance, access, false, null);
             }
-            default -> Async.failed(new IllegalArgumentException("Unknown Server Repair: " + repair));
+            default -> Async.failed(new IllegalArgumentException("Unknown Server Repair: " + normalized));
         };
     }
 
-    private static Async<Void> repairManagedStartup(ControllerUiAccess access) {
-        ControllerSettingsClient settings = new ControllerSettingsClient(access.transport(), access::binding, () -> access.revision("settings"));
-        return Async.supply(() -> access.ready("settings")).thenCompose(ready -> ready).thenCompose(ignored -> settings.snapshot())
-                .thenCompose(snapshot -> settings.save(UUID.randomUUID().toString(),
-                        new Change(snapshot.revision(), snapshot.values(), snapshot.values(), true, false)))
-                .thenCompose(operation -> {
-                    ControllerRequest request = new ControllerRequest(operation.scope().requestNamespace(), operation.id());
-                    return access.operations().await(operation.scope(), operation, request, ignored -> { });
-                })
-                .thenCompose(operation -> operation.state() == ControllerOperation.State.SUCCEEDED
-                        ? access.refresh() : Async.<Void>failed(new IllegalStateException(operation.detail())))
+    private Async<Void> repairManagedStartup(Instance instance, ControllerUiAccess access, boolean reinstall, Notification notification) {
+        ControllerSettingsClient settings = managedSettingsClient(access);
+        return Async.supplyAsync(() -> managedSettingsTarget(instance, access)).thenCompose(target ->
+                access.ready("settings").thenCompose(ignored -> settings.snapshot()).thenCompose(snapshot -> {
+                    requireManagedSettingsTarget(target, snapshot.binding());
+                    Change change = new Change(snapshot.revision(), snapshot.values(), snapshot.values(), true, reinstall);
+                    return commitManagedSettings(access, settings, snapshot.binding(), change, notification).thenCompose(committed ->
+                            mirrorManagedSettings(target, access, committed, new Instance(instance, snapshot.values().name()), Set.of(), null));
+                }))
                 .whenComplete((ignored, failure) -> settings.close());
     }
 
@@ -4699,13 +5231,18 @@ public final class DesktopServerHost implements ServerScreenHost {
         ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
         if (access == null || access.owner(ContentService.FEATURE) == ControllerOwner.CLIENT) return null;
         ContentResourceUi ui = controllerResources.get(instance);
+        ResourceForwarding forwarding = pluginForwarding(instance);
+        if (ui != null && ui.forwarding() != forwarding) {
+            ui.close();
+            ui = null;
+        }
         if (ui == null) {
             Instance selected = instance;
             ui = ContentResourceUi.controller(instance, () -> {
                 if (closed || selected.getBackend() == null) throw new SecurityException("Controller Source Is Unavailable");
                 return selected.getBackend().getFeature(ControllerUiAccess.class)
                         .orElseThrow(() -> new SecurityException("Controller Source Is Unavailable"));
-            }, controllerMarketplace(), selected::getVersionId, selected::getServerSoftwareType, pluginForwarding(instance),
+            }, controllerMarketplace(), selected::getVersionId, selected::getServerSoftwareType, forwarding,
                     ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.resources." + instance.getInstanceId()), Rebase.get().getConfigManager(), type -> {
                         ResourceType targetType = type == ResourceType.MOD && selected.shouldInstallModsAsPlugins() ? ResourceType.PLUGIN : type;
                         return new VersionDefaults(selected.getMinecraftVersion(), selected.getProviderLoaderTokens(targetType));
@@ -5049,11 +5586,12 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (target instanceof NewTerminalTargetProvider.Shell shell) return Async.completed(admitShell(shell));
             if (target instanceof String localId) {
                 if (!(Rebase.get() instanceof RemotelyManager manager)) return Async.failed(new IllegalStateException("The Local Controller Is Unavailable"));
-                ControllerProjection projection = manager.controller().projection();
-                try { return Async.completed(admitLocalShell(manager, localId)); }
-                catch (ControllerProjection.Unavailable pending) {
-                    return projection.refresh().thenApply(ignored -> admitLocalShell(manager, localId));
-                }
+                return JvmAsyncBridge.fromFuture(manager.readyLocalProfile()).thenCompose(ignored -> {
+                    try { return Async.completed(admitLocalShell(manager, localId)); }
+                    catch (ControllerProjection.Unavailable pending) {
+                        return manager.controller().projection().refresh().thenApply(value -> admitLocalShell(manager, localId));
+                    }
+                });
             }
             Instance selected = instance(target);
             if (selected == null && target instanceof ServerModels.ClientServerView view) selected = resolve(view);
@@ -5064,7 +5602,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (isLocalInstance(instance)) {
                 return localTerminal(instance).thenApply(server -> admitInstance(instance, chosen.metadata(), server.backend(), server.access(), server));
             }
-            return Async.supplyAsync(instance::getBackend).thenCompose(backend -> {
+            Async<ServerBackend> selectedBackend = isSshInstance(instance) ? readySshServer(instance) : Async.supplyAsync(instance::getBackend);
+            return selectedBackend.thenCompose(backend -> {
                 if (backend == null || closed) return Async.failed(new IllegalStateException("The Server Backend Is Unavailable"));
                 ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
                 Async<Void> ready = access == null ? Async.completed(null) : access.ready("server-execution");
@@ -5085,7 +5624,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         TerminalPartition partition = controllerPartition("local-shell", binding);
         ControllerProjection projection = manager.controller().projection();
         BooleanSupplier current = () -> !closed && Rebase.get() == manager && !manager.controller().profile().removing()
-                && sameTerminalBinding(binding, manager.controller().profile().binding());
+                && binding.sameOwner(manager.controller().profile().binding());
         return admitTerminal(List.of("local-shell", binding.profileId(), id), partition, current, changed -> {
             projection.addChangeListener(changed);
             return () -> projection.removeChangeListener(changed);
@@ -5129,6 +5668,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         SSHManager.ConnectionBinding sshConnection = ssh == null ? null : ssh.captureConnection();
         TerminalFeature terminal = backend.getFeature(TerminalFeature.class).orElse(null);
         if (terminal == null && !isLocalInstance(instance)) throw new UnsupportedOperationException("Terminal Attach Is Unavailable");
+        if (isSshInstance(instance) && (access == null || connectedSshBackend(instance) != backend)) {
+            throw new IllegalStateException("Connect This Server To Its Controller First");
+        }
         String identifier = restudioBridgeInstances.entrySet().stream().filter(entry -> entry.getValue() == instance).map(Map.Entry::getKey).findFirst().orElse("");
         TerminalPartition partition;
         BooleanSupplier selected;
@@ -5153,7 +5695,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             ControllerBinding binding = local == null ? access.binding() : local.binding();
             partition = controllerPartition("controller", binding);
             selected = () -> registeredTerminal(instance, host) && instance.currentBackend() != null
-                    && instance.currentBackend().getFeature(ControllerUiAccess.class).map(value -> sameTerminalBinding(binding, value.binding())).orElse(false);
+                    && instance.currentBackend().getFeature(ControllerUiAccess.class).map(value -> binding.sameOwner(value.binding())).orElse(false);
         } else {
             if (isLocalInstance(instance)) throw new IllegalStateException("The Registered Local Controller Is Unavailable");
             List<String> source = new ArrayList<>(sourceHost == null ? List.of() : sourceHost.identity());
@@ -5204,8 +5746,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private boolean registeredTerminal(Instance instance, RemoteHost host) {
         InstanceManager instances = Rebase.get().getInstanceManager();
-        return host == null ? instances.getInstanceById(instance.getInstanceId()) == instance
-                : findHostById(instances, host.hostId) == host && instances.getRemoteInstancesById(host, instance.getInstanceId()).contains(instance);
+        if (host == null) return instances.getInstanceById(instance.getInstanceId()) == instance;
+        if (findHostById(instances, host.hostId) != host) return false;
+        List<Instance> saved = instances.getRemoteInstancesById(host, instance.getInstanceId());
+        return saved.size() == 1 && saved.getFirst() == instance;
     }
 
     private static boolean currentTerminalSource(BackendConfig config, String type, Map<String, String> saved) {
@@ -5228,13 +5772,6 @@ public final class DesktopServerHost implements ServerScreenHost {
     private static TerminalHost terminalHost(RemoteHost host) {
         return new TerminalHost(Objects.toString(host.hostId, ""), Objects.toString(host.getType(), ""), Objects.toString(host.getIp(), ""),
                 host.getPort(), Objects.toString(host.getUser(), ""), Objects.toString(host.getInstanceRegistryPath(), ""));
-    }
-
-    private static boolean sameTerminalBinding(ControllerBinding expected, ControllerBinding current) {
-        return current != null && expected.scope().serviceId().equals(current.scope().serviceId()) && expected.scope().epoch().equals(current.scope().epoch())
-                && expected.scope().workspaceId().equals(current.scope().workspaceId()) && expected.scope().requestNamespace().equals(current.scope().requestNamespace())
-                && expected.kind() == current.kind() && expected.profileId().equals(current.profileId()) && expected.instanceId().equals(current.instanceId())
-                && expected.association().equals(current.association());
     }
 
     private static TerminalPartition controllerPartition(String composition, ControllerBinding binding) {
@@ -5350,7 +5887,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         SSHManager ssh = host == null ? null : host.getExistingSshManager();
         if (host == null || ssh == null || !"SSH".equalsIgnoreCase(host.getType())) throw new IllegalStateException("SSH Host Is Unavailable");
         SSHManager.ConnectionBinding connection = ssh.captureConnection();
-        TerminalFeature feature = new SshTerminalFeature(ssh, null);
+        TerminalFeature feature = new SshTerminalFeature(ssh);
         return size -> {
             if (!connection.current() || findHostById(Rebase.get().getInstanceManager(), shell.hostId()) != host) throw new SecurityException("The SSH Connection Changed");
             return feature.openSession(size.columns(), size.rows(), null);
@@ -5725,15 +6262,20 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public void addFileSourceChangeListener(Runnable listener) {
+        Rebase.get().getInstanceManager().addCatalogListener(listener);
+    }
+
+    @Override
+    public void removeFileSourceChangeListener(Runnable listener) {
+        Rebase.get().getInstanceManager().removeCatalogListener(listener);
+    }
+
+    @Override
     public void openServerConfiguration(Screen current, ServerModels.ClientServerView server) {
         CollaborationGuestTarget guest = guest(server);
         if (guest != null) { CollaborationSettings.open(current, client, this, guest); return; }
-        Instance instance = resolve(server);
-        if (instance != null && configurationAccess(instance) != ServerSettingsFeature.Access.NONE) {
-            application().setScreen(new ServerConfigurationScreen(current, instance, findHost(instance), client));
-            return;
-        }
-        unavailable(Action.SERVER_CONFIGURATION);
+        openServerConfiguration(current, resolve(server));
     }
 
     @Override
@@ -5748,20 +6290,36 @@ public final class DesktopServerHost implements ServerScreenHost {
         CollaborationGuestTarget guest = guest(server);
         if (guest != null) { CollaborationSettings.open(current, client, this, guest, initialTab, setting); return; }
         Instance instance = resolve(server);
-        if (instance != null) {
-            application().setScreen(new ServerConfigurationScreen(current, instance,
-                    findHost(instance), client, initialTab, diskMiB).focusSetting(setting));
-            return;
-        }
-        unavailable(Action.SERVER_CONFIGURATION);
+        openServerConfiguration(current, instance, () -> new ServerConfigurationScreen(current, instance,
+                findHost(instance), client, initialTab, diskMiB).focusSetting(setting));
     }
 
     public void openServerConfiguration(Screen current, Instance instance) {
-        if (instance == null || configurationAccess(instance) == ServerSettingsFeature.Access.NONE) {
+        if (!isSshInstance(instance) && configurationAccess(instance) == ServerSettingsFeature.Access.NONE) {
             unavailable(Action.SERVER_CONFIGURATION);
             return;
         }
-        application().setScreen(new ServerConfigurationScreen(current, instance, findHost(instance), client));
+        openServerConfiguration(current, instance, () -> new ServerConfigurationScreen(current, instance, findHost(instance), client));
+    }
+
+    private void openServerConfiguration(Screen current, Instance instance, Supplier<Screen> screen) {
+        if (instance == null) {
+            unavailable(Action.SERVER_CONFIGURATION);
+            return;
+        }
+        if (isSshInstance(instance) && connectedSshBackend(instance) == null) {
+            readySshServer(instance).whenComplete((ignored, failure) -> application().execute(() -> {
+                if (closed || current != null && application().getCurrentScreen() != current) return;
+                if (failure != null) {
+                    application().notify("Server Settings Unavailable", NotificationDetails.describe(failure), ReSyncNotificationLevel.WARN, failure);
+                } else if (connectedSshBackend(instance) == null || configurationAccess(instance) == ServerSettingsFeature.Access.NONE) {
+                    unavailable(Action.SERVER_CONFIGURATION);
+                } else application().setScreen(screen.get());
+            }));
+            return;
+        }
+        if (isSshInstance(instance) && configurationAccess(instance) == ServerSettingsFeature.Access.NONE) unavailable(Action.SERVER_CONFIGURATION);
+        else application().setScreen(screen.get());
     }
 
     @Override
@@ -5942,7 +6500,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         Runnable closeDeletedTabs = captureDeletedServerTabs(server);
         Async<Void> deletion = isReStudioTarget(server) ? serverAction(server, "delete")
-                : JvmAsyncBridge.fromFuture(Rebase.get().getInstanceManager().removeInstanceAsync(instance));
+                : removeSavedServer(instance, false);
         deletion.whenComplete((ignored, failure) -> application().execute(() -> {
             if (failure != null) {
                 application().notify("Server Delete Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
@@ -5952,6 +6510,15 @@ public final class DesktopServerHost implements ServerScreenHost {
             application().notify("Delete Server", "Server Deleted", ReSyncNotificationLevel.SUCCESS);
             client.openServerManager(current);
         }));
+    }
+
+    private Async<Void> removeSavedServer(Instance instance, boolean permanent) {
+        InstanceManager instances = Rebase.get().getInstanceManager();
+        if (!isSshInstance(instance)) return JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, permanent));
+        BackendConfig config = instance.getBackendConfig();
+        RemoteHost host = config.credentials == null ? null : findHostById(instances, config.credentials.get("hostId"));
+        if (closed || host == null || !registeredTerminal(instance, host)) return Async.failed(new IllegalStateException("The Saved SSH Host Is Unavailable"));
+        return readySshController(host, null).thenCompose(ignored -> JvmAsyncBridge.fromFuture(instances.removeInstanceAsync(instance, permanent)));
     }
 
     private boolean canMutateStandalone(Instance instance) {
@@ -6167,11 +6734,12 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void createServer(Screen current, ServerScreenHost.HostView remoteHost) {
-        application().setScreen(new ServerConfigurationScreen(current, remoteHost, client, null, null));
+        createServer(current, remoteHost, null, null);
     }
 
     @Override
     public void createServer(Screen current, ServerScreenHost.HostView remoteHost, Object preset, Consumer<Object> creationCallback) {
+        if (remoteHost == null) localTabSelected();
         Object resolvedPreset = preset instanceof String value ? creationPreset(value) : preset;
         application().setScreen(new ServerConfigurationScreen(current, remoteHost, client, resolvedPreset, creationCallback));
     }
@@ -6196,7 +6764,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void importServer(Screen current) {
-        application().setScreen(new ServerConfigurationScreen(current, null, client, null, null));
+        createServer(current, null);
     }
 
     @Override
@@ -6267,7 +6835,20 @@ public final class DesktopServerHost implements ServerScreenHost {
                     selection -> application().setScreen(new ResourcePoolScreen(current, client, selection))));
             return;
         }
-        application().setScreen(JvmResourceMarketplaceAdapter.browser(current, null, ResourceType.MODPACK, true, remoteHost, reStudioContext));
+        ApplicationHost app = application();
+        Runnable open = () -> app.setScreen(JvmResourceMarketplaceAdapter.browser(current, null, ResourceType.MODPACK, true, remoteHost, false));
+        if (remoteHost == null && Rebase.get() instanceof RemotelyManager manager && !manager.controllerConnected()) {
+            ServerManagerScreen serverManager = current instanceof ServerManagerScreen screen ? screen : null;
+            Object tab = serverManager == null ? null : serverManager.tabs().getActiveTab();
+            app.notify("Opening Modpack Browser", "Connecting To The Local Controller", ReSyncNotificationLevel.INFO);
+            manager.readyLocalProfile().whenComplete((ignored, failure) -> app.execute(() -> {
+                if (closed || app.getCurrentScreen() != current || serverManager != null && serverManager.tabs().getActiveTab() != tab) return;
+                if (failure == null) open.run();
+                else app.notify("Modpack Browser Unavailable", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
+            }));
+            return;
+        }
+        open.run();
     }
 
     @Override

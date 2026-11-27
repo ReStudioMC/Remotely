@@ -9,6 +9,7 @@ import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import restudio.rebase.api.unified.InstanceApi;
 import restudio.rebase.api.unified.adapter.UnifiedFileSystemProvider;
 import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.feature.ExecutionControl;
 import restudio.rebase.backend.feature.ResourceUsageFeature;
 import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.backend.impl.ReStudioBackend;
@@ -65,38 +66,44 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
             UnifiedFileSystemProvider provider = new UnifiedFileSystemProvider(InstanceApi.of(instance).files());
             return new DesktopGlyphPreviewAccess(instance, provider, Path.of(path));
         }).whenComplete((access, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (failure != null || access == null || !attached || attachment != generation || view != terminal
-                    || !terminal.current() || instance.currentBackend() != backend || !Objects.equals(instance.getPath(), path)) return;
+            if (access == null) return;
+            if (failure != null || !attached || attachment != generation || view != terminal || !terminal.current()
+                    || instance.currentBackend() != backend || !Objects.equals(instance.getPath(), path)) {
+                access.close();
+                return;
+            }
             applyGlyphs(terminal, access);
         }));
     }
 
-    private void applyGlyphs(ServerTerminal terminal, GlyphPreviewAccess access) {
-        glyphPreviewRenderer = new GlyphPreviewRenderer(access, null, null);
+    private void applyGlyphs(ServerTerminal terminal, DesktopGlyphPreviewAccess access) {
+        if (glyphPreviewAccess != null) glyphPreviewAccess.close();
+        glyphPreviewAccess = access;
+        GlyphPreviewRenderer renderer = access.renderer(null, null);
         terminal.setTextDecoration(new TerminalTextDecoration() {
             @Override
             public Stamp stamp() {
-                return glyphPreviewRenderer.terminalStamp(RemotelyPackContentIntegration.mode());
+                return renderer.terminalStamp(RemotelyPackContentIntegration.mode());
             }
 
             @Override
             public Prepared prepare(String text) {
-                return glyphPreviewRenderer.prepareTerminal(text, RemotelyPackContentIntegration.mode());
+                return renderer.prepareTerminal(text, RemotelyPackContentIntegration.mode());
             }
 
             @Override
             public boolean draw(TerminalTextDecoration.TerminalTextDecorationContext context) {
-                return glyphPreviewRenderer.replaceTerminal(context, RemotelyPackContentIntegration.mode());
+                return renderer.replaceTerminal(context, RemotelyPackContentIntegration.mode());
             }
 
             @Override
             public void afterDraw(TerminalTextDecoration.TerminalTextDecorationOverlayContext context) {
-                glyphPreviewRenderer.drawTerminalOverlay(context);
+                renderer.drawTerminalOverlay(context);
             }
 
             @Override
             public boolean mouseClicked(ReMouseEvent event) {
-                return glyphPreviewRenderer.openHoveredAsset(event.x(), event.y(), event.nativeButton());
+                return renderer.openHoveredAsset(event.x(), event.y(), event.nativeButton());
             }
         });
         terminal.invalidatePaint();
@@ -113,8 +120,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         stateListener = state -> applyState(terminal, state);
         operationListener = operation -> {
             if (!attached || attachment != generation || view != terminal || !terminal.current()) return;
-            if (operation != null && operation.type() == InstanceOperation.Type.INSTALL && !operation.isActive()
-                    && operation.status() != InstanceOperation.Status.SUCCEEDED) {
+            if (operation != null && operation.type() == InstanceOperation.Type.INSTALL && operation.jarDownload()
+                    && operation.status() == InstanceOperation.Status.FAILED) {
                 terminal.setPlatformOperation(new Operation(operation.id(), "Download Needs Attention",
                         operation.error() == null ? operation.message() : operation.error(), "", operation.progress(),
                         new Action("Retry Download", screen -> retryDownload(terminal, operation)), null, true));
@@ -134,7 +141,12 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     private void retryDownload(ServerTerminal terminal, InstanceOperation operation) {
         if (!attached || !terminal.current() || view != terminal || instance.getOperation() != operation) return;
         ServerJarInstallationService.getInstance().installServerJarWithLogger(instance).whenComplete((path, failure) -> {
-            if (failure != null) ScreenManager.getInstance().execute(() -> Notification.error("Download Needs Attention", failure));
+            if (failure != null) ScreenManager.getInstance().execute(() -> {
+                InstanceOperation current = instance.getOperation();
+                if (!attached || !terminal.current() || view != terminal || current == null || current == operation || !current.jarDownload()) {
+                    Notification.error("Server Jar Repair Failed", failure);
+                }
+            });
         });
     }
 
@@ -249,14 +261,27 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     @Override
     public boolean canAttachTerminal(ServerTerminal terminal) {
-        return !isLocal() || localSessionAvailable;
+        if (isLocal()) return localSessionAvailable;
+        if (!controllerSsh()) return true;
+        InstanceState state = instance.getState();
+        return state == InstanceState.STARTING || state == InstanceState.RUNNING;
     }
 
     @Override
     public boolean beforeStartServerProcess(ServerTerminal terminal) {
-        if (!isLocal()) return true;
+        if (!isLocal()) {
+            if (!controllerSsh()) return true;
+            terminal.start();
+            return false;
+        }
         if (!localLaunchAllowed.compareAndSet(true, false)) return false;
         return localServerStartIssued.compareAndSet(false, true);
+    }
+
+    private boolean controllerSsh() {
+        ServerBackend backend = instance.currentBackend();
+        return instance.getBackendConfig() != null && "SSH".equalsIgnoreCase(instance.getBackendConfig().type)
+                && backend != null && backend.getFeature(ExecutionControl.class).isPresent();
     }
 
     @Override

@@ -13,6 +13,7 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReKeyEvent;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
@@ -134,6 +135,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private Supplier<ServerTerminalPlatform.Operation> operationSource = () -> null;
     private Runnable operationRefresh = () -> { };
     private long lastOperationPoll;
+    private volatile boolean maintenanceOwned;
     private ServerTerminalPlatform.Operation shownOperation;
     private final ServerTerminalPlatform.Operation installation = new ServerTerminalPlatform.Operation("installation", "Preparing Server", "Preparing Java And Server Runtime", "", -1, null, null, true);
     private volatile long retainedOutputGeneration;
@@ -269,11 +271,8 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     @Override
     protected void prepareContent(int mouseX, int mouseY) {
-        super.prepareContent(mouseX, mouseY);
         access = platform.access();
-        ServerTerminalPlatform.Operation operation = current() ? operationSource.get() : null;
-        if (operation == null) operation = platformOperation;
-        if (operation == null && operationActive()) operation = installation;
+        ServerTerminalPlatform.Operation operation = currentOperation();
         if (shownOperation != operation) {
             shownOperation = operation;
             invalidatePaint();
@@ -285,6 +284,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             consoleFallbackVisible = fallback;
             invalidatePaint();
         }
+        super.prepareContent(mouseX, mouseY);
         centeredMessage = switch (presentation) {
             case RECONNECTING -> reconnectingMessage;
             case CONNECTING -> connectingMessage;
@@ -311,6 +311,9 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             consoleFallbackButton.setPosition(getX() + (getWidth() - consoleFallbackButton.getWidth()) / 2, consoleFallbackY);
         }
     }
+
+    @Override
+    protected boolean rendersTerminalCaret() { return presentation == Presentation.TERMINAL; }
 
     private Presentation terminalPresentation() {
         if (access != null) return Presentation.ACCESS;
@@ -339,8 +342,18 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     @Override
     public void tick() {
         super.tick();
+        if (!maintenanceOwned) pollMaintenance(System.currentTimeMillis());
+    }
+
+    void ownMaintenance() { maintenanceOwned = true; }
+
+    @Override
+    public boolean updatesWhenHidden() { return !maintenanceOwned; }
+
+    void pollMaintenance(long now) {
         if (!current()) return;
-        long now = System.currentTimeMillis();
+        Presentation previous = terminalPresentation();
+        ServerTerminalPlatform.Access previousAccess = access;
         if (now - lastOperationPoll >= STATUS_POLL_MS) {
             lastOperationPoll = now;
             operationRefresh.run();
@@ -353,7 +366,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             refreshStatus();
         }
         if (reconnecting && now - lastTick >= 1_000) {
-            lastTick = now;
+            lastTick = now - (now - lastTick) % 1_000;
             reconnectCountdown--;
             if (reconnectCountdown <= 0) {
                 reconnecting = false;
@@ -364,6 +377,8 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
                 reconnectingMessage.setMessage("Connection Lost: " + reconnectReason + "\nReconnecting in " + reconnectCountdown + "s");
             }
         }
+        if (maintenanceOwned && (previous != terminalPresentation() || !Objects.equals(previousAccess, access)
+                || !Objects.equals(shownOperation, currentOperation()))) FrameSchedule.request();
     }
 
     @Override
@@ -672,11 +687,13 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         ViewLease requested = lease;
         long generation = requested.observation().generation();
         Async.supplyAsync(() -> requested.observation().status()).thenCompose(value -> value)
-                .whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+                .whenComplete((value, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
                     statusRequestInFlight = false;
                     if (lease != requested || generation != requested.observation().generation() || !current() || failure != null || value == null
                             || requestedStart != lastStartRequested || requestedStop != lastStopRequested) return;
+                    Presentation previous = terminalPresentation();
                     applyStatus(value);
+                    if (previous != terminalPresentation()) FrameSchedule.request();
                 }));
     }
 
@@ -780,6 +797,12 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         return "installing".equals(state);
     }
 
+    private ServerTerminalPlatform.Operation currentOperation() {
+        ServerTerminalPlatform.Operation operation = current() ? operationSource.get() : null;
+        if (operation == null) operation = platformOperation;
+        return operation == null && operationActive() ? installation : operation;
+    }
+
     private boolean shouldShowOperationOverlay() {
         if (shownOperation == null) return false;
         return shownOperation.blocking() || !isTerminalReady() && getHistoryLinesCount() == 0 && getCursorY() <= 4;
@@ -793,7 +816,11 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         }
     }
 
-    void setPlatformOperation(ServerTerminalPlatform.Operation operation) { platformOperation = operation; }
+    void setPlatformOperation(ServerTerminalPlatform.Operation operation) {
+        if (Objects.equals(platformOperation, operation)) return;
+        platformOperation = operation;
+        if (maintenanceOwned) FrameSchedule.request();
+    }
 
     public void setOperationSource(Supplier<ServerTerminalPlatform.Operation> source, Runnable refresh) {
         operationSource = Objects.requireNonNull(source);
@@ -810,7 +837,9 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         if (!platform.followsServerState()) return;
         if (value == null || value.isBlank()) return;
         String normalized = value.trim().toLowerCase(Locale.ROOT);
+        boolean changed = !normalized.equals(state);
         state = normalized;
+        if (maintenanceOwned && changed) FrameSchedule.request();
         if ("running".equals(normalized) || "starting".equals(normalized)) {
             desiredPower = DesiredPower.RUNNING;
             explicitDisconnect = false;
