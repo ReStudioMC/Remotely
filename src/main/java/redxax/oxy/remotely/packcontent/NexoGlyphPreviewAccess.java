@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.packcontent;
 
+import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rescreen.platform.Async;
@@ -9,6 +10,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -22,6 +24,7 @@ public final class NexoGlyphPreviewAccess implements GlyphPreviewAccess {
     private final Runtime runtime;
     private final Clock clock;
     private Async<Void> activeRefresh;
+    private boolean activeExplicit;
     private long refreshedAt;
     private long generation = 1L;
     private boolean closed;
@@ -31,7 +34,7 @@ public final class NexoGlyphPreviewAccess implements GlyphPreviewAccess {
     }
 
     NexoGlyphPreviewAccess(RemoteFileSystemProvider files, RemotePath workspaceRoot, Runtime runtime, Clock clock) {
-        this(new RemoteFiles(files), workspaceRoot, runtime, clock);
+        this(new RemoteFiles(files, null), workspaceRoot, runtime, clock);
     }
 
     NexoGlyphPreviewAccess(NexoGlyphLoader.Files files, RemotePath workspaceRoot, Runtime runtime, Clock clock) {
@@ -42,31 +45,46 @@ public final class NexoGlyphPreviewAccess implements GlyphPreviewAccess {
     }
 
     @Override
-    public synchronized Async<Void> refresh() {
+    public Async<Void> refresh() {
+        return refresh(false);
+    }
+
+    synchronized Async<Void> refresh(boolean explicit) {
         if (closed) return Async.completed(null);
-        if (activeRefresh != null) return activeRefresh;
+        if (activeRefresh != null) {
+            return explicit && !activeExplicit ? activeRefresh.exceptionally(failure -> null).thenCompose(ignored -> refresh(true)) : activeRefresh;
+        }
         long now = clock.millis();
-        if (refreshedAt > 0 && now - refreshedAt < REFRESH_INTERVAL_MS) return Async.completed(null);
+        if (!explicit && refreshedAt > 0 && now - refreshedAt < REFRESH_INTERVAL_MS) return Async.completed(null);
         long refreshGeneration = generation;
         Async<Void> pending = Async.pending();
         activeRefresh = pending;
-        NexoGlyphLoader.load(files, workspaceRoot)
-                .whenComplete((result, failure) -> finishRefresh(pending, refreshGeneration, result, failure));
+        activeExplicit = explicit;
+        boolean trackVersions = runtime != null && runtime.tracksAssetVersions();
+        Map<String, String> versions = trackVersions ? BrowserSafeState.map() : Map.of();
+        NexoGlyphLoader.Files source = trackVersions && files instanceof RemoteFiles remote
+                ? new RemoteFiles(remote.provider(), versions) : files;
+        NexoGlyphLoader.load(source, workspaceRoot)
+                .whenComplete((result, failure) -> finishRefresh(pending, refreshGeneration, explicit, versions, result, failure));
         return pending;
     }
 
     public synchronized void close() {
+        if (closed) return;
         closed = true;
         generation++;
         catalog.clear();
         if (runtime != null) runtime.close();
     }
 
-    private synchronized void finishRefresh(Async<Void> pending, long refreshGeneration,
+    private synchronized void finishRefresh(Async<Void> pending, long refreshGeneration, boolean explicit, Map<String, String> versions,
                                             NexoGlyphLoader.Result result, Throwable failure) {
         activeRefresh = null;
+        activeExplicit = false;
         if (failure == null && !closed && generation == refreshGeneration) {
-            catalog.replace(mergeFailedSources(result));
+            Map<String, GlyphDefinition> next = mergeFailedSources(result);
+            if (runtime != null) runtime.catalogCommitted(next, versions, explicit);
+            catalog.replace(next);
             refreshedAt = clock.millis();
             pending.complete(null);
         } else if (failure == null || closed || generation != refreshGeneration) {
@@ -175,16 +193,39 @@ public final class NexoGlyphPreviewAccess implements GlyphPreviewAccess {
 
         boolean openAsset(RemotePath path);
 
+        default boolean tracksAssetVersions() {
+            return false;
+        }
+
+        default void catalogCommitted(Map<String, GlyphDefinition> glyphs, Map<String, String> versions, boolean explicit) {
+        }
+
         default void close() {
         }
     }
 
-    private record RemoteFiles(RemoteFileSystemProvider provider) implements NexoGlyphLoader.Files {
+    private record RemoteFiles(RemoteFileSystemProvider provider, Map<String, String> versions) implements NexoGlyphLoader.Files {
         @Override
         public Async<List<NexoGlyphLoader.Entry>> list(RemotePath path) {
             return provider.ls(path).thenApply(entries -> entries == null ? List.of() : entries.stream()
-                    .map(entry -> new NexoGlyphLoader.Entry(entry.path, entry.isDirectory))
+                    .map(entry -> {
+                        if (versions != null && !entry.isDirectory) trackVersion(entry);
+                        return new NexoGlyphLoader.Entry(entry.path, entry.isDirectory);
+                    })
                     .toList());
+        }
+
+        private void trackVersion(RemoteFileSystemProvider.FileEntry entry) {
+            String name = entry.path.fileName().toLowerCase(Locale.ROOT);
+            if (!name.endsWith(".gif") && !name.endsWith(".png")) return;
+            String sha1 = entry.metadata.get("sha1");
+            String murmur2 = entry.metadata.get("murmur2");
+            String modified = entry.metadata.get("modifiedEpoch");
+            String size = entry.metadata.get("sizeBytes");
+            String version = sha1 != null && !sha1.isBlank() ? "sha1:" + sha1
+                    : murmur2 != null && !murmur2.isBlank() ? "murmur2:" + murmur2
+                    : modified != null && size != null ? "file:" + modified + ":" + size : null;
+            if (version != null) versions.put(entry.path.asString().replace('\\', '/'), version);
         }
 
         @Override

@@ -71,7 +71,10 @@ public class PackContentRegistry {
         }
         return refresh.thenRun(() -> {
             session.refreshedAt = System.currentTimeMillis();
-            sessions.put(key, session);
+            ProviderSession previous = sessions.put(key, session);
+            if (previous != null) previous.close();
+        }).whenComplete((ignored, failure) -> {
+            if (failure != null) session.close();
         });
     }
 
@@ -138,7 +141,8 @@ public class PackContentRegistry {
                 continue;
             }
             Integer previewIndex = index != null ? index : previewGlyph.index();
-            List<GlyphPreviewFrame> frames = framesFor(session.contexts.get(provider.id()), provider, previewGlyph, previewIndex);
+            PackContentContext context = session.contexts.get(provider.id());
+            List<GlyphPreviewFrame> frames = previewFrames(context, provider, previewGlyph, previewIndex);
             if (!frames.isEmpty() || previewGlyph.assetRef() != null && previewGlyph.assetRef().resolvedPath() != null) {
                 GlyphTagMatch match = new GlyphTagMatch(provider.id(), glyphId, 0, glyphId.length(), previewIndex, previewIndex, 0);
                 return Optional.of(new ResolvedGlyphPreview(provider.displayName(), previewGlyph, match, frames));
@@ -172,9 +176,14 @@ public class PackContentRegistry {
         PackContentProvider selected = provider;
         PackContentContext context = session.contexts.get(provider.id());
         return AsyncTools.supply(TaskSchedulers.current(), () -> {
+            GlyphDefinition current = selected.capability(GlyphContentProvider.class)
+                    .map(capability -> capability.glyphs().get(glyph.id())).orElse(null);
+            if (current == null) return null;
+            GlyphDefinition preview = materialized(selected, current);
+            if (preview == null) return null;
             List<GlyphPreviewFrame> frames = selected instanceof NexoContentProvider nexo
-                    ? nexo.framesFor(context, glyph, index == null ? glyph.index() : index, true)
-                    : glyph.frames();
+                    ? nexo.framesFor(context, preview, index == null ? preview.index() : index, true)
+                    : preview.frames();
             return frames.isEmpty() ? null : frames.getFirst();
         });
     }
@@ -193,7 +202,7 @@ public class PackContentRegistry {
 
     public List<PackContentDiagnostic> diagnostics() {
         List<PackContentDiagnostic> result = new ArrayList<>();
-        for (ProviderSession session : sessions.values()) {
+        for (ProviderSession session : sessionsSnapshot().values()) {
             for (PackContentProvider provider : session.providers.values()) {
                 result.addAll(provider.diagnostics());
             }
@@ -203,7 +212,7 @@ public class PackContentRegistry {
 
     public List<ProviderStatus> statuses() {
         List<ProviderStatus> result = new ArrayList<>();
-        for (Map.Entry<String, ProviderSession> entry : sessions.entrySet()) {
+        for (Map.Entry<String, ProviderSession> entry : sessionsSnapshot().entrySet()) {
             ProviderSession session = entry.getValue();
             String workspaceName = workspaceName(session.baseContext);
             Path workspaceRoot = session.baseContext.workspaceRoot();
@@ -213,7 +222,8 @@ public class PackContentRegistry {
             }
             for (PackContentProvider provider : session.providers.values()) {
                 int glyphs = provider.capability(GlyphContentProvider.class).map(capability -> capability.glyphs().size()).orElse(0);
-                int frames = provider.capability(GlyphContentProvider.class).map(capability -> capability.glyphs().values().stream().mapToInt(glyph -> glyph.frames().size()).sum()).orElse(0);
+                int frames = provider instanceof NexoContentProvider nexo ? nexo.statusFrames()
+                        : provider.capability(GlyphContentProvider.class).map(capability -> capability.glyphs().values().stream().mapToInt(glyph -> glyph.frames().size()).sum()).orElse(0);
                 PackContentContext context = session.contexts.get(provider.id());
                 Path root = context != null ? context.providerRoot() : null;
                 result.add(new ProviderStatus(entry.getKey(), workspaceName, provider.displayName(), workspaceRoot, root, glyphs, frames, provider.diagnostics().size(), session.refreshedAt));
@@ -225,14 +235,15 @@ public class PackContentRegistry {
 
     public List<PackAssetOption> assetOptions(String providerId) {
         List<PackAssetOption> result = new ArrayList<>();
-        for (ProviderSession session : sessions.values()) {
+        for (ProviderSession session : sessionsSnapshot().values()) {
             for (PackContentProvider provider : session.providers.values()) {
                 if (providerId != null && !providerId.isBlank() && !provider.id().equalsIgnoreCase(providerId)) {
                     continue;
                 }
                 provider.capability(GlyphContentProvider.class).ifPresent(capability -> {
                     for (GlyphDefinition glyph : capability.glyphs().values()) {
-                        Identifier image = glyph.frames().isEmpty() ? null : glyph.frames().getFirst().image();
+                        List<GlyphPreviewFrame> frames = glyph.isGif() ? previewFrames(session.contexts.get(provider.id()), provider, glyph, glyph.index()) : glyph.frames();
+                        Identifier image = frames.isEmpty() ? null : frames.getFirst().image();
                         String texture = glyph.assetRef() != null ? glyph.assetRef().value() : "";
                         result.add(new PackAssetOption(provider.id(), provider.displayName(), glyph.id(), texture, image));
                     }
@@ -292,6 +303,19 @@ public class PackContentRegistry {
         return glyph.frames();
     }
 
+    private List<GlyphPreviewFrame> previewFrames(PackContentContext context, PackContentProvider provider, GlyphDefinition glyph, Integer index) {
+        if (glyph.isGif() && provider instanceof NexoContentProvider nexo && context != null && !nexo.isRemoteProvider(context.fileSystem())) {
+            return nexo.framesFor(context, glyph, index, true);
+        }
+        return framesFor(context, provider, glyph, index);
+    }
+
+    private Map<String, ProviderSession> sessionsSnapshot() {
+        synchronized (sessions) {
+            return Map.copyOf(sessions);
+        }
+    }
+
     private GlyphDefinition materialized(PackContentProvider provider, GlyphDefinition glyph) {
         return provider instanceof NexoContentProvider nexo ? nexo.materialized(glyph) : glyph;
     }
@@ -313,6 +337,12 @@ public class PackContentRegistry {
 
         ProviderSession(PackContentContext baseContext) {
             this.baseContext = baseContext;
+        }
+
+        void close() {
+            for (PackContentProvider provider : providers.values()) {
+                if (provider instanceof NexoContentProvider nexo) nexo.close();
+            }
         }
     }
 

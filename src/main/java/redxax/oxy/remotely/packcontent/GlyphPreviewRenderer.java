@@ -18,14 +18,13 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -54,10 +53,11 @@ public class GlyphPreviewRenderer {
     private final String filePath;
     private final String language;
     private final Clock clock;
+    private final BiFunction<GlyphDefinition, Integer, List<GlyphPreviewFrame>> frameLookup;
     private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue(false);
-    private final Map<String, GlyphPreviewAccess.Image> loadedImages = new HashMap<>();
-    private final Set<String> loadingImages = new HashSet<>();
-    private final Set<String> failedImages = new HashSet<>();
+    private final Map<String, GlyphPreviewAccess.Image> loadedImages = BrowserSafeState.map();
+    private final Set<String> loadingImages = BrowserSafeState.set();
+    private final Set<String> failedImages = BrowserSafeState.set();
     private final Map<String, Boolean> absentTerminalGlyphs = new LinkedHashMap<>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
@@ -77,10 +77,20 @@ public class GlyphPreviewRenderer {
     }
 
     public GlyphPreviewRenderer(GlyphPreviewAccess access, String filePath, String language, Clock clock) {
+        this(access, filePath, language, clock, null);
+    }
+
+    GlyphPreviewRenderer(GlyphPreviewAccess access, String filePath, String language, BiFunction<GlyphDefinition, Integer, List<GlyphPreviewFrame>> frameLookup) {
+        this(access, filePath, language, Clock.system(), frameLookup);
+    }
+
+    private GlyphPreviewRenderer(GlyphPreviewAccess access, String filePath, String language, Clock clock,
+                                 BiFunction<GlyphDefinition, Integer, List<GlyphPreviewFrame>> frameLookup) {
         this.access = access;
         this.filePath = filePath;
         this.language = language;
         this.clock = clock;
+        this.frameLookup = frameLookup;
     }
 
     public void drawEditor(TextLineDecoration.TextLineDecorationContext context, GlyphPreviewMode mode) {
@@ -396,7 +406,9 @@ public class GlyphPreviewRenderer {
         GlyphAssetRef ref = glyph == null ? null : glyph.assetRef();
         String assetKey = ref == null ? "" : ref.logicalPath();
         if (assetKey.isBlank()) return null;
-        String key = assetKey + "|" + (preview.match().indexStart() == null ? "all" : preview.match().indexStart());
+        Integer index = preview.match().indexStart();
+        String assetVariant = frameLookup != null && !ref.gif() ? glyph.id() + "|" + assetKey : assetKey;
+        String key = assetVariant + "|" + (index == null || frameLookup != null && ref.gif() ? "all" : index);
         GlyphPreviewAccess.Image loaded = loadedImages.get(key);
         if (loaded != null) {
             var size = ScreenManager.getInstance().imageAssets().imageSize(loaded.id());
@@ -408,33 +420,34 @@ public class GlyphPreviewRenderer {
             return new GlyphPreviewAccess.Image(loaded.id(), width, height, loaded.rows(), loaded.columns(), loaded.index());
         }
         if (!failedImages.contains(key) && loadingImages.add(key)) {
-            access.loadImage(glyph, preview.match().indexStart()).whenComplete((image, error) -> {
+            access.loadImage(glyph, index).whenComplete((image, error) -> {
+                if (error != null || image == null) failedImages.add(key);
+                else if (frameLookup == null) loadedImages.put(key, image);
                 loadingImages.remove(key);
-                if (error == null && image != null) loadedImages.put(key, image);
-                else failedImages.add(key);
             });
         }
         return null;
     }
 
     private GlyphPreviewAccess.Image currentFramePreview(GlyphPreviewAccess.Preview preview) {
-        if (preview == null || preview.frames().isEmpty()) {
-            return null;
-        }
-        int total = preview.frames().stream().mapToInt(frame -> Math.max(20, frame.delayMs())).sum();
+        if (preview == null) return null;
+        List<GlyphPreviewFrame> frames = frameLookup == null ? preview.frames() : frameLookup.apply(preview.glyph(), preview.match().indexStart());
+        if (frames.isEmpty()) return null;
+        int total = 0;
+        for (GlyphPreviewFrame frame : frames) total += Math.max(20, frame.delayMs());
         if (total <= 0) {
-            GlyphPreviewFrame frame = preview.frames().getFirst();
+            GlyphPreviewFrame frame = frames.getFirst();
             return frame == null || frame.image() == null ? null : new GlyphPreviewAccess.Image(frame.image(), frame.width(), frame.height());
         }
         int cursor = (int) (clock.millis() % total);
         int elapsed = 0;
-        for (GlyphPreviewFrame frame : preview.frames()) {
+        for (GlyphPreviewFrame frame : frames) {
             elapsed += Math.max(20, frame.delayMs());
             if (cursor < elapsed) {
                 return frame == null || frame.image() == null ? null : new GlyphPreviewAccess.Image(frame.image(), frame.width(), frame.height());
             }
         }
-        GlyphPreviewFrame frame = preview.frames().getLast();
+        GlyphPreviewFrame frame = frames.getLast();
         return frame == null || frame.image() == null ? null : new GlyphPreviewAccess.Image(frame.image(), frame.width(), frame.height());
     }
 

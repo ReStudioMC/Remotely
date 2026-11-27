@@ -100,8 +100,9 @@ public final class RemotelyPackContentIntegration {
         Path workspaceRoot = Path.of(binding.workspaceRoot().asString()).normalize();
         Path filePath = resolveEditorPath(workspaceRoot, binding.filePath() == null ? null : binding.filePath().asString());
         Path contentRoot = contentRootFor(workspaceRoot, filePath);
-        GlyphPreviewRenderer renderer = new GlyphPreviewRenderer(new DesktopGlyphPreviewAccess(instance, provider, contentRoot),
-                filePath == null ? null : filePath.toString(), binding.language());
+        DesktopGlyphPreviewAccess access = new DesktopGlyphPreviewAccess(instance, provider, contentRoot);
+        binding.cleanup().accept(access);
+        GlyphPreviewRenderer renderer = access.renderer(filePath == null ? null : filePath.toString(), binding.language());
         TextLineDecoration glyphs = new TextLineDecoration() {
             @Override
             public void draw(TextLineDecorationContext context) {

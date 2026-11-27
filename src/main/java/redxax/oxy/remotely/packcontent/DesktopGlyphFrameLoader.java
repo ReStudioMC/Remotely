@@ -2,13 +2,13 @@ package redxax.oxy.remotely.packcontent;
 
 import org.w3c.dom.NamedNodeMap;
 import org.w3c.dom.Node;
+import restudio.rescreen.util.ResourceManager;
 
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.metadata.IIOMetadata;
 import javax.imageio.stream.ImageInputStream;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,10 +24,23 @@ final class DesktopGlyphFrameLoader {
     }
 
     List<GlyphPreviewFrame> load(GlyphAssetRef asset, int rows, int columns, Integer requestedIndex) throws Exception {
+        return register(decode(asset, rows, columns, requestedIndex));
+    }
+
+    List<Frame> decode(GlyphAssetRef asset, int rows, int columns, Integer requestedIndex) throws Exception {
+        return decode(asset, rows, columns, requestedIndex, null);
+    }
+
+    List<Frame> decode(GlyphAssetRef asset, int rows, int columns, Integer requestedIndex, PackContentAssetCache.FreshAsset fresh) throws Exception {
         if (asset == null || asset.resolvedPath() == null) return List.of();
-        Path local = PackContentAssetCache.get().localPath(context, Path.of(asset.resolvedPath()));
+        Path path = Path.of(asset.resolvedPath());
+        if (fresh != null) return fresh.read(context, path, local -> decodeLocal(local, asset.gif(), rows, columns, requestedIndex));
+        return decodeLocal(PackContentAssetCache.get().localPath(context, path), asset.gif(), rows, columns, requestedIndex);
+    }
+
+    List<Frame> decodeLocal(Path local, boolean gif, int rows, int columns, Integer requestedIndex) throws Exception {
         if (local == null || !Files.exists(local)) return List.of();
-        if (asset.gif()) return readGifFrames(local);
+        if (gif) return readGifFrames(local);
         BufferedImage image = ImageIO.read(local.toFile());
         if (image == null) return List.of();
         if (rows > 1 || columns > 1) {
@@ -44,27 +57,45 @@ final class DesktopGlyphFrameLoader {
         return frameList(image, 100);
     }
 
-    private List<GlyphPreviewFrame> readGifFrames(Path path) throws IOException {
-        byte[] bytes = Files.readAllBytes(path);
-        try (ImageInputStream stream = ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
-            Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("gif");
-            if (!readers.hasNext()) return frameList(ImageIO.read(new ByteArrayInputStream(bytes)), 100);
-            ImageReader reader = readers.next();
-            reader.setInput(stream);
-            int count = reader.getNumImages(true);
-            List<GlyphPreviewFrame> frames = new ArrayList<>();
-            for (int index = 0; index < count; index++) {
-                GlyphPreviewFrame frame = DesktopGlyphPreviewFrame.of(reader.read(index), gifDelay(reader.getImageMetadata(index)));
-                if (frame != null) frames.add(frame);
-            }
-            reader.dispose();
-            return frames;
+    static List<GlyphPreviewFrame> register(List<Frame> decoded) {
+        if (decoded.isEmpty()) return List.of();
+        List<GlyphPreviewFrame> frames = new ArrayList<>(decoded.size());
+        try {
+            for (Frame frame : decoded) frames.add(DesktopGlyphPreviewFrame.of(frame.image(), frame.delayMs()));
+            return List.copyOf(frames);
+        } catch (RuntimeException | Error failure) {
+            release(frames);
+            throw failure;
         }
     }
 
-    private List<GlyphPreviewFrame> frameList(BufferedImage image, int delayMs) {
-        GlyphPreviewFrame frame = DesktopGlyphPreviewFrame.of(image, delayMs);
-        return frame == null ? List.of() : List.of(frame);
+    static void release(List<GlyphPreviewFrame> frames) {
+        ResourceManager assets = ResourceManager.getInstance();
+        for (GlyphPreviewFrame frame : frames) assets.releaseImage(frame.image());
+    }
+
+    private List<Frame> readGifFrames(Path path) throws IOException {
+        try (ImageInputStream stream = ImageIO.createImageInputStream(path.toFile())) {
+            Iterator<ImageReader> readers = ImageIO.getImageReadersByFormatName("gif");
+            if (!readers.hasNext()) return frameList(ImageIO.read(path.toFile()), 100);
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(stream);
+                int count = reader.getNumImages(true);
+                List<Frame> frames = new ArrayList<>(count);
+                for (int index = 0; index < count; index++) {
+                    BufferedImage frame = reader.read(index);
+                    if (frame != null) frames.add(new Frame(frame, gifDelay(reader.getImageMetadata(index))));
+                }
+                return frames;
+            } finally {
+                reader.dispose();
+            }
+        }
+    }
+
+    private List<Frame> frameList(BufferedImage image, int delayMs) {
+        return image == null ? List.of() : List.of(new Frame(image, delayMs));
     }
 
     private int gifDelay(IIOMetadata metadata) {
@@ -89,5 +120,8 @@ final class DesktopGlyphFrameLoader {
             if (found != null) return found;
         }
         return null;
+    }
+
+    record Frame(BufferedImage image, int delayMs) {
     }
 }

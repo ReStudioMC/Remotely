@@ -5,6 +5,7 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import restudio.rebase.backend.FileSystemProvider;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +14,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 public final class PackContentAssetCache {
     private static final PackContentAssetCache INSTANCE = new PackContentAssetCache();
@@ -44,16 +46,8 @@ public final class PackContentAssetCache {
         if (!Files.exists(target)) {
             Path tempDir = Files.createTempDirectory(cacheRoot, "download-");
             try {
-                context.fileSystem().download(List.of(path), tempDir).join();
-                Path downloaded = tempDir.resolve(path.getFileName().toString());
-                if (!Files.exists(downloaded)) {
-                    try (var files = Files.list(tempDir)) {
-                        downloaded = files.filter(Files::isRegularFile).findFirst().orElse(downloaded);
-                    }
-                }
-                if (!Files.exists(downloaded)) {
-                    return null;
-                }
+                Path downloaded = download(context, path, tempDir);
+                if (downloaded == null) return null;
                 Files.move(downloaded, target, StandardCopyOption.REPLACE_EXISTING);
             } finally {
                 deleteQuietly(tempDir);
@@ -61,6 +55,78 @@ public final class PackContentAssetCache {
         }
         localPaths.put(key, target);
         return target;
+    }
+
+    private Path download(PackContentContext context, Path path, Path directory) throws Exception {
+        context.fileSystem().download(List.of(path), directory).join();
+        Path downloaded = directory.resolve(path.getFileName().toString());
+        if (Files.exists(downloaded)) return downloaded;
+        try (var files = Files.list(directory)) {
+            return files.filter(Files::isRegularFile).findFirst().orElse(null);
+        }
+    }
+
+    FreshAsset freshAsset(FileSystemProvider provider) {
+        return isLocalProvider(provider) ? null : new FreshAsset();
+    }
+
+    final class FreshAsset implements AutoCloseable {
+        private CompletableFuture<Path> download;
+        private Path directory;
+        private int readers;
+        private boolean closed;
+
+        <T> T read(PackContentContext context, Path path, AssetReader<T> reader) throws Exception {
+            CompletableFuture<Path> pending;
+            boolean start;
+            synchronized (this) {
+                if (closed) return reader.read(null);
+                start = download == null;
+                if (start) download = new CompletableFuture<>();
+                pending = download;
+                readers++;
+            }
+            try {
+                if (start) fetch(context, path, pending);
+                return reader.read(pending.join());
+            } finally {
+                synchronized (this) {
+                    readers--;
+                    if (closed && readers == 0) deleteQuietly(directory);
+                }
+            }
+        }
+
+        private void fetch(PackContentContext context, Path path, CompletableFuture<Path> pending) {
+            Path temp = null;
+            try {
+                Files.createDirectories(cacheRoot);
+                temp = Files.createTempDirectory(cacheRoot, "refresh-");
+                Path downloaded = PackContentAssetCache.this.download(context, path, temp);
+                if (downloaded == null) throw new IOException("Asset Download Is Missing");
+                synchronized (this) {
+                    directory = temp;
+                }
+                pending.complete(downloaded);
+            } catch (Throwable failure) {
+                deleteQuietly(temp);
+                synchronized (this) {
+                    download = null;
+                }
+                pending.completeExceptionally(failure);
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            closed = true;
+            if (readers == 0) deleteQuietly(directory);
+        }
+    }
+
+    @FunctionalInterface
+    interface AssetReader<T> {
+        T read(Path path) throws Exception;
     }
 
     private String version(FileSystemProvider provider, Path path) {
