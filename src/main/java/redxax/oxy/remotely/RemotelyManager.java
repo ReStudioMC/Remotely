@@ -39,6 +39,7 @@ import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.util.ssh.SSHManager;
 import java.util.function.Consumer;
 import redxax.oxy.remotely.servers.DesktopControllerOwners;
+import redxax.oxy.remotely.servers.sync.DesktopServerContentSyncService;
 import restudio.rebase.preset.OptionsPresetManager;
 import restudio.rebase.preset.ResourceListManager;
 import restudio.rebase.resource.InstanceResourceManager;
@@ -50,6 +51,7 @@ import restudio.rebase.resource.provider.*;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.twin.ServerTwinManager;
 import restudio.rebase.util.PlaytimeManager;
+import restudio.rebase.util.FileTransferProgress;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.instance.loaders.ModLoaderVersion;
 import restudio.rebase.minecraft.GameVersion;
@@ -57,7 +59,11 @@ import restudio.rebase.launcher.ControllerClientLaunches;
 import restudio.rebase.launcher.ClientLoaderQuery;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerCall;
+import restudio.rebase.controller.ControllerRecovery;
 import restudio.rebase.controller.ControllerRequest;
+import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.controller.ControllerWorkspace;
+import restudio.rebase.process.ControllerLocalInstall;
 import restudio.rebase.util.UserDataPaths;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -68,6 +74,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.function.Function;
+import java.util.function.BiConsumer;
 import restudio.rebase.backend.BackendFactory;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.controller.ControllerProjection;
@@ -88,6 +95,7 @@ import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -98,12 +106,14 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final InstanceManager instanceManager;
     private final RemotelyConfigManager configManager;
+    private final Path applicationDir;
     private final BackupManager backupManager;
     private final AccountManager accountManager;
     private final CacheManager cacheManager;
@@ -111,23 +121,25 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final DesktopControllerSession controller;
     private final DesktopContentPacks contentPacks;
     private final DesktopControllerOwners controllerOwners = new DesktopControllerOwners();
-    private record SshOwner(SSHManager.ConnectionBinding binding, DesktopSshController controller) { }
+    private record SshOwner(RemoteHost host, SSHManager.ConnectionBinding binding, DesktopSshController controller, SshMigration migration) { }
     private final Map<String, SshOwner> sshControllers = new HashMap<>();
+    private final Map<DesktopSshController, SshSetup> sshSetups = new IdentityHashMap<>();
     private final Runnable controllerInstances = this::enrollLocalServers;
     private final AtomicBoolean controllerChangePending = new AtomicBoolean();
     private final Runnable controllerChanges = this::controllerProjectionChanged;
     private volatile boolean controllerStarted;
     private CompletableFuture<Void> controllerStartup;
-    private JavaManager.LocalRoute javaInventoryOwner;
-    private CompletableFuture<Void> javaInventoryRefresh;
     private CompletableFuture<Void> controllerConnection;
     private CompletableFuture<Void> controllerInventory;
+    private JavaManager.LocalRoute javaInventoryOwner;
+    private CompletableFuture<Void> javaInventoryRefresh;
     private ControllerBinding controllerProfile;
     private long controllerGeneration;
     private long controllerUsableStart;
     private boolean controllerUsablePublished;
     private boolean controllerBackupsStarted;
     private Consumer<CompletableFuture<Void>> controllerObserver;
+    private boolean controllerStartupChecked;
     private boolean controllerRetryPending;
     private long controllerRetryDelay;
     private boolean servicesClosed;
@@ -187,7 +199,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     private RemotelyManager(Bootstrap bootstrap) {
         StartupTiming.mark("remotely.manager.begin");
-        Path applicationDir = bootstrap.applicationDir();
+        applicationDir = bootstrap.applicationDir();
         this.configManager = bootstrap.configManager();
 
         this.instanceManager = InstanceManager.getInstance();
@@ -630,6 +642,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             if (instanceManager != null) instanceManager.removeChangeListener(controllerInstances);
             if (controller != null) controller.projection().removeChangeListener(controllerChanges);
         }));
+        CompletableFuture<Void> contentSync = step(closes, "content-sync", () -> CompletableFuture.runAsync(DesktopServerContentSyncService::closeIfInitialized));
         CompletableFuture<Void> dependencies;
         Map<String, SshOwner> remotes;
         synchronized (this) {
@@ -650,7 +663,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         CompletableFuture<Void> remoteClosed = all(remoteCloses);
         CompletableFuture<Void> local = step(closes, "controller", () -> all(List.of(dependencies, backups, accounts, remoteClosed, drains.get("controller")))
                 .thenCompose(ignored -> controller == null ? CompletableFuture.completedFuture(null) : controller.closeAsync()));
-        all(List.of(drained, listener, backups, accountsDrained, accounts, remoteClosed, local)).whenComplete((ignored, failure) -> {
+        all(List.of(drained, listener, contentSync, backups, accountsDrained, accounts, remoteClosed, local)).whenComplete((ignored, failure) -> {
             if (failure == null) synchronized (this) { servicesClosed = true; }
             finish(attempt, failure);
         });
@@ -872,17 +885,289 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     public ContentPacks contentPacks() { return contentPacks.packs(); }
     public DesktopControllerOwners controllerOwners() { return controllerOwners; }
+
+    public synchronized CompletableFuture<DesktopSshController> readySshController(RemoteHost host, boolean update,
+            Supplier<CompletableFuture<Boolean>> confirmUpdate, BiConsumer<String, Integer> progress,
+            Consumer<List<DesktopSshController.EnrollmentIssue>> enrollmentIssues) {
+        try {
+            requireSshHost(host);
+            DesktopSshController selected = sshController(host, ignored -> { });
+            SshOwner owner = sshControllers.get(host.hostId);
+            if (enrollmentIssues != null) owner.migration().report = enrollmentIssues;
+            SshSetup pending = sshSetups.get(selected);
+            if (pending != null && (!update || pending.update)) return pending.observe(progress);
+            if (!update && selected.ready()) {
+                migrateSshServers(owner);
+                return CompletableFuture.completedFuture(selected);
+            }
+
+            SshSetup setup = new SshSetup(update);
+            sshSetups.put(selected, setup);
+            CompletableFuture<DesktopSshController> result = setup.observe(progress);
+            Supplier<CompletableFuture<RemotePath>> profileFolder = () -> {
+                setup.stage("Enrolling SSH Controller");
+                return prepareSshServerFolder(host, owner);
+            };
+            CompletableFuture<Void> currentSetup = pending == null ? CompletableFuture.completedFuture(null)
+                    : pending.result.handle((ready, failure) -> null);
+            CompletableFuture<Void> migration = owner.migration().work;
+            CompletableFuture<Void> connecting = update
+                    ? (migration == null ? currentSetup : CompletableFuture.allOf(currentSetup, migration)).thenComposeAsync(ignored -> {
+                        synchronized (this) {
+                            if (!currentSshMigration(owner) || sshSetups.get(selected) != setup) {
+                                return CompletableFuture.failedFuture(new IllegalStateException("The SSH Connection Changed Before Updating The Controller"));
+                            }
+                        }
+                        return activateSshController(selected, confirmUpdate, setup, profileFolder);
+                    })
+                    : selected.connectProfile(null, Map.of(), Instant.now().plusSeconds(300)).exceptionallyCompose(failure -> {
+                    Throwable cause = controllerSetupCause(failure);
+                    if (cause instanceof SshControllerInstaller.ControllerAbsent) return activateSshController(selected, confirmUpdate, setup, profileFolder);
+                    if (cause instanceof DesktopSshController.ProfileRequired) {
+                        return profileFolder.get().thenCompose(root -> selected.connectProfile(root, Map.of(), Instant.now().plusSeconds(300)));
+                    }
+                    return CompletableFuture.failedFuture(cause);
+                });
+            connecting.thenApply(ignored -> {
+                        synchronized (this) {
+                            if (!currentSshMigration(owner) || !selected.ready()) throw new IllegalStateException("The SSH Controller Is Unavailable");
+                        }
+                        return selected;
+                    }).whenComplete((ready, failure) -> {
+                        synchronized (this) {
+                            sshSetups.remove(selected, setup);
+                            if (failure == null) migrateSshServers(owner);
+                        }
+                        if (failure == null) setup.result.complete(ready);
+                        else setup.result.completeExceptionally(failure);
+                    });
+            return result;
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    public synchronized CompletableFuture<Void> repairSshFolders(RemoteHost host, List<StorageRefused> approvals) {
+        SshOwner owner = sshControllers.get(host.hostId);
+        if (owner == null || !currentSshMigration(owner) || sshSetups.containsKey(owner.controller()) || !owner.controller().ready()) {
+            return CompletableFuture.failedFuture(new IOException("Reconnect The SSH Controller Before Repairing Folder Permissions"));
+        }
+        List<StorageRefused> selected = List.copyOf(approvals);
+        if (selected.isEmpty()) return CompletableFuture.completedFuture(null);
+        SshMigration migration = owner.migration();
+        if (migration.work != null) return migration.work.thenCompose(ignored -> repairSshFolders(host, selected));
+        SSHManager ssh = host.getExistingSshManager();
+        if (ssh == null) return CompletableFuture.failedFuture(new IOException("The SSH Host Connection Changed"));
+        CompletableFuture<Void> work = new CompletableFuture<>();
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        migration.work = work;
+        CompletableFuture<Void> repair = CompletableFuture.completedFuture(null);
+        for (StorageRefused approval : selected) {
+            repair = repair.thenCompose(ignored -> {
+                synchronized (this) {
+                    if (!currentSshMigration(owner) || host.getExistingSshManager() != ssh) {
+                        return CompletableFuture.failedFuture(new IOException("The SSH Host Connection Changed"));
+                    }
+                    return ssh.originalTrash().repair(approval);
+                }
+            });
+        }
+        repair.whenComplete((ignored, failure) -> {
+            synchronized (this) {
+                migration.work = null;
+                migration.changed = false;
+                if (currentSshMigration(owner)) {
+                    migration.reported = Set.of();
+                    migrateSshServers(owner);
+                }
+            }
+            work.complete(null);
+            if (failure == null) result.complete(null);
+            else result.completeExceptionally(failure);
+        });
+        return result;
+    }
+
+    private synchronized void migrateSshServers(SshOwner owner) {
+        if (!currentSshMigration(owner) || sshSetups.containsKey(owner.controller()) || !owner.controller().ready()) return;
+        SshMigration migration = owner.migration();
+        if (migration.work != null) {
+            migration.changed = true;
+            return;
+        }
+        CompletableFuture<Void> work = new CompletableFuture<>();
+        migration.work = work;
+        List<DesktopSshController.EnrollmentIssue> issues = new ArrayList<>();
+        CompletableFuture<Void> discovery = migration.discovered ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.completedFuture(null).thenComposeAsync(value -> instanceManager.fetchRemoteInstances(owner.host()))
+                        .thenRun(() -> {
+                            synchronized (this) { migration.discovered = true; }
+                        });
+        discovery.handle((value, failure) -> {
+            if (failure != null) issues.add(sshEnrollmentIssue(owner.host(), "Saved SSH Servers", failure));
+            return null;
+        }).thenComposeAsync(value -> {
+            synchronized (this) { if (!currentSshMigration(owner)) return CompletableFuture.completedFuture(null); }
+            return owner.controller().restoreCreatedServers().handle((restored, failure) -> {
+                if (failure != null) issues.add(sshEnrollmentIssue(owner.host(), "Created SSH Servers", failure));
+                return null;
+            });
+        }).thenCompose(value -> {
+            synchronized (this) { if (!currentSshMigration(owner)) return CompletableFuture.completedFuture(List.<DesktopSshController.EnrollmentIssue>of()); }
+            return owner.controller().enrollServers(Instant.now().plus(CONTROLLER_START));
+        }).whenComplete((enrollment, failure) -> {
+            if (failure == null) issues.addAll(enrollment);
+            else issues.add(sshEnrollmentIssue(owner.host(), "Saved SSH Servers", failure));
+            Consumer<List<DesktopSshController.EnrollmentIssue>> report;
+            List<DesktopSshController.EnrollmentIssue> changed;
+            synchronized (this) {
+                migration.work = null;
+                boolean again = migration.changed;
+                migration.changed = false;
+                if (!currentSshMigration(owner)) {
+                    work.complete(null);
+                    return;
+                }
+                report = migration.report;
+                changed = issues.stream().filter(issue -> !migration.reported.contains(SshIssue.from(issue))).toList();
+                if (report != null) migration.reported = issues.stream().map(SshIssue::from).collect(Collectors.toUnmodifiableSet());
+                if (again) migrateSshServers(owner);
+            }
+            try {
+                if (report != null && !changed.isEmpty()) report.accept(changed);
+                else if (report == null) for (var issue : changed) controllerFailed(issue.cause());
+            } finally { work.complete(null); }
+        });
+    }
+
+    private boolean currentSshMigration(SshOwner owner) {
+        return !servicesClosed && !servicesDraining && sshControllers.get(owner.host().hostId) == owner
+                && owner.binding().current() && instanceManager.getRemoteHosts().contains(owner.host());
+    }
+
+    private static DesktopSshController.EnrollmentIssue sshEnrollmentIssue(RemoteHost host, String server, Throwable failure) {
+        return new DesktopSshController.EnrollmentIssue(server, host.name, controllerSetupCause(failure));
+    }
+
+    private static final class SshMigration {
+        private CompletableFuture<Void> work;
+        private Consumer<List<DesktopSshController.EnrollmentIssue>> report;
+        private Set<SshIssue> reported = Set.of();
+        private boolean discovered;
+        private boolean changed;
+    }
+
+    private record SshIssue(String server, String folder, Class<?> type, String detail, RecoveryIssue recovery) {
+        private static SshIssue from(DesktopSshController.EnrollmentIssue issue) {
+            Throwable cause = issue.cause();
+            ControllerRecovery recovery = ControllerRecovery.find(cause);
+            RecoveryIssue original = recovery == null ? null : new RecoveryIssue(recovery.blocker(), recovery.epoch(), recovery.transport());
+            return new SshIssue(issue.server(), issue.folder(), cause.getClass(), cause.getMessage(), original);
+        }
+    }
+
+    private record RecoveryIssue(ControllerRecovery.Blocker blocker, String epoch, ControllerTransport transport) { }
+
+    private static CompletableFuture<Void> activateSshController(DesktopSshController controller, Supplier<CompletableFuture<Boolean>> confirmUpdate,
+                                                                 SshSetup setup, Supplier<CompletableFuture<RemotePath>> profileFolder) {
+        return controller.prepareInstall(setup::stage, setup::transfer).thenCompose(prepared -> {
+            boolean retire = "LEGACY".equals(prepared.legacy().state());
+            if (retire) setup.stage("Waiting For Controller Update Confirmation");
+            CompletableFuture<Boolean> approval = retire ? confirmUpdate.get() : CompletableFuture.completedFuture(true);
+            return approval.thenCompose(approved -> {
+                if (!approved) return CompletableFuture.failedFuture(new Async.Cancellation());
+                setup.stage("Starting SSH Controller");
+                return controller.activateProfile(prepared, retire, profileFolder, Instant.now().plusSeconds(setup.update ? 600 : 300), setup.update ? setup::stage : null)
+                        .thenRun(() -> setup.stage("Verified Build " + prepared.build()));
+            });
+        });
+    }
+
+    private static final class SshSetup {
+        private final boolean update;
+        private final CompletableFuture<DesktopSshController> result = new CompletableFuture<>();
+        private final List<BiConsumer<String, Integer>> observers = new ArrayList<>();
+        private String stage = "Checking SSH Controller";
+        private String detail = stage;
+        private int percent = -1;
+        private long lastUpdate;
+        private FileTransferProgress transfer;
+
+        private SshSetup(boolean update) { this.update = update; }
+
+        synchronized CompletableFuture<DesktopSshController> observe(BiConsumer<String, Integer> observer) {
+            if (observer != null) {
+                observers.add(observer);
+                observer.accept(detail, percent);
+            }
+            return result.copy();
+        }
+
+        synchronized void stage(String stage) {
+            this.stage = stage;
+            lastUpdate = 0;
+            transfer = null;
+            publish(stage, -1);
+        }
+
+        synchronized void transfer(long bytes, long total) {
+            long now = System.nanoTime();
+            if (bytes < total && now - lastUpdate < Duration.ofMillis(250).toNanos()) return;
+            lastUpdate = now;
+            if (transfer == null) transfer = new FileTransferProgress(total);
+            transfer.update(bytes, total);
+            publish(stage + " · " + transfer.formatProgress(), transfer.getPercentage());
+        }
+
+        private void publish(String detail, int percent) {
+            this.detail = detail;
+            this.percent = percent;
+            for (var observer : observers) observer.accept(detail, percent);
+        }
+    }
+
+    private static Throwable controllerSetupCause(Throwable failure) {
+        while (failure instanceof CompletionException && failure.getCause() != null) failure = failure.getCause();
+        return failure;
+    }
+
+    private CompletableFuture<RemotePath> prepareSshServerFolder(RemoteHost host, SshOwner owner) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                requireSshHost(host);
+                SSHManager ssh = host.getExistingSshManager();
+                if (ssh == null) throw new IllegalStateException("The SSH Host Connection Changed");
+                SSHManager.ConnectionFence connection = ssh.connectionFence(owner.binding());
+                String home = ssh.getHome();
+                if (home == null || home.isBlank()) throw new IOException("The SSH Home Folder Is Unavailable");
+                RemotePath root = RemotePath.of(home).resolve("remotely/instances");
+                if (!root.isAbsolute()) throw new IOException("The SSH Home Folder Must Be Absolute");
+                if (root.asString().startsWith("/")) connection.mkdirs(root.asString(), () -> requireSshHost(host), 0755);
+                else connection.mkdirs(root.asString(), () -> requireSshHost(host));
+                return root;
+            } catch (IOException failure) {
+                throw new CompletionException(failure);
+            }
+        });
+    }
+
+    private void requireSshHost(RemoteHost host) {
+        if (host == null || host.isPanelHost() || !instanceManager.getRemoteHosts().contains(host)) {
+            throw new IllegalStateException("The SSH Host Is Unavailable");
+        }
+    }
+
     public synchronized DesktopSshController sshController(RemoteHost host, Consumer<ControllerEnrollment.Progress> progress) {
         requireServicesOpen();
         if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
         SshOwner current = sshControllers.get(host.hostId);
-        if (current != null && current.binding().current()) return current.controller();
-        if (current != null) current.controller().close();
+        if (current != null && current.host() == host && current.binding().current()) return current.controller();
+        if (current != null) current.controller().closeAsync().whenComplete((ignored, failure) -> { if (failure != null) controllerFailed(failure); });
         SSHManager manager = Objects.requireNonNull(host.getExistingSshManager(), "Connect This SSH Host First");
         SSHManager.ConnectionBinding binding = manager.captureConnection();
         DesktopSshController created = new DesktopSshController(controller, host, instanceManager, (ControllerBackupManager) backupManager, progress);
-        if (!binding.current()) { created.close(); throw new IllegalStateException("The SSH Connection Changed"); }
-        sshControllers.put(host.hostId, new SshOwner(binding, created));
+        if (!binding.current()) { created.closeAsync(); throw new IllegalStateException("The SSH Connection Changed"); }
+        sshControllers.put(host.hostId, new SshOwner(host, binding, created, new SshMigration()));
         return created;
     }
     public synchronized DesktopSshController existingSshController(Instance instance) {

@@ -28,7 +28,7 @@ public final class ServerCreationFiles {
         return serverProperties(changed, values, false);
     }
 
-    public static Map<String, String> localFiles(ServerConfigurationTarget target, ServerSettingsDataController settings,
+    public static Map<String, String> controllerFiles(ServerConfigurationTarget target, ServerSettingsDataController settings,
                                                  String playerId, String playerName) {
         Map<String, String> values = target.properties();
         Map<String, String> files = new LinkedHashMap<>(settings.changedFileContents());

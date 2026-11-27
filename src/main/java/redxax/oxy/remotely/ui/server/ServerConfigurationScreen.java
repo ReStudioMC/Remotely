@@ -49,6 +49,7 @@ import restudio.rescreen.util.Sound;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.time.Duration;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.*;
 import restudio.rescreen.platform.Async;
@@ -85,8 +86,15 @@ public class ServerConfigurationScreen extends ReScreen {
     private final RemotelyClient remotelyClient;
     private final boolean isReStudioCreation;
     private final String preselectedPlanName;
+    @FunctionalInterface
+    public interface PostCreationTask {
+        Async<String> run(Object createdInstance, BiConsumer<String, Integer> progress);
+    }
+
     private final Consumer<Object> creationInitializer;
     private final Consumer<Object> creationCallback;
+    private PostCreationTask postCreationTask;
+    private String postCreationLabel = "Finalizing Server";
     private final ResourcePoolController.Creation poolCreation;
     private final HostedModpackSelection modpackSelection;
     private SourceSelection serverImport;
@@ -204,6 +212,12 @@ public class ServerConfigurationScreen extends ReScreen {
             source.properties().forEach(tempInstance::property);
             tempInstance.removeProperty("server-port");
         }
+    }
+
+    public ServerConfigurationScreen withPostCreationTask(String label, PostCreationTask task) {
+        this.postCreationTask = task;
+        this.postCreationLabel = label == null || label.isBlank() ? "Finalizing Server" : label;
+        return this;
     }
 
     ServerImportModels.Runtime importRuntime() {
@@ -1240,56 +1254,69 @@ public class ServerConfigurationScreen extends ReScreen {
         closeCreationWindowForDesktop();
         if (!Config.desktopMode) close();
         String serverName = tempInstance.name();
-        Notification notification = new Notification.Builder()
-                .message(remote ? "Creating Remote Server" : "Creating Server")
-                .description(serverName + "\nPreparing Installation").type(Notification.Type.INFO)
-                .loading(true).autoSlideOut(false).deduplicate(false).build();
+        boolean ssh = remote && "SSH".equalsIgnoreCase(remoteHostContext.type());
+        String progressName = ssh ? "" : serverName;
+        String creationTitle = remote ? "Creating Remote Server" : "Creating Server";
+        Notification.Builder notice = new Notification.Builder().message(ssh ? serverName + " · " + creationTitle : creationTitle)
+                .description(creationProgressText(progressName, remote ? "Preparing SSH Controller" : "Preparing Installation"))
+                .type(Notification.Type.INFO).loading(true).autoSlideOut(false).deduplicate(false);
+        if (ssh) notice.collapsedLines(1);
+        Notification notification = notice.build();
         BrowserSafeState.BooleanValue installing = new BrowserSafeState.BooleanValue(true);
-        Consumer<ServerScreenHost.InstallationProgress> progress = installationProgress(notification, serverName, installing);
-        Runnable unsubscribe = remote ? host.observeInstallationProgress(tempInstance.raw(), progress) : () -> {};
-        Runnable stopProgress = () -> {
-            if (installing.getAndSet(false)) unsubscribe.run();
-        };
+        Consumer<ServerScreenHost.InstallationProgress> progress = installationProgress(notification, progressName, installing);
         Async<Object> creation;
         try {
-            creation = Objects.requireNonNull(remote ? host.createRemoteInstance(tempInstance.raw(), remoteHostContext)
-                    : settingsController.ready().thenCompose(ignored -> host.createLocalInstance(tempInstance.raw(), location,
-                            ServerCreationFiles.localFiles(tempInstance, settingsController, host.application().getGameUUID(), host.application().getGameUserName()), progress)));
+            creation = settingsController.ready().thenCompose(ignored -> {
+                Map<String, String> files = ServerCreationFiles.controllerFiles(tempInstance, settingsController,
+                        host.application().getGameUUID(), host.application().getGameUserName());
+                return remote ? host.createRemoteInstance(tempInstance.raw(), remoteHostContext, files, progress)
+                        : host.createLocalInstance(tempInstance.raw(), location, files, progress);
+            });
         } catch (RuntimeException error) {
             creation = Async.failed(error);
         }
         creation.thenCompose(newInstance -> {
-            stopProgress.run();
+            installing.set(false);
             createdInstance = newInstance;
-            if (!remote) return Async.completed(newInstance);
-            ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Saving Server Configuration", -1));
-            return host.saveInstanceConfiguration(newInstance, settingsController).thenApply(ignored -> newInstance);
-        }).thenCompose(newInstance -> {
-            if (!remote) {
-                ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Opening Server Terminal", -1));
-                return Async.completed(newInstance).thenCompose(host::readyCreatedServer)
-                        .handle((ignored, failure) -> new CreationResult(newInstance, failure));
-            }
-            ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, serverName, "Refreshing Remote Server", -1));
-            return host.refreshRemoteInstance(remoteHostContext).handle((ignored, failure) -> {
-                if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder()
-                        .message("Server Details Refresh Failed").description(NotificationDetails.describe(failure))
-                        .type(Notification.Type.WARN).cause(failure).build());
-                return new CreationResult(newInstance, null);
-            });
+            String readyStep = postCreationTask != null ? "Preparing Server" : "Opening Server Terminal";
+            ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, progressName, readyStep, -1));
+            return Async.completed(newInstance).thenCompose(host::readyCreatedServer)
+                    .handle((ignored, terminalFailure) -> new CreationResult(newInstance, terminalFailure, "", null))
+                    .thenCompose(ready -> {
+                        if (ready.terminalFailure() != null || postCreationTask == null) {
+                            return Async.completed(ready);
+                        }
+                        ScreenManager.getInstance().execute(() -> updateCreationProgress(notification, progressName, postCreationLabel, 0));
+                        BiConsumer<String, Integer> postProgress = (step, percent) -> ScreenManager.getInstance().execute(() -> {
+                            String text = step == null || step.isBlank() ? postCreationLabel : step;
+                            int clamped = percent == null ? -1 : Math.max(-1, Math.min(100, percent));
+                            updateCreationProgress(notification, progressName, text, clamped);
+                        });
+                        Async<String> task;
+                        try {
+                            task = postCreationTask.run(newInstance, postProgress);
+                        } catch (RuntimeException error) {
+                            task = Async.failed(error);
+                        }
+                        if (task == null) {
+                            return Async.completed(ready);
+                        }
+                        return task.handle((summary, syncFailure) ->
+                                new CreationResult(newInstance, null, summary == null ? "" : summary, syncFailure));
+                    });
         }).whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
             try {
-                stopProgress.run();
+                installing.set(false);
                 creationInFlight = false;
                 if (failure != null) {
                     String message = configurationFailureMessage(failure);
                     tempInstance.log("Creation Failed: " + message);
                     if (createdInstance == null) {
                         host.failOperation(tempInstance.raw(), host.activeOperationId(tempInstance.raw()), "CRASHED", message);
-                        notification.update().message("Server Creation Failed").description(message).cause(failure)
+                        notification.update().message(ssh ? serverName + " · Server Creation Failed" : "Server Creation Failed").description(message).cause(failure)
                                 .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                     } else {
-                        notification.update().message("Server Setup Needs Attention")
+                        notification.update().message(ssh ? serverName + " · Server Setup Needs Attention" : "Server Setup Needs Attention")
                                 .description(message + ". Open The Saved Server's Settings To Continue.").cause(failure)
                                 .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                     }
@@ -1298,13 +1325,26 @@ public class ServerConfigurationScreen extends ReScreen {
                 Object newInstance = result.instance();
                 if (remote) handleOpMe(newInstance);
                 if (result.terminalFailure() == null) {
-                    notification.update().message(remote ? "Remote Server Created" : "Server Created")
-                            .description(host.configurationTarget(newInstance).name()).type(Notification.Type.SUCCESS)
-                            .loading(false).autoSlideOut(true).commit();
+                    String targetName = host.configurationTarget(newInstance).name();
+                    if (result.postFailure() == null) {
+                        String description = result.postSummary().isBlank()
+                                ? targetName
+                                : targetName + "\n" + result.postSummary();
+                        notification.update().message(remote ? "Remote Server Created" : "Server Created")
+                                .description(description).type(Notification.Type.SUCCESS)
+                                .loading(false).autoSlideOut(true).commit();
+                    } else {
+                        String title = remote ? "Remote Server Created · Sync Needs Attention" : "Server Created · Sync Needs Attention";
+                        notification.update().message(ssh ? serverName + " · " + title : title)
+                                .description(creationProgressText(progressName, configurationFailureMessage(result.postFailure())))
+                                .cause(result.postFailure())
+                                .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
+                    }
                     remotelyClient.openInstanceInTerminal(parent, newInstance);
                 } else {
-                    notification.update().message("Server Created. Terminal Unavailable")
-                            .description(serverName + "\n" + configurationFailureMessage(result.terminalFailure())).cause(result.terminalFailure())
+                    String title = remote ? "Remote Server Created. Controller Unavailable" : "Server Created. Terminal Unavailable";
+                    notification.update().message(ssh ? serverName + " · " + title : title)
+                            .description(creationProgressText(progressName, configurationFailureMessage(result.terminalFailure()))).cause(result.terminalFailure())
                             .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                 }
                 if (creationCallback != null) creationCallback.accept(newInstance);
@@ -1314,7 +1354,7 @@ public class ServerConfigurationScreen extends ReScreen {
         }));
     }
 
-    private record CreationResult(Object instance, Throwable terminalFailure) {}
+    private record CreationResult(Object instance, Throwable terminalFailure, String postSummary, Throwable postFailure) {}
 
     private Consumer<ServerScreenHost.InstallationProgress> installationProgress(Notification notification, String serverName,
                                                                                 BrowserSafeState.BooleanValue installing) {
@@ -1329,7 +1369,11 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private static void updateCreationProgress(Notification notification, String serverName, String step, int percent) {
-        notification.update().description(serverName + "\n" + step).progress(percent, 100).commit();
+        notification.update().description(creationProgressText(serverName, step)).progress(percent, 100).commit();
+    }
+
+    private static String creationProgressText(String serverName, String step) {
+        return serverName.isEmpty() ? step : serverName + "\n" + step;
     }
 
     private void closeCreationWindowForDesktop() {

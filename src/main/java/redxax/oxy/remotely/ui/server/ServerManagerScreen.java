@@ -89,6 +89,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private IconButton createNetworkButton;
     private IconButton emptyServerButton;
     private IconButton modpackServerButton;
+    private IconButton relaunchedSyncServerButton;
     private IconButton importServerButton;
     private PopupWidget remoteHostTypePopup;
     private PopupWidget remoteHostPopup;
@@ -3119,6 +3120,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         boolean isPanelTab = data instanceof ServerScreenHost.HostView host && host.panel();
         addServerPopup.setRowVisibility("createServerRow", !isPanelTab);
         addServerPopup.setRowVisibility("modpackServerRow", !isPanelTab);
+        addServerPopup.setRowVisibility("relaunchedSyncServerRow", !isPanelTab);
         addServerPopup.setRowVisibility("importServerRow", !isPanelTab);
         addServerPopup.setX((width - addServerPopup.getWidth()) / 2);
         addServerPopup.setY((height - addServerPopup.getHeight()) / 2);
@@ -3157,6 +3159,18 @@ public class ServerManagerScreen extends DesktopShellScreen {
             })
             .build();
 
+        relaunchedSyncServerButton = new IconButton.Builder()
+            .label("Sync From Relaunched")
+            .imagePath("miniRelaunched.png")
+            .accentType(ThemeManager.getAccent("danger"))
+            .onClick(() -> {
+                addServerPopup.hide();
+                Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
+                ServerScreenHost.HostView host = data instanceof ServerScreenHost.HostView value ? value : null;
+                serverHost().createServerFromRelaunched(this, host, "RESTUDIO_MARKER".equals(data));
+            })
+            .build();
+
         importServerButton = new IconButton.Builder()
             .label(("Import Existing Server"))
             .imagePath("explorer.png")
@@ -3170,6 +3184,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         builder.addRow("createServerRow", "", emptyServerButton);
         builder.addRow("modpackServerRow", "", modpackServerButton);
+        builder.addRow("relaunchedSyncServerRow", "", relaunchedSyncServerButton);
         builder.addRow("importServerRow", "", importServerButton);
 
         addServerPopup = builder.build();
@@ -3182,6 +3197,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         applyManagerAction(createNetworkButton, ServerScreenHost.Action.NETWORK_CREATE, target, "Create A Proxy And Managed Servers");
         applyManagerAction(emptyServerButton, ServerScreenHost.Action.CREATE_SERVER, target, "Create And Customize An Empty Server");
         applyManagerAction(modpackServerButton, ServerScreenHost.Action.MODPACK_SERVER, target, "Browse For Online Modpacks");
+        applyManagerAction(relaunchedSyncServerButton, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Sync From Relaunched");
         applyManagerAction(importServerButton, ServerScreenHost.Action.IMPORT_SERVER, target, "Import Existing Server");
         if (tabs().getPlusButton() != null) {
             applyManagerAction(tabs().getPlusButton(), ServerScreenHost.Action.REMOTE_HOST, target, "Remote Host");

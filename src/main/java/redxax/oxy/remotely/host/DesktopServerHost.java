@@ -91,6 +91,10 @@ import redxax.oxy.remotely.network.DesktopNetworkManager;
 import redxax.oxy.remotely.servers.QuickServerSyncManager;
 import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.servers.ReProxyTarget;
+import redxax.oxy.remotely.servers.sync.DesktopRelaunchedInstanceDiscovery;
+import redxax.oxy.remotely.servers.sync.DesktopServerContentSyncService;
+import redxax.oxy.remotely.ui.settings.controllers.ServerContentSyncProvider;
+import redxax.oxy.remotely.ui.settings.controllers.RelaunchedSyncPopup;
 import redxax.oxy.remotely.servers.reproxy.PluginForwarding;
 import redxax.oxy.remotely.packcontent.RemotelyPackContentIntegration;
 import redxax.oxy.remotely.ui.settings.controllers.ReProxyAddresses;
@@ -2095,13 +2099,77 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public Async<Void> readyCreatedServer(Object target) {
         Instance instance = instance(target);
+        if (isSshInstance(instance)) return readySshServer(instance).thenApply(ignored -> null);
         if (instance == null || !isLocalInstance(instance)) return Async.failed(new IllegalStateException("The Registered Local Server Is Unavailable"));
         return localTerminal(instance).thenApply(ignored -> null);
     }
 
+    public Async<ServerBackend> readySshServer(Instance instance) {
+        try {
+            if (closed || !isSshInstance(instance)) throw new IllegalStateException("The Saved SSH Server Is Unavailable");
+            BackendConfig config = instance.getBackendConfig();
+            RemoteHost host = config.credentials == null ? null : findHostById(Rebase.get().getInstanceManager(), config.credentials.get("hostId"));
+            if (host == null || !registeredTerminal(instance, host)) throw new IllegalStateException("The Saved SSH Host Is Unavailable");
+            ServerBackend attached = connectedSshBackend(instance);
+            if (attached != null) return Async.completed(attached);
+            Instance.Binding binding = instance.catalogBinding();
+            if (binding == null) throw new IllegalStateException("The Saved SSH Server Has No Committed Identity");
+            Instance.Metadata original = binding.metadata();
+            return readySshController(host, null).thenCompose(controller ->
+                    JvmAsyncBridge.fromFuture(controller.enrollServer(instance, Instant.now().plusSeconds(300)))).thenApply(ignored -> {
+                ServerBackend backend = connectedSshBackend(instance);
+                Instance.Binding current = instance.catalogBinding();
+                if (closed || backend == null || current == null || !original.id().equals(current.metadata().id())
+                        || !Objects.equals(original.path(), current.metadata().path()) || !registeredTerminal(instance, host)) {
+                    throw new IllegalStateException("The Selected SSH Server Changed During Connection");
+                }
+                return backend;
+            });
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    public static ServerBackend connectedSshBackend(Instance instance) {
+        ServerBackend backend = instance.currentBackend();
+        if (backend == null) return null;
+        return backend.getFeature(ControllerUiAccess.class)
+                .filter(access -> access.transport() instanceof SshControllerConnection peer && peer.current())
+                .map(ignored -> backend).orElse(null);
+    }
+
     @Override
     public Async<Object> createRemoteInstance(Object template, ServerScreenHost.HostView host) {
-        return createRemoteInstance(instance(template), findHost(host)).thenApply(result -> (Object) result);
+        return createRemoteInstance(template, host, defaultCreationFiles(template), null);
+    }
+
+    @Override
+    public Async<Object> createRemoteInstance(Object template, ServerScreenHost.HostView host, Map<String, String> files, Consumer<InstallationProgress> progress) {
+        Instance value = instance(template);
+        RemoteHost remote = findHost(host);
+        if (value == null || !value.isServer() || remote == null) return Async.failed(new IllegalArgumentException("Remote Server Details Are Unavailable"));
+        if (remote.isPanelHost()) return Async.failed(new UnsupportedOperationException("Server Panels Do Not Allow Server Creation"));
+        try {
+            ContentModels.ServerCreation creation = serverCreation(value, files, "");
+            return readySshController(remote, progress).thenCompose(controller ->
+                    JvmAsyncBridge.fromFuture(controller.createServer(creation, progress == null ? null :
+                            (message, percent) -> progress.accept(new InstallationProgress(message, percent))))).thenApply(result -> (Object) result);
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+    }
+
+    private Map<String, String> defaultCreationFiles(Object template) {
+        return ServerCreationFiles.controllerFiles(configurationTarget(template), ServerSettingsDataController.unavailable(), null, null);
+    }
+
+    private static ContentModels.ServerCreation serverCreation(Instance instance, Map<String, String> files, String location) {
+        Map<String, String> profile = new LinkedHashMap<>();
+        Properties properties = instance.toProperties();
+        properties.stringPropertyNames().forEach(key -> profile.put(key, properties.getProperty(key)));
+        profile.remove("path");
+        profile.keySet().removeIf(key -> key.startsWith("backend."));
+        return new ContentModels.ServerCreation(profile, files, location);
     }
 
     @Override
@@ -5966,6 +6034,130 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         unavailable(Action.REMOTE_HOST);
+    }
+
+    @Override
+    public ActionAvailability managerAction(Action action, Object target) {
+        if (action == Action.RELAUNCHED_SYNC_SERVER) {
+            if (!supports(action)) {
+                return ActionAvailability.disabled("Relaunched Sync Requires The Desktop App");
+            }
+            if ("RECOLLAB_MARKER".equals(target)) {
+                return ActionAvailability.disabled("Create Servers From Local Or SSH Hosts");
+            }
+            if ("RESTUDIO_MARKER".equals(target)) {
+                return ActionAvailability.disabled("Create A Reactor Server First, Then Link Relaunched Sync In General Settings");
+            }
+            if (target instanceof HostView host && host.panel()) {
+                return ActionAvailability.disabled("Panel Hosts Manage Server Creation Externally");
+            }
+            return ActionAvailability.enabled();
+        }
+        return ServerScreenHost.super.managerAction(action, target);
+    }
+
+    @Override
+    public void createServerFromRelaunched(Screen current, HostView remoteHost, boolean reStudioContext) {
+        if (reStudioContext) {
+            new Notification("Reactor Server Sync",
+                    "Create A Reactor Server First, Then Link Relaunched Sync In General Settings",
+                    Notification.Type.INFO);
+            return;
+        }
+        if (remoteHost != null && remoteHost.panel()) {
+            new Notification("Action Unavailable",
+                    "Panel Hosts Manage Server Creation Externally",
+                    Notification.Type.WARN);
+            return;
+        }
+        Screen owner = current != null ? current : ScreenManager.getInstance().getCurrentScreen();
+        if (!(owner instanceof ReScreen reScreen)) {
+            unavailable(Action.RELAUNCHED_SYNC_SERVER);
+            return;
+        }
+        DesktopServerContentSyncService syncService = DesktopServerContentSyncService.getInstance();
+        RelaunchedSyncPopup.show(reScreen, syncService, null, false, "Continue",
+                selection -> configureServerFromRelaunched(reScreen, remoteHost, syncService, selection));
+    }
+
+    private void configureServerFromRelaunched(ReScreen owner, HostView remoteHost, DesktopServerContentSyncService syncService,
+                                                RelaunchedSyncPopup.Selection selection) {
+        ServerContentSyncProvider.InstanceOption instance = selection.instance();
+        if (instance == null) return;
+        DesktopRelaunchedInstanceDiscovery.DiscoveredInstance details = syncService.findRelaunchedInstanceDetails(instance.id()).orElse(null);
+        ResourceManager images = ResourceManager.getInstance();
+        BufferedImage icon = instance.customIcon() ? images.acquireImage(instance.icon()) : null;
+        ServerContentSyncProvider.LinkConfig link = selection.link();
+        if (remoteHost == null) localTabSelected();
+
+        Consumer<Object> initializer = draft -> applyRelaunchedDraft(draft, instance, details);
+        ServerConfigurationScreen screen = new ServerConfigurationScreen(owner, remoteHost, client, null, initializer, null)
+                .withPostCreationTask("Syncing From " + link.sourceName(), (created, progress) -> {
+                    if (!(created instanceof Instance server)) return Async.completed("");
+                    Async<Void> iconSaved = icon != null && icon != images.getMissingTexture()
+                            ? saveRelaunchedIcon(server, remoteHost, icon, progress) : Async.completed(null);
+                    return iconSaved.thenCompose(ignored -> syncService.linkAndSyncNewServer(server, link, progress))
+                            .thenApply(outcome -> outcome == null ? "" : outcome.message());
+                });
+        application().setScreen(screen);
+    }
+
+    private Async<Void> saveRelaunchedIcon(Instance server, HostView remoteHost, BufferedImage icon, BiConsumer<String, Integer> progress) {
+        progress.accept("Setting Server Icon", 2);
+        CompletableFuture<Void> saved = CompletableFuture.supplyAsync(() -> {
+            ResourceManager images = ResourceManager.getInstance();
+            Identifier id = images.registerImage(icon);
+            try {
+                return JvmAsyncBridge.toFuture(iconProvider.customizeIcon(server, remoteHost, id, null));
+            } finally {
+                images.releaseImage(id);
+            }
+        }, Executors.IO).thenCompose(result -> result);
+        return JvmAsyncBridge.fromFuture(saved).exceptionally(failure -> null);
+    }
+
+    private static void applyRelaunchedDraft(
+            Object draft,
+            ServerContentSyncProvider.InstanceOption option,
+            DesktopRelaunchedInstanceDiscovery.DiscoveredInstance details) {
+        if (!(draft instanceof Instance instance)) {
+            return;
+        }
+        String baseName = option.name().isBlank() ? option.id() : option.name();
+        instance.setName(baseName + " Server");
+        if (!option.minecraftVersion().isBlank()) {
+            instance.setVersionId(option.minecraftVersion());
+        }
+        String rawLoader = details != null && !details.modLoaderRaw().isBlank()
+                ? details.modLoaderRaw()
+                : option.loader();
+        String normalized = rawLoader == null ? "" : rawLoader.trim().toUpperCase(Locale.ROOT);
+        switch (normalized) {
+            case "FABRIC" -> {
+                instance.setServerSoftwareType("FABRIC");
+                instance.setModLoader(ModLoader.FABRIC);
+            }
+            case "NEOFORGE" -> {
+                instance.setServerSoftwareType("NEOFORGE");
+                instance.setModLoader(ModLoader.NEOFORGE);
+            }
+            case "FORGE" -> {
+                instance.setServerSoftwareType("FORGE");
+                instance.setModLoader(ModLoader.FORGE);
+            }
+            case "QUILT" -> {
+                instance.setServerSoftwareType("QUILT");
+                instance.setModLoader(ModLoader.QUILT);
+            }
+            default -> {
+                instance.setServerSoftwareType("VANILLA");
+                instance.setModLoader(ModLoader.VANILLA);
+            }
+        }
+        String loaderVersion = details == null ? "" : details.modLoaderVersion();
+        if (!loaderVersion.isBlank()) {
+            instance.setModLoaderVersion(loaderVersion);
+        }
     }
 
     @Override

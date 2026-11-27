@@ -571,6 +571,7 @@ public interface ServerScreenHost {
         CREATE_SERVER,
         IMPORT_SERVER,
         MODPACK_SERVER,
+        RELAUNCHED_SYNC_SERVER,
         REACTOR_PLANS,
         RESYNC_PROVISION,
         RESYNC_UPDATE,
@@ -1012,6 +1013,8 @@ public interface ServerScreenHost {
     }
 
     default ServerModels.ClientServerView localServer(String instanceId) { return null; }
+
+    default void localTabSelected() { }
 
     default Async<List<ServerModels.ClientServerView>> localServers() {
         return Async.completed(List.of());
@@ -1644,6 +1647,10 @@ public interface ServerScreenHost {
         openModpackBrowser(current);
     }
 
+    default void createServerFromRelaunched(Screen current, HostView remoteHost, boolean reStudioContext) {
+        unavailable(Action.RELAUNCHED_SYNC_SERVER);
+    }
+
     default void openReactorPlans(Screen current) {
         unavailable(Action.REACTOR_PLANS);
     }
@@ -1854,11 +1861,11 @@ public interface ServerScreenHost {
         return Async.failed(new UnsupportedOperationException("Remote Server Creation Is Unavailable"));
     }
 
-    record InstallationProgress(String message, int percent) {}
-
-    default Runnable observeInstallationProgress(Object instance, Consumer<InstallationProgress> listener) {
-        return () -> {};
+    default Async<Object> createRemoteInstance(Object template, HostView remoteHost, Map<String, String> files, Consumer<InstallationProgress> progress) {
+        return createRemoteInstance(template, remoteHost);
     }
+
+    record InstallationProgress(String message, int percent) {}
 
     default Async<Void> readyCreatedServer(Object instance) {
         return Async.completed(null);
@@ -1939,6 +1946,9 @@ public interface ServerScreenHost {
     default ActionAvailability managerAction(Action action, Object target) {
         if (supports(action)) {
             return ActionAvailability.enabled();
+        }
+        if (action == Action.RELAUNCHED_SYNC_SERVER) {
+            return ActionAvailability.disabled("Sync From Relaunched Requires The Desktop App");
         }
         String label = action == null ? "Action" : action.name().replace('_', ' ');
         return ActionAvailability.disabled(label + " Is Unavailable");
