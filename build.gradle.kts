@@ -102,27 +102,6 @@ val browserClosure by lazy {
     indexBrowserSources(browserMainSourceRoot)
     indexBrowserSources(browserNetworkCoreSourceRoot)
 
-    val browserSourceAliases = linkedMapOf<String, BrowserJavaSource>()
-    val browserTypeDeclaration = Regex("""\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)""")
-    browserSources.values.sortedBy { it.className }.forEach { source ->
-        browserSourceAliases[source.className] = source
-        browserTypeDeclaration.findAll(source.file.readText()).forEach { declaration ->
-            browserSourceAliases.putIfAbsent("${source.packageName}.${declaration.groupValues[1]}", source)
-        }
-    }
-    val browserAliasesByPackage = browserSourceAliases.entries.groupBy { it.key.substringBeforeLast('.', "") }
-
-    fun resolveBrowserSource(reference: String): BrowserJavaSource? {
-        var candidate = reference.replace('$', '.')
-        while (candidate.startsWith(browserOwnPrefix)) {
-            browserSourceAliases[candidate]?.let { return it }
-            val separator = candidate.lastIndexOf('.')
-            if (separator < browserOwnPrefix.length) return null
-            candidate = candidate.substring(0, separator)
-        }
-        return null
-    }
-
     fun browserSourceText(raw: String): String {
         val text = StringBuilder(raw.length)
         var state = 0
@@ -180,8 +159,35 @@ val browserClosure by lazy {
         return text.toString()
     }
 
+    val browserSourceAliases = linkedMapOf<String, BrowserJavaSource>()
+    val browserTypeDeclaration = Regex("""\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)|[{}]""")
+    val browserSourceTexts = browserSources.values.associateWith { browserSourceText(it.file.readText()) }
+    browserSources.values.sortedBy { it.className }.forEach { source ->
+        browserSourceAliases[source.className] = source
+        var depth = 0
+        browserTypeDeclaration.findAll(browserSourceTexts.getValue(source)).forEach { token ->
+            when (token.value) {
+                "{" -> depth++
+                "}" -> depth--
+                else -> if (depth == 0) browserSourceAliases.putIfAbsent("${source.packageName}.${token.groupValues[1]}", source)
+            }
+        }
+    }
+    val browserAliasesByPackage = browserSourceAliases.entries.groupBy { it.key.substringBeforeLast('.', "") }
+
+    fun resolveBrowserSource(reference: String): BrowserJavaSource? {
+        var candidate = reference.replace('$', '.')
+        while (candidate.startsWith(browserOwnPrefix)) {
+            browserSourceAliases[candidate]?.let { return it }
+            val separator = candidate.lastIndexOf('.')
+            if (separator < browserOwnPrefix.length) return null
+            candidate = candidate.substring(0, separator)
+        }
+        return null
+    }
+
     fun browserSourceDependencies(source: BrowserJavaSource, missing: MutableSet<String>): Set<BrowserJavaSource> {
-        val text = browserSourceText(source.file.readText())
+        val text = browserSourceTexts.getValue(source)
         val simpleNames = Regex("""\b[A-Za-z_$][A-Za-z0-9_$]*\b""").findAll(text).map { it.value }.toHashSet()
         val dependencies = linkedSetOf<BrowserJavaSource>()
         val wildcardPackages = linkedSetOf<String>()
@@ -408,13 +414,13 @@ if (useReStudioSourceDependencies) {
             }
         }
     }
-    val testRuntimeResources = configurations.testRuntimeClasspath.get().incoming.artifactView {
-        attributes {
-            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.RESOURCES))
-        }
-    }.files
-    sourceSets.test {
-        runtimeClasspath += testRuntimeResources
+    tasks.test {
+        val testRuntimeResources = configurations.testRuntimeClasspath.get().incoming.artifactView {
+            attributes {
+                attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.RESOURCES))
+            }
+        }.files
+        classpath += testRuntimeResources
     }
 }
 
@@ -426,7 +432,7 @@ val sourceRuntimeInputs = linkedMapOf(
     "Remodel" to listOf("../Remodel/build/classes/java/main", "../Remodel/build/resources/main"),
     "ReSyncCore" to listOf("../ReSync/ReSyncCore/build/classes/java/main", "../ReSync/ReSyncCore/build/resources/main")
 )
-val sourceRuntimeSnapshot = layout.projectDirectory.dir(".gradle/run-classpath/${UUID.randomUUID()}")
+val sourceRuntimeSnapshot = layout.buildDirectory.dir("run-classpath")
 val stageSourceRuntime = tasks.register<Sync>("stageSourceRuntime") {
     if (useReStudioSourceDependencies) {
         dependsOn(
@@ -490,13 +496,15 @@ if (useReStudioSourceDependencies) {
             gradle.includedBuild("ReSync").task(":ReSyncCore:classes")
         )
         val localProjectOutputs = files(sourceRuntimeInputs.values.flatten().map(::file))
-        val externalRuntime = configurations.runtimeClasspath.get().files.filter {
-            val path = it.absolutePath.replace('\\', '/')
-            !path.contains("/ReScreen/build/libs/") &&
-                !path.contains("/NetworkCore/build/libs/") &&
-                !path.contains("/Rebase/build/libs/") &&
-                !path.contains("/Remodel/build/libs/") &&
-                !path.contains("/ReSync/ReSyncCore/build/libs/")
+        val externalRuntime = provider {
+            configurations.runtimeClasspath.get().files.filter {
+                val path = it.absolutePath.replace('\\', '/')
+                !path.contains("/ReScreen/build/libs/") &&
+                    !path.contains("/NetworkCore/build/libs/") &&
+                    !path.contains("/Rebase/build/libs/") &&
+                    !path.contains("/Remodel/build/libs/") &&
+                    !path.contains("/ReSync/ReSyncCore/build/libs/")
+            }
         }
         classpath = files(localProjectOutputs, externalRuntime)
         doFirst {
@@ -829,8 +837,10 @@ desktopTask("createLinuxAppImage", "linux", emptyList(), "prepare")
 desktopTask("createLinuxPackages", "linux", listOf("appimage", "deb", "rpm", "arch", "tar.gz"))
 
 
-sourceSets.main {
-    java.srcDir("src/jvm/java")
+if (file("src/jvm/java").isDirectory) {
+    sourceSets.main {
+        java.srcDir("src/jvm/java")
+    }
 }
 
 
