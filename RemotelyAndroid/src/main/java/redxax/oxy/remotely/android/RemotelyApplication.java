@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import restudio.rebase.minecraft.assets.PanoramaPlatform.SelectedZip;
 import restudio.rebase.platform.android.AndroidReStudioHost;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -268,6 +269,22 @@ public final class RemotelyApplication extends Application {
     boolean acceptsInput(RemotelyActivity activity) {
         requireMainThread();
         return owner != null && owner.activity == activity && waiting == activity && !owner.retiring;
+    }
+
+    Async<SelectedZip> pickPanorama(AndroidReScreenView view) {
+        RemotelyActivity activity = pickerActivity(view);
+        return activity == null ? Async.failed(new IllegalStateException("Open Remotely To Choose A Panorama")) : activity.pickPanorama();
+    }
+
+    Async<String> pickWallpaper(AndroidReScreenView view) {
+        RemotelyActivity activity = pickerActivity(view);
+        if (activity == null) return Async.failed(new IllegalStateException("Open Remotely To Choose An Image"));
+        return activity.pickDocument("image/*").thenCompose(uri -> uri == null ? Async.completed(null) : view.prepareWallpaper(uri));
+    }
+
+    private RemotelyActivity pickerActivity(AndroidReScreenView view) {
+        requireMainThread();
+        return owner != null && owner.view == view && resumed != null && acceptsInput(resumed) ? resumed : null;
     }
 
     void retry(RemotelyActivity activity) {

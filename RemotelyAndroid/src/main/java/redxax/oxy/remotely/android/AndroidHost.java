@@ -780,7 +780,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     @Override
     public void openSettings(Screen current, String tab, String setting) {
         if (!(current instanceof ReScreen parent) || !(config instanceof AndroidConfig settings)) throw new IllegalStateException("Settings Are Unavailable");
-        setScreen(AndroidSettings.create(parent, settings, tab).focusSetting(setting));
+        setScreen(AndroidSettings.create(parent, settings, view, tab).focusSetting(setting));
     }
 
     @Override public void openServerConfiguration(Screen current, Object target) {

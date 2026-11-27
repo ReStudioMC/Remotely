@@ -23,6 +23,9 @@ import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.util.DesktopTaskIdentities;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
+import restudio.rebase.minecraft.assets.PanoramaPlatform;
+import restudio.rebase.platform.android.AndroidPanoramaImages;
+import restudio.rebase.settings.controllers.PanoramaLibrary;
 import restudio.rescreen.platform.android.AndroidDiagnostics;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rebase.restudio.AuthStateListener;
@@ -32,6 +35,7 @@ import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.ui.screens.editor.completion.CodeCompletionRegistry;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
+import restudio.rescreen.config.AppStoragePaths;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.android.AndroidReScreenView;
 import restudio.rescreen.platform.android.AndroidImages;
@@ -45,6 +49,7 @@ public final class AndroidComposition {
     private final RemotelyApplication application;
     private final AndroidReScreenView view;
     private final Path directory;
+    private AndroidConfig config;
     private AndroidHost host;
     private AndroidSessionNotice notice;
     private AndroidHostedAccess hosted;
@@ -66,7 +71,11 @@ public final class AndroidComposition {
 
     public Screen start() {
         ((AndroidImages) view.imageAssets()).transport(application.http());
-        AndroidConfig config = new AndroidConfig(directory);
+        PanoramaPlatform panoramas = new PanoramaPlatform(AppStoragePaths.data(directory).resolve("panoramas"), AndroidPanoramaImages.INSTANCE,
+                () -> new PanoramaLibrary.Availability(true, "Saved In Remotely On This Device"), () -> application.pickPanorama(view));
+        AndroidConfig config = new AndroidConfig(directory, panoramas);
+        this.config = config;
+        config.deferPanorama();
         ReStudio studio = ReStudio.getInstance();
         studio.setUseStagingApi(config.isStagingApiActive());
         studio.init(directory, "remotely-app", view::execute);
@@ -123,6 +132,7 @@ public final class AndroidComposition {
                 value -> application.connections(this, value), AndroidDiagnostics.enabled(application));
         host.notice(notice);
         notice.start();
+        config.resumePanorama();
         assetPreparation = Async.supplyAsync(() -> MinecraftAssetsManager.prepare(config, directory));
         assetPreparation.thenAccept(assets -> view.execute(() -> {
             if (closeAttempt != null) return;
@@ -176,6 +186,7 @@ public final class AndroidComposition {
         try {
             closeStage = "Asset Preparation";
             if (assetPreparation != null) assetPreparation.cancel();
+            if (config != null) config.closePanorama();
             closeStage = "Session Notice";
             if (notice != null) notice.close();
             closeStage = "Client Drain";

@@ -3,9 +3,11 @@ package redxax.oxy.remotely.android;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyGroup;
 import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.config.PanoramaConfigManager;
+import restudio.rebase.minecraft.assets.PanoramaPlatform;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.settings.SettingsCapabilityProvider;
-import restudio.rescreen.config.ConfigManager;
+import restudio.rescreen.config.BackgroundSource;
 import restudio.rescreen.ui.desktop.ConfigGroupStore;
 import restudio.rescreen.ui.desktop.DesktopGroup;
 import restudio.rescreen.ui.desktop.GroupStore;
@@ -16,9 +18,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 
-public final class AndroidConfig extends ConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
+public final class AndroidConfig extends PanoramaConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
     private static final RemotelyConfigStore DEFAULTS = new RemotelyDefaults() {
         @Override public float getDefaultGuiScale() { return 4f; }
+        @Override public BackgroundSource getBackgroundSource() { return BackgroundSource.MINECRAFT_PANORAMA; }
     };
 
     enum NotificationSetting {
@@ -55,8 +58,8 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
     private NotificationOptions notifications;
     private Runnable notificationListener;
 
-    public AndroidConfig(Path applicationDirectory) {
-        super(Objects.requireNonNull(applicationDirectory, "applicationDirectory"));
+    public AndroidConfig(Path applicationDirectory, PanoramaPlatform panoramas) {
+        super(Objects.requireNonNull(applicationDirectory, "applicationDirectory"), panoramas);
         groups = new ConfigGroupStore(this, "remotely.desktopGroups");
     }
 
@@ -98,6 +101,20 @@ public final class AndroidConfig extends ConfigManager implements RemotelyConfig
     @Override
     public RemotelyConfigStore defaults() {
         return DEFAULTS;
+    }
+
+    @Override
+    public BackgroundSource getBackgroundSource() {
+        return wallpaperSource(super.getBackgroundSource());
+    }
+
+    @Override
+    public void setBackgroundSource(BackgroundSource source) {
+        super.setBackgroundSource(wallpaperSource(source));
+    }
+
+    private static BackgroundSource wallpaperSource(BackgroundSource source) {
+        return source == null || source == BackgroundSource.WINDOWS_WALLPAPER ? DEFAULTS.getBackgroundSource() : source;
     }
 
     @Override

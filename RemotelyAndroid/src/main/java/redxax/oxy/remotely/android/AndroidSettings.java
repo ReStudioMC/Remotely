@@ -12,6 +12,7 @@ import redxax.oxy.remotely.ui.settings.controllers.ServerClientSettingsProvider;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
+import restudio.rebase.minecraft.assets.MinecraftPanoramaManager;
 import restudio.rebase.preset.OptionsPreset;
 import restudio.rebase.preset.ResourceCollectionEntry;
 import restudio.rebase.preset.ResourceList;
@@ -26,6 +27,7 @@ import restudio.rebase.settings.controllers.JavaSettingsProvider;
 import restudio.rebase.settings.controllers.LogSettingsProvider;
 import restudio.rebase.settings.controllers.LspSettingsProvider;
 import restudio.rebase.settings.controllers.MinecraftAssetsSettingsProvider;
+import restudio.rebase.settings.controllers.PanoramaLibrary;
 import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
 import restudio.rescreen.platform.android.AndroidReScreenView;
 import restudio.rebase.settings.controllers.PresetSettingsProvider;
@@ -48,6 +50,7 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.SettingsScreen;
 import restudio.rescreen.ui.settings.options.ConfigOption;
+import restudio.rescreen.ui.settings.options.OptionEditor;
 import restudio.rescreen.ui.widgets.LineGraphWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
@@ -58,6 +61,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 final class AndroidSettings {
     private static final String LOCAL = "This Action Requires A Local Desktop Runtime";
@@ -65,12 +69,12 @@ final class AndroidSettings {
 
     private AndroidSettings() { }
 
-    static SettingsScreen create(ReScreen parent, AndroidConfig config, String initialTab) {
+    static SettingsScreen create(ReScreen parent, AndroidConfig config, AndroidReScreenView view, String initialTab) {
         SettingsScreen[] active = new SettingsScreen[1];
         Runnable refreshServers = () -> {
             if (active[0] != null) active[0].refreshTab("Servers");
         };
-        GlobalSettingsProviders providers = new GlobalSettingsProviders(appearance(), theme(config), servers(config, refreshServers),
+        GlobalSettingsProviders providers = new GlobalSettingsProviders(appearance(config, view), theme(config), servers(config, refreshServers),
                 InstanceStorageSettingsProvider.unavailable("Android App Storage", "Android App Storage", LOCAL), false,
                 ReProxySettingsCapability.unavailable(ReStudio.getInstance().isAuthenticated(), "Manage ReProxy From Its Server"), null,
                 SettingsActionCapability.unavailable("settings.discord-rpc", "Discord Activity Is Unavailable On Android"),
@@ -197,15 +201,27 @@ final class AndroidSettings {
                 .defaultValue(setting.defaultValue()).build());
     }
 
-    private static AppearanceSettingsProvider appearance() {
+    private static AppearanceSettingsProvider appearance(AndroidConfig config, AndroidReScreenView view) {
+        MinecraftPanoramaManager panoramas = config.panoramaManager();
+        RemotelyApplication application = (RemotelyApplication) view.getContext().getApplicationContext();
         return new AppearanceSettingsProvider() {
             public boolean windowsWallpaper() { return false; }
-            public boolean minecraftPanorama() { return false; }
-            public List<String> panoramaVersions() { return List.of(); }
-            public String displayPanoramaVersion(String value) { return value == null ? "" : value; }
+            public Supplier<Async<String>> customImagePicker() { return () -> application.pickWallpaper(view); }
+            public void discardCustomImage(String reference) { view.discardWallpaper(reference); }
+            public boolean minecraftPanorama() { return true; }
+            public List<String> panoramaVersions() { return panoramas.getVersions(); }
+            public String displayPanoramaVersion(String value) { return panoramas.displayTarget(value); }
+            public PanoramaLibrary panoramas() { return panoramas.library(); }
+            public OptionEditor.Catalog<String> panoramaCatalog() { return panoramas.getCatalog(); }
             public boolean showUnavailableControls() { return true; }
             public boolean guiScaleAvailable() { return true; }
-            public boolean available(String control) { return DESKTOP_MODE.equals(control) && manager().runtime() instanceof AndroidReScreenView view && view.desktopModeAvailable(); }
+            public boolean available(String control) {
+                return switch (control) {
+                    case DESKTOP_MODE -> view.desktopModeAvailable();
+                    case WALLPAPER, WALLPAPER_SOURCE, CUSTOM_IMAGE, RANDOM_PANORAMAS, PANORAMA_VERSION, PANORAMA_SPEED, PANORAMA_BLUR -> view.supportsWallpaper();
+                    default -> false;
+                };
+            }
         };
     }
 

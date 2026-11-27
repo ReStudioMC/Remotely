@@ -1,11 +1,15 @@
 package redxax.oxy.remotely.android;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.database.Cursor;
+import android.net.Uri;
 import android.os.Bundle;
 import android.graphics.Insets;
 import android.graphics.Color;
+import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -17,10 +21,14 @@ import android.widget.TextView;
 import android.widget.Button;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import restudio.rebase.minecraft.assets.PanoramaPlatform.SelectedZip;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.android.AndroidReScreenView;
 
 public final class RemotelyActivity extends Activity {
+    private static final int DOCUMENT_PICKER = 102;
     private AndroidReScreenView screen;
+    private Async<Uri> documentSelection;
     private FrameLayout content;
     private boolean immersiveWindow;
     private boolean resumed;
@@ -36,11 +44,16 @@ public final class RemotelyActivity extends Activity {
         super.onCreate(state);
         application().activityLog(this, "Android Activity Created");
         getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setStatusBarContrastEnforced(false);
         content = new FrameLayout(this);
+        content.setClipChildren(false);
+        content.setClipToPadding(false);
         content.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
             Insets safe = immersiveWindow ? Insets.NONE : insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             view.setPadding(safe.left, safe.top, safe.right, Math.max(safe.bottom, keyboard.bottom));
+            if (screen != null) screen.setWallpaperTopInset(safe.top);
             return WindowInsets.CONSUMED;
         });
         setContentView(content);
@@ -66,8 +79,48 @@ public final class RemotelyActivity extends Activity {
         }
     }
 
+    Async<SelectedZip> pickPanorama() {
+        ContentResolver resolver = getApplicationContext().getContentResolver();
+        return pickDocument("application/*", "application/zip", "application/x-zip-compressed", "application/octet-stream")
+                .thenCompose(uri -> uri == null ? Async.completed(null) : Async.supplyAsync(() -> {
+                    String name = "Panorama.zip";
+                    try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                        if (cursor != null && cursor.moveToFirst()) {
+                            String value = cursor.getString(0);
+                            if (value != null && !value.isBlank()) name = value;
+                        }
+                    }
+                    return new SelectedZip(name, () -> resolver.openInputStream(uri));
+                }));
+    }
+
+    Async<Uri> pickDocument(String mimeType, String... mimeTypes) {
+        if (documentSelection != null) return Async.failed(new IllegalStateException("The File Picker Is Already Open"));
+        Async<Uri> result = Async.pending();
+        documentSelection = result;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mimeType);
+        if (mimeTypes.length > 0) intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+        try {
+            startActivityForResult(intent, DOCUMENT_PICKER);
+        } catch (RuntimeException failure) {
+            documentSelection = null;
+            result.fail(new IllegalStateException("Could Not Open The File Picker", failure));
+        }
+        return result;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != DOCUMENT_PICKER || documentSelection == null) return;
+        Async<Uri> result = documentSelection;
+        documentSelection = null;
+        result.complete(resultCode == RESULT_OK && data != null ? data.getData() : null);
+    }
+
     void showScreen(AndroidReScreenView view) {
         screen = view;
+        view.setWallpaperTopInset(content.getPaddingTop());
         content.removeAllViews();
         content.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         if (resumed) application().resume(this);
@@ -117,6 +170,7 @@ public final class RemotelyActivity extends Activity {
         }
         WindowInsetsController insets = getWindow().getInsetsController();
         if (insets != null) {
+            insets.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
             insets.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             if (immersiveWindow) insets.hide(WindowInsets.Type.systemBars());
             else insets.show(WindowInsets.Type.systemBars());
@@ -139,6 +193,11 @@ public final class RemotelyActivity extends Activity {
     @Override protected void onPause() { resumed = false; application().pause(this); super.onPause(); }
     @Override protected void onDestroy() {
         application().activityLog(this, "Android Activity Destroyed");
+        if (documentSelection != null) {
+            Async<Uri> result = documentSelection;
+            documentSelection = null;
+            result.complete(null);
+        }
         getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(back);
         application().release(this);
         super.onDestroy();
