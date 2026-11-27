@@ -1,7 +1,9 @@
+import groovy.json.JsonSlurper
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.attributes.Usage
 import org.gradle.api.attributes.Category
 import org.gradle.api.tasks.Sync
+import org.gradle.api.tasks.compile.JavaCompile
 import org.teavm.gradle.api.SourceFilePolicy
 import org.teavm.gradle.tasks.GenerateJavaScriptTask
 
@@ -374,8 +376,18 @@ tasks.withType<Test>().configureEach {
     useJUnitPlatform()
 }
 
-tasks.named("generateJavaScript") {
+val browserHeap = providers.gradleProperty("remotely.teavmHeap").orElse("6g").map { value ->
+    val size = requireNotNull(Regex("([1-9][0-9]*)([mg])", RegexOption.IGNORE_CASE).matchEntire(value.trim())) {
+        "remotely.teavmHeap must be a positive size such as 6g or 6144m"
+    }
+    val multiplier = if (size.groupValues[2].equals("g", ignoreCase = true)) 1024 else 1
+    Math.multiplyExact(size.groupValues[1].toInt(), multiplier)
+}
+
+val generateBrowserJavaScript = tasks.named<GenerateJavaScriptTask>("generateJavaScript") {
     dependsOn(verifyBrowserGraph)
+    outOfProcess.set(true)
+    processMemory.set(browserHeap)
 }
 
 teavm {
@@ -407,6 +419,38 @@ val generateCatalogWorker by tasks.registering(GenerateJavaScriptTask::class) {
     sourceMap.set(false)
     sourceFilePolicy.set(SourceFilePolicy.DO_NOTHING)
 }
+
+val browserTreeCheckClasses = layout.buildDirectory.dir("classes/browser-tree-check")
+val compileBrowserTreeCheck by tasks.registering(JavaCompile::class) {
+    dependsOn(verifyBrowserGraph)
+    source(layout.projectDirectory.file("../../Rebase/src/test/java/restudio/rebase/backend/BrowserTreeCheck.java"))
+    classpath = configurations.compileClasspath.get()
+    destinationDirectory.set(browserTreeCheckClasses)
+    javaCompiler.set(javaToolchains.compilerFor(java.toolchain))
+    options.release.set(21)
+}
+
+val verifyBrowserTree by tasks.registering(GenerateJavaScriptTask::class) {
+    dependsOn(compileBrowserTreeCheck)
+    classpath.from(browserTreeCheckClasses, configurations.named("teavmClasspath"), sourceSets.main.get().runtimeClasspath,
+        sourceSets.named("teavm").get().runtimeClasspath)
+    mainClass.set("restudio.rebase.backend.BrowserTreeCheck")
+    targetFileName.set("tree.js")
+    outputDir.set(layout.buildDirectory.dir("generated/browser-tree-check").get().asFile)
+    sourceMap.set(false)
+    sourceFilePolicy.set(SourceFilePolicy.DO_NOTHING)
+}
+
+generateBrowserJavaScript.configure {
+    dependsOn(verifyBrowserTree)
+}
+
+val verifyBrowserCompilation by tasks.registering {
+    group = "verification"
+    description = "Verifies the browser graph and compiles Remotely Web before distribution assembly."
+    dependsOn(generateBrowserJavaScript, generateCatalogWorker)
+}
+
 val minecraftAssetsDirectory = providers.environmentVariable("REMOTELY_MINECRAFT_ASSETS_DIR").orNull?.let(::file)
 val generatedMinecraftAssets = layout.buildDirectory.dir("generated/minecraft-assets")
 val minecraftAssetsVersion = providers.environmentVariable("REMOTELY_MINECRAFT_VERSION").orElse("latest-release")
@@ -464,6 +508,17 @@ val buildBrowserSsh by tasks.registering(Exec::class) {
     commandLine("bash", file("scripts/build-ssh-wasm.sh"), output)
 }
 
+val browserPackagingTasks = listOf(buildBrowserSsh, prepareMinecraftAssets, prepareBrowserModels, tasks.named("verifyIconAtlas"))
+(browserPackagingTasks + listOf(tasks.named("generateIconAtlas"), tasks.named("verifyIconIntegrity"))).forEach { task ->
+    task.configure { mustRunAfter(verifyBrowserCompilation) }
+}
+
+val browserJavaScript = layout.buildDirectory.dir("generated/teavm/js")
+val browserSourceMap = browserJavaScript.map { it.file("remotely-browser.js.map") }
+val browserSourceRoots = listOf("src/main/java", "../src/main/java", "../NetworkCore/src/main/java", "../../ReScreen/src/main/java",
+    "../../ReScreen/core/src/main/java", "../../Rebase/src/main/java", "../../Rebase/access/src/main/java",
+    "../../ReSync/ReSyncCore/src/main/java", "../../Remodel/src/main/java").map(layout.projectDirectory::dir)
+
 tasks.register<Sync>("browserDist") {
     filePermissions {
         unix("0644")
@@ -473,23 +528,28 @@ tasks.register<Sync>("browserDist") {
     }
     val distribution = layout.buildDirectory.dir("generated/teavm/remotely")
     val atlasDirectory = layout.buildDirectory.dir("generated/icon-atlas")
-    dependsOn(tasks.named("generateJavaScript"), generateCatalogWorker, verifyBrowserGraph, buildBrowserSsh, prepareMinecraftAssets, prepareBrowserModels,
-        tasks.named("verifyIconAtlas"))
+    dependsOn(verifyBrowserCompilation, browserPackagingTasks)
+    inputs.file(browserSourceMap)
+    var sourceNames = emptySet<String>()
+    doFirst {
+        val map = JsonSlurper().parse(browserSourceMap.get().asFile) as? Map<*, *>
+        val sources = map?.get("sources") as? List<*>
+        require(map?.get("sourceRoot") == "src" && !sources.isNullOrEmpty()) { "Remotely Web source map must reference js/src" }
+        sourceNames = sources.filterIsInstance<String>().filter { it.endsWith(".java") }.toSet()
+    }
     from(layout.projectDirectory.dir("src/main/resources"))
-    from(layout.buildDirectory.dir("generated/teavm/js")) {
+    from(browserJavaScript) {
         into("js")
     }
     from(layout.buildDirectory.dir("generated/teavm/catalog-worker")) {
         into("js")
     }
-    from(layout.projectDirectory.dir("../../ReScreen/src/main/java")) {
+    from(browserSourceRoots) {
         into("js/src")
-    }
-    from(layout.projectDirectory.dir("../../Rebase/src/main/java")) {
-        into("js/src")
-    }
-    from(layout.projectDirectory.dir("../../ReSync/ReSyncCore/src/main/java")) {
-        into("js/src")
+        includeEmptyDirs = false
+        eachFile {
+            if (relativeSourcePath.pathString !in sourceNames) exclude()
+        }
     }
     from(layout.projectDirectory.dir("../../ReScreen/src/main/resources/assets")) {
         into("assets")

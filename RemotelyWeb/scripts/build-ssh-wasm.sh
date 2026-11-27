@@ -27,4 +27,4 @@ if [[ ! -f "$runtime" ]]; then
     echo "Go WebAssembly runtime is unavailable" >&2
     exit 1
 fi
-cp "$runtime" "$output_dir/wasm_exec.js"
+install -m 0644 "$runtime" "$output_dir/wasm_exec.js"
