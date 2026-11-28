@@ -2,6 +2,8 @@
 @PARAMETERS@
 @INPUTS@
 @OUTPUTS@
+@INSTANCES@
+uniform sampler2D Sampler0;
 mat4 matrixAt(int offset) { return mat4(p(offset), p(offset + 1), p(offset + 2), p(offset + 3)); }
 vec3 unit(vec3 value) {
     float lengthSquared = dot(value, value);
@@ -36,7 +38,12 @@ vec4 lit(vec3 normal, vec3 eye, vec4 color, bool back) {
 }
 void main() {
     mat4 model = matrixAt(0);
-    vec4 eye = model * vec4(Position, 1.0);
+    vec3 position = Position;
+    vec4 instanceColor = vec4(1.0);
+    vec4 skinCoord = vec4(0.0);
+    bool instances = p(21).z < 0.0;
+    if (instances) placeInstance(Sampler0, matrixAt(8), model, UV0, Position, Color, position, instanceColor, skinCoord);
+    vec4 eye = model * vec4(position, 1.0);
     vec4 clip = matrixAt(4) * eye;
     originalClip = clip;
     int mask = int(Inherit);
@@ -48,6 +55,12 @@ void main() {
     @DEPTH@
     gl_Position = clip;
     gl_PointSize = 1.0;
+    if (instances) {
+        frontColor = instanceColor;
+        backColor = instanceColor;
+        textureCoord = skinCoord;
+        return;
+    }
     vec4 color = (mask & 4) != 0 ? p(12) : Color;
     vec3 normal = (mask & 1) != 0 ? p(13).xyz : Normal;
     normal = transpose(inverse(mat3(model))) * normal;

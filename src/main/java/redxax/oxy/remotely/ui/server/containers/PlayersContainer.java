@@ -6,6 +6,9 @@ import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
+import redxax.oxy.remotely.packcontent.ServerPackContent;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
@@ -17,6 +20,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.rescreen.SelectableContainer;
 import restudio.rescreen.ui.rescreen.ReScreen;
+import restudio.rescreen.ui.rescreen.layout.FillLayout;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.*;
 import restudio.rescreen.util.SearchUtils;
@@ -35,6 +39,17 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private TerminalWidget terminalWidget;
     private PlayerManagerController controller;
     private final ServerUiCapabilityProvider capabilities;
+    private final TabSwitchWidget viewSwitcher = new TabSwitchWidget.Builder()
+            .size(38, 18).iconMode(true).options(List.of("text.png", "block.png"))
+            .optionsHints(List.of("Player List", "Player Gathering")).onChange(index -> {
+                viewChosen = true;
+                setGathering(index == 1);
+            }).build();
+    private boolean gatheringMode;
+    private boolean viewChosen;
+    private PlayerGatheringWidget gathering;
+    private ServerScreenHost presentedHost;
+    private ServerPackContent.Lease pack;
     private IconMessage emptyMessage;
     private String searchQuery = "";
     private int bindingToken;
@@ -75,6 +90,44 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         return this;
     }
 
+    public TabSwitchWidget viewSwitcher() {
+        return viewSwitcher;
+    }
+
+    private void setGathering(boolean enabled) {
+        if (gatheringMode == enabled) return;
+        presentationChanged();
+        clearWidgets();
+        gathering = null;
+        view = new View(List.of(), Map.of(), List.of());
+        gatheringMode = enabled;
+        syncRenderScope();
+        enableSelecting(!enabled);
+        if (enabled) layout(new FillLayout()).padding(0).scrolling(false);
+        else useListLayout();
+        syncUi(lastSnapshot);
+    }
+
+    public void setPresentedHost(ServerScreenHost value) {
+        if (presentedHost == value) return;
+        if (value == null && gathering != null) gathering.onViewportExit();
+        presentedHost = value;
+        syncRenderScope();
+    }
+
+    private void syncRenderScope() {
+        if (!gatheringMode || presentedHost == null || controller == null) {
+            if (pack != null) {
+                if (host.minecraftRenderScope() == pack.scope()) host.setMinecraftRenderScope(null);
+                pack.close();
+                pack = null;
+            }
+        } else if (pack == null) {
+            pack = ServerPackContent.acquire(presentedHost, controller.getInstance(), controller.getReSyncServerId());
+            host.setMinecraftRenderScope(pack.scope());
+        }
+    }
+
     public PlayersContainer addGroup(String title, List<? extends AnimatedWidget> widgets, Runnable onUngroup) {
         if (widgets == null || widgets.isEmpty()) return this;
         PopupWidget.Builder builder = new PopupWidget.Builder(title)
@@ -99,12 +152,14 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     public void setInstance(Object newInstance) {
         if (controller != null) controller.releaseUiBinding(this);
         controller = null;
+        syncRenderScope();
         viewToken++;
         viewPending = false;
         viewDirty = false;
         view = new View(List.of(), Map.of(), List.of());
         requestedSnapshot = null;
         clearWidgets();
+        gathering = null;
         lastSnapshot = List.of();
         bind(newInstance);
     }
@@ -124,6 +179,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
                 return;
             }
             controller = value;
+            syncRenderScope();
             controller.setUiBindings(this, terminalWidget);
         }));
     }
@@ -139,7 +195,12 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         binding = false;
         PlayerManagerController owner = controller;
         controller = null;
+        setPresentedHost(null);
         if (owner != null) owner.releaseUiBinding(this);
+        clearWidgets();
+        gathering = null;
+        view = new View(List.of(), Map.of(), List.of());
+        lastSnapshot = List.of();
     }
 
     public void presentationChanged() {
@@ -157,6 +218,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     public void setHost(ReScreen host) {
+        if (this.host != host) setPresentedHost(null);
         this.host = host;
     }
 
@@ -167,6 +229,11 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     public void syncUi(List<UnifiedPlayer> snapshot) {
         if (snapshot == null || controller == null) return;
         lastSnapshot = snapshot;
+        if (!viewChosen && !gatheringMode && snapshot.size() >= 256) {
+            viewSwitcher.setCurrentIndex(1);
+            setGathering(true);
+            return;
+        }
         if (viewPending || !ScreenManager.getInstance().presentationActive()) return;
         if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
         viewPending = true;
@@ -178,7 +245,11 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         String query = searchQuery;
         View base = view;
         boolean dirty = viewDirty;
-        AsyncTools.supply(TaskSchedulers.current(), () -> plan(snapshot, query, base, dirty))
+        boolean scene = gatheringMode;
+        AsyncTools.supply(TaskSchedulers.current(), () -> {
+            List<UnifiedPlayer> players = query.isEmpty() ? snapshot : snapshot.stream().filter(player -> matchesSearch(player, query)).toList();
+            return scene ? new Plan(players, List.of(), Map.of(), List.of(), false) : plan(players, base, dirty);
+        })
                 .whenComplete((plan, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!current(ticket, binding, owner, base)) return;
                     if (failure != null) {
@@ -186,12 +257,28 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
                         requestedSnapshot = null;
                         return;
                     }
-                    apply(plan, 0, ticket, binding, owner, base);
+                    if (scene) {
+                        showGathering(plan.players(), owner);
+                        finish(plan.players(), Map.of(), List.of(), false, owner);
+                    } else apply(plan, 0, ticket, binding, owner, base);
                 }));
     }
 
-    private static Plan plan(List<UnifiedPlayer> snapshot, String query, View base, boolean dirty) {
-        List<UnifiedPlayer> players = snapshot.stream().filter(player -> matchesSearch(player, query)).toList();
+    private void showGathering(List<UnifiedPlayer> players, PlayerManagerController owner) {
+        if (players.isEmpty()) {
+            if (gathering != null) clearWidgets();
+            gathering = null;
+            return;
+        }
+        if (gathering == null) {
+            gathering = new PlayerGatheringWidget(owner, player ->
+                    ScreenManager.getInstance().setScreen(new PlayerManagementScreen(player, owner, host)));
+            addWidget(gathering);
+        }
+        gathering.setPlayers(players);
+    }
+
+    private static Plan plan(List<UnifiedPlayer> players, View base, boolean dirty) {
         Map<UUID, UnifiedPlayer> previous = new HashMap<>();
         for (UnifiedPlayer player : base.players()) previous.put(player.getUuid(), player);
         Map<UUID, PlayerEntryWidget> rows = new HashMap<>();
@@ -287,6 +374,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         String next = query == null ? "" : query.trim();
         if (searchQuery.equals(next)) return;
         searchQuery = next;
+        if (gathering != null) gathering.resetViewOnNextRoster();
         presentationChanged();
         syncUi(lastSnapshot);
     }

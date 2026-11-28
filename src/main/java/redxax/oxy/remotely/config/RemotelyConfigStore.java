@@ -87,6 +87,10 @@ public interface RemotelyConfigStore extends RebaseConfigStore {
     default void setTerminalCodeSuggestions(boolean value) { set("ui.terminalCodeSuggestions", String.valueOf(value)); save(); apply(); }
     default GlyphPreviewMode getGlyphPreviewMode() { return GlyphPreviewMode.fromConfig(get("remotely.glyphPreviews", "Inline + Hover")); }
     default void setGlyphPreviewMode(GlyphPreviewMode value) { set("remotely.glyphPreviews", (value == null ? GlyphPreviewMode.INLINE_HOVER : value).displayName()); save(); apply(); }
+    default boolean getPlayerGatheringEquipment() { return bool("remotely.players.gathering.equipment", true); }
+    default void setPlayerGatheringEquipment(boolean value) { set("remotely.players.gathering.equipment", String.valueOf(value)); save(); }
+    default boolean getPlayerGatheringClusters() { return bool("remotely.players.gathering.clusters", true); }
+    default void setPlayerGatheringClusters(boolean value) { set("remotely.players.gathering.clusters", String.valueOf(value)); save(); }
     default List<String> getInstanceOrder(String context) { return values(get("remotely.order." + context, "")); }
     default void setInstanceOrder(String context, List<String> order) { set("remotely.order." + context, String.join(",", order)); save(); }
     default List<String> getServerManagerTabOrder() {

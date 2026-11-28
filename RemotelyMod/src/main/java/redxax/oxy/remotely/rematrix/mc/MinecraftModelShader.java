@@ -70,6 +70,7 @@ import net.minecraft.util.Util;
 import redxax.restudio.Remodel.graphics.CaptureException;
 import redxax.restudio.Remodel.graphics.GL11;
 import redxax.restudio.Remodel.graphics.ModelCommand;
+import redxax.restudio.Remodel.graphics.ModelInstances;
 import redxax.restudio.Remodel.graphics.RenderPending;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -203,7 +204,7 @@ final class MinecraftModelShader implements AutoCloseable {
             //#if MC >= 26.2
             depth = "clip.z = -clip.z;\n#ifdef REMODEL_ZERO_TO_ONE\nclip.z = (clip.z + clip.w) * 0.5;\n#endif";
             //#endif
-            return text.replace("@HEADER@", header).replace("@PARAMETERS@", parameters).replace("@INPUTS@", inputs).replace("@OUTPUTS@", outputs).replace("@DEPTH@", depth);
+            return text.replace("@INSTANCES@", "#define INSTANCE_SAMPLE texture\n" + ModelInstances.VERTEX).replace("@HEADER@", header).replace("@PARAMETERS@", parameters).replace("@INPUTS@", inputs).replace("@OUTPUTS@", outputs).replace("@DEPTH@", depth);
         } catch (IOException failure) { throw failure("Model Shader Could Not Be Read: " + file, failure); }
     }
     private static String locations(String source) {

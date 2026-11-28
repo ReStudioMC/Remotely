@@ -1466,7 +1466,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 session.setPlayersContainer(players);
             }
             return players;
-        }, "steve.png", "Players"));
+        }, "steve.png", "Players", () -> List.of(session.getPlayersContainer().viewSwitcher())));
     }
 
     private void showTerminalMessage(TabContext context, ViewId viewId, String reason) {
@@ -1533,10 +1533,20 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (info != null && info.current()) info.lease().observation().refreshOutput();
     }
 
+    private PlayersContainer presentedPlayers;
+
+    private void presentPlayers(PlayersContainer players) {
+        if (presentedPlayers == players) return;
+        if (presentedPlayers != null) presentedPlayers.setPresentedHost(null);
+        presentedPlayers = players;
+        if (players != null) players.setPresentedHost(screenHost());
+    }
+
     protected void onViewChanged(TabContext context, ViewEntry activeView){
         if (context != null && getActiveContext() != context) return;
         TerminalSession info = contextInfos.get(context);
         if (info != null && (!info.current() || info.getTerminalWidget() == null)) info = null;
+        presentPlayers(activeView != null && activeView.widget() instanceof PlayersContainer players ? players : null);
         Object target = context == null ? null : context.instance;
         ServerModels.ClientServerView serverView = knownServerView(context);
         boolean server = info != null && !info.isLocalTerminalMode() && serverView != null;
@@ -4800,6 +4810,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void removed(){
+        presentPlayers(null);
         stopStatusScheduler();
         ScreenManager.getInstance().removePresentationListener(statusPresentation);
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
