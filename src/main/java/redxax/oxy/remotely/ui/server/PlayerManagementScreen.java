@@ -77,6 +77,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private final Map<UUID, IconButton> rosterStatus = new LinkedHashMap<>();
     private final Map<UUID, PlayerModelPreviewWidget> rosterPreviews = new LinkedHashMap<>();
     private UUID expandedPlayer;
+    private UUID rosterReveal;
+    private float rosterRevealOffset;
+    private boolean rosterLayoutReady;
     private boolean serverSelected;
     private final Map<UUID, Container> playerTabs = new LinkedHashMap<>();
     private Identifier serverIcon = Identifier.icon("server.png");
@@ -148,6 +151,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     public PlayerManagementScreen(UnifiedPlayer player, PlayerManagerController controller, Object parent) {
         this.player = Objects.requireNonNull(player);
         expandedPlayer = player.getUuid();
+        rosterReveal = expandedPlayer;
         this.controller = Objects.requireNonNull(controller);
         this.parent = parent;
         appId = "player-management-" + player.getUuid();
@@ -185,6 +189,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         super.init();
         disposed = false;
         suspended = false;
+        rosterLayoutReady = false;
         Object routeTarget = controller.getInstance();
         if (routeTarget != null && screenRoute() == null) screenRoute(new ScreenRoute(routeTarget, "player", player.getUuid().toString()));
         if (renderScopeLease == null && RemotelyClient.INSTANCE != null && RemotelyClient.INSTANCE.getHost() != null) {
@@ -206,7 +211,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         roster = createSidePanel("player-roster").collapsible("Players").left().y(54).width(208).minWidth(208).maxWidth(280).maxWidthRatio(45).padding(3).gap(0).scrolling(true).show();
         roster.container().enableSelecting(false);
         rosterSearch = new TextInputWidget.Builder().placeholder("Find Players").search(true).size(150, 18).build();
-        rosterSearch.onChange = () -> { rosterQuery = rosterSearch.getText().toLowerCase(Locale.ROOT); renderRoster(); roster.container().resetScroll(); };
+        rosterSearch.onChange = () -> { rosterReveal = null; rosterQuery = rosterSearch.getText().toLowerCase(Locale.ROOT); renderRoster(); roster.container().resetScroll(); };
         loadServerIcon();
         serverOverview = new IconButton.Builder().label("Server Overview").identifier(serverIcon).size(148, 18).onClick(this::selectServer).build();
         serverOverview.selectable = true;
@@ -259,12 +264,16 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (parts.length > 2 && !List.of("0", "1").contains(parts[2])) return false;
         if (overview == null || inventoryView == null) { pendingRoute = state; return true; }
         if (id == null) { selectServer(); return true; }
+        rosterReveal = id;
+        rosterRevealOffset = roster.container().getScrollOffset();
+        expandedPlayer = id;
         if (!player.getUuid().equals(id)) {
             UnifiedPlayer selected = controller.getOnlinePlayers().stream().filter(value -> value.getUuid().equals(id)).findFirst().orElseGet(() -> new UnifiedPlayer(id, ""));
             adoptPlayer(selected);
         }
         serverSelected = false;
         expandedPlayer = id;
+        renderRoster();
         if (parts.length > 2) inventoryView.setActiveIndex(Integer.parseInt(parts[2]));
         activateTab(switch (tab) { case "inventory" -> inventory; case "analytics" -> analytics; case "extensions" -> extensions; default -> overview; });
         return true;
@@ -429,6 +438,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         }
         Container rows = roster.container();
         if (!entries.equals(rows.widgetSnapshot())) rows.replaceWidgetsFromIndex(0, entries);
+        revealRosterPlayer();
         Set<UUID> retained = players.stream().map(UnifiedPlayer::getUuid).collect(Collectors.toSet());
         rosterRows.keySet().retainAll(retained);
         faces.entrySet().removeIf(entry -> {
@@ -445,7 +455,17 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         updateTitle();
     }
 
+    private void revealRosterPlayer() {
+        if (!rosterLayoutReady || rosterReveal == null || roster == null) return;
+        PlayerHeadButton row = rosterRows.get(rosterReveal);
+        Container rows = roster.container();
+        if (row == null || !row.isVisible() || rows.getContentHeight() <= 0 || !rows.widgetSnapshot().contains(row)) return;
+        if (rows.getScrollOffset() == rosterRevealOffset) rows.scrollToWidget(row);
+        rosterReveal = null;
+    }
+
     private void selectServer() {
+        rosterReveal = null;
         serverSelected = true;
         expandedPlayer = null;
         closeWatch();
@@ -455,6 +475,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     void selectPlayer(UUID id) {
+        rosterReveal = null;
         UnifiedPlayer selected = players.stream().filter(value -> value.getUuid().equals(id)).findFirst().orElse(null);
         if (selected == null && !player.getUuid().equals(id)) return;
         boolean wasServer = serverSelected;
@@ -892,6 +913,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         super.updatePositions();
         if (roster == null || overview == null) return;
         roster.y(54).height(Math.max(60, height - 59));
+        roster.updateContainerBounds();
+        rosterLayoutReady = true;
+        revealRosterPlayer();
         if (rosterSearch != null) rosterSearch.setWidth(Math.max(80, roster.getConfiguredWidth() - 6));
         int left = roster.layoutWidth(5);
         int width = Math.max(100, this.width - left - 5);
