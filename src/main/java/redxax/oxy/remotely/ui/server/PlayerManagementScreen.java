@@ -326,8 +326,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             }
             connected = nextConnected;
             if (connected && !serverSelected && watch == null) watch = controller.watchPlayer(player.getUuid());
+            boolean warmed = !serverSelected && controller.claimProfilePrewarm(player, owner);
             if (inventorySections != null) inventorySections.updateFeedback();
-            owner.refresh(player, true);
+            if (!warmed) owner.refresh(player, true);
             return;
         }
         long ticket = ++generation;
@@ -361,6 +362,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         });
         connected = nextConnected;
         if (connected && !serverSelected) watch = controller.watchPlayer(player.getUuid());
+        if (!serverSelected) controller.claimProfilePrewarm(player, owner);
         if (dashboard != null && analyticsTab()) dashboard.refresh(false);
     }
 

@@ -42,19 +42,22 @@ public final class ReSyncPlayerDataAdapter {
         if (data == null || data.isEmpty()) return null;
         long inventoryRevision = PlayerTrackingJson.revision(data, "inventoryRevision", -1L);
         long stateRevision = PlayerTrackingJson.revision(data, "stateRevision", 0L);
-        PlayerData inventory = previous != null && inventoryRevision >= 0 && previous.inventoryRevision() == inventoryRevision
+        PlayerData resident = previous != null && inventoryRevision >= 0 && previous.inventoryRevision() == inventoryRevision
                 && inventoryStreamId != null && inventoryStreamId.equals(previous.inventoryStreamId()) ? previous.data() : null;
+        PlayerData inventory = resident != null && previous.sections().contains(PlayerSection.INVENTORY) ? resident : null;
+        PlayerData ender = resident != null && previous.sections().contains(PlayerSection.ENDER_CHEST) ? resident : null;
+        int selected = data.containsKey("selectedSlot") || inventory == null ? selectedSlot(data.get("selectedSlot")) : inventory.selectedSlot();
         PlayerData playerData = new PlayerData(number(data.get("health"), -1d), integer(data.get("food"), -1), decimal(data.get("saturation"), -1f),
             integer(data.get("experienceLevel"), -1), decimal(data.get("experienceProgress"), -1f), integer(data.get("totalExperience"), -1),
             location(worldLocation == null ? map(data.get("location")) : worldLocation), text(data.get("gameMode")), bool(data.get("flying")), bool(data.get("fallFlying")),
             inventory == null ? items(data.get("inventory"), true) : inventory.inventory(),
             inventory == null ? items(data.get("armor")) : inventory.armor(), inventory == null ? items(data.get("offhand")) : inventory.offhand(),
-            inventory == null ? new PlayerEnderChest(items(data.get("enderChest"))) : inventory.enderChest(),
-            effects(data.get("effects")), attributes(data.get("attributes")), Collections.emptyMap(), Collections.emptyList(), observedAt, true, selectedSlot(data.get("selectedSlot")), number(data.get("absorption"), 0));
+            ender == null ? new PlayerEnderChest(items(data.get("enderChest"))) : ender.enderChest(),
+            effects(data.get("effects")), attributes(data.get("attributes")), Collections.emptyMap(), Collections.emptyList(), observedAt, true, selected, number(data.get("absorption"), 0));
         long revision = Math.max(stateRevision, Math.max(0L, inventoryRevision));
         EnumSet<PlayerSection> sections = EnumSet.of(PlayerSection.OVERVIEW);
-        if (data.containsKey("inventory")) sections.add(PlayerSection.INVENTORY);
-        if (data.containsKey("enderChest")) sections.add(PlayerSection.ENDER_CHEST);
+        if (inventory != null || data.containsKey("inventory")) sections.add(PlayerSection.INVENTORY);
+        if (ender != null || data.containsKey("enderChest")) sections.add(PlayerSection.ENDER_CHEST);
         if (data.containsKey("effects")) sections.add(PlayerSection.EFFECTS);
         return new PlayerDataContribution(playerData, sections, "resync", observedAt, connectionGeneration, revision, inventoryRevision, inventoryStreamId);
     }

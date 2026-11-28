@@ -18795,10 +18795,14 @@ public class ReSyncFlowClient {
     }
 
     public AutoCloseable watchPlayerData(UUID playerId) {
+        return watchPlayerData(playerId, true);
+    }
+
+    public AutoCloseable watchPlayerData(UUID playerId, boolean refreshControls) {
         if (shutdownRequested || playerId == null) return () -> {};
         return watchPlayerResource(ReSyncSubscriptions.Resource.PLAYER_DETAIL, playerId.toString(), () -> {
             sendPlayerTrackingAction("watch", playerId);
-            requestPlayerControlCapabilities();
+            if (refreshControls || getPlayerControlCapabilities() == null) requestPlayerControlCapabilities();
         }, () -> sendPlayerTrackingAction("unwatch", playerId));
     }
 

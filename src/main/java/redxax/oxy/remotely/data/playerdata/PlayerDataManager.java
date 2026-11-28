@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.backend.player.PlayerSnapshot;
@@ -28,12 +29,16 @@ public class PlayerDataManager {
     private final Map<UUID, Failed> failures = BrowserSafeState.map();
     private Identity identity;
     private PlayerSnapshot roster;
-    private long identityToken;
+    private volatile long identityToken;
     private long nextToken;
     private record Identity(String owner, String epoch, String generation) {}
     private record Token(long identity, long player) {}
     private record Query(String name, boolean online) {}
     private record Failed(Async<PlayerData> result, long completedAt) {}
+    public record Resident(PlayerData data, boolean queried, boolean inventory) {}
+    private static final Resident UNQUERIED = new Resident(null, false, false);
+
+    public long identityRevision() { return identityToken; }
 
     public boolean admit(PlayerSnapshot snapshot) {
         Identity next = new Identity(snapshot.owner(), snapshot.epoch(), snapshot.generation());
@@ -299,6 +304,19 @@ public class PlayerDataManager {
         }
     }
 
+    public Resident resident(UUID uuid, String name, boolean online) {
+        synchronized (lock) {
+            Query query = queries.get(uuid);
+            if (query == null || query.online() != online || !Objects.equals(name, query.name())) return UNQUERIED;
+            PlayerAttribute<PlayerData> cached = dataByPlayer.get(uuid);
+            return cached == null ? new Resident(null, true, false) : new Resident(cached.getValue(), true, hasInventory(cached.getSource()));
+        }
+    }
+
+    public static boolean hasInventory(String source) {
+        return source != null && (source.contains("world") || source.equals("rcon") || source.startsWith("rcon+"));
+    }
+
     public String getFailure(UUID uuid) {
         synchronized (lock) { return reasons.get(uuid); }
     }
@@ -357,7 +375,8 @@ public class PlayerDataManager {
                 live.experienceLevel() >= 0 ? live.experienceLevel() : saved.experienceLevel(), live.experienceProgress() >= 0 ? live.experienceProgress() : saved.experienceProgress(),
                 live.totalExperience() >= 0 ? live.totalExperience() : saved.totalExperience(), live.location() != null ? live.location() : saved.location(),
                 live.gameMode() != null ? live.gameMode() : saved.gameMode(), live.flying(), live.fallFlying(), base.inventory(), base.armor(), base.offhand(), base.enderChest(),
-                base.effects(), base.attributes(), saved.statistics(), saved.flattenedStatistics(), Math.max(live.lastModified(), saved.lastModified()), true, live.selectedSlot(), live.absorption());
+                base.effects(), base.attributes(), saved.statistics(), saved.flattenedStatistics(), Math.max(live.lastModified(), saved.lastModified()), true,
+                live.selectedSlot() >= 0 ? live.selectedSlot() : base.selectedSlot(), live.absorption());
     }
 
     public long getLastRefreshAt(UUID uuid) {

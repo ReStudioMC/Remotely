@@ -74,6 +74,16 @@ final class PlayerAppearance implements AutoCloseable {
     private String serverId() { return controller == null ? "" : controller.getReSyncServerId(); }
 
     private void selectEquipment(PlayerData value) {
+        Map<String, PlayerItem> next = items(value);
+        if (items.equals(next)) return;
+        next.replaceAll((slot, item) -> item.equals(items.get(slot)) ? items.get(slot) : item);
+        items.clear();
+        items.putAll(next);
+        equipment.keySet().retainAll(items.keySet());
+        dirty = true;
+    }
+
+    private static Map<String, PlayerItem> items(PlayerData value) {
         Map<String, PlayerItem> next = new LinkedHashMap<>();
         if (value != null) {
             int ordinal = 0;
@@ -87,12 +97,16 @@ final class PlayerAppearance implements AutoCloseable {
             if (main != null) next.put("mainHand", main);
             if (!value.offhand().isEmpty()) next.put("offHand", value.offhand().getFirst());
         }
-        if (items.equals(next)) return;
-        next.replaceAll((slot, item) -> item.equals(items.get(slot)) ? items.get(slot) : item);
-        items.clear();
-        items.putAll(next);
-        equipment.keySet().retainAll(items.keySet());
-        dirty = true;
+        return next;
+    }
+
+    static Map<String, MinecraftRenderItem> projectEquipment(String server, PlayerData data) {
+        Map<String, MinecraftRenderItem> result = new LinkedHashMap<>();
+        items(data).forEach((slot, item) -> {
+            MinecraftRenderItem rendered = PlayerItemPreview.render(item, PlayerItemPreview.projection(server, item));
+            if (rendered != null) result.put(slot, rendered);
+        });
+        return Map.copyOf(result);
     }
 
     private void updateEffects(List<PlayerEffect> effects) {

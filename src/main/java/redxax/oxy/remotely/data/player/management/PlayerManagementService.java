@@ -67,16 +67,35 @@ public final class PlayerManagementService {
     }
 
     public Subscription subscribe(UnifiedPlayer player, Consumer<PlayerManagementSnapshot> listener) {
-        if (closed) throw new IllegalStateException("Player Management Is Closed");
-        Entry entry = entries.computeIfAbsent(player.getUuid(), ignored -> entry(player));
-        entry.player = player;
-        entry.listeners.add(listener);
-        ensurePolling();
-        if (entry.snapshot != null) dispatch(entry, listener, entry.snapshot);
-        refresh(entry, player, false, true);
-        return () -> {
+        return subscribe(player, listener, false, true);
+    }
+
+    public Subscription prewarm(UnifiedPlayer player, Consumer<PlayerManagementSnapshot> listener, boolean requestDossier) {
+        return subscribe(player, listener, true, requestDossier);
+    }
+
+    private Subscription subscribe(UnifiedPlayer player, Consumer<PlayerManagementSnapshot> listener, boolean warm, boolean requestDossier) {
+        Entry attached;
+        boolean reuse;
+        while (true) {
+            if (closed) throw new IllegalStateException("Player Management Is Closed");
+            attached = entries.computeIfAbsent(player.getUuid(), ignored -> entry(player));
+            synchronized (attached) {
+                if (!current(attached)) continue;
+                admitData(attached);
+                reuse = (warm || attached.warmListeners != 0) && attached.lastDataRefreshAt != 0 && attached.player.isOnline() == player.isOnline()
+                        && Objects.equals(attached.player.getName(), player.getName());
+                attached.player = player;
+                if (warm) attached.warmListeners++;
+                attached.listeners.add(listener);
+                break;
+            }
+        }
+        Entry entry = attached;
+        Subscription subscription = () -> {
             synchronized (entry) {
-                entry.listeners.remove(listener);
+                if (!entry.listeners.remove(listener)) return;
+                if (warm) entry.warmListeners--;
                 entry.pending.remove(listener);
                 if (entry.listeners.isEmpty()) {
                     entry.generation.incrementAndGet();
@@ -90,6 +109,17 @@ public final class PlayerManagementService {
             }
             stopPollingIfIdle();
         };
+        try {
+            ensurePolling();
+            synchronized (entry) {
+                if (entry.snapshot != null) dispatch(entry, listener, entry.snapshot);
+            }
+            if (!reuse) refresh(entry, player, false, true, requestDossier);
+            return subscription;
+        } catch (RuntimeException | Error failure) {
+            try { subscription.close(); } catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 
     public PlayerManagementSnapshot getSnapshot(UnifiedPlayer player) {
@@ -117,6 +147,10 @@ public final class PlayerManagementService {
     private boolean current(Entry entry) { return !closed && entries.get(entry.player.getUuid()) == entry; }
 
     private void refresh(Entry entry, UnifiedPlayer player, boolean force, boolean subscribed) {
+        refresh(entry, player, force, subscribed, true);
+    }
+
+    private void refresh(Entry entry, UnifiedPlayer player, boolean force, boolean subscribed, boolean requestDossier) {
         long generation;
         synchronized (entry) {
             if (!current(entry) || subscribed && entry.listeners.isEmpty()) return;
@@ -144,8 +178,10 @@ public final class PlayerManagementService {
         } catch (RuntimeException error) {
             entry.dataLoading = false;
         }
-        try { dossierRequester.accept(player.getUuid()); }
-        catch (RuntimeException error) { entry.dataFailure = "Live Data Needs RCON Or ReSync"; }
+        if (requestDossier) {
+            try { dossierRequester.accept(player.getUuid()); }
+            catch (RuntimeException error) { entry.dataFailure = "Live Data Needs RCON Or ReSync"; }
+        }
 
         long minInterval = force ? 0L : 2000L;
         Async<PlayerDataContribution> request;
@@ -292,9 +328,22 @@ public final class PlayerManagementService {
         long now = System.currentTimeMillis();
         for (Entry entry : entries.values()) {
             if (!current(entry) || entry.listeners.isEmpty()) continue;
+            UnifiedPlayer retry = null;
+            boolean warming;
             synchronized (entry) {
                 admitData(entry);
                 if (syncLocal(entry)) rebuild(entry, entry.generation.get());
+                warming = entry.listeners.size() <= entry.warmListeners;
+                if (warming) {
+                    if (reSyncReady.get() != entry.lastTransportConnected) rebuild(entry, entry.generation.get());
+                    syncDossier(entry, entry.generation.get());
+                    boolean available = entry.snapshot != null && entry.snapshot.equipmentData() != null;
+                    if (!available && !entry.refreshing.get() && now - entry.lastDataRefreshAt >= 5000L) retry = entry.player;
+                }
+            }
+            if (warming) {
+                if (retry != null) refresh(entry, retry, false, true, false);
+                continue;
             }
             boolean online = entry.player.isOnline();
             if (entry.lastOnline && !online) {
@@ -456,7 +505,14 @@ public final class PlayerManagementService {
                 && (entry.dossierAtDisconnect == null || entry.dossier != entry.dossierAtDisconnect);
         String reSyncFailure = entry.reSyncBlocked ? "Waiting For Fresh Player Data" : "ReSync Disconnected";
         PlayerData live = reSync != null && reSyncConnected && entry.player.isOnline() ? reSync.data() : null;
-        PlayerData merged = merge(entry, live, entry.localData);
+        boolean liveInventory = live != null && reSync.sections().contains(PlayerSection.INVENTORY);
+        boolean liveEnderChest = live != null && reSync.sections().contains(PlayerSection.ENDER_CHEST);
+        boolean liveEffects = live != null && reSync.sections().contains(PlayerSection.EFFECTS);
+        PlayerData saved = entry.localData;
+        PlayerData inventory = liveInventory ? live : entry.localSections.contains(PlayerSection.INVENTORY) ? saved : null;
+        PlayerData enderChest = liveEnderChest ? live : entry.localSections.contains(PlayerSection.ENDER_CHEST) ? saved : null;
+        PlayerData effects = liveEffects ? live : entry.localSections.contains(PlayerSection.EFFECTS) ? saved : null;
+        PlayerData merged = merge(entry, live, saved, inventory, enderChest, effects);
         if (merged == null && reSync != null) merged = reSync.data();
         String source = live != null ? "resync" : entry.localSource != null ? entry.localSource : reSync != null ? "resync" : null;
         long updatedAt = live != null ? reSync.updatedAt() : entry.localUpdatedAt > 0L ? entry.localUpdatedAt : reSync != null ? reSync.updatedAt() : 0L;
@@ -469,14 +525,12 @@ public final class PlayerManagementService {
         states.put(PlayerSection.OVERVIEW, merged == null && entry.dataPending && entry.dataLoading
                 ? PlayerSectionState.loading(merged, source)
                 : dataState(merged, source, updatedAt, revision, true, false, false, detailFailure == null && merged == null ? "Player Data Is Unavailable" : detailFailure));
-        boolean liveInventory = live != null && reSync.sections().contains(PlayerSection.INVENTORY);
-        boolean liveEnderChest = live != null && reSync.sections().contains(PlayerSection.ENDER_CHEST);
-        boolean liveEffects = live != null && reSync.sections().contains(PlayerSection.EFFECTS);
-        boolean inventorySupported = liveInventory || entry.localSections.contains(PlayerSection.INVENTORY);
-        boolean enderSupported = liveEnderChest || entry.localSections.contains(PlayerSection.ENDER_CHEST);
-        boolean effectsSupported = liveEffects || entry.localSections.contains(PlayerSection.EFFECTS);
+        boolean inventorySupported = inventory != null;
+        boolean enderSupported = enderChest != null;
+        boolean effectsSupported = effects != null;
         states.put(PlayerSection.INVENTORY, dataState(merged, liveInventory ? "resync" : entry.localSource, liveInventory ? reSync.updatedAt() : entry.localUpdatedAt,
-                liveInventory ? reSync.inventoryRevision() : -1L, inventorySupported, merged == null || merged.inventory().isEmpty(), liveInventory && reSync.inventoryRevision() >= 0L, liveInventory ? null : sectionFailure(inventorySupported, entry.dataFailure)));
+                liveInventory ? reSync.inventoryRevision() : -1L, inventorySupported, merged == null || merged.inventory().isEmpty() && merged.armor().isEmpty() && merged.offhand().isEmpty(),
+                liveInventory && reSync.inventoryRevision() >= 0L, liveInventory ? null : sectionFailure(inventorySupported, entry.dataFailure)));
         states.put(PlayerSection.ENDER_CHEST, dataState(merged, liveEnderChest ? "resync" : entry.localSource, liveEnderChest ? reSync.updatedAt() : entry.localUpdatedAt,
                 liveEnderChest ? reSync.inventoryRevision() : -1L, enderSupported, merged == null || merged.enderChest() == null || merged.enderChest().items().isEmpty(), liveEnderChest && reSync.inventoryRevision() >= 0L, liveEnderChest ? null : sectionFailure(enderSupported, entry.dataFailure)));
         states.put(PlayerSection.EFFECTS, dataState(merged, liveEffects ? "resync" : entry.localSource, liveEffects ? reSync.updatedAt() : entry.localUpdatedAt,
@@ -528,14 +582,18 @@ public final class PlayerManagementService {
         return PlayerSectionState.ready(entry.dossier, entry.dossier != null ? "resync+local" : "local", updatedAt, 0L, false, empty && entry.sessions.isEmpty());
     }
 
-    private PlayerData merge(Entry entry, PlayerData live, PlayerData saved) {
+    private PlayerData merge(Entry entry, PlayerData live, PlayerData saved, PlayerData inventory, PlayerData ender, PlayerData effects) {
+        if (live == null || saved == null) return live == null ? saved : live;
+        if (inventory != saved && ender != saved && effects != saved && saved.statistics().isEmpty()) return live;
         MergedData resident = entry.merged;
-        if (resident != null && resident.live() == live && resident.saved() == saved) return resident.value();
-        PlayerData value = live == null ? saved : saved == null || saved.statistics().isEmpty() ? live
-                : new PlayerData(live.health(), live.food(), live.saturation(), live.experienceLevel(), live.experienceProgress(), live.totalExperience(), live.location(), live.gameMode(),
-                    live.flying(), live.fallFlying(), live.inventory(), live.armor(), live.offhand(), live.enderChest(), live.effects(), live.attributes(), saved.statistics(), saved.flattenedStatistics(),
-                    Math.max(live.lastModified(), saved.lastModified()), true, live.selectedSlot(), live.absorption());
-        entry.merged = new MergedData(live, saved, value);
+        if (resident != null && resident.live() == live && resident.saved() == saved && resident.inventory() == inventory
+                && resident.ender() == ender && resident.effects() == effects) return resident.value();
+        PlayerData equipped = inventory == null ? live : inventory;
+        PlayerData value = new PlayerData(live.health(), live.food(), live.saturation(), live.experienceLevel(), live.experienceProgress(), live.totalExperience(), live.location(), live.gameMode(),
+                live.flying(), live.fallFlying(), equipped.inventory(), equipped.armor(), equipped.offhand(), ender == null ? live.enderChest() : ender.enderChest(),
+                effects == null ? live.effects() : effects.effects(), live.attributes(), saved.statistics(), saved.flattenedStatistics(),
+                Math.max(live.lastModified(), saved.lastModified()), true, equipped.selectedSlot(), live.absorption());
+        entry.merged = new MergedData(live, saved, inventory, ender, effects, value);
         return value;
     }
 
@@ -601,7 +659,7 @@ public final class PlayerManagementService {
     }
 
     private record Projection(PlayerFacetState facet, PlayerFacetState location, PlayerDataContribution contribution) {}
-    private record MergedData(PlayerData live, PlayerData saved, PlayerData value) {}
+    private record MergedData(PlayerData live, PlayerData saved, PlayerData inventory, PlayerData ender, PlayerData effects, PlayerData value) {}
 
     private static final class Entry {
         private volatile UnifiedPlayer player;
@@ -609,6 +667,7 @@ public final class PlayerManagementService {
         private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue();
         private final BrowserSafeState.BooleanValue forceAfterRefresh = new BrowserSafeState.BooleanValue();
         private final List<Consumer<PlayerManagementSnapshot>> listeners = BrowserSafeState.list();
+        private int warmListeners;
         private final Map<Consumer<PlayerManagementSnapshot>, PlayerManagementSnapshot> pending = new LinkedHashMap<>();
         private boolean deliveryQueued;
         private volatile PlayerManagementSnapshot snapshot;
@@ -669,7 +728,7 @@ public final class PlayerManagementService {
 
         private Set<PlayerSection> sections(String source, PlayerData data) {
             EnumSet<PlayerSection> sections = EnumSet.of(PlayerSection.OVERVIEW);
-            if (source != null && (source.contains("world") || source.equals("rcon") || source.startsWith("rcon+"))) {
+            if (PlayerDataManager.hasInventory(source)) {
                 sections.add(PlayerSection.INVENTORY);
                 sections.add(PlayerSection.ENDER_CHEST);
                 sections.add(PlayerSection.EFFECTS);

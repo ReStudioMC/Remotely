@@ -28,12 +28,18 @@ import redxax.oxy.remotely.data.player.PlayerService.PresencePlayer;
 import redxax.oxy.remotely.data.player.PlayerUpdateBatch;
 import redxax.oxy.remotely.data.player.PlayerFiles;
 import redxax.oxy.remotely.data.player.management.PlayerManagementService;
+import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
+import redxax.oxy.remotely.data.player.management.PlayerDataContribution;
+import redxax.oxy.remotely.data.player.management.PlayerSection;
+import redxax.oxy.remotely.data.player.management.ReSyncPlayerDataAdapter;
 import redxax.oxy.remotely.data.player.management.PlayerAnalytics;
 import redxax.oxy.remotely.data.player.management.PlayerOperation;
 import redxax.oxy.remotely.data.player.management.PlayerOperationResult;
 import redxax.oxy.remotely.data.player.management.PlayerOperationRouter;
 import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
+import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerItem;
 import redxax.oxy.remotely.data.player.action.IActionExecutor;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
@@ -102,8 +108,9 @@ public class PlayerManagerController {
     private boolean presentationListening;
     private final Set<PlayersContainer> playerPanes = BrowserSafeState.set();
     private PlayerService playerService;
-    private PlayerDataManager playerDataManager;
+    private volatile PlayerDataManager playerDataManager;
     private PlayerManagementService playerManagementService;
+    private ProfilePrewarm profilePrewarm;
     private PlayerAnalytics playerAnalytics;
 
     private IPlayerHistoryProvider historyProvider;
@@ -387,6 +394,7 @@ public class PlayerManagerController {
             playerFiles.clear();
         }
         if (shutdownExisting) {
+            if (profilePrewarm != null) profilePrewarm.bind(null);
             clearReSyncWatches();
             if (playerService != null) playerService.shutdown();
             if (historyProvider != null) historyProvider.shutdown();
@@ -476,6 +484,7 @@ public class PlayerManagerController {
             playerManagementService = new PlayerManagementService(playerDataManager, historyProvider, this::getPlayerDossier, this::requestPlayerDossier, this::isReSyncPlayerManagementAvailable);
             serviceReady = true;
             serviceLoading = false;
+            if (profilePrewarm != null) profilePrewarm.bind(playerManagementService);
             ensureListenerRegistered();
             loadActionsAsync();
             updatePlayerDemand();
@@ -1112,9 +1121,230 @@ public class PlayerManagerController {
         return playerDataManager;
     }
 
+    public Async<Map<String, MinecraftRenderItem>> readCrowdEquipment(UnifiedPlayer player) {
+        PlayerDataManager source = playerDataManager;
+        if (!serviceReady || source == null) return Async.completed(null);
+        long revision = source.identityRevision();
+        String server = getReSyncServerId();
+        Async<Map<String, MinecraftRenderItem>> result = Async.pending();
+        BooleanSupplier current = () -> !result.isDone() && playerDataManager == source && source.identityRevision() == revision;
+        AsyncTools.run(TaskSchedulers.current(), () -> {
+            if (!current.getAsBoolean()) {
+                result.complete(null);
+                return;
+            }
+            Async<PlayerData> live;
+            try { live = crowdLiveEquipment(player); }
+            catch (RuntimeException failure) { live = Async.failed(failure); }
+            result.onCancel(live::cancel);
+            live.whenComplete((data, failure) -> {
+                try {
+                    if (!current.getAsBoolean() || data != null) {
+                        finishCrowdEquipment(result, current, server, data);
+                        return;
+                    }
+                    PlayerDataManager.Resident resident = source.resident(player.getUuid(), player.getName(), player.isOnline());
+                    if (resident.inventory()) finishCrowdEquipment(result, current, server, resident.data());
+                    else source.refreshIfDue(player.getUuid(), player.getName(), player.isOnline(), 5000L).whenComplete((loaded, error) -> {
+                        PlayerDataManager.Resident ready = source.resident(player.getUuid(), player.getName(), player.isOnline());
+                        finishCrowdEquipment(result, current, server, ready.inventory() ? ready.data() : null);
+                    });
+                } catch (RuntimeException error) {
+                    result.fail(error);
+                }
+            });
+        }).whenComplete((unused, failure) -> {
+            if (failure != null) result.fail(failure);
+        });
+        return result;
+    }
+
+    private static void finishCrowdEquipment(Async<Map<String, MinecraftRenderItem>> result, BooleanSupplier current, String server, PlayerData data) {
+        try {
+            result.complete(current.getAsBoolean() && data != null ? PlayerAppearance.projectEquipment(server, data) : null);
+        } catch (RuntimeException error) {
+            result.fail(error);
+        }
+    }
+
+    private Async<PlayerData> crowdLiveEquipment(UnifiedPlayer player) {
+        if (!player.isOnline() || !isReSyncPlayerManagementAvailable()) return Async.completed(null);
+        PlayerData cached = liveEquipment(player);
+        if (cached != null) return Async.completed(cached);
+        AutoCloseable lease = watchPlayer(player.getUuid(), false);
+        Async<PlayerData> result = Async.pending();
+        TaskScheduler scheduler = TaskSchedulers.current();
+        long until = System.nanoTime() + Duration.ofMillis(1800).toNanos();
+        try {
+            TaskScheduler.ScheduledTask task = scheduler.scheduleAtFixedRate(() -> {
+                try {
+                    PlayerData data = liveEquipment(player);
+                    if (data != null || System.nanoTime() >= until || !isReSyncPlayerManagementAvailable()) result.complete(data);
+                } catch (RuntimeException error) {
+                    result.fail(error);
+                }
+            }, Duration.ofMillis(100), Duration.ofMillis(120));
+            result.whenComplete((data, failure) -> {
+                task.cancel();
+                try { scheduler.execute(() -> closeCrowdWatch(lease)); }
+                catch (RuntimeException ignored) { closeCrowdWatch(lease); }
+            });
+            return result;
+        } catch (RuntimeException error) {
+            closeCrowdWatch(lease);
+            return Async.failed(error);
+        }
+    }
+
+    private PlayerData liveEquipment(UnifiedPlayer player) {
+        if (!isReSyncPlayerManagementAvailable()) return null;
+        PlayerDossier dossier = getPlayerDossier(player.getUuid());
+        if (dossier == null || !dossier.isOnline()) return null;
+        var facet = dossier.getFacets().get("playerData");
+        if (facet == null || !facet.getData().containsKey("inventory")) return null;
+        PlayerDataContribution data = ReSyncPlayerDataAdapter.adapt(dossier, 0);
+        return data != null && data.sections().contains(PlayerSection.INVENTORY) ? data.data() : null;
+    }
+
+    private static void closeCrowdWatch(AutoCloseable watch) {
+        try { watch.close(); } catch (Exception ignored) { }
+    }
+
     public PlayerManagementService getPlayerManagementService() {
         ensureServiceInitialized();
         return playerManagementService;
+    }
+
+    public ProfilePrewarm prewarmPlayerProfile(UnifiedPlayer player, Consumer<Map<String, MinecraftRenderItem>> gear) {
+        ensureServiceInitialized();
+        if (profilePrewarm != null) profilePrewarm.retire();
+        ProfilePrewarm next = new ProfilePrewarm(player.snapshot(), gear);
+        profilePrewarm = next;
+        if (serviceReady) next.bind(playerManagementService);
+        return next;
+    }
+
+    public boolean claimProfilePrewarm(UnifiedPlayer player, PlayerManagementService owner) {
+        ProfilePrewarm current = profilePrewarm;
+        if (current == null || !current.opening || current.owner != owner || !current.player.getUuid().equals(player.getUuid())) return false;
+        current.retire();
+        return true;
+    }
+
+    public final class ProfilePrewarm implements AutoCloseable {
+        private final Object preparing = new Object();
+        private UnifiedPlayer player;
+        private Consumer<Map<String, MinecraftRenderItem>> gear;
+        private PlayerManagementService owner;
+        private volatile PlayerManagementService.Subscription subscription;
+        private AutoCloseable watch;
+        private TaskScheduler.ScheduledTask expiry;
+        private PlayerData projected;
+        private long projection;
+        private volatile long binding;
+        private boolean opening;
+        private volatile boolean retired;
+
+        private ProfilePrewarm(UnifiedPlayer player, Consumer<Map<String, MinecraftRenderItem>> gear) {
+            this.player = player;
+            this.gear = gear;
+        }
+
+        private void bind(PlayerManagementService next) {
+            bind(next, player);
+        }
+
+        public void retarget(UnifiedPlayer next) {
+            if (retired || opening || next == player || !player.getUuid().equals(next.getUuid())) return;
+            if (player.presence() == next.presence() && Objects.equals(player.getName(), next.getName())) return;
+            bind(owner, next.snapshot());
+        }
+
+        private void bind(PlayerManagementService next, UnifiedPlayer target) {
+            if (retired || owner == next && player == target) return;
+            if (owner != null && gear != null) gear.accept(Map.of());
+            release();
+            owner = next;
+            player = target;
+            if (next == null) return;
+            if (target.isOnline()) {
+                try { watch = watchPlayer(target.getUuid(), false); } catch (RuntimeException ignored) { }
+            }
+            boolean requestDossier = watch == null;
+            long ticket = binding;
+            try {
+                TaskSchedulers.current().execute(() -> {
+                    synchronized (preparing) {
+                        if (retired || binding != ticket) return;
+                        try {
+                            PlayerManagementService.Subscription opened = next.prewarm(target, snapshot -> accept(next, ticket, snapshot), requestDossier);
+                            subscription = opened;
+                            if (retired || binding != ticket) opened.close();
+                        } catch (RuntimeException ignored) { }
+                    }
+                });
+            } catch (RuntimeException ignored) { }
+        }
+
+        private void accept(PlayerManagementService source, long ticket, PlayerManagementSnapshot snapshot) {
+            if (retired || binding != ticket || gear == null || source != playerManagementService) return;
+            PlayerData data = snapshot.equipmentData();
+            PlayerData previous = projected;
+            if (previous == data || previous != null && data != null && previous.inventory() == data.inventory() && previous.armor() == data.armor()
+                    && previous.offhand() == data.offhand() && previous.selectedSlot() == data.selectedSlot()) return;
+            projected = data;
+            long sequence = ++projection;
+            if (data == null) {
+                gear.accept(Map.of());
+                return;
+            }
+            String server = getReSyncServerId();
+            try {
+                TaskSchedulers.current().execute(() -> {
+                    if (retired || binding != ticket) return;
+                    Map<String, MinecraftRenderItem> items = PlayerAppearance.projectEquipment(server, data);
+                    ScreenManager.getInstance().execute(() -> {
+                        if (!retired && binding == ticket && projection == sequence && gear != null && source == playerManagementService) gear.accept(items);
+                    });
+                });
+            } catch (RuntimeException ignored) { }
+        }
+
+        public void opening() {
+            if (retired || opening) return;
+            try {
+                expiry = TaskSchedulers.current().schedule(() -> ScreenManager.getInstance().executeQuiet(this::retire), Duration.ofSeconds(3));
+                opening = true;
+            } catch (RuntimeException ignored) { }
+        }
+
+        private void release() {
+            binding++;
+            projected = null;
+            PlayerManagementService.Subscription previous = subscription;
+            subscription = null;
+            if (previous != null) {
+                try { previous.close(); } catch (RuntimeException ignored) { }
+            }
+            if (watch != null) {
+                try { watch.close(); } catch (Exception ignored) { }
+                watch = null;
+            }
+        }
+
+        private void retire() {
+            if (retired) return;
+            retired = true;
+            gear = null;
+            if (expiry != null) expiry.cancel();
+            if (profilePrewarm == this) profilePrewarm = null;
+            release();
+        }
+
+        @Override public void close() {
+            gear = null;
+            if (!opening) retire();
+        }
     }
 
     public PlayerAnalytics getPlayerAnalytics() {
@@ -1257,14 +1487,21 @@ public class PlayerManagerController {
         return client == null ? PlayerStreamStatus.EMPTY : client.playerStreamStatus();
     }
 
-    public synchronized AutoCloseable watchPlayer(UUID playerId) {
+    public AutoCloseable watchPlayer(UUID playerId) { return watchPlayer(playerId, true); }
+
+    private synchronized AutoCloseable watchPlayer(UUID playerId, boolean refreshControls) {
         if (playerId == null) return () -> {};
-        PlayerWatch watch = new PlayerWatch(playerId);
+        PlayerWatch watch = new PlayerWatch(playerId, refreshControls);
         reSyncWatches.add(watch);
-        syncPresentationListener();
-        syncReSyncWatches();
-        watch.bind(reSyncWatchClient);
-        return watch;
+        try {
+            syncPresentationListener();
+            syncReSyncWatches();
+            watch.bind(reSyncWatchClient);
+            return watch;
+        } catch (RuntimeException | Error failure) {
+            try { watch.close(); } catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 
     public synchronized AutoCloseable watchHistory(UUID player, Set<String> categories) {
@@ -1350,12 +1587,14 @@ public class PlayerManagerController {
 
     private final class PlayerWatch implements AutoCloseable {
         private final UUID player;
+        private final boolean refreshControls;
         private ReSyncFlowClient source;
         private AutoCloseable lease;
         private boolean closed;
 
-        private PlayerWatch(UUID player) {
+        private PlayerWatch(UUID player, boolean refreshControls) {
             this.player = player;
+            this.refreshControls = refreshControls;
         }
 
         private void bind(ReSyncFlowClient next) {
@@ -1364,7 +1603,7 @@ public class PlayerManagerController {
                 try { lease.close(); } catch (Exception ignored) { }
             }
             source = next;
-            lease = next == null ? null : next.watchPlayerData(player);
+            lease = next == null ? null : next.watchPlayerData(player, refreshControls);
         }
 
         @Override

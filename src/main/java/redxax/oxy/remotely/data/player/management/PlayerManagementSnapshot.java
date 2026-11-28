@@ -5,6 +5,7 @@ import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
 import redxax.oxy.remotely.data.managed.PlayerSession;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
 import restudio.rebase.minecraft.player.PlayerData;
 
 import java.util.Collections;
@@ -31,6 +32,15 @@ public record PlayerManagementSnapshot(UnifiedPlayer player, PlayerData playerDa
 
     public boolean supports(PlayerSection section) {
         return section(section).supported();
+    }
+
+    public PlayerData equipmentData() {
+        PlayerSectionState<PlayerData> inventory = section(PlayerSection.INVENTORY);
+        return switch (inventory.status()) {
+            case READY, EMPTY -> inventory.value();
+            case STALE -> PlayerDataManager.hasInventory(inventory.source()) ? inventory.value() : null;
+            default -> null;
+        };
     }
 
     public String inventoryStreamId(PlayerSection section) {
