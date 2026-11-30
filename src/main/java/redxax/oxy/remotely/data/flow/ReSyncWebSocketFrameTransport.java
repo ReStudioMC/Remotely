@@ -25,6 +25,7 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
     private volatile Runnable closeHandler = () -> {};
     private volatile Consumer<String> closeReasonHandler = ignored -> {};
     private volatile Consumer<Throwable> errorHandler = ignored -> {};
+    private volatile String closeReason = "";
     private volatile BinaryWebSocket socket;
     private volatile ConnectionAttempt pendingAttempt;
 
@@ -92,6 +93,7 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
                 return;
             }
             generation = connectionGeneration.incrementAndGet();
+            closeReason = "";
             attempt = new ConnectionAttempt();
             pendingAttempt = attempt;
         }
@@ -149,6 +151,7 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
                     if (connectionGeneration.get() != generation || state.get() == State.CLOSED) {
                         return;
                     }
+                    closeReason = reason == null ? "" : reason;
                     socket = null;
                     state.set(State.CLOSED);
                     reasonHandler = closeReasonHandler;
@@ -289,6 +292,7 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
         ConnectionAttempt attempt;
         synchronized (lifecycleLock) {
             connectionGeneration.incrementAndGet();
+            closeReason = "";
             current = socket;
             attempt = pendingAttempt;
             socket = null;
@@ -342,6 +346,11 @@ public final class ReSyncWebSocketFrameTransport implements ReSyncFrameTransport
     public boolean isOpen() {
         BinaryWebSocket current = socket;
         return state.get() == State.OPEN && current != null && current.isOpen();
+    }
+
+    @Override
+    public String closeReason() {
+        return closeReason;
     }
 
     @Override

@@ -596,7 +596,7 @@ public class ReSyncFlowClient {
     private int outboundGeneration = -1;
     private int sequenceCounter = 0;
     private Object generationWebSocket;
-    private ConnectionSource connectionSource;
+    private volatile ConnectionSource connectionSource;
     private Object pendingSendThread;
     private boolean pendingSendCommitted;
     private boolean pendingSendFailed;
@@ -617,7 +617,7 @@ public class ReSyncFlowClient {
     private final BrowserSafeState.BooleanValue pendingFlushScheduled = new BrowserSafeState.BooleanValue();
     private boolean pendingFlushRequested;
     private final BrowserSafeState.BooleanValue transportFailureScheduled = new BrowserSafeState.BooleanValue();
-    private final BrowserSafeState.IntegerValue transportFailureGeneration = new BrowserSafeState.IntegerValue(-1);
+    private final BrowserSafeState.ReferenceValue<TransportFailure> pendingTransportFailure = new BrowserSafeState.ReferenceValue<>();
     private final BrowserSafeState.IntegerValue playerControlSequence = new BrowserSafeState.IntegerValue();
     private final Map<String, Async<JsonObject>> pendingPlayerControlRequests = BrowserSafeState.map();
     private volatile PlayerControlSnapshot playerControlCapabilities;
@@ -3500,6 +3500,12 @@ public class ReSyncFlowClient {
         }
     }
 
+    private void observeCurrentFrameTransportCloseReason(int generation) {
+        ConnectionSource source = connectionSource(generation);
+        String reason = source == null ? "" : source.closeReason;
+        observeFrameTransportCloseReason(reason == null || reason.isBlank() ? frameTransport.closeReason() : reason);
+    }
+
     private Async<Void> deferFrameTransportConnect(Async<Void> cleanup) {
         while (true) {
             Async<Void> deferred;
@@ -3567,6 +3573,7 @@ public class ReSyncFlowClient {
             return Async.completed(null);
         }
         int generation;
+        ConnectionSource source;
         synchronized (outboundLock) {
             if (shutdownRequested || isConnected()) {
                 return Async.completed(null);
@@ -3582,7 +3589,8 @@ public class ReSyncFlowClient {
             lastRetirementDiagnostic = "none";
             lastTransportFailureDiagnostic = "none";
             activeTransportGeneration = generation;
-            connectionSource = new ConnectionSource(generation);
+            source = new ConnectionSource(generation);
+            connectionSource = source;
             resetHandshakeAuthorityEpoch();
             publishCatalogConnection();
         }
@@ -3597,46 +3605,40 @@ public class ReSyncFlowClient {
         frameTransport.setFrameAdmissionHandler(data -> data != null && admitBinaryMessage(ByteBuffer.wrap(data), generation));
         frameTransport.setOpenHandler(() -> {});
         frameTransport.setSendReadyHandler(() -> resumePendingSends(generation));
-        frameTransport.setCloseReasonHandler(reason -> {
-            synchronized (connectionCleanupLock) {
-                if (isActiveGeneration(generation)) observeFrameTransportCloseReason(reason);
-            }
-        });
-        frameTransport.setErrorHandler(error -> failConnectionAttempt(isRetryableConnectionFailure()
-            ? "ReSync Endpoint Unreachable" : frameConnectionFailureMessage(), generation));
-        frameTransport.setCloseHandler(() -> {
-            synchronized (connectionCleanupLock) {
-                ConnectionRetirement retirement = retireConnectionGeneration(generation, "frame_transport_closed");
-                if (!retirement.retired()) {
-                    return;
-                }
-                connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
-                boolean recovering = beginFrameRecovery(generation + 1);
-                submitConnectionCleanup(retirement.source(), () -> {
-                authenticated.set(false);
-                clearCatalogPublication("CATALOG_PUBLICATION_DISCONNECTED");
-                disconnectCollaboration("Disconnected", generation);
-                notifyPluginChannelsUnavailable();
-                playerControlCapabilities = null;
-                 failPendingConnectionRequests("ReSync Disconnected", true);
-                failPlayerControlRequests("ReSync Disconnected");
-                cancelConnectTimeout(generation);
-                nodeRegistrySynced = false;
-                cancelNodeRegistryTimeout();
-                OptionCatalogCache.getInstance().clearRequestsInFlight(serverId);
-                OptionCatalogCache.getInstance().markServerStale(serverId);
-                stopHeartbeat();
-                connecting.set(false);
-                publishCatalogConnection();
-                if (!recovering) {
-                    publishTerminalFrameDisconnect(frameConnectionFailureMessage(), frameTransport.reconnectable());
-                }
-                });
-            }
-        });
+        frameTransport.setCloseReasonHandler(reason -> source.closeReason = reason);
+        frameTransport.setErrorHandler(error -> scheduleTransportFailure(generation, "frame_transport_error", TransportFailureKind.FRAME_ERROR));
+        frameTransport.setCloseHandler(() -> scheduleTransportFailure(generation, "frame_transport_closed", TransportFailureKind.FRAME_CLOSE));
         this.apiKey = directApiKey == null ? "bridge" : directApiKey;
         sendHandshake(generation);
         return Async.completed(null);
+    }
+
+    private void handleFrameTransportClosed(int generation) {
+        observeCurrentFrameTransportCloseReason(generation);
+        ConnectionRetirement retirement = retireConnectionGeneration(generation, "frame_transport_closed");
+        if (!retirement.retired()) return;
+        connectionFailure.compareAndSet(ConnectionFailure.NONE, ConnectionFailure.ENDPOINT_UNREACHABLE);
+        boolean recovering = beginFrameRecovery(generation + 1);
+        submitConnectionCleanup(retirement.source(), () -> {
+            authenticated.set(false);
+            clearCatalogPublication("CATALOG_PUBLICATION_DISCONNECTED");
+            disconnectCollaboration("Disconnected", generation);
+            notifyPluginChannelsUnavailable();
+            playerControlCapabilities = null;
+            failPendingConnectionRequests("ReSync Disconnected", true);
+            failPlayerControlRequests("ReSync Disconnected");
+            cancelConnectTimeout(generation);
+            nodeRegistrySynced = false;
+            cancelNodeRegistryTimeout();
+            OptionCatalogCache.getInstance().clearRequestsInFlight(serverId);
+            OptionCatalogCache.getInstance().markServerStale(serverId);
+            stopHeartbeat();
+            connecting.set(false);
+            publishCatalogConnection();
+            if (!recovering) {
+                publishTerminalFrameDisconnect(frameConnectionFailureMessage(), frameTransport.reconnectable());
+            }
+        });
     }
 
     private boolean sendSubscribe(String channelId, String data, int generation) {
@@ -3799,9 +3801,18 @@ public class ReSyncFlowClient {
     }
 
     private void scheduleTransportFailure(int generation, String diagnostic) {
-        if (shutdownRequested) return;
-        lastTransportFailureDiagnostic = diagnostic == null || diagnostic.isBlank() ? "unspecified" : diagnostic;
-        transportFailureGeneration.accumulateAndGet(generation, Math::max);
+        scheduleTransportFailure(generation, diagnostic, TransportFailureKind.GENERIC);
+    }
+
+    private void scheduleTransportFailure(int generation, String diagnostic, TransportFailureKind kind) {
+        if (!isActiveGeneration(generation)) return;
+        String detail = diagnostic == null || diagnostic.isBlank() ? "unspecified" : diagnostic;
+        TransportFailure failure = new TransportFailure(generation, detail, kind);
+        pendingTransportFailure.accumulateAndGet(failure, (previous, next) -> next.supersedes(previous) ? next : previous);
+        scheduleTransportFailureDrain();
+    }
+
+    private void scheduleTransportFailureDrain() {
         if (!transportFailureScheduled.compareAndSet(false, true)) return;
         try {
             heartbeatScheduler.execute(this::drainTransportFailure);
@@ -3812,14 +3823,23 @@ public class ReSyncFlowClient {
 
     private void drainTransportFailure() {
         try {
-            int generation = transportFailureGeneration.getAndSet(-1);
-            if (!shutdownRequested && generation >= 0) {
-                failConnectionAttempt("ReSync Connection Failed", generation);
+            synchronized (connectionCleanupLock) {
+                TransportFailure failure;
+                synchronized (outboundLock) {
+                    failure = pendingTransportFailure.getAndSet(null);
+                }
+                if (failure == null || !isActiveGeneration(failure.generation())) return;
+                lastTransportFailureDiagnostic = failure.diagnostic();
+                switch (failure.kind()) {
+                    case GENERIC -> failConnectionAttempt("ReSync Connection Failed", failure.generation());
+                    case FRAME_CLOSE -> handleFrameTransportClosed(failure.generation());
+                    case FRAME_ERROR -> failConnectionAttempt("ReSync Endpoint Unreachable", failure.generation());
+                }
             }
         } finally {
             transportFailureScheduled.set(false);
-            if (!shutdownRequested && transportFailureGeneration.get() >= 0) {
-                scheduleTransportFailure(transportFailureGeneration.get());
+            if (!shutdownRequested && pendingTransportFailure.get() != null) {
+                scheduleTransportFailureDrain();
             }
         }
     }
@@ -9670,10 +9690,7 @@ public class ReSyncFlowClient {
     }
 
     private boolean isConnectionReadyGeneration(int generation) {
-        synchronized (outboundLock) {
-            return isActiveGeneration(generation) && activeTransportGeneration == generation && authenticated.get()
-                && connectionSource != null && connectionSource.accepts(generation);
-        }
+        return authenticated.get() && connectionSource(generation) != null;
     }
 
     boolean authenticateGeneration(int generation) {
@@ -9728,10 +9745,9 @@ public class ReSyncFlowClient {
     }
 
     private ConnectionSource connectionSource(int generation) {
-        synchronized (outboundLock) {
-            return isActiveGeneration(generation) && activeTransportGeneration == generation
-                && connectionSource != null && connectionSource.accepts(generation) ? connectionSource : null;
-        }
+        ConnectionSource source = connectionSource;
+        return source != null && source.accepts(generation) && activeTransportGeneration == generation
+            && isActiveGeneration(generation) ? source : null;
     }
 
     private boolean isCurrentWebSocket(Object client, int generation) {
@@ -9825,7 +9841,7 @@ public class ReSyncFlowClient {
             }
             synchronized (connectionCleanupLock) {
                 if (frameTransport != null && isActiveGeneration(generation)) {
-                    observeFrameTransportCloseReason(frameTransport.closeReason());
+                    observeCurrentFrameTransportCloseReason(generation);
                 }
                 ConnectionRetirement retirement = retireConnectionGeneration(generation, "handshake_timeout");
                 if (!retirement.retired()) {
@@ -18824,13 +18840,11 @@ public class ReSyncFlowClient {
     }
 
     public PlayerControlAvailability getPlayerControlOperationAvailability(String operation) {
-        synchronized (outboundLock) {
-            PlayerControlSnapshot capabilities = playerControlCapabilities;
-            if (!isPlayerTrackingConnected() || capabilities == null || capabilities.source() != connectionSource
-                || !capabilities.operationsKnown()) return PlayerControlAvailability.WAITING;
-            return operation != null && capabilities.operations().contains(operation)
-                ? PlayerControlAvailability.AVAILABLE : PlayerControlAvailability.UNSUPPORTED;
-        }
+        PlayerControlSnapshot capabilities = playerControlCapabilities;
+        if (capabilities == null || !capabilities.operationsKnown() || !isPlayerTrackingConnected()
+            || capabilities.source() != connectionSource(currentConnectionGeneration())) return PlayerControlAvailability.WAITING;
+        return operation != null && capabilities.operations().contains(operation)
+            ? PlayerControlAvailability.AVAILABLE : PlayerControlAvailability.UNSUPPORTED;
     }
 
     public synchronized PlayerStreamStatus playerStreamStatus() {
@@ -18846,7 +18860,7 @@ public class ReSyncFlowClient {
     }
 
     public boolean isPlayerStreamCurrent(int generation) {
-        return generation == currentConnectionGeneration() && isPlayerTrackingConnected();
+        return isConnectionReadyGeneration(generation) && isConnected() && isActiveGeneration(generation);
     }
 
     private synchronized void touchPlayerStream(long tick, int batchVersion, PlayerStreamStatus.Metrics metrics) {
@@ -23535,11 +23549,11 @@ public class ReSyncFlowClient {
             if (!isActiveGeneration(generation)) {
                 return;
             }
-            if (frameTransport != null) observeFrameTransportCloseReason(frameTransport.closeReason());
+            if (frameTransport != null) observeCurrentFrameTransportCloseReason(generation);
             ConnectionFailure failure = classifyConnectionFailure(message);
-            String failureMessage = failure == ConnectionFailure.ENDPOINT_UNREACHABLE && !isRetryableConnectionFailure()
-                ? frameConnectionFailureMessage() : message;
-            connectionFailure.set(classifyConnectionFailure(failureMessage));
+            boolean preserveFailure = failure == ConnectionFailure.ENDPOINT_UNREACHABLE && !isRetryableConnectionFailure();
+            String failureMessage = preserveFailure ? frameConnectionFailureMessage() : message;
+            connectionFailure.set(preserveFailure ? connectionFailure() : failure);
             if (frameTransport != null) {
                 logger().operation("Connect").with("reason", failureMessage).warn("ReSync bridge connection failed");
             }
@@ -23976,8 +23990,7 @@ public class ReSyncFlowClient {
     }
 
     public boolean isPlayerTrackingConnected() {
-        int generation = currentConnectionGeneration();
-        return !shutdownRequested && isConnectionReadyGeneration(generation) && isConnected();
+        return isPlayerStreamCurrent(currentConnectionGeneration());
     }
 
     public TaskScheduler scheduler() {
@@ -24934,10 +24947,22 @@ public class ReSyncFlowClient {
     private record PendingConnectionFailures(boolean resourceDeletes, boolean saveMutations) {
     }
 
+    private enum TransportFailureKind {
+        GENERIC, FRAME_CLOSE, FRAME_ERROR
+    }
+
+    private record TransportFailure(int generation, String diagnostic, TransportFailureKind kind) {
+        private boolean supersedes(TransportFailure previous) {
+            return previous == null || generation > previous.generation()
+                || generation == previous.generation() && previous.kind() == TransportFailureKind.GENERIC;
+        }
+    }
+
     private static final class ConnectionSource {
         private final int generation;
         private final Map<Object, Integer> leaseOwners = new HashMap<>();
-        private boolean active = true;
+        private volatile boolean active = true;
+        private volatile String closeReason = "";
         private boolean callbacksCancelled;
         private int leases;
 
@@ -24949,7 +24974,7 @@ public class ReSyncFlowClient {
             return generation;
         }
 
-        private synchronized boolean accepts(int candidate) {
+        private boolean accepts(int candidate) {
             return generation == candidate && active;
         }
 

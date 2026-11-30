@@ -219,6 +219,26 @@ class ReSyncFlowClientConnectionLifecycleTest {
     }
 
     @Test
+    void inlineFrameFailureDoesNotWaitForConnectionCleanup() throws Exception {
+        TestTransport transport = new TestTransport();
+        ReSyncFlowClient client = new ReSyncFlowClient(TEST_SERVER.canonicalText(), transport, null);
+        CountDownLatch disconnected = new CountDownLatch(1);
+        client.setDisconnectListener(disconnected::countDown);
+        Field lock = ReSyncFlowClient.class.getDeclaredField("connectionCleanupLock");
+        lock.setAccessible(true);
+        try {
+            transport.nextFailure.set("Duplicate client replaced");
+            synchronized (lock.get(client)) {
+                asyncPool.submit(() -> client.connect().join()).get(2, TimeUnit.SECONDS);
+            }
+            assertTrue(disconnected.await(2, TimeUnit.SECONDS));
+            assertEquals(ReSyncFlowClient.ConnectionFailure.DISPLACED, client.connectionFailure());
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    @Test
     void shutdownClientCannotStartAnotherConnection() {
         AtomicInteger requests = new AtomicInteger();
         ReSyncFlowClient client = new ReSyncFlowClient("live:proxy:test", new ReStudioServerApi(new FailingApi(requests)), null);
@@ -1022,8 +1042,11 @@ class ReSyncFlowClientConnectionLifecycleTest {
     private static final class TestTransport implements ReSyncFrameTransport {
         private final ReSyncFrameCodec codec = new ReSyncFrameCodec();
         private final List<ReSyncDecodedFrame> sentFrames = new CopyOnWriteArrayList<>();
+        private final AtomicReference<String> nextFailure = new AtomicReference<>();
         private Consumer<byte[]> frameHandler;
         private Runnable closeHandler;
+        private Consumer<String> closeReasonHandler;
+        private Consumer<Throwable> errorHandler;
 
         @Override
         public void setFrameHandler(Consumer<byte[]> handler) {
@@ -1036,8 +1059,23 @@ class ReSyncFlowClientConnectionLifecycleTest {
         }
 
         @Override
+        public void setCloseReasonHandler(Consumer<String> handler) {
+            closeReasonHandler = handler;
+        }
+
+        @Override
+        public void setErrorHandler(Consumer<Throwable> handler) {
+            errorHandler = handler;
+        }
+
+        @Override
         public void send(byte[] frame) {
             sentFrames.add(codec.decode(frame, null));
+            String reason = nextFailure.getAndSet(null);
+            if (reason != null) {
+                closeReasonHandler.accept(reason);
+                errorHandler.accept(new IllegalStateException(reason));
+            }
         }
 
         @Override
