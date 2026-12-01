@@ -30,6 +30,7 @@ import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentDataController;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
@@ -66,6 +67,7 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.function.BooleanSupplier;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import restudio.rescreen.ui.settings.Setting;
 
@@ -73,6 +75,11 @@ public final class CollaborationSettings implements ServerScreenHost {
     private final RemotelyClient client;
     private final ServerScreenHost delegate;
     private final CollaborationGuestTarget guest;
+    private final ServerModels.ClientServerView server;
+    private final RemoteFileSystemProvider files;
+    private final ServerSettingsDocumentStore documents;
+    private final BiFunction<String, JsonObject, Async<JsonObject>> request;
+    private final BooleanSupplier current;
     private final RemoteServerConfigurationTarget original;
     private final JsonObject snapshot;
     private JsonObject expected;
@@ -80,14 +87,44 @@ public final class CollaborationSettings implements ServerScreenHost {
     private final Map<String, CollaborationFileSystem.Document> fileVersions = new LinkedHashMap<>();
 
     private CollaborationSettings(RemotelyClient client, ServerScreenHost delegate, CollaborationGuestTarget guest, JsonObject snapshot) {
+        this(client, delegate, guest, guest.view(), guest.files(), null, (action, arguments) -> guest.request(action, "/", arguments),
+                () -> guest.active() && delegate.collaborationGuest(guest.view()) == guest && guest.capabilities().action("settings.read").available(), snapshot);
+    }
+
+    private CollaborationSettings(RemotelyClient client, ServerScreenHost delegate, CollaborationGuestTarget guest, ServerModels.ClientServerView server,
+                                  RemoteFileSystemProvider files, ServerSettingsDocumentStore documents,
+                                  BiFunction<String, JsonObject, Async<JsonObject>> request, BooleanSupplier current, JsonObject snapshot) {
         this.client = client;
         this.delegate = delegate;
         this.guest = guest;
+        this.server = server;
+        this.files = files;
+        this.documents = documents == null ? sharedDocuments() : documents;
+        this.request = request;
+        this.current = current;
         this.snapshot = snapshot.deepCopy();
-        original = new RemoteServerConfigurationTarget(guest.view());
+        original = new RemoteServerConfigurationTarget(server);
         expected = snapshot.getAsJsonObject("values").deepCopy();
         expectedRevision = snapshot.has("revision") ? snapshot.get("revision").getAsString() : "";
         CollaborationSettingsData.apply(original, expected);
+    }
+
+    public static void openController(Screen parent, RemotelyClient client, ServerScreenHost host, ServerModels.ClientServerView server,
+                                      RemoteFileSystemProvider files, ServerSettingsDocumentStore documents,
+                                      BiFunction<String, JsonObject, Async<JsonObject>> request, BooleanSupplier current, String tab, String setting) {
+        request.apply("settings.read", new JsonObject()).whenComplete((snapshot, failure) -> host.application().execute(() -> {
+            if (!ScreenManager.getInstance().isScreenActive(parent) || !current.getAsBoolean()) return;
+            if (failure != null) {
+                Notification.error("Controller Settings Could Not Open", NotificationDetails.describe(failure), failure);
+                return;
+            }
+            try {
+                CollaborationSettings settings = new CollaborationSettings(client, host, null, server, files, documents, request, current, snapshot);
+                host.application().setScreen(ServerConfigurationScreen.shared(parent, settings.original, client, settings, tab).focusSetting(setting));
+            } catch (RuntimeException error) {
+                Notification.error("Controller Settings Could Not Open", NotificationDetails.describe(error), error);
+            }
+        }));
     }
 
     public static void open(Screen parent, RemotelyClient client, ServerScreenHost host, CollaborationGuestTarget guest) {
@@ -140,26 +177,25 @@ public final class CollaborationSettings implements ServerScreenHost {
 
     @Override public ApplicationHost application() { return delegate.application(); }
     @Override public CollaborationComposition collaboration() { return delegate.collaboration(); }
-    @Override public StorageFiles storageFiles(Object target) { return new StorageFiles(guest.files(), guest.files().initialPath()); }
-    @Override public RewindFeature rewindFeature(Object target) { return guest.rewindFeature(); }
+    @Override public StorageFiles storageFiles(Object target) { return new StorageFiles(files, guest == null ? RemotePath.root() : guest.files().initialPath()); }
+    @Override public RewindFeature rewindFeature(Object target) { return guest == null ? delegate.rewindFeature(server) : guest.rewindFeature(); }
     @Override public String authenticationSession() { return delegate.authenticationSession(); }
     @Override public AccountIdentity accountIdentity() { return delegate.accountIdentity(); }
-    @Override public boolean authenticated() { return delegate.authenticated() && guest.active(); }
-    @Override public String collaborationResourceId(Object target) { return guest.id(); }
-    @Override public Object collaborationRouteTarget(Object target) { return guest.view(); }
+    @Override public boolean authenticated() { return delegate.authenticated() && (guest == null ? current.getAsBoolean() : guest.active()); }
+    @Override public String collaborationResourceId(Object target) { return guest == null ? "" : guest.id(); }
+    @Override public Object collaborationRouteTarget(Object target) { return server; }
     @Override public ServerSettingsFeature.Access configurationAccess(Object target) {
-        return guest.active() && delegate.collaborationGuest(guest.view()) == guest && guest.capabilities().action("settings.read").available()
-                ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
+        return current.getAsBoolean() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
     }
     @Override public ServerConfigurationTarget configurationTarget(Object target) { return target instanceof RemoteServerConfigurationTarget value ? value : original; }
     @Override public ServerConfigurationTarget copyConfigurationTarget(Object target, String name) { return ((RemoteServerConfigurationTarget) configurationTarget(target)).copy(name); }
-    @Override public Async<List<String>> listInstanceFiles(Object target) { return guest.files().ls(RemotePath.root()).thenApply(values -> values.stream().filter(value -> !value.isDirectory()).map(value -> value.path().fileName()).toList()); }
+    @Override public Async<List<String>> listInstanceFiles(Object target) { return files.ls(RemotePath.root()).thenApply(values -> values.stream().filter(value -> !value.isDirectory()).map(value -> value.path().fileName()).toList()); }
 
     @Override public Async<Void> loadInstanceProperties(Object value, boolean remote) {
         RemoteServerConfigurationTarget target = (RemoteServerConfigurationTarget) value;
-        return guest.files().exists(RemotePath.of("/server.properties")).thenCompose(exists -> {
+        return files.exists(RemotePath.of("/server.properties")).thenCompose(exists -> {
             if (!exists) { target.replaceProperties(Map.of()); return Async.completed(null); }
-            return guest.files().read(RemotePath.of("/server.properties")).thenAccept(content -> {
+            return files.read(RemotePath.of("/server.properties")).thenAccept(content -> {
                 Properties properties = new Properties();
                 try { properties.load(new StringReader(content)); }
                 catch (Exception failure) { throw new IllegalArgumentException("Server Properties Are Invalid", failure); }
@@ -169,7 +205,7 @@ public final class CollaborationSettings implements ServerScreenHost {
         });
     }
 
-    private ServerSettingsDocumentStore documents() {
+    private ServerSettingsDocumentStore sharedDocuments() {
         return new ServerSettingsDocumentStore() {
             public Async<Document> read(String path) {
                 RemotePath target = path(path);
@@ -196,11 +232,12 @@ public final class CollaborationSettings implements ServerScreenHost {
 
     @Override public ServerSettingsDataController createServerSettingsController(Object value, ServerSettingsSnapshot packs) {
         RemoteServerConfigurationTarget target = (RemoteServerConfigurationTarget) value;
-        var token = guest.reSyncConnection(client.getFlowManager());
-        String id = token == null ? guest.id() : token.serverId();
+        var token = guest == null ? null : guest.reSyncConnection(client.getFlowManager());
+        String serverId = guest == null ? server.identifier : guest.id();
+        String id = token == null ? serverId : token.serverId();
         var catalogs = client.getComposition().serverSettingsCatalogService();
         var view = catalogs == null ? null : catalogs.open(id, token == null ? 0 : token.generation(), target.version());
-        return new ServerSettingsDocumentDataController(target, packs, documents(), PortableYaml::parse,
+        return new ServerSettingsDocumentDataController(target, packs, documents, PortableYaml::parse,
                 view, ScreenManager.getInstance()::execute);
     }
 
@@ -219,7 +256,7 @@ public final class CollaborationSettings implements ServerScreenHost {
         arguments.add("values", values);
         arguments.addProperty("repair", repair && (reinstall || CollaborationSettingsData.launchChanged(expected, values)));
         arguments.addProperty("reinstall", reinstall);
-        return guest.request("settings.save", "/", arguments).thenCompose(result -> {
+        return request.apply("settings.save", arguments).thenCompose(result -> {
             expected = result.getAsJsonObject("values").deepCopy();
             if (result.has("revision")) expectedRevision = result.get("revision").getAsString();
             snapshot.add("values", expected.deepCopy());
@@ -333,7 +370,7 @@ public final class CollaborationSettings implements ServerScreenHost {
             public String jvmArgs() { return target.setting("jvmArgs", "-Xmx2G"); }
             public void jvmArgs(String value) { target.setSetting("jvmArgs", value); }
             public String version() { return target.version(); }
-            public boolean remote() { return !snapshot.get("local").getAsBoolean(); }
+            public boolean remote() { return guest == null || !snapshot.get("local").getAsBoolean(); }
             public int maximumMemoryMb() { return snapshot.has("memory") ? snapshot.get("memory").getAsInt() : 512; }
             public List<RuntimeOption> runtimes() { return remoteRuntimes(); }
             public List<RuntimeOption> remoteRuntimes() {
@@ -347,7 +384,7 @@ public final class CollaborationSettings implements ServerScreenHost {
             public Async<Void> refreshRemoteRuntimes() {
                 JsonObject arguments = new JsonObject();
                 arguments.addProperty("refreshJava", true);
-                return guest.request("settings.read", "/", arguments).thenAccept(result -> {
+                return request.apply("settings.read", arguments).thenAccept(result -> {
                     for (String key : List.of("runtimes", "memory", "minimumJava", "maximumJava")) if (result.has(key)) snapshot.add(key, result.get(key));
                 });
             }
@@ -359,8 +396,8 @@ public final class CollaborationSettings implements ServerScreenHost {
             private boolean currentVersion(String version) { return Objects.equals(version, snapshot.getAsJsonObject("values").get("version").getAsString()); }
         };
         ServerExtraSettingsController.DocumentAccess access = new ServerExtraSettingsController.DocumentAccess() {
-            public Async<String> read(String file) { return documents().read(file).thenApply(ServerSettingsDocumentStore.Document::content); }
-            public Async<Void> write(String file, String content) { return documents().write(file, content); }
+            public Async<String> read(String file) { return documents.read(file).thenApply(ServerSettingsDocumentStore.Document::content); }
+            public Async<Void> write(String file, String content) { return documents.write(file, content); }
             public Async<Void> write(String file, String expected, String content) {
                 return read(file).thenCompose(actual -> Objects.equals(expected, actual) ? write(file, content)
                         : Async.failed(new IllegalStateException("Configuration File Changed. Reopen It And Try Again")));
@@ -372,7 +409,7 @@ public final class CollaborationSettings implements ServerScreenHost {
             public String name() { return target.name(); }
             public boolean linkedModpack() { return target.linkedModpack(); }
             public VersionSettingsTarget versionTarget() { return target; }
-            public VersionSettingsCatalog versionCatalog() { return new CollaborationVersionCatalog(guest); }
+            public VersionSettingsCatalog versionCatalog() { return new CollaborationVersionCatalog(arguments -> request.apply("settings.read", arguments)); }
             public ModpackSettingsTarget modpackTarget() { return target; }
             public ModpackSettingsTarget managedModpackTarget() { return original; }
             public ModpackSettingsProvider modpackProvider() {
@@ -381,6 +418,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                 return resources.modpacks(resources::unlockPack);
             }
             public SettingsActionCapability modpackCapability() {
+                if (guest == null) return SettingsActionCapability.unavailable("settings.modpack", "Controller Modpack Management Is Unavailable");
                 CapabilityDescriptor capability = guest.capabilities().action("content.inventory");
                 if (!guest.controllerAvailable() || !capability.available()) return SettingsActionCapability.unavailable("settings.modpack", capability.detail());
                 return delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter
@@ -398,10 +436,13 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ServerFeatureSettingsProvider featureSettingsProvider() { return features; }
             public ServerGeneralSettingsProvider generalSettingsProvider() { return general; }
             public ServerPlanSettingsProvider planSettingsProvider() { return null; }
-            public AsyncServerScheduleFeature scheduleProvider() { return schedules(); }
-            public BackupSettingsProvider backupProvider() { return new CollaborationBackups(guest, target, snapshot); }
+            public AsyncServerScheduleFeature scheduleProvider() { return guest == null ? null : schedules(); }
+            public BackupSettingsProvider backupProvider() {
+                return guest == null ? BackupSettingsProvider.unavailable(false, true, "Controller Backup Management Is Unavailable")
+                        : new CollaborationBackups(guest, target, snapshot);
+            }
             public PortManagementSettingsProvider portProvider() { return PortManagementSettingsProvider.unavailable("The Host Does Not Expose Port Allocation Management To Shared Sessions. Edit The Server Port In Server Properties"); }
-            public SubuserSettingsProvider subuserProvider() { return new CollaborationSubusers(); }
+            public SubuserSettingsProvider subuserProvider() { return guest == null ? null : new CollaborationSubusers(); }
             public ServerCollaborationSettingsProvider collaborationSettingsProvider() {
                 return ServerCollaborationSettingsProvider.unavailable("The Owner Manages Host Sharing And Runtime Approvals. Manage Server Access With Friends And Teams Below");
             }
@@ -410,19 +451,19 @@ public final class CollaborationSettings implements ServerScreenHost {
                     public boolean available() { return playerActionsCapability().available(); }
                     public String reason() { return playerActionsCapability().detail(); }
                     public Async<String> read() {
-                        return documents().read("Remotely/player-actions.json").thenApply(ServerSettingsDocumentStore.Document::content)
+                        return documents.read("Remotely/player-actions.json").thenApply(ServerSettingsDocumentStore.Document::content)
                                 .whenComplete((content, failure) -> {
                                     if (failure != null) application().execute(() -> new Notification.Builder().message("Player Actions Could Not Load")
                                             .description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build());
                                 });
                     }
                     public Async<Void> write(String content) {
-                        return guest.files().exists(RemotePath.of("/Remotely")).thenCompose(exists -> exists ? Async.completed(null) : guest.files().createDirectory(RemotePath.of("/Remotely")))
-                                .thenCompose(ignored -> documents().write("Remotely/player-actions.json", content));
+                        return files.exists(RemotePath.of("/Remotely")).thenCompose(exists -> exists ? Async.completed(null) : files.createDirectory(RemotePath.of("/Remotely")))
+                                .thenCompose(ignored -> documents.write("Remotely/player-actions.json", content));
                     }
                 };
             }
-            public ServerLiveSettingsProvider liveSettingsProvider() { return new ReSyncServerLiveSettingsProvider(client.getFlowManager(), guest::reSyncServerId,
+            public ServerLiveSettingsProvider liveSettingsProvider() { return guest == null ? null : new ReSyncServerLiveSettingsProvider(client.getFlowManager(), guest::reSyncServerId,
                     owner -> Objects.equals(owner, guest.reSyncConnection(client.getFlowManager()))) {
                 @Override public void connect() {
                     if (connected()) { super.connect(); return; }
@@ -433,6 +474,7 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ServerExtraSettingsController.DocumentAccess documentAccess() { return access; }
         };
         ConfigurationUi ui = ServerConfigurationUiComposition.create(owner, state, data, variables, extra, reload, allow, "", platform);
+        if (guest == null) return ui;
         Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
         if (!guest.controllerAvailable() || !guest.capabilities().action("proxy.status").available()) {
             List<Setting> unavailable = List.of(new Setting.Builder("ReProxy").addRow("", new MountableButtonWidget.Builder("ReProxy Unavailable")
@@ -449,8 +491,8 @@ public final class CollaborationSettings implements ServerScreenHost {
 
     private CapabilityDescriptor playerActionsCapability() {
         RemotePath path = RemotePath.of("/Remotely/player-actions.json");
-        CapabilityDescriptor read = guest.files().operationCapability(CapabilityIds.DOWNLOAD, List.of(path), null);
-        return read.available() ? guest.files().operationCapability(CapabilityIds.WRITE, List.of(path), null) : read;
+        CapabilityDescriptor read = files.operationCapability(guest == null ? CapabilityIds.FILES : CapabilityIds.DOWNLOAD, List.of(path), null);
+        return read.available() ? files.operationCapability(CapabilityIds.WRITE, List.of(path), null) : read;
     }
 
     private AsyncServerScheduleFeature schedules() {

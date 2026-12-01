@@ -12,10 +12,10 @@ import java.util.Map;
 import java.util.function.Function;
 
 final class CollaborationVersionCatalog implements VersionSettingsCatalog {
-    private final CollaborationGuestTarget guest;
+    private final Function<JsonObject, Async<JsonObject>> request;
     private final Map<String, Async<List<JsonObject>>> resident = new LinkedHashMap<>();
 
-    CollaborationVersionCatalog(CollaborationGuestTarget guest) { this.guest = guest; }
+    CollaborationVersionCatalog(Function<JsonObject, Async<JsonObject>> request) { this.request = request; }
 
     private Async<List<JsonObject>> request(String catalog, String software, String version, String loader) {
         String key = catalog + ':' + software + ':' + version + ':' + loader;
@@ -36,7 +36,7 @@ final class CollaborationVersionCatalog implements VersionSettingsCatalog {
 
     private Async<List<JsonObject>> page(JsonObject arguments, int offset, List<JsonObject> values) {
         arguments.addProperty("offset", offset);
-        return guest.request("settings.read", "/", arguments).thenCompose(result -> {
+        return request.apply(arguments).thenCompose(result -> {
             result.getAsJsonArray("items").forEach(value -> values.add(value.getAsJsonObject()));
             int next = result.get("next").getAsInt();
             if (next < 0) return Async.completed(List.copyOf(values));

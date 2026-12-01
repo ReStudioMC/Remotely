@@ -13,6 +13,7 @@ import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
 import redxax.oxy.remotely.collaboration.CollaborationSettings;
 import restudio.rebase.collaboration.CapabilityCollaborationExecution;
 import restudio.rebase.collaboration.CollaborationService;
+import restudio.rebase.collaboration.DirectControllerLink;
 import redxax.oxy.remotely.collaboration.HostedCollaborationFiles;
 import redxax.oxy.remotely.collaboration.HostedCollaborationControls;
 import restudio.rebase.collaboration.ServerCollaborationModels.Registration;
@@ -40,6 +41,7 @@ import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
 import redxax.oxy.remotely.RemotelyComposition;
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.packcontent.GlyphPreviewMode;
 import redxax.oxy.remotely.packcontent.GlyphPreviewRenderer;
@@ -52,6 +54,7 @@ import redxax.oxy.remotely.ui.server.NetworkOverviewScreen;
 import redxax.oxy.remotely.ui.server.NetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.NewTerminalTargetProvider;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
+import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.ui.server.ResourcePoolScreen;
 import restudio.rebase.resource.marketplace.HostedModpackSelection;
 import redxax.oxy.remotely.network.NetworkLifecycleOperation;
@@ -73,6 +76,7 @@ import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ClientServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
+import restudio.rebase.content.ContentModels;
 import redxax.oxy.remotely.ui.settings.controllers.PlayerActionsFileProvider;
 import redxax.oxy.remotely.ui.settings.controllers.PortManagementSettingsProvider;
 import redxax.oxy.remotely.ui.settings.controllers.ServerExtraSettingsController;
@@ -99,6 +103,8 @@ import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.TerminalSessionProvider;
+import restudio.rebase.backend.TerminalSession;
+import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.backend.TransferSink;
 import restudio.rebase.backend.TransferSource;
 import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
@@ -147,6 +153,7 @@ import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
@@ -157,6 +164,7 @@ import redxax.oxy.remotely.config.RemotelyViewStateStore;
 import redxax.oxy.remotely.config.SettingsScreenFactory;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -188,6 +196,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private final TaskScheduler scheduler;
     private final FlowManager flowManager;
     private final RemotelyClient remotelyClient;
+    private BrowserRemoteHosts remoteHosts;
     private HostedNetworkPendingStore pendingHostedNetworks;
     private final ResourceMarketplaceProviderAdapter resourceMarketplace;
     private BrowserResourceProviderGateway resourceGateway;
@@ -275,7 +284,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     public BrowserServerScreenHost(BrowserApplicationHost application, RemotelyClient remotelyClient) {
-        this(application, remotelyClient == null ? null : remotelyClient.getApiClient(),
+        this(application, remotelyClient == null ? null : remotelyClient.getComposition().apiClient(),
                 remotelyClient == null ? null : remotelyClient.getComposition().scheduler(),
                 remotelyClient == null ? null : remotelyClient.getFlowManager(), remotelyClient);
     }
@@ -555,6 +564,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public ServerUiCapabilityProvider capabilities(ServerModels.ClientServerView server) {
+        if (directServer(server)) {
+            BrowserRemoteHosts hosts = directHosts();
+            return hosts == null ? ServerUiCapabilityProvider.unavailable() : hosts.capabilities(server);
+        }
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) return guest.capabilities();
         if (shared(server)) return ServerUiCapabilityProvider.unavailable();
@@ -1112,12 +1125,74 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<List<ServerScreenHost.HostView>> remoteHosts() {
-        return Async.failed(new UnsupportedOperationException("Remote Host Inventory Requires A Connected Desktop Host"));
+        BrowserRemoteHosts hosts = directHosts();
+        return hosts == null ? Async.completed(List.of()) : hosts.hosts();
+    }
+
+    @Override
+    public DirectControllerLink.Diagnostics directHostDiagnostics(ServerScreenHost.HostView host) {
+        BrowserRemoteHosts hosts = directHosts();
+        return hosts == null || host == null ? null : hosts.diagnostics(host.id());
     }
 
     @Override
     public Async<List<ServerModels.ClientServerView>> hostServers(ServerScreenHost.HostView host) {
-        return Async.failed(new UnsupportedOperationException("Remote Host Inventory Requires A Connected Desktop Host"));
+        BrowserRemoteHosts hosts = directHosts();
+        return hosts == null || host == null ? Async.completed(List.of()) : hosts.servers(host.id());
+    }
+
+    private BrowserRemoteHosts directHosts() {
+        BrowserRemotelyServerApi api = browserApi();
+        if (remoteHosts != null && !remoteHosts.active()) clearDirectHosts();
+        if (closed || api == null || !BrowserRemoteHosts.authorized(BrowserLaunchSession.authorityKey())) return null;
+        if (remoteHosts == null) {
+            BrowserLaunchSession.Metadata session = BrowserLaunchSession.metadata();
+            remoteHosts = new BrowserRemoteHosts(api, scheduler, application.hostActionHandler().persistentStore("ssh-host-labels")
+                    .namespace(BrowserLaunchSession.backendOrigin()).namespace(session.subjectId()), application.hostActionHandler());
+        }
+        return remoteHosts;
+    }
+
+    private static boolean directServer(ServerModels.ClientServerView server) {
+        return server != null && BrowserRemoteHosts.SERVER_TYPE.equals(server.backendType);
+    }
+
+    BrowserRemoteHosts.Workspace worldMapWorkspace(ServerModels.ClientServerView server) {
+        if (!directServer(server)) return null;
+        BrowserRemoteHosts hosts = directHosts();
+        return hosts == null ? null : hosts.workspace(server);
+    }
+
+    private void clearDirectHosts() {
+        if (remoteHosts == null) return;
+        remoteHosts.close();
+        remoteHosts = null;
+    }
+
+    @Override public boolean browserSshHostSetup() { return true; }
+
+    @Override
+    public Async<byte[]> selectSshHostKey() {
+        int max = 128 * 1024;
+        return application.hostActionHandler().selectFiles(1, max, max).thenApply(files -> files.isEmpty() ? new byte[0] : files.getFirst().bytes());
+    }
+
+    @Override
+    public Async<ServerScreenHost.HostView> setupSshHost(ServerScreenHost.RemoteHostDraft draft, byte[] key, boolean approveDefaultRoot,
+                                                        BiConsumer<String, Runnable> confirm, Consumer<String> status) {
+        BrowserRemoteHosts hosts = directHosts();
+        if (hosts == null) {
+            Arrays.fill(key, (byte) 0);
+            return Async.failed(new SecurityException("Sign In To Connect An SSH Host"));
+        }
+        return hosts.setup(draft, key, approveDefaultRoot, confirm, status);
+    }
+
+    @Override
+    public void forgetSshHostFingerprint(String address, int port) {
+        BrowserRemoteHosts hosts = directHosts();
+        if (hosts == null) throw new SecurityException("Sign In To Manage SSH Hosts");
+        hosts.forgetSshHostFingerprint(address, port);
     }
 
     @Override
@@ -1179,6 +1254,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<Void> serverAction(ServerModels.ClientServerView server, String action) {
+        if (directServer(server)) return Async.failed(new UnsupportedOperationException("This Action Is Unavailable For The Direct Controller"));
         String normalized = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
         if ("hide".equals(normalized)) {
             RemotelyConfigStore config = configStore();
@@ -1250,7 +1326,15 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<Void> hostAction(ServerScreenHost.HostView host, String action) {
-        return Async.failed(new UnsupportedOperationException("Remote Host Actions Require A Connected Desktop Host"));
+        BrowserRemoteHosts hosts = directHosts();
+        if (hosts == null || host == null || !BrowserRemoteHosts.HOST_TYPE.equals(host.type())) {
+            return Async.failed(new IllegalStateException("Remote Host Is Unavailable"));
+        }
+        return switch (action) {
+            case "connect", "connect-controller", "test" -> hosts.connect(host.id());
+            case "delete" -> hosts.revoke(host.id());
+            default -> Async.failed(new UnsupportedOperationException("Remote Host Action Is Unavailable"));
+        };
     }
 
     @Override
@@ -1412,7 +1496,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public boolean mergeServerScreen(Screen current, ServerModels.ClientServerView server, boolean openDevelopment) {
         if (remotelyClient == null || !authenticated() || server == null || serverId(server).isBlank()) return false;
         if (demo()) openDevelopment = false;
-        if (!shared(server)) {
+        if (!shared(server) && !directServer(server)) {
             application.activateReSyncServerContext(serverId(server));
             recordRecentRestudioServer(serverId(server), serverId(server), server.name);
         }
@@ -1599,6 +1683,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private RemoteFileSystemProvider explorerRootProvider(ServerModels.ClientServerView server) {
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) return guest.files().scopeView();
+        if (directServer(server)) {
+            BrowserRemoteHosts hosts = directHosts();
+            return hosts == null ? RemoteFileSystemProvider.unavailable() : hosts.files(server);
+        }
         return shared(server) || browserApi() == null ? RemoteFileSystemProvider.unavailable()
                 : new BrowserServerFileSystemProvider(this, browserApi(), capabilities(server), server);
     }
@@ -1622,6 +1710,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<TerminalObservation.Admission> terminalAdmission(Object target) {
+        ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) return directTerminalAdmission(server);
         try {
             HostContext context = captureContext();
             String authority = BrowserLaunchSession.authorityKey();
@@ -1647,12 +1737,35 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 }));
             }
             if (shared(target)) return Async.failed(new SecurityException("The Shared Session Has Ended"));
-            ServerModels.ClientServerView server = serverView(target);
             String id = serverId(server);
             if (server == null || id.isBlank()) return Async.failed(new IllegalStateException("The Server Target Is Unavailable"));
             Async<Void> selected = terminalSources.containsKey(id) ? Async.completed(null) : terminalInventory();
             return selected.thenCompose(ignored -> browserTerminalAdmission(server, context, authority, endpoint));
         } catch (RuntimeException failure) { return Async.failed(failure); }
+    }
+
+    private Async<TerminalObservation.Admission> directTerminalAdmission(ServerModels.ClientServerView server) {
+        BrowserRemoteHosts hosts = directHosts();
+        BrowserRemoteHosts.Workspace workspace = hosts == null ? null : hosts.workspace(server);
+        if (workspace == null) return Async.completed(TerminalObservation.Admission.unavailable("The Controller Server Is Unavailable"));
+        HostContext context = captureContext();
+        return capabilities(server).refresh(server).thenApply(ignored -> {
+            if (!isCurrent(context) || !workspace.currentTarget()) throw new Async.Cancellation();
+            if (!workspace.allows("console.terminal")) return TerminalObservation.Admission.unavailable("The Controller Does Not Offer A Console Stream");
+            ControllerScope scope = workspace.scope();
+            TerminalPartition partition = TerminalPartition.selected("direct-controller", List.of(BrowserLaunchSession.authorityKey(), server.identifier,
+                    scope.serviceId(), scope.epoch(), scope.workspaceId(), scope.revision(), scope.requestNamespace()));
+            BooleanSupplier selected = () -> isCurrent(context) && workspace.currentTarget();
+            BooleanSupplier current = () -> selected.getAsBoolean() && workspace.allows("console.terminal");
+            return admitTerminal(List.of("direct-controller", server.identifier), partition, selected, current, changed -> {
+                addAuthStateListener(changed);
+                addInstanceChangeListener(changed);
+                return () -> {
+                    removeAuthStateListener(changed);
+                    removeInstanceChangeListener(changed);
+                };
+            });
+        });
     }
 
     private Async<TerminalObservation.Admission> browserTerminalAdmission(ServerModels.ClientServerView server, HostContext context, String authority, String endpoint) {
@@ -1743,6 +1856,12 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (shared(server)) return ServerScreenHost.super.terminalProvider(api, server);
+        if (directServer(server)) return size -> {
+            BrowserRemoteHosts hosts = directHosts();
+            BrowserRemoteHosts.Workspace workspace = hosts == null ? null : hosts.workspace(server);
+            if (workspace == null || !workspace.allows("console.terminal")) throw new IllegalStateException("Controller Console Stream Is Unavailable");
+            return TerminalSession.of(new BrowserDirectConsole(server.name, workspace::currentTarget, workspace::console), size);
+        };
         if (server == null || !(serverApi instanceof BrowserRemotelyServerApi browserApi)) {
             return null;
         }
@@ -1753,6 +1872,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public ServerTerminalPlatform terminalPlatform(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (shared(server)) return ServerScreenHost.super.terminalPlatform(api, server);
+        if (directServer(server)) return ServerTerminalPlatform.NONE;
         NexoGlyphPreviewAccess access = glyphPreview(server);
         return access == null ? ServerTerminalPlatform.NONE : new BrowserServerTerminalPlatform(access, this::glyphPreviewMode);
     }
@@ -1760,6 +1880,30 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public void configureTerminalInput(RemotelyServerApi api, ServerModels.ClientServerView server, TerminalWidget terminal) {
         if (!(terminal instanceof ServerTerminal view)) return;
+        if (directServer(server)) {
+            BrowserRemoteHosts hosts = directHosts();
+            BrowserRemoteHosts.Workspace workspace = hosts == null ? null : hosts.workspace(server);
+            if (workspace == null || !workspace.allows("console.command")) {
+                terminal.disableFakeInput();
+                return;
+            }
+            HostContext context = captureContext();
+            terminal.enableFakeInput("> ", command -> {
+                if (!view.current() || !isCurrent(context) || !workspace.allows("console.command")) {
+                    terminal.disableFakeInput();
+                    return;
+                }
+                capabilities(server).sendCommand(server, command).whenComplete((ignored, failure) -> {
+                    if (failure == null) return;
+                    execute(() -> {
+                        if (view.current() && isCurrent(context) && workspace.currentTarget()) {
+                            application.notify("Command Failed", failureMessage(failure), ReSyncNotificationLevel.ERROR, failure);
+                        }
+                    });
+                });
+            });
+            return;
+        }
         if (shared(server)) {
             CollaborationGuestTarget guest = collaborationGuest(server);
             if (guest == null || !guest.capabilities().action("terminal.sendCommand").available()) {
@@ -1813,6 +1957,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (shared(target)) return null;
         if (!(marketplace instanceof ResourceMarketplaceProviderAdapter adapter)) return null;
         ServerModels.ClientServerView server = target == null ? null : serverView(target);
+        if (directServer(server)) return null;
         String id = server == null ? "" : serverId(server);
         BrowserRemotelyServerApi api = browserApi();
         if (target != null && (api == null || id.isBlank())) return null;
@@ -1828,6 +1973,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (guest != null) return BackupStartSearch.Backend.local(owner, guest::backupProvider, guest::active);
         if (shared(target)) return BackupStartSearch.Backend.unavailable("Backups Are Unavailable In Collaboration");
         ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) return BackupStartSearch.Backend.unavailable("Controller Backup Management Is Unavailable");
         BrowserRemotelyServerApi api = browserApi();
         String id = serverId(server);
         if (demo()) return BackupStartSearch.Backend.unavailable("Backups Are Unavailable In Reactor Demo");
@@ -1841,6 +1987,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (guest != null) return guest.controllerAvailable() ? guest.resources(resourceMarketplace()).provider() : null;
         if (shared(target)) return null;
         ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) return null;
         BrowserRemotelyServerApi browserApi = browserApi();
         String id = serverId(server);
         if (browserApi == null || id.isBlank()) {
@@ -1904,12 +2051,13 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public ResourceForwarding serverResourceForwarding(Object value) {
         if (shared(value)) return ResourceForwarding.none();
-        return networkForwarding(serverView(value));
+        ServerModels.ClientServerView server = serverView(value);
+        return directServer(server) ? ResourceForwarding.none() : networkForwarding(server);
     }
 
     @Override
     public Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
-        if (shared(server)) return capabilities(server).setPower(server, signal);
+        if (shared(server) || directServer(server)) return capabilities(server).setPower(server, signal);
         HostContext context = captureContext();
         String capability = "kill".equalsIgnoreCase(signal) ? "server.kill" : "server.lifecycle";
         return capabilityOperation(server, capability, () -> serverApi.setServerPower(serverId(server), signal)
@@ -1937,6 +2085,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public Async<ServerModels.ServerStatus> serverStatus(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (shared(server)) return capabilities(server).status(server);
+        if (directServer(server)) return capabilities(server).status(server).thenApply(status -> {
+            applyPolledServerState(server, ServerState.parse(status.currentState));
+            return status;
+        });
         HostContext context = captureContext();
         if (serverApi == null || serverId(server).isBlank() || !isCurrent(context)) {
             return Async.failed(new UnsupportedOperationException("Server Status Is Unavailable"));
@@ -1971,7 +2123,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (target instanceof BrowserServerConfigurationTarget configuration) {
             return ServerState.parse(configuration.stateValue());
         }
-        requestInitialState(server);
+        if (!directServer(server)) requestInitialState(server);
         return ServerState.UNKNOWN;
     }
 
@@ -2046,6 +2198,10 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<ServerHealth> serverHealth(ServerModels.ClientServerView server) {
+        if (directServer(server)) {
+            BrowserRemoteHosts hosts = directHosts();
+            return hosts == null ? Async.failed(new IllegalStateException("The Direct Controller Connection Has Ended")) : hosts.health(server);
+        }
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) return guest.health();
         if (shared(server)) return Async.failed(new UnsupportedOperationException("Shared Server Has Disconnected"));
@@ -2063,7 +2219,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public Async<Void> sendServerCommand(RemotelyServerApi api, ServerModels.ClientServerView server, String command) {
-        if (shared(server)) return capabilities(server).sendCommand(server, command);
+        if (shared(server) || directServer(server)) return capabilities(server).sendCommand(server, command);
         return capabilityOperation(server, "console.command", () -> serverApi.sendServerCommand(serverId(server), command));
     }
 
@@ -2082,6 +2238,13 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (shared(server)) { unavailable(Action.FILE_EXPLORER); return; }
         if (server == null) {
             unavailable(Action.FILE_EXPLORER);
+            return;
+        }
+        if (directServer(server)) {
+            withCapability(server, "files.list", () -> {
+                RemotePath root = RemotePath.root();
+                application.setScreen(new FileExplorerScreen(current, server, root, root, false, explorerRootProvider(server)));
+            });
             return;
         }
         withCapability(server, "files.list", () -> {
@@ -2138,6 +2301,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (guest != null) return new StorageFiles(guest.files(), RemotePath.of(guest.path()));
         if (shared(target)) return ServerScreenHost.super.storageFiles(target);
         ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) return new StorageFiles(explorerRootProvider(server), RemotePath.root());
         BrowserRemotelyServerApi api = browserApi();
         if (server == null || api == null) return ServerScreenHost.super.storageFiles(target);
         return new StorageFiles(new BrowserServerFileSystemProvider(this, api, capabilities(server), server), RemotePath.root(),
@@ -2148,7 +2312,13 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public Object fileSourceOwner(Object target) {
         CollaborationGuestTarget guest = collaborationGuest(target);
-        return guest == null ? browserApi() : guest;
+        if (guest != null) return guest;
+        ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) {
+            BrowserRemoteHosts hosts = directHosts();
+            return hosts == null ? null : hosts.workspace(server);
+        }
+        return browserApi();
     }
 
     @Override
@@ -2210,6 +2380,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public void openServerConfiguration(Screen current, ServerModels.ClientServerView server) {
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) { CollaborationSettings.open(current, remotelyClient, this, guest); return; }
+        if (directServer(server)) { openDirectSettings(current, server, null, null); return; }
         if (demo()) {
             HostContext context = captureContext();
             browserApi().demoPreview(serverId(server)).whenComplete((preview, failure) -> execute(() -> {
@@ -2235,6 +2406,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                                         String diskMiB, String setting) {
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) { CollaborationSettings.open(current, remotelyClient, this, guest, initialTab, setting); return; }
+        if (directServer(server)) { openDirectSettings(current, server, initialTab, setting); return; }
         if (demo()) {
             openServerConfiguration(current, server);
             return;
@@ -2253,7 +2425,19 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             unavailable(Action.SERVER_CONFIGURATION);
             return;
         }
+        if (directServer(server)) { openDirectSettings(current, server, null, null); return; }
         application.setScreen(new ServerConfigurationScreen(current, server, null, remotelyClient));
+    }
+
+    private void openDirectSettings(Screen current, ServerModels.ClientServerView server, String tab, String setting) {
+        withCapability(server, "settings.read", () -> {
+            BrowserRemoteHosts hosts = directHosts();
+            BrowserRemoteHosts.Workspace workspace = hosts == null ? null : hosts.workspace(server);
+            if (workspace == null) { unavailable(Action.SERVER_CONFIGURATION); return; }
+            BrowserDirectFiles files = workspace.files();
+            CollaborationSettings.openController(current, remotelyClient, this, server, files, files.documents(),
+                    workspace::settingsRequest, workspace::currentTarget, tab, setting);
+        });
     }
 
     @Override
@@ -2734,13 +2918,20 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             unavailable(Action.WORLD);
             return;
         }
-        withCapability(server, "world.map", () -> {
-            if (flowManager == null) {
-                unavailable(Action.WORLD);
-                return;
-            }
+        if (!isCurrent(captureContext())) return;
+        if (flowManager == null) {
+            unavailable(Action.WORLD);
+            return;
+        }
+        if (directServer(server)) {
+            withCapability(server, BrowserRemoteHosts.WORLD_MAP, () -> {
+                if (current == null || ScreenManager.getInstance().isScreenActive(current)) {
+                    FlowManagerUiAdapter.forHost(application).openWorldMap(flowManager, application, serverId(server), server, "world", current);
+                }
+            });
+        } else {
             flowManager.openWorldMap(serverId(server), server, "world");
-        });
+        }
     }
 
     @Override
@@ -2828,6 +3019,62 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     @Override
+    public void createServer(Screen current, ServerScreenHost.HostView host) {
+        if (!directHost(host)) {
+            createServer(current);
+            return;
+        }
+        if (!directHostAction(host, BrowserRemoteHosts.CREATE).available() || remotelyClient == null) {
+            unavailable(Action.CREATE_SERVER);
+            return;
+        }
+        application.setScreen(new ServerConfigurationScreen(current, null, host, remotelyClient));
+    }
+
+    @Override
+    public void configureRemoteTarget(ServerConfigurationTarget target, ServerScreenHost.HostView host, ServerConfigurationTarget source) {
+        if (directHost(host) && target instanceof BrowserServerConfigurationTarget browser) {
+            browser.backend(BrowserRemoteHosts.SERVER_TYPE, Map.of());
+        }
+    }
+
+    @Override
+    public Async<Object> createRemoteInstance(Object value, ServerScreenHost.HostView host, Map<String, String> files,
+                                              Consumer<InstallationProgress> progress) {
+        BrowserRemoteHosts remote = directHosts();
+        if (remote == null || !directHost(host) || !(value instanceof BrowserServerConfigurationTarget target)) {
+            return Async.failed(new IllegalStateException("The Selected Controller Is Unavailable"));
+        }
+        Map<String, String> profile = new LinkedHashMap<>();
+        profile.put("instanceId", UUID.randomUUID().toString());
+        profile.put("name", target.name());
+        profile.put("version", target.version());
+        profile.put("modLoader", target.modLoader().name());
+        profile.put("modLoaderVersion", target.modLoaderVersion());
+        profile.put("serverSoftware", target.software());
+        profile.put("serverBuildNumber", target.build());
+        profile.put("serverSoftwareCategories", String.join(",", target.serverSoftwareCategories()));
+        profile.put("serverSoftwareCompatibility", String.join(",", target.serverSoftwareCompatibility()));
+        ContentModels.ServerCreation input = new ContentModels.ServerCreation(profile, files, "");
+        return remote.create(host.id(), BrowserRemoteHosts.CREATE, "server-create", input, ContentModels.ServerCreation.class,
+                        progress == null ? null : receipt -> progress.accept(new InstallationProgress(receipt.detail(), receipt.progress())))
+                .thenApply(created -> {
+                    notifyBrowserListeners(runtimeChangeListeners);
+                    return created;
+                });
+    }
+
+    private static boolean directHost(ServerScreenHost.HostView host) {
+        return host != null && BrowserRemoteHosts.HOST_TYPE.equals(host.type());
+    }
+
+    private ActionAvailability directHostAction(ServerScreenHost.HostView host, String operation) {
+        BrowserRemoteHosts remote = directHosts();
+        return remote != null && remote.allowsHostAction(host.id(), operation) ? ActionAvailability.enabled()
+                : ActionAvailability.disabled("The Controller Does Not Offer This Action In Approved Storage");
+    }
+
+    @Override
     public void importServer(Screen current) {
         if (demo()) {
             unavailable(Action.IMPORT_SERVER);
@@ -2838,7 +3085,38 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public void openRemoteHost(Screen current) {
-        unavailable(Action.REMOTE_HOST);
+        ActionAvailability availability = remoteHostAvailability();
+        if (!availability.available()) {
+            application.notify("Add Remote Host Unavailable", availability.reason(), ReSyncNotificationLevel.WARN);
+            return;
+        }
+        if (!authenticated()) {
+            signIn(current, () -> openRemoteHost(current));
+            return;
+        }
+        if (current instanceof ServerManagerScreen manager) {
+            manager.openRemoteHostEditor();
+        } else if (ScreenManager.getInstance().getDesktopSuperScreen() instanceof ServerManagerScreen manager) {
+            application.setScreen(manager);
+            manager.openRemoteHostEditor();
+        } else if (remotelyClient != null) {
+            ServerManagerScreen manager = new ServerManagerScreen(current, remotelyClient);
+            manager.openRemoteHostEditor();
+            application.setScreen(manager);
+        } else {
+            application.notify("Add Remote Host Unavailable", "Open Servers To Add An SSH Host", ReSyncNotificationLevel.WARN);
+        }
+    }
+
+    private ActionAvailability remoteHostAvailability() {
+        return remoteHostAvailability(!closed && browserApi() != null, demo() || !BrowserLaunchSession.impersonationToken().isBlank(),
+                !authenticated() || BrowserRemoteHosts.authorized(BrowserLaunchSession.authorityKey()));
+    }
+
+    static ActionAvailability remoteHostAvailability(boolean connected, boolean restricted, boolean sessionReady) {
+        if (!connected) return ActionAvailability.disabled("Reconnect To Add An SSH Host");
+        if (restricted) return ActionAvailability.disabled("SSH Host Setup Requires The Owner Account");
+        return sessionReady ? ActionAvailability.enabled() : ActionAvailability.disabled("Reconnect Your Account To Add An SSH Host");
     }
 
     @Override
@@ -2926,6 +3204,13 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public void openModpackBrowser(Screen current, ServerScreenHost.HostView remoteHost, boolean reStudioContext) {
         BrowserRemotelyServerApi api = browserApi();
+        if (directHost(remoteHost) && api != null && remotelyClient != null && directHostAction(remoteHost, BrowserRemoteHosts.INSTALL_PACK).available()) {
+            ResourceMarketplaceProviderAdapter marketplace = resourceMarketplace();
+            HostedResourceContext context = new HostedResourceContext(marketplace, api, "", "", "", this, configStore(),
+                    null, null, selection -> installDirectModpack(current, remoteHost, selection));
+            application.setScreen(ResourceBrowserScreen.createCached(current, marketplace, context, ResourceType.MODPACK, true, remoteHost, false, null));
+            return;
+        }
         if (!authenticated() || !reStudioContext || api == null || remotelyClient == null) {
             unavailable(Action.MODPACK_SERVER);
             return;
@@ -2939,6 +3224,34 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                                         selection.minecraftVersion(), selection.loader()))));
         application.setScreen(ResourceBrowserScreen.createCached(current, marketplace, context, ResourceType.MODPACK, true,
                 remoteHost, true, null));
+    }
+
+    private void installDirectModpack(Screen parent, ServerScreenHost.HostView host, HostedResourceContext.ModpackSelection selection) {
+        BrowserRemoteHosts remote = directHosts();
+        if (remote == null) { unavailable(Action.MODPACK_SERVER); return; }
+        ContentModels.Selection selected = new ContentModels.Selection(selection.provider(), selection.projectId(), selection.versionId(), ResourceType.MODPACK);
+        ContentModels.PackInstall input = new ContentModels.PackInstall(ContentModels.Namespace.SERVER, selected, null);
+        application.setScreen(parent);
+        runDirectSetup(parent, remote, host, "Installing Modpack", selection.name(), BrowserRemoteHosts.INSTALL_PACK, "install-pack", input, ContentModels.PackInstall.class);
+    }
+
+    private <Q> void runDirectSetup(Screen parent, BrowserRemoteHosts remote, ServerScreenHost.HostView host, String title,
+                                    String name, String operation, String kind, Q input, Class<Q> type) {
+        Notification notice = new Notification.Builder().message(title).description(name).loading(true).autoSlideOut(false).type(Notification.Type.INFO).build();
+        HostContext scope = captureContext();
+        remote.create(host.id(), operation, kind, input, type, receipt -> {
+            if (isCurrent(scope)) notice.update().description(receipt.detail()).progress(Math.max(0, receipt.progress()), 100).commit();
+        }).whenComplete((created, failure) -> execute(() -> {
+            if (!isCurrent(scope) || failure instanceof Async.Cancellation) { notice.dismiss(); return; }
+            if (failure != null) {
+                notice.update().message("Controller Server Setup Failed").description(failureMessage(failure))
+                        .cause(failure).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                return;
+            }
+            notifyBrowserListeners(runtimeChangeListeners);
+            notice.update().message("Server Added").description(created.name).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
+            if (ScreenManager.getInstance().isScreenActive(parent)) remotelyClient.openInstanceInTerminal(parent, created);
+        }));
     }
 
     void openServerResourceBrowser(Screen current, ServerModels.ClientServerView server, ResourceType type) {
@@ -2965,12 +3278,17 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public void signIn(Screen current) {
+        signIn(current, null);
+    }
+
+    private void signIn(Screen current, Runnable onSuccess) {
         Screen parent = current == null ? application.getCurrentScreen() : current;
         if (parent instanceof ReStudioLoginScreen) return;
         application.setScreen(new ReStudioLoginScreen(parent, () -> {
             if (closed || !BrowserLaunchSession.authenticated()) return;
             sessionExpiryNotified = false;
             application.setScreen(parent);
+            if (onSuccess != null) onSuccess.run();
         }));
     }
 
@@ -3108,7 +3426,45 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public void openImportExplorer(Screen current, ServerScreenHost.HostView host, ServerModels.ClientServerView server) {
+        if (directHost(host)) {
+            BrowserRemoteHosts remote = directHosts();
+            if (remote == null || !remote.allowsHostAction(host.id(), BrowserRemoteHosts.IMPORT)) {
+                unavailable(Action.IMPORT_SERVER);
+                return;
+            }
+            showDirectImports(current, remote, host, "");
+            return;
+        }
         importServer(current);
+    }
+
+    private void showDirectImports(Screen current, BrowserRemoteHosts remote, ServerScreenHost.HostView host, String after) {
+        HostContext owner = captureContext();
+        remote.importCandidates(host.id(), after).whenComplete((page, failure) -> execute(() -> {
+            if (!isCurrent(owner) || !ScreenManager.getInstance().isScreenActive(current)) return;
+            if (failure != null) {
+                application.notify("Controller Import Unavailable", failureMessage(failure), ReSyncNotificationLevel.WARN, failure);
+                return;
+            }
+            PopupWidget[] visible = new PopupWidget[1];
+            PopupWidget.Builder builder = new PopupWidget.Builder("Import Server From " + host.name()).width(435);
+            if (page.entries().isEmpty()) builder.addMarkdown("", "No Importable Servers Found In ~/remotely/instances");
+            for (ContentModels.ServerImport choice : page.entries()) {
+                builder.addRow(choice.folder(), new MountableButtonWidget.Builder(choice.jar()).description("Register This Server With The Controller")
+                        .onClick(() -> {
+                            visible[0].hide();
+                            if (!isCurrent(owner)) return;
+                            runDirectSetup(current, remote, host, "Importing Server", choice.folder(), BrowserRemoteHosts.IMPORT, "server-import",
+                                    choice, ContentModels.ServerImport.class);
+                        }).build());
+            }
+            if (!page.next().isEmpty()) builder.addTitleAction("Next", () -> {
+                visible[0].hide();
+                showDirectImports(current, remote, host, page.next());
+            }, PopupWidget.TitleActionRole.SECONDARY);
+            visible[0] = builder.build();
+            visible[0].centerOnOwner().show();
+        }));
     }
 
     @Override
@@ -3124,6 +3480,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     HOST_SETTINGS, REPORTS, SIGN_IN, SIGN_OUT, REACTOR_PLANS, OPEN_PANEL,
                     RESYNC_PROVISION, RESYNC_UPDATE, CUSTOMIZE_ICON, MODPACK_SERVER, RESOURCES -> true;
             case NETWORK_SETTINGS -> BrowserLaunchSession.authenticated();
+            case REMOTE_HOST -> remoteHostAvailability().available();
             default -> false;
         };
     }
@@ -3136,7 +3493,18 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     @Override
     public ActionAvailability managerAction(Action action, Object target) {
         if (action == null) return ActionAvailability.enabled();
+        if (action == Action.REMOTE_HOST) return remoteHostAvailability();
         if (demo()) return demoManagerAction(action);
+        if (target instanceof ServerScreenHost.HostView host && directHost(host)) {
+            switch (action) {
+                case CREATE_SERVER -> { return directHostAction(host, BrowserRemoteHosts.CREATE); }
+                case MODPACK_SERVER -> { return directHostAction(host, BrowserRemoteHosts.INSTALL_PACK); }
+                case IMPORT_SERVER -> { return directHostAction(host, BrowserRemoteHosts.IMPORT); }
+                default -> { }
+            }
+        }
+        ServerModels.ClientServerView server = serverView(target);
+        if (directServer(server)) return serverActionAvailability(server, action);
         ActionAvailability browserAvailability = browserManagerAction(action, target, authenticated());
         if (browserAvailability != null) return browserAvailability;
         return supports(action) ? ActionAvailability.enabled()
@@ -3158,9 +3526,25 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                     : ActionAvailability.disabled(authenticated ? "Choose ReStudio To Browse Modpacks" : "Sign In To Browse Modpacks");
             case RELAUNCHED_SYNC_SERVER -> ActionAvailability.disabled("Sync From Relaunched Requires The Desktop App");
             case IMPORT_SERVER -> ActionAvailability.disabled("Server Import Requires A Connected Desktop Host");
-            case REMOTE_HOST -> ActionAvailability.disabled("Remote Hosts Require A Connected Desktop Host");
             default -> null;
         };
+    }
+
+    @Override
+    public ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
+        if (!directServer(server)) return ServerScreenHost.super.serverActionAvailability(server, action);
+        if (action == null) return ActionAvailability.disabled("This Action Is Unavailable For The Direct Controller");
+        String required = switch (action) {
+            case FILE_EXPLORER -> "files.list";
+            case SERVER_CONFIGURATION -> "settings.read";
+            case WORLD -> BrowserRemoteHosts.WORLD_MAP;
+            default -> "";
+        };
+        if (!required.isEmpty()) {
+            ServerUiCapabilityProvider.Availability availability = capabilities(server).availability(server, required);
+            return availability.available() || availability.retryable() ? ActionAvailability.enabled() : ActionAvailability.disabled(availability.reason());
+        }
+        return ActionAvailability.disabled("This Action Is Unavailable For The Direct Controller");
     }
 
     static ActionAvailability demoManagerAction(Action action) {
@@ -3335,6 +3719,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     private void clearBrowserSessionState() {
         clearHostedShares();
+        clearDirectHosts();
         if (pluginNetworkListening) removeNetworkChangeListener(pluginNetworkChanged);
         pluginNetworkListening = false;
         networkPluginForwarding.values().forEach(NetworkPluginForwarding::close);

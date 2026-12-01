@@ -6,6 +6,7 @@ import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.collaboration.ServerCollaborationModels;
 import restudio.rebase.collaboration.CollaborationService;
+import restudio.rebase.collaboration.DirectControllerLink;
 import restudio.rebase.developer.search.BackupStartSearch;
 
 import redxax.oxy.remotely.servers.ReProxyTarget;
@@ -380,6 +381,14 @@ public interface ServerScreenHost {
             return new HostView(id, name, type, address, port, value, panel, user, authMode, keyPath, registryPath,
                     password, apiKey, keyPassphrase, homePath);
         }
+    }
+
+    final class SshHostKeyChanged extends IllegalStateException {
+        public SshHostKeyChanged() { super("The Saved SSH Host Fingerprint Does Not Match"); }
+    }
+
+    final class SshHostRouteUnavailable extends IllegalStateException {
+        public SshHostRouteUnavailable(String message) { super(message); }
     }
 
     record RemoteHostDraft(String id, String name, String user, String address, int port, String type, String authMode,
@@ -1170,6 +1179,10 @@ public interface ServerScreenHost {
         return Async.completed(List.of());
     }
 
+    default DirectControllerLink.Diagnostics directHostDiagnostics(HostView host) {
+        return null;
+    }
+
     default Async<List<ServerModels.ClientServerView>> hostServers(HostView host) {
         return Async.completed(List.of());
     }
@@ -1217,6 +1230,27 @@ public interface ServerScreenHost {
     default Async<HostView> testAndSaveRemoteHost(RemoteHostDraft draft) {
         return saveRemoteHost(draft).thenCompose(host -> hostAction(host, "test").thenApply(ignored -> host));
     }
+
+    record WebHostPairing(String account, String environment, Function<Boolean, Async<Void>> approve) { }
+
+    default boolean supportsWebHostPairing() { return false; }
+
+    default Async<WebHostPairing> prepareWebHostPairing(HostView host) {
+        return Async.failed(new UnsupportedOperationException("Open The Saved SSH Host In Desktop Remotely To Pair It"));
+    }
+
+    default boolean browserSshHostSetup() { return false; }
+
+    default Async<byte[]> selectSshHostKey() {
+        return Async.failed(new UnsupportedOperationException("SSH Key Upload Is Unavailable"));
+    }
+
+    default Async<HostView> setupSshHost(RemoteHostDraft draft, byte[] key, boolean approveDefaultRoot,
+                                         BiConsumer<String, Runnable> confirm, Consumer<String> status) {
+        return testAndSaveRemoteHost(draft);
+    }
+
+    default void forgetSshHostFingerprint(String address, int port) { }
 
     default Async<NetworkAdoptionReport> scanNetwork(ServerModels.ClientServerView proxy, boolean migrate) {
         return Async.failed(new UnsupportedOperationException("Network Import Requires A Connected Desktop Host"));

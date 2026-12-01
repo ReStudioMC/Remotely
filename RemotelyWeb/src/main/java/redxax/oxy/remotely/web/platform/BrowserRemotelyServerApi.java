@@ -85,9 +85,10 @@ import redxax.oxy.remotely.demo.ReactorDemoPreview;
 import restudio.rebase.util.VersionOrder;
 import restudio.rescreen.util.IsoTimes;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -390,7 +391,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         invalidateBrowserReadCache();
     }
 
-    private void invalidateBrowserReadCache() {
+    void invalidateBrowserReadCache() {
         prepareLiveSessions();
         if (!Objects.equals(demoAuthority, demoAuthority())) clearDemoPreviews();
         List<BrowserReadOwner> requests;
@@ -427,6 +428,47 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     HttpTransport transport() {
         return transport;
+    }
+
+    WebSocketTransport sockets() {
+        return webSocket;
+    }
+
+    Async<String> sshHostRequest(String method, String path, JsonObject body, String authority) {
+        return sshHostRequest(method, path, body, authority, true);
+    }
+
+    private Async<String> sshHostRequest(String method, String path, JsonObject body, String authority, boolean retry) {
+        if (!BrowserRemoteHosts.authorized(authority)) return Async.failed(new Async.Cancellation());
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(BrowserLaunchSession.backendOrigin() + "/api/remotely-web/ssh-hosts" + path))
+                .header("Accept", "application/json").header("X-Remotely-Web-Ticket", BrowserLaunchSession.ticket()).timeout(Duration.ofSeconds(15));
+        if (body != null) request.header("Content-Type", "application/json");
+        request.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(json(body)));
+        return sendBounded(request.build(), 256 * 1024).thenCompose(response -> {
+            if (!BrowserRemoteHosts.authorized(authority)) return Async.failed(new Async.Cancellation());
+            if (response.statusCode() >= 200 && response.statusCode() < 300) return Async.completed(response.body());
+            if (response.statusCode() == 401 && retry) return renewAndRetry(() -> sshHostRequest(method, path, body, authority, false));
+            String message = "";
+            String code = "";
+            try {
+                JsonObject rejected = BrowserJson.object(response.body());
+                message = BrowserJson.string(rejected, "message");
+                code = BrowserJson.string(rejected, "code");
+            } catch (RuntimeException ignored) { }
+            if (message.isBlank() || message.length() > 300) {
+                message = switch (response.statusCode()) {
+                    case 403 -> "SSH Host Access Was Denied";
+                    case 409 -> "The SSH Host Registration Changed";
+                    case 429 -> "SSH Host Setup Is Busy";
+                    case 503 -> "/setup".equals(path) ? "Public SSH Setup Is Unavailable Here" : "SSH Host Setup Is Unavailable";
+                    default -> "SSH Host Request Failed (" + response.statusCode() + ")";
+                };
+            }
+            if ("/setup".equals(path) && (response.statusCode() == 503 || "ssh_setup_route_unavailable".equals(code))) {
+                return Async.failed(new ServerScreenHost.SshHostRouteUnavailable(message));
+            }
+            return Async.failed(new IllegalStateException(message));
+        });
     }
 
     @Override
@@ -5037,6 +5079,21 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
                 throw new Async.Cancellation();
             }
             return response;
+        });
+    }
+
+    private Async<HttpResponse<String>> sendBounded(HttpRequest request, int limit) {
+        String authority = BrowserLaunchSession.authorityKey();
+        String impersonation = BrowserLaunchSession.impersonationToken();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        return transport.sendStreaming(request, bytes -> {
+            if (bytes.length > limit - output.size()) throw new IllegalStateException("Saved Player Data Exceeds The Response Limit");
+            output.write(bytes, 0, bytes.length);
+        }).thenApply(response -> {
+            if (!authority.equals(BrowserLaunchSession.authorityKey()) || !impersonation.equals(BrowserLaunchSession.impersonationToken())) {
+                throw new Async.Cancellation();
+            }
+            return new HttpResponse<>(response.statusCode(), response.headers(), new String(output.toByteArray(), StandardCharsets.UTF_8));
         });
     }
 

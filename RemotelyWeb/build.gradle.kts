@@ -515,6 +515,7 @@ val browserPackagingTasks = listOf(buildBrowserSsh, prepareMinecraftAssets, prep
 
 val browserJavaScript = layout.buildDirectory.dir("generated/teavm/js")
 val browserSourceMap = browserJavaScript.map { it.file("remotely-browser.js.map") }
+val controllerSource = gradle.includedBuilds.find { it.name == "Rebase" }
 val browserSourceRoots = listOf("src/main/java", "../src/main/java", "../NetworkCore/src/main/java", "../../ReScreen/src/main/java",
     "../../ReScreen/core/src/main/java", "../../Rebase/src/main/java", "../../Rebase/access/src/main/java",
     "../../ReSync/ReSyncCore/src/main/java", "../../Remodel/src/main/java").map(layout.projectDirectory::dir)
@@ -529,6 +530,18 @@ tasks.register<Sync>("browserDist") {
     val distribution = layout.buildDirectory.dir("generated/teavm/remotely")
     val atlasDirectory = layout.buildDirectory.dir("generated/icon-atlas")
     dependsOn(verifyBrowserCompilation, browserPackagingTasks)
+    controllerSource?.let { controller ->
+        dependsOn(controller.task(":stageControllerCatalog"))
+        from(controller.projectDir.resolve("build/controller/catalog")) {
+            include("restudio/controller/releases.json", "restudio/controller/packages/shared/controller.jar", "restudio/controller/packages/**/linux-*/**")
+        }
+        from(controller.projectDir.resolve("build/controller/resources")) {
+            include("restudio/controller/build.properties")
+        }
+        from(controller.projectDir.resolve("src/main/resources")) {
+            include("controller/install/unix.sh")
+        }
+    }
     inputs.file(browserSourceMap)
     var sourceNames = emptySet<String>()
     doFirst {

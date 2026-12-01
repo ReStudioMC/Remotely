@@ -2,13 +2,18 @@ package redxax.oxy.remotely.web.platform;
 
 import restudio.rebase.backend.TransferSink;
 import restudio.rebase.backend.TransferSource;
+import restudio.rebase.content.ContentFileModels;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.HostActionHandler;
 import restudio.rescreen.platform.HostActionHandler.Download;
 import restudio.rescreen.platform.HostActionHandler.DownloadDelivery;
 import java.util.Arrays;
 import restudio.rescreen.platform.browser.BrowserFile;
 import restudio.rescreen.platform.browser.BrowserHostActionHandler;
+import restudio.resync.contract.canonical.CanonicalDigests;
+import restudio.resync.contract.canonical.CanonicalDigests.Sha256Accumulator;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -16,6 +21,7 @@ import java.util.Map;
 import java.util.Objects;
 
 public final class BrowserTransferBridge {
+    private static final int ONE_PASS_BYTES = 8 * 1024 * 1024;
     private BrowserTransferBridge() {
     }
 
@@ -54,7 +60,7 @@ public final class BrowserTransferBridge {
         return List.copyOf(result);
     }
 
-    public static TransferSink downloadSink(BrowserHostActionHandler host, String name, String contentType) {
+    public static TransferSink downloadSink(HostActionHandler host, String name, String contentType) {
         Objects.requireNonNull(host, "host");
         return new ChunkedDownloadSink(host.beginDownload(name, contentType), name);
     }
@@ -70,6 +76,40 @@ public final class BrowserTransferBridge {
 
     static void release(TransferSource source) {
         if (source instanceof BrowserFileSource browserFile) browserFile.release();
+    }
+
+    record PreparedUpload(TransferSource source, long bytes, String sha256) { }
+
+    static Async<PreparedUpload> prepareUpload(TransferSource source) {
+        long size = source.size();
+        if (size < -1 || size > ContentFileModels.BYTES) return Async.failed(new IllegalArgumentException("Upload Exceeds The Controller File Limit"));
+        Sha256Accumulator digest = new Sha256Accumulator();
+        TransferSource replay = source.replay();
+        if (replay != null) {
+            return hashUpload(replay, digest, null, size).thenApply(bytes ->
+                    new PreparedUpload(source, bytes, CanonicalDigests.hex(digest.finish())))
+                    .whenComplete((ignored, failure) -> replay.close());
+        }
+        if (size > ONE_PASS_BYTES) return Async.failed(new IllegalArgumentException("Choose The Original File To Upload This File To The Controller"));
+        ByteArrayOutputStream saved = new ByteArrayOutputStream(size > 0 ? (int) size : 1024);
+        return hashUpload(source, digest, saved, size).thenApply(bytes ->
+                new PreparedUpload(TransferSource.fromBytes(source.name(), saved.toByteArray()), bytes, CanonicalDigests.hex(digest.finish())));
+    }
+
+    private static Async<Long> hashUpload(TransferSource reader, Sha256Accumulator digest, ByteArrayOutputStream saved, long size) {
+        long[] offset = {0};
+        return Async.repeat(() -> reader.next().thenApply(chunk -> {
+            long next = Math.addExact(offset[0], chunk.size());
+            if (next > ContentFileModels.BYTES || saved != null && next > ONE_PASS_BYTES
+                    || size >= 0 && (next > size || chunk.last() && next != size) || chunk.size() == 0 && !chunk.last()) {
+                throw new IllegalStateException("The File Changed While Preparing The Upload");
+            }
+            byte[] bytes = chunk.bytes();
+            digest.update(bytes);
+            if (saved != null) saved.write(bytes, 0, bytes.length);
+            offset[0] = next;
+            return chunk.last();
+        }), () -> offset[0]);
     }
 
     static final class BrowserFileSource implements TransferSource {
@@ -94,6 +134,19 @@ public final class BrowserTransferBridge {
             if (released) return;
             released = true;
             lease.release();
+        }
+
+        @Override
+        public Async<Void> close() {
+            ended = true;
+            release();
+            return Async.completed(null);
+        }
+
+        @Override
+        public synchronized TransferSource replay() {
+            if (released || ended || offset != 0 || !lease.retain()) return null;
+            return new BrowserFileSource(host, file, lease);
         }
 
         @Override
@@ -143,6 +196,7 @@ public final class BrowserTransferBridge {
             });
             return result;
         }
+
     }
 
     private static final class SelectionLease {
@@ -154,6 +208,12 @@ public final class BrowserTransferBridge {
             this.host = host;
             this.selectionId = selectionId;
             this.remaining = Math.max(1, remaining);
+        }
+
+        private synchronized boolean retain() {
+            if (remaining == 0) return false;
+            remaining++;
+            return true;
         }
 
         private synchronized void release() {

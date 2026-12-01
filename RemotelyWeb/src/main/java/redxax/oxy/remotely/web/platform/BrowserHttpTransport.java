@@ -214,10 +214,20 @@ public final class BrowserHttpTransport implements HttpTransport {
 
     public static void streamStart(int requestId, int statusCode, String contentLength, String location, String contentType,
                                    String retryAfter, String rateLimitReset, String rateLimitResetAfter) {
+        streamStart(requestId, statusCode, contentLength, location, contentType, retryAfter, rateLimitReset, rateLimitResetAfter, "");
+    }
+
+    private static void streamStart(int requestId, int statusCode, String contentLength, String location, String contentType,
+                                    String retryAfter, String rateLimitReset, String rateLimitResetAfter, String capabilityHeaders) {
         StreamingPending pending = STREAMING.get(requestId);
         if (pending == null) return;
         pending.statusCode = statusCode;
         pending.headers = responseHeaders(contentLength, location, contentType, retryAfter, rateLimitReset, rateLimitResetAfter);
+        if (capabilityHeaders != null && !capabilityHeaders.isEmpty()) {
+            for (var header : BrowserJson.object(capabilityHeaders).entrySet()) {
+                pending.headers = pending.headers.with(header.getKey(), header.getValue().getAsString());
+            }
+        }
         try {
             Async<Void> admitted = pending.consumer instanceof StreamConsumer consumer ? consumer.start(statusCode, contentLength) : Async.completed(null);
             admitted.whenComplete((ignored, failure) -> streamAcknowledged(requestId, pending, failure));
@@ -633,6 +643,9 @@ public final class BrowserHttpTransport implements HttpTransport {
     @JSBody(params = {"event"}, script = "return event && event.rateLimitResetAfter || '';" )
     private static native String eventRateLimitResetAfter(BrowserResponseEvent event);
 
+    @JSBody(params = "event", script = "return event.capabilityHeaders || '';")
+    private static native String eventCapabilityHeaders(BrowserResponseEvent event);
+
     @JSBody(params = {"requestId", "url", "method", "headersJson", "selectionId", "fileIndex", "timeout", "callback"}, script = """
             var controllers = window.__remotelyFetchControllers || (window.__remotelyFetchControllers = {});
             var key = String(requestId);
@@ -739,7 +752,9 @@ public final class BrowserHttpTransport implements HttpTransport {
             var backendValue = window.__remotelyBackendOrigin || 'https://restudiomc.net';
             var backend = '';
             try { backend = new URL(backendValue, window.location.href).origin; } catch (error) { backend = ''; }
-            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit', redirect: noRedirect ? 'error' : 'follow'};
+            var hosted = target.origin === backend && target.pathname.startsWith('/api/remotely-web/capabilities/');
+            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit',
+                redirect: noRedirect || hosted ? 'error' : 'follow'};
             var controller = typeof AbortController === 'undefined' ? null : new AbortController();
             if (controller) {
                 options.signal = controller.signal;
@@ -842,7 +857,13 @@ public final class BrowserHttpTransport implements HttpTransport {
             var backendValue = window.__remotelyBackendOrigin || 'https://restudiomc.net';
             var backend = '';
             try { backend = new URL(backendValue, window.location.href).origin; } catch (error) { backend = ''; }
-            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit'};
+            var headers = JSON.parse(headersJson || '{}');
+            var authenticated = target.origin === backend || Object.keys(headers).some(function(name) {
+                var key = name.toLowerCase();
+                return key === 'authorization' || key === 'x-remotely-web-ticket';
+            });
+            var options = {method: method, headers: headers, credentials: target.origin === backend ? 'include' : 'omit',
+                redirect: authenticated ? 'error' : 'follow'};
             if (body !== null && body !== undefined) {
                 var bodyRaw = atob(body);
                 var bodyBytes = new Uint8Array(bodyRaw.length);
@@ -892,7 +913,11 @@ public final class BrowserHttpTransport implements HttpTransport {
                 callback({type: 'fail', message: 'Browser request timed out'});
             }, Number(timeout));
             Promise.resolve().then(function() { return fetch(target.toString(), options); }).then(function(response) {
-                return deliver({type: 'stream-start', status: response.status, contentLength: response.headers.get('content-length') || '', location: response.headers.get('location') || '', contentType: response.headers.get('content-type') || '', retryAfter: response.headers.get('retry-after') || '', rateLimitReset: response.headers.get('ratelimit-reset') || response.headers.get('x-ratelimit-reset') || response.headers.get('x-rate-limit-reset') || '', rateLimitResetAfter: response.headers.get('x-ratelimit-reset-after') || response.headers.get('x-rate-limit-reset-after') || ''}).then(function() {
+                var capabilityHeaders = {};
+                response.headers.forEach(function(value, name) {
+                    if (name.startsWith('x-capability-') || name.startsWith('x-world-')) capabilityHeaders[name] = value;
+                });
+                return deliver({type: 'stream-start', capabilityHeaders: JSON.stringify(capabilityHeaders), status: response.status, contentLength: response.headers.get('content-length') || '', location: response.headers.get('location') || '', contentType: response.headers.get('content-type') || '', retryAfter: response.headers.get('retry-after') || '', rateLimitReset: response.headers.get('ratelimit-reset') || response.headers.get('x-ratelimit-reset') || response.headers.get('x-rate-limit-reset') || '', rateLimitResetAfter: response.headers.get('x-ratelimit-reset-after') || response.headers.get('x-rate-limit-reset-after') || ''}).then(function() {
                 var reader = response.body && response.body.getReader ? response.body.getReader() : null;
                 if (!reader) {
                     if (response.headers.get('content-length')==='0') return null;

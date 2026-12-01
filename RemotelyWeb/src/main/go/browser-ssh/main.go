@@ -20,6 +20,7 @@ import (
 
 const (
 	carrierProtocol   = "restudio.ssh.v1"
+	setupProtocol     = "remotely-ssh-setup.v1"
 	maxFrameBytes     = 32 * 1024
 	maxQueuedFrames   = 256
 	maxBufferedBytes  = 256 * 1024
@@ -52,6 +53,8 @@ type operation struct {
 	explicit            bool
 	receivedDiagnostics int
 	writtenDiagnostics  int
+	fingerprint         chan string
+	setupSteps          chan setupStep
 }
 
 type frame struct {
@@ -105,6 +108,37 @@ func receiveCommand(this js.Value, arguments []js.Value) any {
 	message := arguments[0].Get("data")
 	command := message.Get("type").String()
 	switch command {
+	case "setup-open":
+		openOnce.Do(func() {
+			password, _ := copySecret(message.Get("password"), 4096)
+			key, _ := copySecret(message.Get("key"), 128*1024)
+			passphrase, _ := copySecret(message.Get("passphrase"), 4096)
+			request := setupRequest{
+				endpoint:   stringValue(message.Get("endpoint")),
+				ticket:     stringValue(message.Get("ticket")),
+				username:   stringValue(message.Get("username")),
+				password:   password,
+				key:        key,
+				passphrase: passphrase,
+			}
+			message.Set("ticket", "")
+			current := &operation{closed: make(chan struct{}), fingerprint: make(chan string, 1), setupSteps: make(chan setupStep, 1)}
+			activeMu.Lock()
+			active = current
+			activeMu.Unlock()
+			go current.runSetup(request)
+		})
+	case "setup-confirm":
+		if current := currentOperation(); current != nil && current.fingerprint != nil {
+			select {
+			case current.fingerprint <- stringValue(message.Get("fingerprint")):
+			default:
+			}
+		}
+	case "setup-step":
+		if current := currentOperation(); current != nil && current.setupSteps != nil {
+			current.submitSetupStep(message)
+		}
 	case "open":
 		openOnce.Do(func() {
 			request := openRequest{
@@ -166,7 +200,7 @@ func (current *operation) run(request openRequest) {
 		current.fail("configuration_invalid", "Browser SSH Configuration Is Invalid")
 		return
 	}
-	carrier, err := openCarrier(current, request.endpoint, request.grant)
+	carrier, err := openCarrier(current, request.endpoint, request.grant, false)
 	if err != nil {
 		current.fail(classifyCarrier(err), carrierMessage(err))
 		return
@@ -442,12 +476,19 @@ func validateRequest(request openRequest) error {
 	return nil
 }
 
-func openCarrier(current *operation, endpoint string, grant string) (*webSocketConn, error) {
+func openCarrier(current *operation, endpoint string, grant string, setup bool) (*webSocketConn, error) {
 	constructor := js.Global().Get("WebSocket")
 	if constructor.Type() != js.TypeFunction {
 		return nil, errors.New("websocket unavailable")
 	}
-	socket := constructor.New(endpoint, carrierProtocol)
+	var socket js.Value
+	if setup {
+		protocols := js.Global().Get("Array").New()
+		protocols.Call("push", setupProtocol, "ssh-setup-ticket."+grant)
+		socket = constructor.New(endpoint, protocols)
+	} else {
+		socket = constructor.New(endpoint, carrierProtocol)
+	}
 	socket.Set("binaryType", "arraybuffer")
 	connection := &webSocketConn{
 		socket: socket,
@@ -459,6 +500,10 @@ func openCarrier(current *operation, endpoint string, grant string) (*webSocketC
 		return nil, errCarrierClosed
 	}
 	opened := make(chan struct{}, 1)
+	frameLimit := maxFrameBytes
+	if setup {
+		frameLimit = 64 * 1024
+	}
 	connection.callbacks = []js.Func{
 		js.FuncOf(func(this js.Value, arguments []js.Value) any {
 			select {
@@ -472,7 +517,7 @@ func openCarrier(current *operation, endpoint string, grant string) (*webSocketC
 				return nil
 			}
 			bytes, valid := copyBytes(arguments[0].Get("data"))
-			if !valid || len(bytes) > maxFrameBytes {
+			if !valid || len(bytes) > frameLimit {
 				connection.Close()
 				return nil
 			}
@@ -503,6 +548,13 @@ func openCarrier(current *operation, endpoint string, grant string) (*webSocketC
 	case <-time.After(10 * time.Second):
 		connection.Close()
 		return nil, deadlineError{}
+	}
+	if setup {
+		if socket.Get("protocol").String() != setupProtocol {
+			connection.Close()
+			return nil, errors.New("setup admission rejected")
+		}
+		return connection, nil
 	}
 	if _, err := connection.Write([]byte(grant)); err != nil {
 		connection.Close()

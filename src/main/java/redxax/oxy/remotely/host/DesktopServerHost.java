@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.host;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.util.NotificationDetails;
 import restudio.rebase.backend.ResourceUsage;
@@ -34,6 +36,9 @@ import restudio.rebase.collaboration.CapabilityCollaborationExecution.Guard;
 import redxax.oxy.remotely.collaboration.HostedCollaborationControls;
 import redxax.oxy.remotely.collaboration.HostedCollaborationFiles;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
+import restudio.rebase.controller.jvm.ControllerDeviceAccess;
+import restudio.rebase.controller.jvm.ControllerDeviceClient;
+import restudio.rebase.controller.jvm.ControllerOwnerPairing;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.impl.LocalBackend;
 import restudio.rebase.backend.impl.ControllerTrashFileSystem;
@@ -5027,6 +5032,116 @@ public final class DesktopServerHost implements ServerScreenHost {
             else remoteHost.setKeyPassphrase(draft.keyPassphrase());
         }
         remoteHost.setInstanceRegistryPath(draft.registryPath());
+    }
+
+    @Override
+    public boolean supportsWebHostPairing() { return true; }
+
+    @Override
+    public Async<WebHostPairing> prepareWebHostPairing(HostView view) {
+        return Async.supplyAsync(() -> {
+            ReStudio studio = ReStudio.getInstance();
+            ReStudio.ApiSession session = studio == null ? null : studio.apiSession();
+            if (session == null || studio.isImpersonating()) throw new SecurityException("Sign In To Your ReStudio Account To Pair This Host");
+            ReStudioEnvironment environment = studio.getEnvironment();
+            if (environment == ReStudioEnvironment.LOCAL || !environment.apiUrl().equals(session.endpoint())) {
+                throw new IllegalStateException("Pairing Requires The Production Or Development ReStudio Environment");
+            }
+
+            RemoteHost host = findHost(view);
+            if (closed || host == null || !"SSH".equalsIgnoreCase(host.getType()) || !view.address().equals(host.getIp())
+                    || !view.user().equals(Objects.toString(host.getUser(), "")) || view.port() != host.getPort()) {
+                throw new IllegalStateException("Reopen The Saved SSH Host Settings Before Pairing");
+            }
+            TerminalHost saved = terminalHost(host);
+            SSHManager ssh = host.getExistingSshManager();
+            SshControllerConnection peer = ssh == null ? null : ssh.controllerConnection().orElse(null);
+            if (peer == null) throw new IllegalStateException("Choose Connect Controller In The Saved SSH Host Settings First");
+            BooleanSupplier current = () -> !closed && ReStudio.getInstance() == studio && !studio.isImpersonating()
+                    && environment == studio.getEnvironment() && session.equals(studio.apiSession())
+                    && findHost(view) == host && saved.current(host) && host.getExistingSshManager() == ssh
+                    && ssh.controllerConnection().orElse(null) == peer;
+
+            String username = Objects.toString(studio.getUsername(), "");
+            String name = firstNonBlank(studio.getDisplayName(), username, studio.getEmail(), session.userId());
+            String account = username.isBlank() || name.equals(username) ? name : name + " (@" + username + ")";
+            String service = environment == ReStudioEnvironment.DEVELOPMENT ? "Development" : "Production";
+            if (!current.getAsBoolean()) throw new SecurityException("The Saved SSH Host Or Signed In Account Changed");
+            return new WebHostPairing(account, service, approveRoot -> pairWebHost(studio, environment, peer, current, approveRoot));
+        });
+    }
+
+    private Async<Void> pairWebHost(ReStudio studio, ReStudioEnvironment environment, SshControllerConnection peer,
+                                    BooleanSupplier current, boolean approveRoot) {
+        if (!current.getAsBoolean()) return Async.failed(new SecurityException("The Saved SSH Host Or Signed In Account Changed"));
+        return peer.directSetupProof(environment).thenCompose(proof -> {
+            if (!current.getAsBoolean()) throw new SecurityException("The Saved SSH Host Or Signed In Account Changed");
+            String device = webPairingId(proof, "deviceId");
+            String key = webPairingText(proof, "publicKey");
+            if (!key.matches("[A-Za-z0-9_-]{59}")) throw new IllegalStateException("The Controller Setup Proof Is Invalid");
+            JsonObject request = new JsonObject();
+            request.addProperty("deviceId", device);
+            request.addProperty("publicKey", key);
+            return studio.getApi().async().communityRequest("POST", "/controller-device/direct/pair", request.toString(), current)
+                    .thenCompose(reply -> configureWebHost(reply, device, environment, peer, current, approveRoot));
+        });
+    }
+
+    private Async<Void> configureWebHost(String reply, String device, ReStudioEnvironment environment, SshControllerConnection peer,
+                                         BooleanSupplier current, boolean approveRoot) {
+        if (!current.getAsBoolean()) return Async.failed(new SecurityException("The Saved SSH Host Or Signed In Account Changed"));
+        String attempt;
+        String ticket;
+        long expires;
+        try {
+            JsonObject issued = JsonParser.parseString(reply).getAsJsonObject();
+            attempt = webPairingId(issued, "attemptId");
+            ticket = webPairingText(issued, "ticket");
+            var expiry = issued.getAsJsonPrimitive("expiresAt");
+            if (!ticket.matches("[A-Za-z0-9_-]{43}") || !expiry.isNumber()) throw new IllegalArgumentException();
+            expires = Long.parseLong(expiry.getAsString());
+        } catch (RuntimeException invalid) {
+            return Async.failed(new IllegalStateException("ReStudio Returned An Invalid Pairing Approval"));
+        }
+        if (expires <= System.currentTimeMillis()) return Async.failed(new IllegalStateException("Pairing Approval Expired. Try Again"));
+        return peer.configureDirect(environment, attempt, ticket, approveRoot, () -> {
+            if (!current.getAsBoolean()) throw new IOException("The Saved SSH Host Or Signed In Account Changed");
+            if (expires <= System.currentTimeMillis()) throw new IOException("Pairing Approval Expired. Try Again");
+        }).handle((registration, failure) -> {
+            if (!current.getAsBoolean()) throw new SecurityException("The Saved SSH Host Or Signed In Account Changed");
+            if (failure != null) throw new IllegalStateException(webPairingFailure(failure));
+            if (!device.equals(webPairingId(registration, "deviceId"))) throw new SecurityException("The Controller Returned A Different Device Identity");
+            return null;
+        });
+    }
+
+    private static String webPairingText(JsonObject object, String field) {
+        var value = object.get(field);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : "";
+    }
+
+    private static String webPairingId(JsonObject object, String field) {
+        String id = webPairingText(object, field);
+        try {
+            if (UUID.fromString(id).toString().equals(id)) return id;
+        } catch (IllegalArgumentException ignored) { }
+        throw new IllegalStateException("The Pairing Device Or Attempt Identity Is Invalid");
+    }
+
+    private static String webPairingFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            String detail = Objects.toString(cause.getMessage(), "");
+            if (detail.startsWith("Direct Controller Configuration Or TLS Files Are Missing")) return "Configure The Controller's Trusted TLS Endpoint Before Pairing";
+            if (detail.startsWith("Direct Controller Configuration Is Invalid") || detail.startsWith("Direct Controller TLS")
+                    || detail.startsWith("Direct Controller Certificate")) return "The Controller's Trusted TLS Configuration Is Invalid";
+            if (detail.startsWith("Direct Controller Environment Changed")) return "The Controller's TLS Endpoint Is Configured For A Different ReStudio Environment";
+            if (detail.startsWith("Direct Controller Enrollment Was Rejected")) return "The Controller Rejected Enrollment For This ReStudio Account";
+            if (detail.startsWith("Direct Controller Endpoint Could Not Start")) return "The Controller Could Not Start Or Register Its Web Endpoint";
+            if (detail.startsWith("Controller Update Required")) return "Update The SSH Controller Before Pairing";
+            if (detail.startsWith("Pairing Approval Expired")) return "Pairing Approval Expired. Try Again";
+            if (cause == cause.getCause()) break;
+        }
+        return "The Controller Could Not Confirm Web Pairing. Check Its Connection And Try Again";
     }
 
     private Async<Void> testRemoteHost(RemoteHost remoteHost) {
