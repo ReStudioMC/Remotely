@@ -48,23 +48,37 @@ public class NetworkLifecycleJobManager {
     private final Map<String, NetworkLifecycleJob> jobs = new LinkedHashMap<>();
     private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
     private long epoch;
-    private boolean loaded;
+    private volatile boolean loaded;
+    private volatile boolean initialized;
     private final Object admissionGuard = new Object();
     private final Map<String, String> activeNetworkJobs = new HashMap<>();
     private final Set<String> activeJobIds = new HashSet<>();
 
     public NetworkLifecycleJobManager(Path applicationDirectory) {
-        this(applicationDirectory, null);
+        this(applicationDirectory, null, false);
     }
 
     public NetworkLifecycleJobManager(Path applicationDirectory, NetworkRuntimeMonitor runtimeMonitor) {
+        this(applicationDirectory, runtimeMonitor, false);
+    }
+
+    public NetworkLifecycleJobManager(Path applicationDirectory, NetworkRuntimeMonitor runtimeMonitor, boolean lazyLoad) {
         repository = new NetworkLifecycleJobRepository(applicationDirectory);
         this.runtimeMonitor = runtimeMonitor;
-        reload();
+        if (!lazyLoad) {
+            reload();
+        }
+    }
+
+    private synchronized void ensureLoaded() {
+        if (!initialized) {
+            reload();
+        }
     }
 
     public synchronized void reload() {
         epoch++;
+        initialized = true;
         loaded = false;
         finalizations.clear();
         jobs.clear();
@@ -75,24 +89,28 @@ public class NetworkLifecycleJobManager {
                 repository.save(recovered);
             }
         }
-        loaded = true;
+        this.loaded = true;
     }
 
     public synchronized List<NetworkLifecycleJob> getJobs() {
+        ensureLoaded();
         return jobs.values().stream().sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
     public synchronized List<NetworkLifecycleJob> getJobs(String networkId) {
+        ensureLoaded();
         return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
     synchronized List<NetworkLifecycleJob> recoveryJobs(String networkId, Predicate<NetworkLifecycleJob> recovery) {
+        ensureLoaded();
         return jobs.values().stream().filter(job -> networkId == null || job.networkId().equals(networkId))
                 .filter(job -> job.status() == NetworkLifecycleStatus.SUCCEEDED && job.operation() != NetworkLifecycleOperation.DRAIN).filter(recovery)
                 .sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
     public synchronized Optional<NetworkLifecycleJob> getJob(String jobId) {
+        ensureLoaded();
         return Optional.ofNullable(jobs.get(jobId));
     }
 
@@ -103,6 +121,7 @@ public class NetworkLifecycleJobManager {
     }
 
     public synchronized FinalizationTicket prepareFinalization(NetworkLifecycleJob expected, NetworkJobManager.FinalizationState state, long expectedEpoch) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.lifecycle-finalization.receipt-prepare")) {
             requireFinalizationJob(expected);
             if (epoch != expectedEpoch) throw new IllegalStateException("Network Lifecycle Jobs Reloaded During Metadata Completion");
@@ -123,6 +142,7 @@ public class NetworkLifecycleJobManager {
     }
 
     public synchronized long requireFinalizationJob(NetworkLifecycleJob expected) {
+        ensureLoaded();
         NetworkLifecycleJob current = jobs.get(expected.jobId());
         if (!loaded || current == null || current.status() != NetworkLifecycleStatus.SUCCEEDED || !finalizationIdentity(current).equals(finalizationIdentity(expected))) {
             throw new IllegalStateException("Network Lifecycle Job Changed Before Metadata Completion");
@@ -131,10 +151,12 @@ public class NetworkLifecycleJobManager {
     }
 
     public synchronized void checkFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         requireFinalization(ticket);
     }
 
     public synchronized void invalidateFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.lifecycle-finalization.receipt-invalidate")) {
             NetworkLifecycleJob current = requireFinalization(ticket);
             if (!current.metadataFinalization().isBlank()) persist(current.withMetadataFinalization(""));
@@ -142,6 +164,7 @@ public class NetworkLifecycleJobManager {
     }
 
     public synchronized void completeFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.lifecycle-finalization.receipt-persist")) {
             NetworkLifecycleJob current = requireFinalization(ticket);
             if (!ticket.stamp().equals(current.metadataFinalization())) {
@@ -201,6 +224,7 @@ public class NetworkLifecycleJobManager {
         Objects.requireNonNull(network, "Network is required");
         NetworkLifecycleJob job;
         synchronized (this) {
+            ensureLoaded();
             job = jobs.get(jobId);
         }
         if (job == null) {
@@ -561,6 +585,7 @@ public class NetworkLifecycleJobManager {
     }
 
     private synchronized void persist(NetworkLifecycleJob job) {
+        ensureLoaded();
         repository.save(job);
         jobs.put(job.jobId(), job);
         FinalizationStamp admitted = finalizations.get(job.jobId());

@@ -64,6 +64,8 @@ public final class StartupLane implements AutoCloseable {
             this.action = action;
         }
 
+        boolean settled() { return result.isDone(); }
+
         public void prepare() {
             Runnable work = null;
             synchronized (StartupLane.this) {

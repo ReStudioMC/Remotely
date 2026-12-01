@@ -90,6 +90,11 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     @Override
+    public void prewarmStartup() {
+        RemotelyInit.prewarmDesktopStartup();
+    }
+
+    @Override
     public DesktopStartup.Plan startup() {
         return this::start;
     }
@@ -101,15 +106,27 @@ public class RemotelyEntry extends ReStudioEntry {
             if (failure == null && result.outcome() == DesktopStartup.Outcome.READY && !closing) lane.start();
             else lane.close();
         });
+        StartupTiming.mark("remotely.images.begin");
+        Async<Void> images = task.prepareImages(List.of(
+                Identifier.icon("missing.png"), Identifier.icon("terminal.png"), Identifier.icon("explorer.png"),
+                Identifier.icon("remotely.png"), Identifier.icon("steve.png"), Identifier.icon("newTab.png")))
+                .thenApply(ignored -> { StartupTiming.mark("remotely.images.ready"); return null; });
         return task.background("Preparing Storage", () -> {
             RemotelyInit.prepareDesktopStorage();
             return null;
         }).thenCompose(ignored -> task.ui("Loading Settings", RemotelyInit::prepareWindow))
-                .thenCompose(ignored -> task.background("Connecting Controller", () -> {
-            RemotelyInit.prepareCommon(request -> presentProfile(task, request));
-            prepareAssets(getRemotelyConfigManager());
-            return null;
-        })).thenCompose(ignored -> task.background("Preparing Desktop Services", () -> {
+                .thenCompose(ignored -> {
+                    RemotelyConfigManager config = getRemotelyConfigManager();
+                    Async<Void> common = task.background("Connecting Controller", () -> {
+                        RemotelyInit.prepareCommon(request -> presentProfile(task, request));
+                        return null;
+                    });
+                    Async<Void> preparedAssets = task.background("Preparing Assets", () -> {
+                        prepareAssets(config);
+                        return null;
+                    });
+                    return Async.allOf(common, preparedAssets);
+                }).thenCompose(ignored -> task.background("Preparing Desktop Services", () -> {
             RemotelySession active = createSession();
             session = active;
             return active;
@@ -120,11 +137,6 @@ public class RemotelyEntry extends ReStudioEntry {
                 StartupTiming.mark("remotely.session.prepare.ready");
                 return active;
             });
-            StartupTiming.mark("remotely.images.begin");
-            Async<Void> images = task.prepareImages(List.of(
-                    Identifier.icon("missing.png"), Identifier.icon("terminal.png"), Identifier.icon("explorer.png"),
-                    Identifier.icon("remotely.png"), Identifier.icon("steve.png"), Identifier.icon("newTab.png")))
-                    .thenApply(ignored -> { StartupTiming.mark("remotely.images.ready"); return null; });
             return Async.allOf(prepared, images).thenCompose(ignored -> {
                 var collaboration = active.client().collaboration();
                 return collaboration == null ? Async.completed(active) : collaboration.observeRecovery().handle((ready, failure) -> active);
@@ -136,15 +148,11 @@ public class RemotelyEntry extends ReStudioEntry {
             StartupTiming.mark("remotely.session.start.ready");
         })).thenCompose(ignored -> task.background("Migrating Saved Data", () -> task.await("Migrating Saved Data", DesktopRemotelyPaths.migrateLegacyAppDataAsync())))
                 .thenCompose(migration -> migration)
-                .thenCompose(ignored -> task.ui("Opening Server Manager", this::finishStartup))
-                .thenCompose(ignored -> task.background("Starting Background Services", () -> {
-                    RemotelyInit.startCommon();
-                    return null;
-                }))
-                .thenCompose(ignored -> task.<Void>background("Checking For Updates", () -> {
-                    requestUpdates();
-                    return null;
-                })).whenComplete((ignored, failure) -> {
+                .thenCompose(ignored -> {
+                    lane.defer(0, "background-services", RemotelyInit::startCommon);
+                    lane.defer(1, "updates", this::requestUpdates);
+                    return task.ui("Opening Server Manager", this::finishStartup);
+                }).whenComplete((ignored, failure) -> {
                     if (failure != null) discardProfile(task);
                 });
     }

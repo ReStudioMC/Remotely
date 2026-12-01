@@ -130,13 +130,23 @@ public class RemotelyClient {
             startupWork = work;
         }
         try {
+            composition.markStartup("remotely.client.composition.begin");
             composition.prepare();
+            composition.markStartup("remotely.client.composition.ready");
             sessionManager = composition.createTerminalSessionManager();
+            composition.markStartup("remotely.client.storage-breakdown.begin");
             storageBreakdownIndex = new StorageBreakdownIndex(composition.storageBreakdownStore(), composition.storageBreakdownMaxChars());
+            composition.markStartup("remotely.client.storage-breakdown.ready");
             RemotelyConfigStore config = composition.configManager();
+            composition.markStartup("remotely.client.theme.begin");
             appearance = ThemeManager.prepare(composition.applicationDirectory(), config);
+            composition.markStartup("remotely.client.theme.ready");
+            composition.markStartup("remotely.client.collaboration.begin");
             collaboration = composition.createCollaboration(this);
+            composition.markStartup("remotely.client.collaboration.ready");
+            composition.markStartup("remotely.client.network.begin");
             networkManager = composition.createNetworkManager();
+            composition.markStartup("remotely.client.network.ready");
             if (networkManager != null) {
                 if (!networkManager.getLoadError().isBlank()) {
                     ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getLoadError()).error("Could not load networks");
@@ -145,18 +155,30 @@ public class RemotelyClient {
                     ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getJobLoadError()).error("Could not load network jobs");
                 }
             }
+            composition.markStartup("remotely.client.nodes.begin");
             NodeRegistry nodes = composition.capabilities().has(RemotelyComposition.Capability.NODE_REGISTRY)
                     ? composition.createNodeRegistry() : null;
             nodeRegistry = nodes;
-            if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) loadSnippets();
+            composition.markStartup("remotely.client.nodes.ready");
+            if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) {
+                composition.markStartup("remotely.client.snippets.begin");
+                loadSnippets();
+                composition.markStartup("remotely.client.snippets.ready");
+            }
             String platform = composition.platformName();
             if (platform == null || platform.isBlank()) platform = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            composition.markStartup("remotely.client.api.begin");
             apiClient = composition.apiClient();
             if (apiClient == null && composition.capabilities().has(RemotelyComposition.Capability.REFLECTIVE_API_LOOKUP)) {
                 apiClient = composition.createApiClient();
             }
+            composition.markStartup("remotely.client.api.ready");
+            composition.markStartup("remotely.client.flow.begin");
             flowManager = composition.createFlowManager(this, apiClient);
+            composition.markStartup("remotely.client.flow.ready");
+            composition.markStartup("remotely.client.platform.begin");
             composition.preparePlatform(this);
+            composition.markStartup("remotely.client.platform.ready");
             synchronized (this) {
                 ensureRunning();
                 prepared = new Prepared(config, platform, appearance, nodes);

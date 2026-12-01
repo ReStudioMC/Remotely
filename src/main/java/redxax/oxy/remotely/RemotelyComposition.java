@@ -126,6 +126,7 @@ public final class RemotelyComposition {
     private final Consumer<RemotelyClient> preparationHook;
     private final Consumer<RemotelyClient> initializationHook;
     private final Consumer<RemotelyClient> cleanupHook;
+    private final Consumer<String> startupMarker;
     private boolean platformCleaned;
     private final Function<ServerSettingsRegistry, ServerSettingsRegistryStorage> serverSettingsRegistryStorageFactory;
     private volatile ServerSettingsRegistry.StorageSnapshot serverSettingsRegistryStorageSnapshot;
@@ -187,6 +188,11 @@ public final class RemotelyComposition {
         agentServiceFactory = builder.agentServiceFactory;
         agentPreparationHook = builder.agentPreparationHook;
         agentEmbedsFactory = builder.agentEmbedsFactory;
+        startupMarker = builder.startupMarker;
+    }
+
+    public void markStartup(String stage) {
+        startupMarker.accept(stage);
     }
 
     public void prepare() {
@@ -578,6 +584,7 @@ public final class RemotelyComposition {
         private Function<RemotelyClient, AgentService> agentServiceFactory;
         private Consumer<RemotelyClient> agentPreparationHook;
         private Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory = client -> AgentEmbeds.CARDS;
+        private Consumer<String> startupMarker = stage -> { };
 
         private Builder(ApplicationHost host) {
             this.host = Objects.requireNonNull(host, "host");
@@ -765,6 +772,11 @@ public final class RemotelyComposition {
 
         public Builder serverSettingsRegistryStorage(Function<ServerSettingsRegistry, ServerSettingsRegistryStorage> factory) {
             serverSettingsRegistryStorageFactory = Objects.requireNonNull(factory, "serverSettingsRegistryStorageFactory");
+            return this;
+        }
+
+        public Builder startupMarker(Consumer<String> startupMarker) {
+            this.startupMarker = Objects.requireNonNull(startupMarker, "startupMarker");
             return this;
         }
 

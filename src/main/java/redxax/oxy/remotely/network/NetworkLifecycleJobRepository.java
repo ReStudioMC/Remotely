@@ -29,11 +29,13 @@ public class NetworkLifecycleJobRepository {
 
     public synchronized List<NetworkLifecycleJob> loadAll() {
         ensureDirectory();
+        List<Path> paths;
         try (var files = Files.list(directory)) {
-            return files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).map(this::read).toList();
+            paths = files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList();
         } catch (IOException exception) {
             throw new NetworkPersistenceException("Failed to list network lifecycle jobs in " + directory, exception);
         }
+        return NetworkJobRepository.readDirectory(paths, this::read);
     }
 
     public synchronized void save(NetworkLifecycleJob job) {

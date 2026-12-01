@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import restudio.rebase.util.Executors;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -12,9 +13,13 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.Function;
 
 public class NetworkJobRepository implements NetworkJobStore {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
@@ -30,11 +35,39 @@ public class NetworkJobRepository implements NetworkJobStore {
     @Override
     public synchronized List<NetworkJob> loadAll() {
         ensureDirectory();
+        List<Path> paths;
         try (var files = Files.list(directory)) {
-            return files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).map(this::read).toList();
+            paths = files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList();
         } catch (IOException exception) {
             throw new NetworkPersistenceException("Failed to list network jobs in " + directory, exception);
         }
+        return readDirectory(paths, this::read);
+    }
+
+    static <T> List<T> readDirectory(List<Path> paths, Function<Path, T> reader) {
+        if (paths.size() <= 4) {
+            return paths.stream().map(reader).toList();
+        }
+        List<CompletableFuture<T>> futures = new ArrayList<>(paths.size());
+        for (Path path : paths) {
+            futures.add(CompletableFuture.supplyAsync(() -> reader.apply(path), Executors.IO));
+        }
+        List<T> items = new ArrayList<>(paths.size());
+        for (CompletableFuture<T> future : futures) {
+            try {
+                items.add(future.join());
+            } catch (CompletionException exception) {
+                Throwable cause = exception.getCause();
+                if (cause instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                if (cause instanceof Error error) {
+                    throw error;
+                }
+                throw exception;
+            }
+        }
+        return List.copyOf(items);
     }
 
     @Override

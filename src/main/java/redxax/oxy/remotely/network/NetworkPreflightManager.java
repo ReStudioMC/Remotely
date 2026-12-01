@@ -18,11 +18,24 @@ public class NetworkPreflightManager {
     private final NetworkPreflightService service;
     private final Map<String, NetworkPreflightReport> reports = new LinkedHashMap<>();
     private volatile String loadError = "";
+    private volatile boolean loaded;
 
     public NetworkPreflightManager(Path applicationDirectory, NetworkPreflightService service) {
+        this(applicationDirectory, service, false);
+    }
+
+    public NetworkPreflightManager(Path applicationDirectory, NetworkPreflightService service, boolean lazyLoad) {
         repository = new NetworkPreflightRepository(applicationDirectory);
         this.service = service;
-        reload();
+        if (!lazyLoad) {
+            reload();
+        }
+    }
+
+    private synchronized void ensureLoaded() {
+        if (!loaded) {
+            reload();
+        }
     }
 
     public synchronized void reload() {
@@ -38,10 +51,13 @@ public class NetworkPreflightManager {
             loadError = "";
         } catch (NetworkPersistenceException exception) {
             loadError = exception.getMessage() == null ? "Failed to load network preflight reports" : exception.getMessage();
+        } finally {
+            loaded = true;
         }
     }
 
     public synchronized List<NetworkPreflightReport> getReports() {
+        ensureLoaded();
         return reports.values().stream().sorted(Comparator.comparingLong(NetworkPreflightReport::startedAt).reversed()).toList();
     }
 
@@ -73,6 +89,7 @@ public class NetworkPreflightManager {
     }
 
     private synchronized void persist(NetworkPreflightReport report) {
+        ensureLoaded();
         repository.save(report);
         reports.put(report.reportId(), report);
     }

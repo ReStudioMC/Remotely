@@ -21,6 +21,7 @@ import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.util.CredentialsManager;
+import restudio.rebase.util.Executors;
 import restudio.rescreen.Main;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.config.ConfigManager;
@@ -32,7 +33,7 @@ import restudio.rescreen.lang.Translation;
 import restudio.rescreen.platform.desktop.DesktopAwt;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.jvm.JvmProfiler;
-import restudio.rescreen.platform.jvm.JvmClassWarmup;
+import restudio.rescreen.text.EmojiManager;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.ui.text.TextController;
@@ -46,6 +47,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -55,6 +57,10 @@ public class RemotelyInit {
     private static volatile Common common;
     private static final String MAC_RELAUNCH_PROPERTY = "remotely.macos.firstThreadReady";
     private static final AtomicBoolean CLIENT_WARMED = new AtomicBoolean();
+    private static final Object WINDOW_LOCK = new Object();
+    private static CompletableFuture<Common> windowPrewarm;
+    private static CompletableFuture<Translation.Prepared> translationPrewarm;
+    private static final AtomicBoolean EMOJI_PREWARMED = new AtomicBoolean();
 
     public static Async<Void> initCommon() {
         return initCommon(RemotelyApplication.APP);
@@ -108,6 +114,83 @@ public class RemotelyInit {
         startCommon();
     }
 
+    public static void prewarmDesktopStartup() {
+        if (EMOJI_PREWARMED.compareAndSet(false, true)) {
+            CompletableFuture.runAsync(EmojiManager::load, Executors.IO);
+        }
+        ensureTranslationTask();
+        JvmIntegrationCatalog.initialize();
+        startWindowPrewarm().thenAcceptAsync(RemotelyInit::prewarmCommonTasks, Executors.IO);
+    }
+
+    private static CompletableFuture<Common> startWindowPrewarm() {
+        CompletableFuture<Common> created;
+        synchronized (WINDOW_LOCK) {
+            Common current = common;
+            if (current != null) return CompletableFuture.completedFuture(current);
+            if (windowPrewarm != null && !windowPrewarm.isCompletedExceptionally()) {
+                return windowPrewarm;
+            }
+            created = CompletableFuture.supplyAsync(() -> initializeWindow(RemotelyApplication.APP, null), Executors.IO);
+            windowPrewarm = created;
+        }
+        created.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                synchronized (WINDOW_LOCK) {
+                    if (windowPrewarm == created) windowPrewarm = null;
+                }
+            }
+        });
+        return created;
+    }
+
+    private static CompletableFuture<Translation.Prepared> ensureTranslationTask() {
+        synchronized (WINDOW_LOCK) {
+            if (translationPrewarm == null || translationPrewarm.isCompletedExceptionally()) {
+                translationPrewarm = CompletableFuture.supplyAsync(() -> Translation.prepare("/assets/restudio/lang/", "en_us"), Executors.IO);
+            }
+            return translationPrewarm;
+        }
+    }
+
+    private static void prewarmCommonTasks(Common current) {
+        if (current == null) return;
+        synchronized (current) {
+            if (current.closed || current.stopping || current.prepared) return;
+        }
+        ensureIdentityTask(current);
+        ensureInstancesTask(current);
+    }
+
+    private static CompletableFuture<Void> ensureIdentityTask(Common current) {
+        synchronized (current) {
+            if (current.identityTask == null || current.identityTask.isCompletedExceptionally()) {
+                current.identityTask = CompletableFuture.runAsync(() -> {
+                    StartupTiming.mark("remotely.identity.begin");
+                    ReSyncDesktopIdentityProvider.initialize(current.directory);
+                    StartupTiming.mark("remotely.identity.ready");
+                }, Executors.IO);
+            }
+            return current.identityTask;
+        }
+    }
+
+    private static CompletableFuture<Void> ensureInstancesTask(Common current) {
+        synchronized (current) {
+            if (current.instancesTask == null || current.instancesTask.isCompletedExceptionally()) {
+                current.instancesTask = CompletableFuture.runAsync(() -> {
+                    CredentialsManager.init(current.directory.toFile());
+                    StartupTiming.mark("remotely.instances.begin");
+                    InstanceManager.initialize(current.directory, current.config.getInstancesDir());
+                    InstanceManager.getInstance().addLegacyInstancesDir(DesktopRemotelyPaths.legacyAppDir());
+                    InstanceManager.getInstance().loadInstances();
+                    StartupTiming.mark("remotely.instances.ready");
+                }, Executors.IO);
+            }
+            return current.instancesTask;
+        }
+    }
+
     public static void prepareDesktopStorage() {
         prepareWindow(RemotelyApplication.APP, null);
         JvmIntegrationCatalog.initialize();
@@ -125,31 +208,47 @@ public class RemotelyInit {
         DesktopReStudioHost.install();
         Common current = common;
         if (current != null) return current;
-
-        StartupTiming.mark("remotely.bootstrap.begin");
-        StartupTiming.mark("remotely.paths.begin");
-        long preparing = Profiler.start();
-        Path remotelyDir;
-        try { remotelyDir = DesktopRemotelyPaths.initializeApplicationDir(); }
-        finally { Profiler.end("remotely.storage.prepare", preparing); }
-        StartupTiming.mark("remotely.paths.ready");
-        Config.applicationDir = remotelyDir;
-        JvmProfiler.start(DesktopRemotelyPaths.logsDir(remotelyDir), application == RemotelyApplication.APP ? "Remotely" : "Remotely Mod");
-        StartupTiming.mark("remotely.logging.begin");
-        LogSettings logSettings = LogSettings.standard(application == RemotelyApplication.APP ? "Remotely" : "Remotely Mod", DesktopRemotelyPaths.logsDir(remotelyDir));
-        if (console == null) {
-            ReLog.initialize(application == RemotelyApplication.MOD ? logSettings.withoutStandardStreamCapture() : logSettings);
-        } else {
-            ReLog.initialize(application == RemotelyApplication.MOD ? logSettings.withoutStandardStreamCapture() : logSettings, console);
+        if (application == RemotelyApplication.APP && console == null) {
+            CompletableFuture<Common> pending;
+            synchronized (WINDOW_LOCK) {
+                if (common != null) return common;
+                pending = windowPrewarm;
+            }
+            if (pending != null) return await(pending);
         }
-        StartupTiming.mark("remotely.logging.ready");
-        StartupTiming.mark("remotely.config.begin");
-        RemotelyConfigManager configManager = new DesktopRemotelyConfigManager(remotelyDir);
-        current = new Common(application, remotelyDir, configManager);
-        common = current;
-        Runtime.getRuntime().addShutdownHook(new Thread(RemotelyInit::closeCommon, "Remotely Common Shutdown"));
-        StartupTiming.mark("remotely.config.ready");
-        return current;
+        return initializeWindow(application, console);
+    }
+
+    private static Common initializeWindow(RemotelyApplication application, LogConsole console) {
+        synchronized (WINDOW_LOCK) {
+            Common current = common;
+            if (current != null) return current;
+
+            StartupTiming.mark("remotely.bootstrap.begin");
+            StartupTiming.mark("remotely.paths.begin");
+            long preparing = Profiler.start();
+            Path remotelyDir;
+            try { remotelyDir = DesktopRemotelyPaths.initializeApplicationDir(); }
+            finally { Profiler.end("remotely.storage.prepare", preparing); }
+            StartupTiming.mark("remotely.paths.ready");
+            Config.applicationDir = remotelyDir;
+            JvmProfiler.start(DesktopRemotelyPaths.logsDir(remotelyDir), application == RemotelyApplication.APP ? "Remotely" : "Remotely Mod");
+            StartupTiming.mark("remotely.logging.begin");
+            LogSettings logSettings = LogSettings.standard(application == RemotelyApplication.APP ? "Remotely" : "Remotely Mod", DesktopRemotelyPaths.logsDir(remotelyDir));
+            if (console == null) {
+                ReLog.initialize(application == RemotelyApplication.MOD ? logSettings.withoutStandardStreamCapture() : logSettings);
+            } else {
+                ReLog.initialize(application == RemotelyApplication.MOD ? logSettings.withoutStandardStreamCapture() : logSettings, console);
+            }
+            StartupTiming.mark("remotely.logging.ready");
+            StartupTiming.mark("remotely.config.begin");
+            RemotelyConfigManager configManager = new DesktopRemotelyConfigManager(remotelyDir);
+            current = new Common(application, remotelyDir, configManager);
+            common = current;
+            Runtime.getRuntime().addShutdownHook(new Thread(RemotelyInit::closeCommon, "Remotely Common Shutdown"));
+            StartupTiming.mark("remotely.config.ready");
+            return current;
+        }
     }
 
     public static void prepareCommon() {
@@ -169,9 +268,6 @@ public class RemotelyInit {
         if (!CLIENT_WARMED.compareAndSet(false, true)) return;
         TextController.previousWordPosition("", 0);
         ServerTerminalPlatform.NONE.access();
-        JvmClassWarmup.prepare(RemotelyInit.class, "redxax.oxy.remotely.agent", "redxax.oxy.remotely.ui.server");
-        JvmClassWarmup.prepare(DesktopTerminalModelProvider.class, "restudio.rebase.ui.widgets", "restudio.rebase.ui.screens.editor.completion.ui");
-        JvmClassWarmup.prepare(ScreenManager.class, "restudio.rescreen.ui.widgets", "restudio.rescreen.ui.rescreen");
         DesktopTerminalModelProvider.prepare();
     }
 
@@ -190,23 +286,19 @@ public class RemotelyInit {
             try {
                 closeCommon();
                 synchronized (RemotelyInit.class) { if (common == current) common = null; }
+                synchronized (WINDOW_LOCK) { if (common == null) windowPrewarm = null; }
             } catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
             throw failure;
         }
     }
 
     private static void prepareOwners(Common current, Consumer<Runnable> profilePresenter, Deque<Runnable> acquired) {
-        JvmIntegrationCatalog.initialize().join();
-        current.translation = Translation.prepare("/assets/restudio/lang/", "en_us");
-        acquired.push(() -> { synchronized (current) { current.translation = null; } });
+        Async<Void> integrations = JvmIntegrationCatalog.initialize();
         Path remotelyDir = current.directory;
         RemotelyConfigManager configManager = current.config;
-        CredentialsManager.init(remotelyDir.toFile());
-        StartupTiming.mark("remotely.instances.begin");
-        InstanceManager.initialize(remotelyDir, configManager.getInstancesDir());
-        InstanceManager.getInstance().addLegacyInstancesDir(DesktopRemotelyPaths.legacyAppDir());
-        InstanceManager.getInstance().loadInstances();
-        StartupTiming.mark("remotely.instances.ready");
+        CompletableFuture<Translation.Prepared> translationTask = ensureTranslationTask();
+        CompletableFuture<Void> identityTask = ensureIdentityTask(current);
+        await(ensureInstancesTask(current));
 
         JvmTaskScheduler scheduler = new JvmTaskScheduler();
         current.scheduler = scheduler;
@@ -242,9 +334,7 @@ public class RemotelyInit {
             studio.init(remotelyDir, current.application.reStudioClientId(), profilePresenter);
         }
         StartupTiming.mark("remotely.restudio.init.ready");
-        StartupTiming.mark("remotely.identity.begin");
-        ReSyncDesktopIdentityProvider.initialize(remotelyDir);
-        StartupTiming.mark("remotely.identity.ready");
+        JvmAsyncBridge.toFuture(integrations).join();
         StartupTiming.mark("remotely.reproxy.begin");
         ReProxyAutoStartService reProxy = new ReProxyAutoStartService(InstanceManager.getInstance());
         current.reProxy = reProxy;
@@ -255,7 +345,20 @@ public class RemotelyInit {
         StartupTiming.mark("remotely.pack-content.begin");
         RemotelyPackContentIntegration.install();
         StartupTiming.mark("remotely.pack-content.ready");
+        current.translation = await(translationTask);
+        acquired.push(() -> { synchronized (current) { current.translation = null; } });
+        await(identityTask);
         StartupTiming.mark("remotely.bootstrap.ready");
+    }
+
+    private static <T> T await(CompletableFuture<T> future) {
+        try { return future.join(); }
+        catch (CompletionException failure) {
+            Throwable cause = failure.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error error) throw error;
+            throw failure;
+        }
     }
 
     public static void installCommon() {
@@ -356,12 +459,19 @@ public class RemotelyInit {
         CompletableFuture<Void> profiler = step(current, current.closes, "profiler", () -> RemotelyManager.all(List.of(scheduler, release)).thenRun(JvmProfiler::close));
         CompletableFuture<Void> closed = RemotelyManager.all(List.of(proxy, schedules, manager, scheduler, release, profiler));
         closed.whenComplete((ignored, failure) -> {
-            if (failure == null) synchronized (current) {
-                current.closed = true;
-                current.schedules = null;
-                current.manager = null;
-                current.scheduler = null;
-                current.translation = null;
+            if (failure == null) {
+                synchronized (current) {
+                    current.closed = true;
+                    current.schedules = null;
+                    current.manager = null;
+                    current.scheduler = null;
+                    current.translation = null;
+                    current.identityTask = null;
+                    current.instancesTask = null;
+                }
+                synchronized (WINDOW_LOCK) {
+                    if (common == current) windowPrewarm = null;
+                }
             }
         });
         RemotelyManager.all(List.of(drained, closed)).whenComplete((ignored, failure) -> RemotelyManager.finish(attempt, failure));
@@ -414,6 +524,8 @@ public class RemotelyInit {
         private boolean started;
         private boolean stopping;
         private boolean closed;
+        private CompletableFuture<Void> identityTask;
+        private CompletableFuture<Void> instancesTask;
         private CompletableFuture<Void> draining;
         private CompletableFuture<Void> closing;
         private final Map<String, CompletableFuture<Void>> drains = new ConcurrentHashMap<>();

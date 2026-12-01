@@ -76,7 +76,7 @@ public class OptionCatalogCache {
     private final Object persistenceLock = new Object();
     private final Object loadLock = new Object();
     private final Map<String, EncodedCatalog> encoded = new HashMap<>();
-    private boolean loaded;
+    private volatile boolean loaded;
     private final BrowserSafeState.BooleanValue persistenceScheduled = new BrowserSafeState.BooleanValue();
     private final BrowserSafeState.LongValue persistenceRevision = new BrowserSafeState.LongValue();
     private final BrowserSafeState.LongValue persistedRevision = new BrowserSafeState.LongValue();
@@ -176,11 +176,16 @@ public class OptionCatalogCache {
         }
     }
 
+    private void ensureLoaded() {
+        if (!loaded) prepare();
+    }
+
     public static OptionCatalogCache getInstance() {
         return INSTANCE;
     }
 
     public CoreAdmission admit(CoreKey key, boolean forceRefresh) {
+        ensureLoaded();
         Objects.requireNonNull(key, "Core option catalog key is required");
         synchronized (coreLock) {
             long now = clock.millis();
@@ -216,6 +221,7 @@ public class OptionCatalogCache {
     }
 
     public CoreSettlement put(CoreKey key, CompletedCoreCatalog catalog) {
+        ensureLoaded();
         Objects.requireNonNull(key, "Core option catalog key is required");
         Objects.requireNonNull(catalog, "Completed Core option catalog is required");
         if (!key.sourceReference().equals(catalog.sourceRef()) || !key.query().equals(catalog.query())) {
@@ -267,6 +273,7 @@ public class OptionCatalogCache {
     public Set<CoreKey> invalidate(OptionInvalidation invalidation, CatalogBinding catalogBinding,
                                    CatalogVersion publicationContractVersion, ContentHash publicationChecksum,
                                    long publicationRevision, long authorityEpoch) {
+        ensureLoaded();
         Objects.requireNonNull(invalidation, "Core option invalidation is required");
         synchronized (coreLock) {
             Set<CoreKey> invalidated = new HashSet<>();
@@ -315,6 +322,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             CoreEntry entry = coreEntries.get(key);
             if (entry == null) {
@@ -331,6 +339,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             CoreEntry entry = coreEntries.get(key);
             if (entry == null) {
@@ -347,6 +356,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return false;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             CoreEntry entry = coreEntries.get(key);
             return entry != null && entry.inFlight;
@@ -357,6 +367,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return CoreCatalogSnapshot.MISSING;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             CoreEntry entry = coreEntries.get(key);
             if (entry == null) {
@@ -379,6 +390,7 @@ public class OptionCatalogCache {
         if (serverId == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             for (Map.Entry<CoreKey, CoreEntry> candidate : coreEntries.entrySet()) {
                 if (serverId.equals(candidate.getKey().serverId()) && candidate.getValue().inFlight) {
@@ -397,6 +409,7 @@ public class OptionCatalogCache {
         if (serverId == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             for (Map.Entry<CoreKey, CoreEntry> candidate : coreEntries.entrySet()) {
                 if (!serverId.equals(candidate.getKey().serverId())) {
@@ -420,6 +433,7 @@ public class OptionCatalogCache {
             || publicationChecksum == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             Iterator<Map.Entry<CoreKey, CoreEntry>> iterator = coreEntries.entrySet().iterator();
             while (iterator.hasNext()) {
@@ -441,6 +455,7 @@ public class OptionCatalogCache {
         if (serverId == null) {
             return;
         }
+        ensureLoaded();
         synchronized (coreLock) {
             Iterator<Map.Entry<CoreKey, CoreEntry>> iterator = coreEntries.entrySet().iterator();
             while (iterator.hasNext()) {
@@ -455,6 +470,7 @@ public class OptionCatalogCache {
     }
 
     CoreMetrics coreMetrics() {
+        ensureLoaded();
         synchronized (coreLock) {
             int inFlight = (int) coreEntries.values().stream().filter(entry -> entry.inFlight).count();
             return new CoreMetrics(coreEntries.size(), coreItems, inFlight);
@@ -561,6 +577,7 @@ public class OptionCatalogCache {
     }
 
     private boolean put(String key, Catalog offered, Runnable rebuild, String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         BrowserSafeState.BooleanValue changed = new BrowserSafeState.BooleanValue();
         BrowserSafeState.BooleanValue accepted = new BrowserSafeState.BooleanValue();
         BrowserSafeState.BooleanValue projectionChanged = new BrowserSafeState.BooleanValue();
@@ -607,11 +624,13 @@ public class OptionCatalogCache {
     }
 
     public List<String> getValues(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         Catalog catalog = catalogs.get(legacyKey(serverId, sourceId, contextKey));
         return catalog != null ? catalog.values() : List.of();
     }
 
     public LegacyCatalogSnapshot snapshot(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         String key = legacyKey(serverId, sourceId, contextKey);
         synchronized (catalogLookupLock) {
             Catalog catalog = catalogs.get(key);
@@ -627,6 +646,7 @@ public class OptionCatalogCache {
     }
 
     public long legacyRevision(String serverId, String sourceId) {
+        ensureLoaded();
         String key = legacyKey(serverId, sourceId, "");
         synchronized (catalogLookupLock) {
             return catalogLookups.getOrDefault(key, CatalogLookup.EMPTY).revision();
@@ -634,6 +654,7 @@ public class OptionCatalogCache {
     }
 
     public boolean hasValues(String serverId, String sourceId) {
+        ensureLoaded();
         Catalog catalog = catalogs.get(legacyKey(serverId, sourceId, ""));
         return catalog != null && !catalog.values().isEmpty();
     }
@@ -643,14 +664,18 @@ public class OptionCatalogCache {
     }
 
     public boolean hasCatalog(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         return catalogs.containsKey(legacyKey(serverId, sourceId, contextKey));
     }
 
     public boolean hasCatalog(CatalogKey key) {
-        return key != null && catalogs.containsKey(key.storageKey());
+        if (key == null) return false;
+        ensureLoaded();
+        return catalogs.containsKey(key.storageKey());
     }
 
     public void invalidate(String serverId, String sourceId) {
+        ensureLoaded();
         String prefix = legacyPrefix(serverId, sourceId);
         boolean changed;
         synchronized (catalogLookupLock) {
@@ -666,6 +691,7 @@ public class OptionCatalogCache {
     }
 
     public void invalidate(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         String key = legacyKey(serverId, sourceId, contextKey);
         boolean changed;
         synchronized (catalogLookupLock) {
@@ -684,6 +710,7 @@ public class OptionCatalogCache {
         if (catalogKey == null) {
             return;
         }
+        ensureLoaded();
         String key = catalogKey.storageKey();
         boolean changed;
         synchronized (catalogLookupLock) {
@@ -708,6 +735,7 @@ public class OptionCatalogCache {
     }
 
     public void markStale(String serverId, String sourceId) {
+        ensureLoaded();
         String prefix = legacyPrefix(serverId, sourceId);
         synchronized (catalogLookupLock) {
             catalogs.keySet().stream().filter(key -> key.startsWith(prefix)).forEach(staleCatalogs::add);
@@ -716,6 +744,7 @@ public class OptionCatalogCache {
     }
 
     public void markStale(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         String key = legacyKey(serverId, sourceId, contextKey);
         synchronized (catalogLookupLock) {
             if (catalogs.containsKey(key)) staleCatalogs.add(key);
@@ -727,6 +756,7 @@ public class OptionCatalogCache {
         if (catalogKey == null) {
             return;
         }
+        ensureLoaded();
         String key = catalogKey.storageKey();
         synchronized (catalogLookupLock) {
             if (catalogs.containsKey(key)) staleCatalogs.add(key);
@@ -749,6 +779,7 @@ public class OptionCatalogCache {
 
     public boolean markRequestInFlight(String serverId, String sourceId, String contextKey) {
         if (sourceId == null || sourceId.isBlank()) return false;
+        ensureLoaded();
         String key = legacyKey(serverId, sourceId, contextKey);
         synchronized (catalogLookupLock) {
             if (catalogs.containsKey(key) && !staleCatalogs.contains(key)) return false;
@@ -758,6 +789,7 @@ public class OptionCatalogCache {
 
     public boolean markRequestInFlight(CatalogKey catalogKey) {
         if (catalogKey == null) return false;
+        ensureLoaded();
         String key = catalogKey.storageKey();
         synchronized (catalogLookupLock) {
             if (catalogs.containsKey(key) && !staleCatalogs.contains(key)) return false;
@@ -785,11 +817,14 @@ public class OptionCatalogCache {
     }
 
     public boolean isRequestInFlight(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         return isRequestInFlight(legacyKey(serverId, sourceId, contextKey));
     }
 
     public boolean isRequestInFlight(CatalogKey catalogKey) {
-        return catalogKey != null && isRequestInFlight(catalogKey.storageKey());
+        if (catalogKey == null) return false;
+        ensureLoaded();
+        return isRequestInFlight(catalogKey.storageKey());
     }
 
     private boolean isRequestInFlight(String key) {
@@ -807,6 +842,7 @@ public class OptionCatalogCache {
     }
 
     public void clearRequestInFlight(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         synchronized (catalogLookupLock) {
             inFlightRequests.remove(legacyKey(serverId, sourceId, contextKey));
         }
@@ -814,6 +850,7 @@ public class OptionCatalogCache {
 
     public void clearRequestInFlight(CatalogKey catalogKey) {
         if (catalogKey != null) {
+            ensureLoaded();
             synchronized (catalogLookupLock) {
                 inFlightRequests.remove(catalogKey.storageKey());
             }
@@ -821,6 +858,7 @@ public class OptionCatalogCache {
     }
 
     public void clearRequestsInFlight(String serverId) {
+        ensureLoaded();
         String prefix = "legacy" + KEY_SEPARATOR + safe(serverId) + KEY_SEPARATOR;
         String typedPrefix = "resource" + KEY_SEPARATOR + safe(serverId) + KEY_SEPARATOR;
         synchronized (catalogLookupLock) {
@@ -830,6 +868,7 @@ public class OptionCatalogCache {
     }
 
     public void markServerStale(String serverId) {
+        ensureLoaded();
         String prefix = "legacy" + KEY_SEPARATOR + safe(serverId) + KEY_SEPARATOR;
         String typedPrefix = "resource" + KEY_SEPARATOR + safe(serverId) + KEY_SEPARATOR;
         synchronized (catalogLookupLock) {
@@ -839,14 +878,17 @@ public class OptionCatalogCache {
     }
 
     public boolean isStale(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         synchronized (catalogLookupLock) {
             return staleCatalogs.contains(legacyKey(serverId, sourceId, contextKey));
         }
     }
 
     public boolean isStale(CatalogKey key) {
+        if (key == null) return false;
+        ensureLoaded();
         synchronized (catalogLookupLock) {
-            return key != null && staleCatalogs.contains(key.storageKey());
+            return staleCatalogs.contains(key.storageKey());
         }
     }
 
@@ -855,12 +897,15 @@ public class OptionCatalogCache {
     }
 
     public List<OptionCatalogItem> getItems(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         Catalog catalog = catalogs.get(legacyKey(serverId, sourceId, contextKey));
         return catalog != null ? catalog.items() : List.of();
     }
 
     public List<OptionCatalogItem> getItems(CatalogKey key) {
-        Catalog catalog = key != null ? catalogs.get(key.storageKey()) : null;
+        if (key == null) return List.of();
+        ensureLoaded();
+        Catalog catalog = catalogs.get(key.storageKey());
         return catalog != null ? catalog.items() : List.of();
     }
 
@@ -869,20 +914,25 @@ public class OptionCatalogCache {
     }
 
     public CatalogLookup lookup(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         return catalogLookups.getOrDefault(legacyKey(serverId, sourceId, contextKey), CatalogLookup.EMPTY);
     }
 
     public CatalogLookup lookup(CatalogKey key) {
-        return key != null ? catalogLookups.getOrDefault(key.storageKey(), CatalogLookup.EMPTY) : CatalogLookup.EMPTY;
+        if (key == null) return CatalogLookup.EMPTY;
+        ensureLoaded();
+        return catalogLookups.getOrDefault(key.storageKey(), CatalogLookup.EMPTY);
     }
 
     public CatalogLookup lookupAcrossContexts(String serverId, String sourceId) {
+        ensureLoaded();
         return catalogLookups.getOrDefault(crossContextKey(serverId, sourceId), CatalogLookup.EMPTY);
     }
 
     public CatalogLookup lookupAcrossContexts(CatalogKey key) {
-        return key != null ? catalogLookups.getOrDefault(crossContextKey(key.contextPrefix()), CatalogLookup.EMPTY)
-            : CatalogLookup.EMPTY;
+        if (key == null) return CatalogLookup.EMPTY;
+        ensureLoaded();
+        return catalogLookups.getOrDefault(crossContextKey(key.contextPrefix()), CatalogLookup.EMPTY);
     }
 
     public List<OptionCatalogItem> getItemsAcrossContexts(String serverId, String sourceId) {
@@ -894,6 +944,7 @@ public class OptionCatalogCache {
     }
 
     public String getStatus(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         Catalog catalog = catalogs.get(legacyKey(serverId, sourceId, contextKey));
         if (catalog == null) {
             return "missing";
@@ -902,6 +953,7 @@ public class OptionCatalogCache {
     }
 
     public String getDiagnostic(String serverId, String sourceId, String contextKey) {
+        ensureLoaded();
         Catalog catalog = catalogs.get(legacyKey(serverId, sourceId, contextKey));
         if (catalog == null) {
             return "Catalog has not been loaded";
@@ -913,6 +965,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return "missing";
         }
+        ensureLoaded();
         Catalog catalog = catalogs.get(key.storageKey());
         return catalog == null ? "missing" : isStale(key) ? "stale" : catalog.status();
     }
@@ -921,6 +974,7 @@ public class OptionCatalogCache {
         if (key == null) {
             return "Catalog has not been loaded";
         }
+        ensureLoaded();
         Catalog catalog = catalogs.get(key.storageKey());
         return catalog == null ? "Catalog has not been loaded"
             : isStale(key) ? "Cached catalog is awaiting refresh" : catalog.diagnostic();
@@ -1007,6 +1061,7 @@ public class OptionCatalogCache {
     }
 
     PersistenceMetrics persistenceMetrics() {
+        ensureLoaded();
         return new PersistenceMetrics(persistenceWrites.get(), unchangedRefreshes.get(), persistenceRevision.get(),
             persistedRevision.get());
     }

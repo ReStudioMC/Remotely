@@ -42,6 +42,7 @@ public class NetworkJobManager {
     private static final Pattern COMPLETED_FINALIZATION = Pattern.compile("1:[0-9a-f]{64}");
     private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
     private long epoch;
+    private volatile boolean loaded;
     private final NetworkJobRepository repository;
     private final NetworkConfigurationTransaction transaction;
     private final Map<String, NetworkJob> jobs = new LinkedHashMap<>();
@@ -49,13 +50,26 @@ public class NetworkJobManager {
     private volatile String loadError = "";
 
     public NetworkJobManager(Path applicationDirectory, NetworkConfigurationTransaction transaction) {
+        this(applicationDirectory, transaction, false);
+    }
+
+    public NetworkJobManager(Path applicationDirectory, NetworkConfigurationTransaction transaction, boolean lazyLoad) {
         this.repository = new NetworkJobRepository(applicationDirectory);
         this.transaction = Objects.requireNonNull(transaction, "Configuration transaction is required");
-        reload();
+        if (!lazyLoad) {
+            reload();
+        }
+    }
+
+    private synchronized void ensureLoaded() {
+        if (!loaded) {
+            reload();
+        }
     }
 
     public synchronized void reload() {
         epoch++;
+        loaded = false;
         finalizations.clear();
         try {
             List<NetworkJob> loaded = repository.loadAll();
@@ -65,24 +79,29 @@ public class NetworkJobManager {
                     throw new NetworkPersistenceException("Duplicate network job ID " + job.jobId());
                 }
             }
+            this.loaded = true;
             List<NetworkJob> interrupted = jobs.values().stream().filter(job -> job.status().requiresRecovery() && job.status() != NetworkJobStatus.INTERRUPTED).map(job -> job.withStatus(NetworkJobStatus.INTERRUPTED, "Remotely closed before this job finished")).toList();
             interrupted.forEach(this::persist);
             loadError = "";
             notifyListeners();
         } catch (NetworkPersistenceException exception) {
+            this.loaded = true;
             loadError = exception.getMessage() == null ? "Failed to load network jobs" : exception.getMessage();
         }
     }
 
     public synchronized List<NetworkJob> getJobs() {
+        ensureLoaded();
         return jobs.values().stream().sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
     }
 
     public synchronized List<NetworkJob> getJobs(String networkId) {
+        ensureLoaded();
         return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
     }
 
     synchronized List<NetworkJob> recoveryJobs(String networkId, Predicate<NetworkJob> recovery) {
+        ensureLoaded();
         return jobs.values().stream().filter(job -> networkId == null || job.networkId().equals(networkId))
                 .filter(NetworkJobManager::canFinalize).filter(recovery).sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
     }
@@ -109,6 +128,7 @@ public class NetworkJobManager {
     }
 
     public synchronized Optional<NetworkJob> getJob(String jobId) {
+        ensureLoaded();
         return Optional.ofNullable(jobs.get(jobId));
     }
 
@@ -132,6 +152,7 @@ public class NetworkJobManager {
     }
 
     public synchronized FinalizationTicket prepareFinalization(NetworkJob expected, FinalizationState state) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.finalization.receipt-prepare")) {
             requireFinalizationJob(expected);
             NetworkJob current = requireJob(expected.jobId());
@@ -151,6 +172,7 @@ public class NetworkJobManager {
     }
 
     public synchronized void requireFinalizationJob(NetworkJob expected) {
+        ensureLoaded();
         NetworkJob current = requireJob(expected.jobId());
         if (!loadError.isBlank() || current.status() != NetworkJobStatus.SUCCEEDED || !finalizationIdentity(current).equals(finalizationIdentity(expected))) {
             throw new IllegalStateException("Network Job Changed Before Metadata Completion");
@@ -158,10 +180,12 @@ public class NetworkJobManager {
     }
 
     public synchronized void checkFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         requireFinalization(ticket);
     }
 
     public synchronized void invalidateFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.finalization.receipt-invalidate")) {
             NetworkJob current = requireFinalization(ticket);
             if (!current.context().containsKey(FINALIZATION)) return;
@@ -172,6 +196,7 @@ public class NetworkJobManager {
     }
 
     public synchronized void completeFinalization(FinalizationTicket ticket) {
+        ensureLoaded();
         try (var ignored = Profiler.scope("remotely.network.finalization.receipt-persist")) {
             NetworkJob current = requireFinalization(ticket);
             if (ticket.stamp().equals(current.context().get(FINALIZATION))) return;
@@ -280,6 +305,7 @@ public class NetworkJobManager {
         Objects.requireNonNull(plan, "Network plan is required");
         NetworkJob job = NetworkJob.create(plan, type, initiator, jobContext(plan, context));
         synchronized (this) {
+            ensureLoaded();
             if (jobs.containsKey(job.jobId())) {
                 return Async.failed(new IllegalArgumentException("Network job already exists: " + job.jobId()));
             }
@@ -300,6 +326,7 @@ public class NetworkJobManager {
         Objects.requireNonNull(prepared, "Prepared network plan is required");
         NetworkJob job = NetworkJob.create(prepared.plan(), type, initiator, jobContext(prepared.plan(), context));
         synchronized (this) {
+            ensureLoaded();
             if (jobs.containsKey(job.jobId())) {
                 return Async.failed(new IllegalArgumentException("Network job already exists: " + job.jobId()));
             }
@@ -491,6 +518,7 @@ public class NetworkJobManager {
     }
 
     private synchronized NetworkJob requireJob(String jobId) {
+        ensureLoaded();
         NetworkJob job = jobs.get(jobId);
         if (job == null) {
             throw new IllegalArgumentException("Network job does not exist: " + jobId);

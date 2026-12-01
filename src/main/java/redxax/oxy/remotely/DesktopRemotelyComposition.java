@@ -48,6 +48,7 @@ import restudio.rebase.restudio.SessionState;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rescreen.logging.ReLog;
+import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.Async;
@@ -100,9 +101,9 @@ public final class DesktopRemotelyComposition {
         Path applicationDirectory = DesktopRemotelyPaths.appDir();
         Path flowDirectory = applicationDirectory.resolve("data").resolve("flow");
         OptionCatalogCache.install(DesktopReSyncStorage.fromKey(flowDirectory.resolve("option_catalog_cache.json")), new DesktopReSyncClock(), lane != null);
-        if (lane != null) lane.defer(3, "option-catalogs", OptionCatalogCache.getInstance()::prepare);
         JvmTaskScheduler scheduler = new JvmTaskScheduler();
         RemotelyComposition.Builder builder = RemotelyComposition.builder(host)
+                .startupMarker(StartupTiming::mark)
                 .application(RemotelyApplication.APP)
                 .environment(RemotelyComposition.Environment.DESKTOP)
                 .capabilities(RemotelyComposition.Capabilities.desktop())
@@ -119,7 +120,7 @@ public final class DesktopRemotelyComposition {
                 .serverSettingsCatalogServiceFactory(registry -> new ServerSettingsCatalogService(
                     DesktopMetadataRepository.create(applicationDirectory.resolve("data").resolve("metadata")), registry))
                 .terminalSessionManagerFactory(() -> new TerminalSessionManager(new DesktopTerminalSessionLifecycle()))
-                .networkManagerFactory(() -> new DesktopNetworkManager(applicationDirectory, scheduler))
+                .networkManagerFactory(() -> new DesktopNetworkManager(applicationDirectory, scheduler, lane != null))
                 .instanceManagerFactory(() -> Rebase.get().getInstanceManager())
                 .nodeRegistryFactory(NodeRegistry::new)
                 .serverSettingsRegistryStorage(registry -> {
@@ -324,6 +325,12 @@ public final class DesktopRemotelyComposition {
             StartupTiming.mark("remotely.network-recovery.begin");
             try {
                 network.recoverCompletedJobs(instances.getAllInstances()).handle((unused, failure) -> {
+                    if (!closed && !network.getJobLoadError().isBlank()) {
+                        ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely"))
+                                .component(DesktopRemotelyComposition.class)
+                                .with("reason", network.getJobLoadError())
+                                .error("Could not load network jobs");
+                    }
                     if (failure != null && !closed) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Saved Network Recovery Did Not Finish", failure);
                     return failure;
                 }).thenCompose(failure -> {

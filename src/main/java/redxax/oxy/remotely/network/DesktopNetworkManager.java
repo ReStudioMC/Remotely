@@ -110,24 +110,28 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private volatile String loadError = "";
 
     public DesktopNetworkManager(Path applicationDirectory) {
-        this(applicationDirectory, new JvmWebSocketTransport(), new JvmTaskScheduler(), new JvmClock(), true);
+        this(applicationDirectory, new JvmWebSocketTransport(), new JvmTaskScheduler(), new JvmClock(), true, false);
     }
 
     public DesktopNetworkManager(Path applicationDirectory, TaskScheduler scheduler) {
-        this(applicationDirectory, new JvmWebSocketTransport(), scheduler, new JvmClock(), false);
+        this(applicationDirectory, scheduler, false);
+    }
+
+    public DesktopNetworkManager(Path applicationDirectory, TaskScheduler scheduler, boolean lazyHistory) {
+        this(applicationDirectory, new JvmWebSocketTransport(), scheduler, new JvmClock(), false, lazyHistory);
     }
 
     public DesktopNetworkManager(Path applicationDirectory, WebSocketTransport webSocketTransport) {
-        this(applicationDirectory, webSocketTransport, new JvmTaskScheduler(), new JvmClock(), true);
+        this(applicationDirectory, webSocketTransport, new JvmTaskScheduler(), new JvmClock(), true, false);
     }
 
     public DesktopNetworkManager(Path applicationDirectory, WebSocketTransport webSocketTransport,
                           TaskScheduler scheduler, Clock clock) {
-        this(applicationDirectory, webSocketTransport, scheduler, clock, false);
+        this(applicationDirectory, webSocketTransport, scheduler, clock, false, false);
     }
 
     private DesktopNetworkManager(Path applicationDirectory, WebSocketTransport webSocketTransport,
-                           TaskScheduler scheduler, Clock clock, boolean ownsRuntimeScheduler) {
+                           TaskScheduler scheduler, Clock clock, boolean ownsRuntimeScheduler, boolean lazyHistory) {
         Path dataDirectory = DesktopRemotelyPaths.dataDir(applicationDirectory);
         this.repository = new NetworkRepository(dataDirectory);
         this.secretStore = new NetworkSecretStore();
@@ -178,9 +182,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         this.detachPlanner = new NetworkDetachPlanner();
         this.adoptionService = new NetworkAdoptionService();
         this.configurationTransaction = new NetworkConfigurationTransaction();
-        this.jobManager = new NetworkJobManager(dataDirectory, configurationTransaction);
-        this.lifecycleJobManager = new NetworkLifecycleJobManager(dataDirectory, runtimeMonitor);
-        this.preflightManager = new NetworkPreflightManager(dataDirectory, new NetworkPreflightService(discoveryService, desiredStatePlanner, secretStore, configurationTransaction, runtimeMonitor));
+        this.jobManager = new NetworkJobManager(dataDirectory, configurationTransaction, lazyHistory);
+        this.lifecycleJobManager = new NetworkLifecycleJobManager(dataDirectory, runtimeMonitor, lazyHistory);
+        this.preflightManager = new NetworkPreflightManager(dataDirectory, new NetworkPreflightService(discoveryService, desiredStatePlanner, secretStore, configurationTransaction, runtimeMonitor), lazyHistory);
         reload();
     }
 

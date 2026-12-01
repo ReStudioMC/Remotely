@@ -12,7 +12,6 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -30,15 +29,13 @@ public class NetworkPreflightRepository {
 
     public synchronized List<NetworkPreflightReport> loadAll() {
         ensureDirectory();
-        List<NetworkPreflightReport> reports = new ArrayList<>();
+        List<Path> paths;
         try (var files = Files.list(directory)) {
-            for (Path file : files.filter(this::isReportFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList()) {
-                reports.add(read(file));
-            }
+            paths = files.filter(this::isReportFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList();
         } catch (IOException exception) {
             throw new NetworkPersistenceException("Failed to list network preflight reports", exception);
         }
-        return List.copyOf(reports);
+        return NetworkJobRepository.readDirectory(paths, this::read);
     }
 
     public synchronized void save(NetworkPreflightReport report) {
