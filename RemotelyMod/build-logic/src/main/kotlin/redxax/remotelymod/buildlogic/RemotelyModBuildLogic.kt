@@ -84,6 +84,7 @@ class RemotelyModFabricDropPlugin : Plugin<Project> {
         if (project.findProperty("dgt.fabric.loader.version") == null && project.findProperty("fabric.loader.version") == null) {
             project.extensions.extraProperties["dgt.fabric.loader.version"] = "0.18.4"
         }
+        project.configureDropLwjglRepositories()
 
         project.pluginManager.apply("dev.deftu.gradle.multiversion")
         project.pluginManager.apply("dev.deftu.gradle.tools")
@@ -453,6 +454,17 @@ private fun Task.replaceSourceRuntimeClasspath(sourceOutputs: FileCollection) {
     val setter = javaClass.methods.firstOrNull { it.name == "setClasspath" && it.parameterCount == 1 }
     if (setter != null) {
         setter.invoke(this, replacement)
+    }
+}
+
+private fun Project.configureDropLwjglRepositories() {
+    repositories.mavenCentral(action<MavenArtifactRepository> { repository ->
+        repository.name = "MavenCentralLWJGL"
+        repository.content { includeGroup("org.lwjgl") }
+    })
+    repositories.exclusiveContent {
+        forRepository { repositories.maven(action<MavenArtifactRepository> { repository -> repository.url = uri("https://libraries.minecraft.net") }) }
+        filter { includeVersionByRegex("org\\.lwjgl", "lwjgl.*", ".*-mojang-.*") }
     }
 }
 
