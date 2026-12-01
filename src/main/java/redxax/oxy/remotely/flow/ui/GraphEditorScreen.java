@@ -14,6 +14,7 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskIdentities;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
@@ -23,6 +24,7 @@ import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.data.flow.CoreGraphAuthoringAdapter;
 import redxax.oxy.remotely.data.flow.CoreGraphEditorSession;
+import redxax.oxy.remotely.data.flow.CoreFunctionExtraction;
 import redxax.oxy.remotely.data.flow.CoreGraphLiveWorkspace;
 import restudio.resync.flow.workspace.CoreWorkspaceDocument;
 import redxax.oxy.remotely.data.flow.CoreGraphUiProjection;
@@ -33,6 +35,7 @@ import redxax.oxy.remotely.data.flow.CoreRepeatableUiProjection;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncCatalogPublicationProjection;
+import redxax.oxy.remotely.data.flow.ReSyncEditorDiagnostics;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncLifecycleDiagnostics;
 import redxax.oxy.remotely.data.flow.ReSyncGenericDescriptorProjection;
@@ -43,6 +46,7 @@ import redxax.oxy.remotely.data.flow.ReSyncTypedInteractionProjection;
 import redxax.oxy.remotely.data.flow.FlowDebugController;
 import redxax.oxy.remotely.data.flow.OptionCatalogItem;
 import redxax.oxy.remotely.data.flow.ReSyncCollaborationClient;
+import redxax.oxy.remotely.data.flow.ReSyncTypedInteractionProjection.WireMatch;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.data.flow.ReSyncWorkspaceClient;
 import redxax.oxy.remotely.data.flow.world.WorldDashboardEntry;
@@ -96,6 +100,7 @@ import restudio.resync.flow.function.FunctionParameterContract;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.GraphConnection;
+import restudio.resync.flow.graph.FunctionBoundaryPins;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.GraphNode;
@@ -121,9 +126,14 @@ import restudio.resync.flow.identity.RepeatableElementId;
 import restudio.resync.flow.identity.RepeatableGroupId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ProtocolBody;
+import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.protocol.ResourceAuthoringQuery;
+import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.flow.catalog.CatalogNodeDescriptor;
 import redxax.oxy.remotely.flow.ui.studio.TabStudioPreviewView;
 import redxax.oxy.remotely.ui.collaboration.CollaborationOverlay;
 import redxax.oxy.remotely.ui.collaboration.CollaborationPoint;
@@ -211,6 +221,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private CoreDiscardRequest coreDiscardRequest;
     private boolean coreDiscardStarted;
     private boolean coreLivePreparationPending;
+    private CoreFunctionExtraction pendingCoreExtraction;
     private final AsyncTaskWorker lifecycleTasks = new AsyncTaskWorker(1, 1, 4);
     private volatile long lifecycleTaskGeneration = 1L;
     protected FlowGraph graph;
@@ -250,6 +261,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     protected Map<String, FlowNodeWidget> widgetCache = new HashMap<>();
     private Map<FlowNodeWidget, String> widgetNodeIds = new IdentityHashMap<>();
     private final Map<String, List<EditorDiagnostic>> editorDiagnostics = new HashMap<>();
+    private PopupWidget problemsPopup;
+    private long problemsValidation;
     private static final float WIRE_HIT_RADIUS = 6.0f;
     private static final double FUZZY_WIRE_NODE_MARGIN = 30.0;
     private static final double FUZZY_WIRE_PIN_RADIUS = 42.0;
@@ -794,7 +807,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         private final int worldY;
         private final boolean atCenter;
         private final Object catalogKey;
-        private final boolean typedProjection;
+        private final ReSyncTypedInteractionProjection typedProjection;
+        private final TypeExpr typedSource;
         private final boolean legacyCompatibility;
         private final boolean strictTypeCompatibility;
         private final boolean commandDocument;
@@ -802,13 +816,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
         private NodeSelectorProvider(ReSyncTypedInteractionProjection.Palette typedPalette,
                                      NodeRegistry.SelectorCatalogSnapshot legacySnapshot,
-                                     FlowDataType sourceType, boolean sourceIsInput, int worldX, int worldY,
-                                     boolean atCenter, Object catalogKey, boolean typedProjection,
+                                     FlowDataType sourceType, TypeExpr typedSource, boolean sourceIsInput, int worldX, int worldY,
+                                     boolean atCenter, Object catalogKey, ReSyncTypedInteractionProjection typedProjection,
                                      boolean legacyCompatibility, boolean strictTypeCompatibility,
                                      boolean commandDocument) {
             this.typedPalette = typedPalette;
             this.legacySnapshot = legacySnapshot;
             this.sourceType = sourceType;
+            this.typedSource = typedSource;
             this.sourceIsInput = sourceIsInput;
             this.worldX = worldX;
             this.worldY = worldY;
@@ -933,14 +948,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
         private void addCompatibleItem(List<ItemSelectorWidget.VirtualItem<NodeDefinition>> items,
                                        NodeDefinition definition, NodeSelectorVariant variant) {
-            String pinName = compatiblePin(definition, variant);
-            if (pinName == null) return;
-            NodeDefinition.PinDefinition pin = selectorVariantPin(definition, findPin(definition, pinName), variant);
-            int score = sourceType == FlowDataType.EXECUTION ? 0 : compatibilityScore(sourceType, pin.getDataType());
-            items.add(nodeItem(definition, variant, pinName, score));
+            SelectorPin pin = compatiblePin(definition, variant);
+            if (pin != null) items.add(nodeItem(definition, variant, pin.name(), pin.score()));
         }
 
-        private String compatiblePin(NodeDefinition definition, NodeSelectorVariant variant) {
+        private record SelectorPin(String name, int score) {}
+
+        private SelectorPin compatiblePin(NodeDefinition definition, NodeSelectorVariant variant) {
             List<NodeDefinition.PinDefinition> pins = sourceIsInput ? definition.getOutputs() : definition.getInputs();
             String bestPin = null;
             int bestScore = Integer.MAX_VALUE;
@@ -950,44 +964,46 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 NodeDefinition.PinDefinition pin = selectorVariantPin(definition, declared, variant);
                 if (sourceType == FlowDataType.EXECUTION) {
                     if (pin.getType() == NodeDefinition.PinType.FLOW && pin.getDataType() == FlowDataType.EXECUTION) {
-                        return pin.getName();
+                        return new SelectorPin(pin.getName(), 0);
                     }
                     continue;
                 }
                 if (pin.getType() != NodeDefinition.PinType.DATA) continue;
-                int score = compatibilityScore(sourceType, pin.getDataType());
+                int score = compatibilityScore(pin);
                 if (score < bestScore) {
                     bestScore = score;
                     bestPin = pin.getName();
                     if (score == 0) break;
                 }
             }
-            return bestPin;
+            return bestPin == null ? null : new SelectorPin(bestPin, bestScore);
         }
 
-        private int compatibilityScore(FlowDataType source, FlowDataType pin) {
-            if (source == null || pin == null) {
+        private int compatibilityScore(NodeDefinition.PinDefinition candidate) {
+            if (typedProjection != null) {
+                TypeExpr type = wireType(candidate.getTypedType(), candidate.getTypeRef());
+                WireMatch match = sourceIsInput ? typedProjection.wireMatch(type, typedSource)
+                    : typedProjection.wireMatch(typedSource, type);
+                return switch (match) {
+                    case EXACT -> 0;
+                    case DIRECT -> 1;
+                    case ANY -> 2;
+                    case CONVERTED -> 3;
+                    case INCOMPATIBLE -> Integer.MAX_VALUE;
+                };
+            }
+            FlowDataType pin = candidate.getDataType();
+            if (pin == null) {
                 return Integer.MAX_VALUE;
             }
-            if (source.equals(pin)) {
+            if (sourceType.equals(pin)) {
                 return 0;
-            }
-            if (typedProjection) {
-                FlowDataType connectionSourceType = sourceIsInput ? pin : source;
-                FlowDataType connectionTargetType = sourceIsInput ? source : pin;
-                if (!connectionSourceType.canConvertTo(connectionTargetType)) {
-                    return Integer.MAX_VALUE;
-                }
-                if (connectionSourceType == FlowDataType.ANY || connectionTargetType == FlowDataType.ANY) {
-                    return 2;
-                }
-                return connectionTargetType.isAssignableFrom(connectionSourceType) ? 1 : 3;
             }
             if (!legacyCompatibility) {
                 return Integer.MAX_VALUE;
             }
-            FlowDataType connectionSourceType = resolvedType(sourceIsInput ? pin : source);
-            FlowDataType connectionTargetType = resolvedType(sourceIsInput ? source : pin);
+            FlowDataType connectionSourceType = resolvedType(sourceIsInput ? pin : sourceType);
+            FlowDataType connectionTargetType = resolvedType(sourceIsInput ? sourceType : pin);
             if (!compatibleTypes(connectionSourceType, connectionTargetType)) {
                 return Integer.MAX_VALUE;
             }
@@ -4447,6 +4463,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             settleCommittedCoreValuePreview(mutation.command());
             applyCommittedCoreSelection(mutation);
             applyCommittedCoreDeletion(mutation, focusedNodeId, draggedNodeId);
+            if ("Extract Function".equals(mutation.command().operation())) {
+                new Notification("Function Extracted", "Save The Graph To Apply The Function Call", Notification.Type.SUCCESS);
+            }
             retireCoreWidgets(corePreparedMutationWidgets.values());
             corePreparedMutationWidgets.clear();
             corePreparedMutationNodes.clear();
@@ -8646,18 +8665,162 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void applyEditorError(EditorError error) {
+        List<EditorDiagnostic> diagnostics = error.diagnostics().isEmpty()
+            ? List.of(new EditorDiagnostic(EditorDiagnostic.Severity.ERROR, error.code(), "", "", "",
+                error.message(), "")) : error.diagnostics();
+        applyGraphProblems(diagnostics);
+    }
+
+    private void applyGraphProblems(List<EditorDiagnostic> diagnostics) {
         editorDiagnostics.clear();
-        for (EditorDiagnostic diagnostic : error.diagnostics()) {
-            if (diagnostic != null && !diagnostic.nodeId().isBlank()) {
+        for (EditorDiagnostic diagnostic : diagnostics) {
+            if (diagnostic != null) {
                 editorDiagnostics.computeIfAbsent(diagnostic.nodeId(), ignored -> new ArrayList<>()).add(diagnostic);
             }
         }
         widgetCache.forEach((nodeId, widget) -> widget.setEditorDiagnostics(editorDiagnostics.getOrDefault(nodeId, List.of())));
+        refreshProblems();
     }
 
     private void clearEditorErrors() {
-        editorDiagnostics.clear();
-        widgetCache.values().forEach(widget -> widget.setEditorDiagnostics(List.of()));
+        problemsValidation++;
+        applyGraphProblems(List.of());
+    }
+
+    private void showProblems() {
+        if (problemsPopup != null && problemsPopup.isVisible()) return;
+        PopupWidget.Builder builder = new PopupWidget.Builder("Problems").size(430, 320).setMinSize(290, 130)
+            .virtualizeRows(true).onClose(this::closeProblems);
+        if (isActiveCoreStudioDocument()) {
+            builder.addTitleAction("Validate Graph", this::validateGraphProblems, PopupWidget.TitleActionRole.PRIMARY);
+        }
+        problemsPopup = builder.build();
+        refreshProblems();
+        addDrawableChild(problemsPopup);
+        problemsPopup.show();
+    }
+
+    private void closeProblems() {
+        PopupWidget popup = problemsPopup;
+        problemsPopup = null;
+        if (popup != null) {
+            popup.hide();
+            remove(popup);
+        }
+    }
+
+    private void refreshProblems() {
+        if (problemsPopup == null) return;
+        List<EditorDiagnostic> diagnostics = editorDiagnostics.values().stream().flatMap(Collection::stream).distinct()
+            .sorted(Comparator.comparing(EditorDiagnostic::severity).reversed().thenComparing(EditorDiagnostic::nodeId)
+                .thenComparing(EditorDiagnostic::field).thenComparing(EditorDiagnostic::code)).toList();
+        problemsPopup.clearRows();
+        if (diagnostics.isEmpty()) {
+            problemsPopup.addRow("No Reported Problems");
+            return;
+        }
+        List<PopupWidget.PopupRow> rows = new ArrayList<>(diagnostics.size());
+        for (EditorDiagnostic diagnostic : diagnostics) {
+            FlowNodeWidget widget = widgetCache.get(diagnostic.nodeId());
+            String label = ReSyncEditorDiagnostics.label(diagnostic.severity().name());
+            if (widget != null) label += " · " + widget.nodeTitle();
+            if (!diagnostic.field().isBlank()) label += " · " + ReSyncEditorDiagnostics.label(diagnostic.field());
+            String message = ReSyncEditorDiagnostics.friendly(diagnostic);
+            if (message.isBlank()) message = diagnostic.code();
+            AnimatedButton.Builder button = new AnimatedButton.Builder().label(message).size(280, 20).centered(false).hint(message);
+            if (widget != null) button.onClick(() -> focusGraphProblem(diagnostic));
+            rows.add(new PopupWidget.PopupRow.Builder(label, button.build()).build());
+        }
+        problemsPopup.addRows(rows);
+    }
+
+    private void focusGraphProblem(EditorDiagnostic diagnostic) {
+        FlowNodeWidget widget = widgetCache.get(diagnostic.nodeId());
+        if (widget == null) return;
+        cancelInitialViewportFit();
+        closeProblems();
+        clearSelection();
+        selectedNodeIds.add(diagnostic.nodeId());
+        focusedNode = widget;
+        bringToFront(widget);
+        widget.setEditorDiagnostics(editorDiagnosticsForNode(diagnostic.nodeId()));
+        double[] pin = widget.getPinBounds(diagnostic.field(), true);
+        if (pin == null) pin = widget.getPinBounds(diagnostic.field(), false);
+        double x = pin == null ? widget.getX() + widget.getWidth() / 2.0 : pin[0] + pin[2] / 2.0;
+        double y = pin == null ? widget.getY() + widget.getHeight() / 2.0 : pin[1] + pin[3] / 2.0;
+        double[] center = screenToWorld(viewportFitLeft() + viewportFitWidth() / 2.0,
+            viewportFitTop() + viewportFitHeight() / 2.0);
+        setPan((float) (getPanX() + center[0] - x), (float) (getPanY() + center[1] - y));
+        FrameSchedule.request();
+    }
+
+    private void validateGraphProblems() {
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        ReSyncFlowClient client = typedCatalogClient();
+        if (session == null || client == null || !client.resourceAuthoringAvailable() || hasPendingCoreMutation(session)) {
+            new Notification("Validation Unavailable", "Wait For The Graph And Server To Be Ready", Notification.Type.ERROR);
+            return;
+        }
+        CoreGraphUiProjection.EditorSnapshot snapshot = CoreGraphUiProjection.EditorSnapshot.capture(session);
+        ServerResourceLocator resource = snapshot.document().resource();
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (type == null || !type.isGraph()) return;
+        long baseline = session.baselineRevision();
+        long validation = ++problemsValidation;
+        UUID mutation = UUID.randomUUID();
+        submitLifecycleTask(() -> {
+            try {
+                ResourceActivationState activation = client.coreGraphResourceCache().state(resource)
+                    .map(state -> state.activationState()).orElse(ResourceActivationState.ACTIVE);
+                Object document = snapshot.functionSourceDocument() != null ? snapshot.functionSourceDocument() : snapshot.graphDocument();
+                var payload = ResourcePayloadCodecs.json().canonicalize(
+                    client.prepareCoreGraphPayload(type, document, baseline, mutation, activation));
+                ResourceAuthoringQuery.Kind kind = baseline == 0 ? ResourceAuthoringQuery.Kind.CREATE : ResourceAuthoringQuery.Kind.SAVE;
+                ResourceAuthoringQuery query = new ResourceAuthoringQuery(kind, resource, baseline, mutation, payload);
+                client.requestResourceAuthoring(query, () -> snapshot.currentFor(session) && session.baselineRevision() == baseline)
+                    .thenApplyAsync(response -> response.body() instanceof ProtocolBody.ControlResponse control
+                        ? validationProblems(control.values().get("diagnostics")) : List.<EditorDiagnostic>of())
+                    .whenComplete((diagnostics, failure) ->
+                        finishGraphValidation(snapshot, baseline, validation, diagnostics, failure));
+            } catch (RuntimeException failure) {
+                finishGraphValidation(snapshot, baseline, validation, List.of(), failure);
+            }
+        });
+    }
+
+    private void finishGraphValidation(CoreGraphUiProjection.EditorSnapshot snapshot, long baseline, long validation,
+                                       List<EditorDiagnostic> diagnostics, Throwable failure) {
+        ScreenManager.getInstance().execute(() -> {
+            if (validation != problemsValidation || !snapshot.currentFor(activeCoreGraphSession())
+                || snapshot.owner().baselineRevision() != baseline) return;
+            if (failure == null) {
+                applyGraphProblems(diagnostics);
+            } else {
+                Notification.error("Validation Unavailable", failure);
+            }
+        });
+    }
+
+    private static List<EditorDiagnostic> validationProblems(Object value) {
+        if (!(value instanceof List<?> rows)) return List.of();
+        List<EditorDiagnostic> diagnostics = new ArrayList<>();
+        for (Object row : rows) {
+            if (row instanceof Map<?, ?> data) {
+                EditorDiagnostic.Severity severity = switch (problemText(data.get("severity")).toUpperCase(Locale.ROOT)) {
+                    case "INFO" -> EditorDiagnostic.Severity.INFO;
+                    case "WARNING" -> EditorDiagnostic.Severity.WARNING;
+                    default -> EditorDiagnostic.Severity.ERROR;
+                };
+                diagnostics.add(new EditorDiagnostic(severity, problemText(data.get("code")), problemText(data.get("nodeId")),
+                    problemText(data.get("pinId")), problemText(data.get("elementId")), problemText(data.get("message")),
+                    problemText(data.get("remediation"))));
+            }
+        }
+        return List.copyOf(diagnostics);
+    }
+
+    private static String problemText(Object value) {
+        return value instanceof String text ? text : "";
     }
 
     @Override
@@ -9760,6 +9923,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     protected void beforeStudioDocumentSelection() {
+        closeProblems();
+        problemsValidation++;
         if (activeStudioDocument == null || activeStudioDocument.view() == null) {
             syncNodePositions();
             saveActiveStudioViewport();
@@ -10532,7 +10697,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     public void refreshDebugState() {
         FlowDebugController controller = debugController();
-        debugMode = controller != null && controller.isEnabled();
+        debugMode = controller != null && controller.isEnabled(serverId);
         syncDebugHeaderVisibility();
         if (!studioMode) {
             layoutHeaderButtons();
@@ -10571,6 +10736,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspaceConflictButton.visible = workspaceConflict != null;
 
         addHeaderButton(headerButton("layout.png", "Layout", this::organizeGraph));
+        addHeaderButton(headerButton("report.png", "Problems", this::showProblems));
 
         if (graph != null && graph.isFunction()) {
             addHeaderButton(headerButton("start.png", "Test Function", this::showFunctionTestPopup));
@@ -10579,20 +10745,25 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (showDebugControls()) {
             debugToggleButton = headerButton("report.png", "Debug", this::toggleDebugMode);
             addHeaderButton(debugToggleButton);
+            addHeaderButton(headerButton("history.png", "Run Inspector", this::showDebugRunInspector));
 
             debugResumeButton = debugHeaderButton("Continue", "start.png", () -> {
                 FlowDebugController debug = debugController();
                 if (debug != null) {
-                    FlowDebugController.DebugSession session = debug.getActiveSession();
-                    debug.resume(serverId, session != null ? session.sessionId() : "");
+                    FlowDebugController.DebugSession session = debug.getPausedSession(serverId, graph);
+                    if (session != null) {
+                        debug.resume(serverId, session.sessionId());
+                    }
                 }
             });
             debugStepButton = debugHeaderButton("Step", "goforward.png", this::stepDebug);
             debugStopButton = debugHeaderButton("Stop", "stop.png", () -> {
                 FlowDebugController debug = debugController();
                 if (debug != null) {
-                    FlowDebugController.DebugSession session = debug.getActiveSession();
-                    debug.stop(serverId, session != null ? session.sessionId() : "");
+                    FlowDebugController.DebugSession session = debug.getPausedSession(serverId, graph);
+                    if (session != null) {
+                        debug.stop(serverId, session.sessionId());
+                    }
                 }
             });
             addHeaderButton(debugResumeButton);
@@ -10659,14 +10830,118 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
     }
 
+    private void showDebugRunInspector() {
+        FlowDebugController debug = debugController();
+        if (debug == null || graph == null) {
+            return;
+        }
+        FlowGraph resource = graph;
+        List<FlowDebugController.DebugRecord> records = debug.getRecentRecords(serverId, resource);
+        Map<String, FlowDebugController.DebugRecord> runs = new LinkedHashMap<>();
+        for (FlowDebugController.DebugRecord record : records.reversed()) {
+            if (!record.debugSessionId().isBlank()) {
+                runs.putIfAbsent(record.debugSessionId(), record);
+            }
+        }
+        List<String> runIds = List.copyOf(runs.keySet());
+        String[] selectedRun = {runIds.isEmpty() ? "" : runIds.getFirst()};
+        TextAreaWidget details = new TextAreaWidget.Builder().size(470, 270).wordWrap(true).readOnly(true)
+            .text(debugRunDetails(records, selectedRun[0])).build();
+        PopupWidget.Builder builder = new PopupWidget.Builder("Run Inspector").width(650).setResizable(true).setMinSize(420, 350);
+        if (Set.of("flow", "command").contains(resource.getResourceType()) && resource.getResourceRevision() > 0) {
+            Set<String> connected = new HashSet<>();
+            for (FlowConnection connection : resource.getConnections()) {
+                FlowNodeWidget target = widgetCache.get(connection.getTargetNodeId());
+                if (target != null && target.getPinType(connection.getTargetPin(), true) == FlowDataType.EXECUTION) {
+                    connected.add(connection.getTargetNodeId());
+                }
+            }
+            List<String> starts = resource.getNodes().keySet().stream().filter(id -> !connected.contains(id))
+                .sorted(Comparator.comparing(this::debugEntryLabel).thenComparing(id -> id)).toList();
+            if (!starts.isEmpty()) {
+                String selected = selectedNodeIds.stream().filter(starts::contains).findFirst().orElse(starts.getFirst());
+                String[] entry = {selected};
+                builder.addDropdown("Entry", "Runs The Saved Revision Without A Minecraft Event", starts, selected,
+                    this::debugEntryLabel, id -> entry[0] = id);
+                builder.addTitleAction("Run", () -> {
+                    if (graph != resource || coreSessionDirty(activeStudioDocument, activeCoreGraphSession())) {
+                        new Notification("Run Graph", "Save The Current Graph Before Running", Notification.Type.WARN);
+                        return;
+                    }
+                    if (!debug.isEnabled(serverId)) {
+                        debug.setEnabled(serverId, true);
+                    }
+                    debug.startTestRun(serverId, resource, entry[0]);
+                }, PopupWidget.TitleActionRole.PRIMARY);
+            }
+        }
+        if (!runIds.isEmpty()) {
+            builder.addDropdown("Run", runIds, selectedRun[0], id -> {
+                FlowDebugController.DebugRecord record = runs.get(id);
+                return id.substring(0, Math.min(8, id.length())) + " · " + record.status() + " · Revision " + record.revision();
+            }, id -> {
+                selectedRun[0] = id;
+                details.setText(debugRunDetails(debug.getRecentRecords(serverId, resource), id));
+            });
+            builder.addTitleAction("Continue", () -> debug.resume(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
+            builder.addTitleAction("Step", () -> debug.stepInto(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
+            builder.addTitleAction("Stop", () -> debug.stop(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
+        }
+        builder.addRow("Execution", details);
+        PopupWidget[] popup = new PopupWidget[1];
+        builder.addTitleAction("Refresh", () -> {
+            popup[0].hide();
+            remove(popup[0]);
+            showDebugRunInspector();
+        }, PopupWidget.TitleActionRole.SECONDARY);
+        popup[0] = builder.build();
+        addDrawableChild(popup[0]);
+        popup[0].show();
+    }
+
+    private String debugEntryLabel(String nodeId) {
+        FlowNode node = graph.getNodes().get(nodeId);
+        NodeDefinition definition = node != null ? resolveAuthoritativeNodeDefinition(node.getType()) : null;
+        String name = definition != null ? definition.getDisplayName() : node != null ? node.getType() : "Node";
+        return name + " · " + nodeId.substring(0, Math.min(8, nodeId.length()));
+    }
+
+    private String debugRunDetails(List<FlowDebugController.DebugRecord> records, String runId) {
+        if (runId.isBlank()) {
+            return "Turn On Debug And Trigger This Graph To See Its Execution.";
+        }
+        StringBuilder text = new StringBuilder();
+        for (FlowDebugController.DebugRecord record : records) {
+            if (!runId.equals(record.debugSessionId())) {
+                continue;
+            }
+            if ("connection".equals(record.eventType())) {
+                text.append("Wire ").append(record.sourcePin()).append(" → ").append(record.targetPin()).append('\n');
+                continue;
+            }
+            text.append(record.sequence()).append("  ").append(formatSelectorOption(record.eventType()));
+            if (!record.nodeType().isBlank()) {
+                text.append("  ").append(record.nodeType());
+            }
+            text.append('\n');
+            if (!record.inputSummary().isBlank()) text.append("Inputs  ").append(record.inputSummary()).append('\n');
+            if (!record.outputSummary().isBlank()) text.append("Outputs  ").append(record.outputSummary()).append('\n');
+            if (!record.reason().isBlank()) text.append(record.reason()).append('\n');
+            if (!record.errorText().isBlank()) text.append(record.errorText()).append('\n');
+            text.append('\n');
+        }
+        return text.toString();
+    }
+
     private void stepDebug() {
         FlowDebugController debug = debugController();
         if (debug == null) {
             return;
         }
-        FlowDebugController.DebugSession session = debug.getActiveSession();
-        String sessionId = session != null ? session.sessionId() : "";
-        debug.stepInto(serverId, sessionId);
+        FlowDebugController.DebugSession session = debug.getPausedSession(serverId, graph);
+        if (session != null) {
+            debug.stepInto(serverId, session.sessionId());
+        }
     }
 
     protected void addHeaderButton(AnimatedWidget button) {
@@ -10695,9 +10970,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private boolean shouldExposeStudioHeaderButton(AnimatedWidget button) {
-        if (isActiveCoreStudioDocument() && isCoreUnavailableHeaderButton(button)) {
-            return false;
-        }
         if (button == workspaceConflictButton) {
             return workspaceConflict != null;
         }
@@ -10705,20 +10977,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return debugMode;
         }
         return true;
-    }
-
-    @Override
-    protected List<AnimatedWidget> visibleStudioHeaderButtons() {
-        List<AnimatedWidget> buttons = super.visibleStudioHeaderButtons();
-        if (!isActiveCoreStudioDocument()) {
-            return buttons;
-        }
-        return buttons.stream().filter(button -> !isCoreUnavailableHeaderButton(button)).toList();
-    }
-
-    private boolean isCoreUnavailableHeaderButton(AnimatedWidget button) {
-        String hint = button == null ? "" : safeText(button.hint);
-        return "Test Function".equals(hint) || "Extract Function".equals(hint);
     }
 
     protected boolean showExtractButton() {
@@ -10945,10 +11203,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void showExtractFunctionPopup() {
-        if (isActiveCoreStudioDocument()) {
-            coreOperationUnavailable("Extract Function");
-            return;
-        }
         if (selectedNodeIds.isEmpty()) {
             new Notification("No Nodes Selected", "Select The Nodes To Include And Try Again", Notification.Type.ERROR);
             return;
@@ -10985,11 +11239,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void showFunctionTestPopup() {
-        if (isActiveCoreStudioDocument()) {
-            coreOperationUnavailable("Test Function");
+        if (graph == null || !graph.isFunction()) {
             return;
         }
-        if (graph == null || !graph.isFunction()) {
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        FunctionSourceDocument source = session != null ? session.baselineFunctionSourceDocument() : null;
+        if (isActiveCoreStudioDocument() && (source == null || session.dirty() || session.revision() == 0L
+            || coreMutationCommitPending != null || !coreMutationQueue.isEmpty())) {
+            new Notification("Save Function First", "Save The Function Before Running Its Test", Notification.Type.WARN);
             return;
         }
         PopupWidget.Builder builder = new PopupWidget.Builder("Test Function")
@@ -10997,7 +11254,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             .setResizable(true)
             .setMinSize(420, 360);
         TextInputWidget nameInput = new TextInputWidget.Builder().text("Fixture").placeholder("Fixture").size(300, 22).build();
-        TextAreaWidget inputsInput = new TextAreaWidget.Builder().text(defaultFunctionInputs()).placeholder("{}").size(340, 72).build();
+        TextAreaWidget inputsInput = new TextAreaWidget.Builder()
+            .text(source == null ? defaultFunctionInputs() : defaultTypedFixture(source.signature().inputs()))
+            .placeholder("{}").size(340, 72).build();
         TextAreaWidget expectedInput = new TextAreaWidget.Builder().text("{}").placeholder("{}").size(340, 72).build();
         TextAreaWidget contextInput = new TextAreaWidget.Builder().text("{}").placeholder("{}").size(340, 60).build();
         TextInputWidget instantInput = new TextInputWidget.Builder().placeholder("2026-03-29T00:30:00Z").size(300, 22).build();
@@ -11020,12 +11279,26 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     if (manager == null) {
                         throw new IllegalStateException("Flow Manager Unavailable");
                     }
-                    FlowGraph requestGraph = FlowSerializer.deserialize(FlowSerializer.toSnapshotJsonObject(graph));
+                    if (source != null && (activeCoreGraphSession() != session || session.dirty()
+                        || session.baselineFunctionSourceDocument() != source || coreMutationCommitPending != null
+                        || !coreMutationQueue.isEmpty())) {
+                        new Notification("Function Changed", "Save And Reopen The Test To Use This Revision", Notification.Type.WARN);
+                        return;
+                    }
+                    FlowGraph requestGraph = source == null
+                        ? FlowSerializer.deserialize(FlowSerializer.toSnapshotJsonObject(graph)) : null;
+                    Map<String, Object> expectedValues = source == null ? expected : typedFixtureOutputNames(source.signature(), expected);
+                    Consumer<JsonObject> callback = result -> ScreenManager.getInstance().execute(() -> showFunctionTestResult(result));
+                    String name = nameInput.getText();
+                    String instant = instantInput.getText();
+                    String zone = zoneInput.getText();
                     new Notification("Function Test", "Running", Notification.Type.INFO);
                     manager.withFlowClient(serverId, flowClient -> {
-                        flowClient.requestFunctionTest(requestGraph, nameInput.getText(), inputs, expected, context,
-                            instantInput.getText(), zoneInput.getText(), 5000L,
-                            result -> ScreenManager.getInstance().execute(() -> showFunctionTestResult(result)));
+                        if (source == null) {
+                            flowClient.requestFunctionTest(requestGraph, name, inputs, expectedValues, context, instant, zone, 5000L, callback);
+                        } else {
+                            flowClient.requestFunctionTest(source, name, inputs, expectedValues, context, instant, zone, 5000L, callback);
+                        }
                         return null;
                     }).whenComplete((settlement, error) -> {
                         if (error == null && settlement != null && settlement.delivered()) {
@@ -11042,6 +11315,34 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         PopupWidget popup = builder.build();
         addDrawableChild(popup);
         popup.show();
+    }
+
+    private String defaultTypedFixture(List<FunctionParameterContract> parameters) {
+        JsonObject values = new JsonObject();
+        for (FunctionParameterContract parameter : parameters) {
+            String name = parameter.unknown().get("name") instanceof String text && !text.isBlank()
+                ? text : parameter.id().canonicalText();
+            TypedValue value = parameter.defaultValue();
+            if (value != null && value.hasValue()) {
+                values.add(name, GSON.toJsonTree(value.value()));
+            } else if (parameter.required()) {
+                values.add(name, JsonNull.INSTANCE);
+            }
+        }
+        return GSON.toJson(values);
+    }
+
+    private Map<String, Object> typedFixtureOutputNames(FunctionSignature signature, Map<String, Object> expected) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        expected.forEach((key, value) -> {
+            FunctionParameterContract parameter = signature.outputs().stream().filter(output -> key.equals(output.id().canonicalText())
+                || key.equals(output.unknown().get("name"))).findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown Output " + key));
+            String name = parameter.unknown().get("name") instanceof String text && !text.isBlank()
+                ? text : parameter.id().canonicalText();
+            if (values.containsKey(name)) throw new IllegalArgumentException("Output Supplied Twice " + name);
+            values.put(name, value);
+        });
+        return values;
     }
 
     private String defaultFunctionInputs() {
@@ -11063,9 +11364,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (!parsed.isJsonObject()) {
             throw new IllegalArgumentException("Fixture Values Must Be A JSON Object");
         }
-        Map<?, ?> raw = GSON.fromJson(parsed, Map.class);
         Map<String, Object> values = new LinkedHashMap<>();
-        raw.forEach((key, value) -> values.put(String.valueOf(key), value));
+        parsed.getAsJsonObject().entrySet().forEach(entry -> values.put(entry.getKey(), coreProjectedObject(entry.getValue())));
         return values;
     }
 
@@ -11101,10 +11401,183 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return root != null && root.has(key) && !root.get(key).isJsonNull() ? root.get(key).toString() : "None";
     }
 
+    private boolean extractCoreSelection(String functionId) {
+        CoreGraphEditorSession session = coreInteractionSession();
+        GraphDocument document = coreGraphDocument(session);
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncTypedInteractionProjection projection = typedInteractionProjection().orElse(null);
+        if (manager == null || document == null || projection == null || pendingCoreExtraction != null
+            || coreMutationCommitPending != null || !coreMutationQueue.isEmpty()) {
+            new Notification("Extraction Unavailable", "Wait For The Graph To Finish Updating", Notification.Type.WARN);
+            return false;
+        }
+        try {
+            Set<NodeInstanceId> selected = selectedNodeIds.stream().map(NodeInstanceId::parseCanonicalText).collect(Collectors.toSet());
+            if (selected.isEmpty()) throw new IllegalArgumentException("Select The Nodes To Extract");
+            if (selectedNodeIds.stream().anyMatch(nodeId -> !isEditableNode(nodeId) || !canDeleteNode(nodeId))) {
+                throw new IllegalArgumentException("Select Editable Nodes Outside Graph Entry And Exit Boundaries");
+            }
+            Set<ContractRef<CapabilityId>> capabilities = new LinkedHashSet<>();
+            for (GraphNode node : document.nodes()) {
+                if (!selected.contains(node.instanceId())) continue;
+                FlowNode projected = graph.getNodes().get(node.instanceId().canonicalText());
+                NodeDefinition definition = projected == null ? null : resolveAuthoritativeNodeDefinition(projected.getType());
+                if (definition == null || definition.isTrigger()) throw new IllegalArgumentException("Leave Trigger Nodes In The Original Graph");
+                ReSyncGenericDescriptorProjection.Projection descriptor = projection.descriptor(node.definition()).orElse(null);
+                if (descriptor != null) capabilities.addAll(descriptor.requiredCapabilities());
+                if (definition.getCategory() == NodeDefinition.NodeCategory.VARIABLE && mightUseLocalVariable(descriptor)) {
+                    throw new IllegalArgumentException("Keep Flow-Scoped Variable Operations In The Original Graph");
+                }
+            }
+            FlowNodeWidget.FunctionBoundaryCatalog boundaries = functionBoundaryCatalog();
+            FlowNodeWidget.FunctionBoundaryIntent start = boundaries.intent(FlowNodeWidget.FunctionBoundaryRole.INPUTS);
+            FlowNodeWidget.FunctionBoundaryIntent end = boundaries.intent(FlowNodeWidget.FunctionBoundaryRole.OUTPUTS);
+            if (start == null || end == null) throw new IllegalStateException("Function Boundaries Are Unavailable");
+            CoreFunctionExtraction extraction = new CoreFunctionExtraction(document, selected,
+                this::extractionPinType, this::extractionFlowOutputs);
+            ReSyncResourceType type = ReSyncResourceType.FUNCTION;
+            FlowManager.CreationMetadataIntent metadata = new FlowManager.CreationMetadataIntent(type.typeId(), functionId,
+                functionId, FlowManager.canonicalResourcePath(type, functionId, type.defaultFolder() + "/" + functionId + ".json"), "",
+                manager.editProjectMetadata(serverId).nextResourceSortOrder(), false);
+            FlowManager.CoreCreationPreparation preparation = manager.prepareCoreGraphCreation(serverId, type, functionId);
+            pendingCoreExtraction = extraction;
+            FlowManager.CreationAdmission admission = manager.submitCoreGraphPreparation(preparation, metadata,
+                prepared -> extraction.initialize(prepared,
+                    new CoreFunctionExtraction.Boundary(start.nodeIdentity(), PinId.of(start.flowPin())),
+                    new CoreFunctionExtraction.Boundary(end.nodeIdentity(), PinId.of(end.flowPin())), capabilities), null,
+                result -> ScreenManager.getInstance().execute(() -> {
+                    if (pendingCoreExtraction != extraction) return;
+                    if (result == null) {
+                        pendingCoreExtraction = null;
+                        return;
+                    }
+                    FunctionSourceDocument created = result.resource() instanceof FunctionSourceDocument source ? source : null;
+                    finishCoreExtraction(extraction, result.id(), created, 0);
+                }));
+            if (admission.rejected()) {
+                pendingCoreExtraction = null;
+                manager.cancelCoreGraphPreparation(preparation);
+                new Notification("Extraction Failed", admission.message(), Notification.Type.ERROR);
+                return false;
+            }
+            new Notification("Extract Function", "Creating " + functionId, Notification.Type.INFO);
+            return true;
+        } catch (RuntimeException exception) {
+            Notification.error("Extraction Failed", exception);
+            return false;
+        }
+    }
+
+    private static boolean mightUseLocalVariable(ReSyncGenericDescriptorProjection.Projection definition) {
+        if (definition == null || !(definition.descriptor().get("metadata") instanceof Map<?, ?> metadata)
+            || !(metadata.get("authoredSource") instanceof Map<?, ?> authored)
+            || !(authored.get("handlerConfig") instanceof Map<?, ?> config)
+            || !(config.get("operation") instanceof String operation)) return true;
+        return !operation.endsWith("_global") && !operation.endsWith("_player");
+    }
+
+    private TypeExpr extractionPinType(GraphEndpoint endpoint, boolean input) {
+        FlowNodeWidget widget = widgetCache.get(endpoint.nodeId().canonicalText());
+        if (widget == null) return null;
+        String view = widget.coreViewPin(endpoint.pinId(), endpoint.elementId());
+        if (view == null) return null;
+        return wireType(widget.getTypedPinType(view, input), widget.getPinTypeRef(view, input));
+    }
+
+    private List<GraphEndpoint> extractionFlowOutputs(GraphNode node) {
+        FlowNodeWidget widget = widgetCache.get(node.instanceId().canonicalText());
+        if (widget == null) return List.of();
+        return widget.getVisibleOutputPins().stream().filter(pin -> widget.getPinKind(pin, false) == NodeDefinition.PinType.FLOW)
+            .map(pin -> coreEndpoint(null, node.instanceId().canonicalText(), pin, true))
+            .filter(Objects::nonNull).toList();
+    }
+
+    private void finishCoreExtraction(CoreFunctionExtraction extraction, String functionId, FunctionSourceDocument created,
+                                      int attempt) {
+        if (pendingCoreExtraction != extraction) return;
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        GraphDocument document = coreGraphDocument(session);
+        if (document != null && !extraction.source().resource().equals(document.resource())
+            || activeStudioDocument != null && (!extraction.source().resource().id().equals(activeStudioDocument.id())
+                || !extraction.source().resource().resourceType().value().equals(activeStudioDocument.type()))) {
+            deferCoreExtraction(extraction, functionId, "The Original Graph Changed During Extraction");
+            return;
+        }
+        FlowManager manager = FlowManager.getInstance();
+        FunctionSourceDocument authoritative = manager == null ? created : manager
+            .peekCoreGraphEditorSession(serverId, ReSyncResourceType.FUNCTION, functionId)
+            .map(CoreGraphEditorSession::baselineFunctionSourceDocument).orElse(created);
+        boolean matchingBinding = document != null && authoritative != null && authoritative.graph().revision() > 0L
+            && document.catalogBinding().equals(authoritative.graph().catalogBinding());
+        ReSyncGenericDescriptorProjection.Projection definition = matchingBinding && coreAuthoringNegotiated()
+            ? typedInteractionProjection().stream().flatMap(value -> value.descriptors().values().stream())
+                .filter(value -> extractedFunctionDefinition(value, extraction, functionId)).findFirst().orElse(null)
+            : null;
+        if (definition == null) {
+            if (attempt >= 60) {
+                deferCoreExtraction(extraction, functionId, "The Function Call Is Still Loading");
+                return;
+            }
+            if (!matchingBinding && document != null && attempt % 10 == 0) {
+                ReSyncFlowClient client = typedCatalogClient();
+                if (client != null) {
+                    client.requestResource(ReSyncResourceType.FUNCTION, functionId, false);
+                }
+            }
+            TaskSchedulers.current().schedule(() -> ScreenManager.getInstance().execute(
+                () -> finishCoreExtraction(extraction, functionId, created, attempt + 1)), Duration.ofMillis(500));
+            return;
+        }
+        if (!extraction.matches(document)) {
+            deferCoreExtraction(extraction, functionId, "The Original Graph Changed During Extraction");
+            return;
+        }
+        Object schemaVersion = definition.descriptor().get("schemaVersion");
+        if (!(schemaVersion instanceof Number number)) {
+            deferCoreExtraction(extraction, functionId, "The Function Call Is Unavailable");
+            return;
+        }
+        NodeInstanceId callId = NodeInstanceId.interactive();
+        GraphNode call = new GraphNode(callId, definition.definitionKey(), number.intValue(), null, Map.of(), Map.of(),
+            List.of(), List.of(), null, extraction.x(), extraction.y(), OpaqueData.empty());
+        if (!commitCoreMutation("Extract Function", target -> {
+            GraphDocument current = coreGraphDocument(target);
+            if (!extraction.matches(current)) return false;
+            target.replaceGraph(extraction.replace(current, call, definition.requiredCapabilities(), authoritative));
+            return true;
+        }, CoreMutationAccess.GLOBAL, "", CoreHistoryTransition.NONE, callId.canonicalText())) {
+            deferCoreExtraction(extraction, functionId, "The Original Graph Could Not Be Updated");
+            return;
+        }
+        pendingCoreExtraction = null;
+    }
+
+    private boolean extractedFunctionDefinition(ReSyncGenericDescriptorProjection.Projection definition,
+                                                CoreFunctionExtraction extraction, String functionId) {
+        if (definition.status() != ReSyncGenericDescriptorProjection.Status.ACTIVE
+            || !(definition.descriptor().get("metadata") instanceof Map<?, ?> metadata)
+            || !(metadata.get("customFunctionIdentity") instanceof Map<?, ?> identity) || !functionId.equals(identity.get("id"))) {
+            return false;
+        }
+        for (boolean input : new boolean[]{true, false}) {
+            CatalogNodeDescriptor.Direction direction = input ? CatalogNodeDescriptor.Direction.INPUT : CatalogNodeDescriptor.Direction.OUTPUT;
+            for (FunctionParameterContract parameter : extraction.parameters(input)) {
+                PinId pin = FunctionBoundaryPins.parameterPin(parameter.id(), direction);
+                if (definition.pin(pin.canonicalText(), input).map(value -> CoreGraphUiProjection.descriptorType(value.type()))
+                    .filter(parameter.type()::equals).isEmpty()) return false;
+            }
+        }
+        return true;
+    }
+
+    private void deferCoreExtraction(CoreFunctionExtraction extraction, String functionId, String reason) {
+        if (pendingCoreExtraction == extraction) pendingCoreExtraction = null;
+        new Notification("Function Created", functionId + "\n" + reason, Notification.Type.WARN);
+    }
+
     private boolean extractSelectionToFunction(String functionId) {
         if (isActiveCoreStudioDocument()) {
-            coreOperationUnavailable("Extract Function");
-            return false;
+            return extractCoreSelection(functionId);
         }
         if (deferWorkspaceMutation(() -> extractSelectionToFunction(functionId))) {
             return true;
@@ -16157,8 +16630,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             flowNodeWidget.setHoveredPins(hoverInput, hoverOutput);
             flowNodeWidget.setSelected(nodeId != null && selectedNodeIds.contains(nodeId));
-            boolean breakpoint = debug != null && nodeId != null && debug.hasBreakpoint(graph, nodeId);
-            boolean pausedHere = debug != null && nodeId != null && debug.isPausedAt(graph.getId(), nodeId);
+            boolean breakpoint = debug != null && nodeId != null && debug.hasBreakpoint(serverId, graph, nodeId);
+            boolean pausedHere = debug != null && nodeId != null && debug.isPausedAt(serverId, graph, nodeId);
             Integer collaboratorColor = nodeId != null ? workspaceSelectionColors.get(nodeId) : null;
             flowNodeWidget.setCollaborationAccent(collaboratorColor != null
                 ? workspaceAccents.computeIfAbsent(collaboratorColor, CollaborationVisuals::accent) : null);
@@ -17922,11 +18395,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowTypeRef sourceRef = sourceWidget.getPinTypeRef(sourcePin, false);
         FlowTypeRef targetRef = targetWidget.getPinTypeRef(targetPin, true);
         if (hasTypedCatalogProjection()) {
-            return sourceRef != null && targetRef != null && targetRef.isAssignableFrom(sourceRef)
-                ? new WireCompatibilityPreview("Direct", validColor)
-                : sourceType != null && sourceType.equals(targetType)
-                    ? new WireCompatibilityPreview("Direct", validColor)
-                    : new WireCompatibilityPreview("Convert · " + sourceLabel + " → " + targetLabel, validColor);
+            WireMatch match = typedWireMatch(sourceWidget, sourcePin, targetWidget, targetPin);
+            return match == WireMatch.CONVERTED
+                ? new WireCompatibilityPreview("Convert · " + sourceLabel + " → " + targetLabel, validColor)
+                : new WireCompatibilityPreview("Direct", validColor);
         }
         if (!legacyCatalogAllowed()) {
             return new WireCompatibilityPreview("Catalog Unavailable", invalidColor);
@@ -18377,10 +18849,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void renderDebugWireOverlay(IDrawContext context) {
         FlowDebugController debug = debugController();
-        if (debug == null || graph.getConnections() == null) {
+        if (!debugMode || debug == null || graph.getConnections() == null) {
             return;
         }
-        FlowDebugController.DebugRecord activeConnection = debug.getLatestConnection(graph.getId());
+        FlowDebugController.DebugRecord activeConnection = debug.getLatestConnection(serverId, graph);
         if (activeConnection == null) {
             return;
         }
@@ -18398,10 +18870,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void renderDebugNodeOverlay(IDrawContext context) {
         FlowDebugController debug = debugController();
-        if (debug == null) {
+        if (!debugMode || debug == null) {
             return;
         }
-        List<FlowDebugController.DebugRecord> records = debug.getRecentRecords();
+        List<FlowDebugController.DebugRecord> records = debug.getRecentRecords(serverId, graph);
         if (records.isEmpty()) {
             return;
         }
@@ -19910,8 +20382,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     protected boolean canConnect(FlowNodeWidget sourceWidget, String sourcePin, FlowNodeWidget targetWidget, String targetPin) {
         FlowDataType sourceType = sourceWidget.getPinType(sourcePin, false);
         FlowDataType targetType = targetWidget.getPinType(targetPin, true);
-        FlowTypeRef sourceTypeRef = sourceWidget.getPinTypeRef(sourcePin, false);
-        FlowTypeRef targetTypeRef = targetWidget.getPinTypeRef(targetPin, true);
         NodeDefinition.PinType sourceKind = sourceWidget.getPinKind(sourcePin, false);
         NodeDefinition.PinType targetKind = targetWidget.getPinKind(targetPin, true);
 
@@ -19931,22 +20401,30 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return false;
         }
 
-        return isTypeCompatible(sourceTypeRef, targetTypeRef, sourceType, targetType);
+        if (hasTypedCatalogProjection()) {
+            return typedWireMatch(sourceWidget, sourcePin, targetWidget, targetPin) != WireMatch.INCOMPATIBLE;
+        }
+        return isTypeCompatible(sourceWidget.getPinTypeRef(sourcePin, false), targetWidget.getPinTypeRef(targetPin, true),
+            sourceType, targetType);
+    }
+
+    private WireMatch typedWireMatch(FlowNodeWidget source, String sourcePin, FlowNodeWidget target, String targetPin) {
+        TypeExpr sourceType = wireType(source.getTypedPinType(sourcePin, false), source.getPinTypeRef(sourcePin, false));
+        TypeExpr targetType = wireType(target.getTypedPinType(targetPin, true), target.getPinTypeRef(targetPin, true));
+        return typedInteractionProjection().map(projection -> projection.wireMatch(sourceType, targetType))
+            .orElse(WireMatch.INCOMPATIBLE);
+    }
+
+    private static TypeExpr wireType(TypeExpr type, FlowTypeRef reference) {
+        if (type != null || reference == null) return type;
+        try {
+            return CoreGraphUiProjection.descriptorType(reference.normalizedGenerics());
+        } catch (RuntimeException exception) {
+            return null;
+        }
     }
 
     protected boolean isTypeCompatible(FlowTypeRef sourceTypeRef, FlowTypeRef targetTypeRef, FlowDataType sourceType, FlowDataType targetType) {
-        if (hasTypedCatalogProjection()) {
-            if (sourceTypeRef != null && targetTypeRef != null
-                && targetTypeRef.isAssignableFrom(sourceTypeRef)) {
-                return true;
-            }
-            if (sourceTypeRef != null && targetTypeRef != null
-                && typedInteractionProjection().map(projection -> projection.canConvert(sourceTypeRef, targetTypeRef))
-                    .orElse(false)) {
-                return true;
-            }
-            return sourceType != null && targetType != null && sourceType.canConvertTo(targetType);
-        }
         if (!legacyCatalogAllowed()) {
             return false;
         }
@@ -19968,9 +20446,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     protected boolean isTypeCompatible(FlowDataType sourceType, FlowDataType targetType) {
         if (sourceType == null || targetType == null) {
             return false;
-        }
-        if (hasTypedCatalogProjection()) {
-            return sourceType.canConvertTo(targetType);
         }
         if (!legacyCatalogAllowed()) {
             return false;
@@ -20048,7 +20523,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 pendingEditorSourceNodeId = dragState.sourceIsInput ? null : sourceConnection.getEditorSourceNodeId();
                 pendingEditorSourcePin = dragState.sourceIsInput ? null : sourceConnection.getEditorSourcePin();
                 pendingSourceIsInput = dragState.sourceIsInput;
-                showAddNodeMenu((int) screenMouseX, (int) screenMouseY, sourceType, dragState.sourceIsInput);
+                TypeExpr typedSource = wireType(dragPinWidget.getTypedPinType(dragState.sourcePin, dragState.sourceIsInput),
+                    dragPinWidget.getPinTypeRef(dragState.sourcePin, dragState.sourceIsInput));
+                showAddNodeMenu((int) screenMouseX, (int) screenMouseY, sourceType, typedSource, dragState.sourceIsInput);
             }
         }
     }
@@ -20568,7 +21045,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return null;
     }
 
-    private void showAddNodeMenu(int x, int y, FlowDataType sourceType, boolean sourceIsInput) {
+    private void showAddNodeMenu(int x, int y, FlowDataType sourceType, TypeExpr typedSource, boolean sourceIsInput) {
         closeNodeItemSelector();
 
         clearSelection();
@@ -20583,7 +21060,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 .onClose(() -> removeNodeItemSelector(selectorRef[0]))
                 .beginBatch();
 
-        populateNodeSelector(builder, sourceType, sourceIsInput, worldX, worldY, false);
+        populateNodeSelector(builder, sourceType, typedSource, sourceIsInput, worldX, worldY, false);
         builder.endBatch();
 
         nodeItemSelector = builder.build();
@@ -20613,7 +21090,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 .onClose(() -> removeNodeItemSelector(selectorRef[0]))
                 .beginBatch();
 
-        populateNodeSelector(builder, null, false, 0, 0, true);
+        populateNodeSelector(builder, null, null, false, 0, 0, true);
         builder.endBatch();
 
         nodeItemSelector = builder.build();
@@ -20622,15 +21099,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         nodeItemSelector.show(screenX, screenY);
     }
 
-    private void populateNodeSelector(ItemSelectorWidget.Builder builder, FlowDataType sourceType, boolean sourceIsInput, int worldX, int worldY, boolean atCenter) {
-        NodeSelectorProvider provider = createNodeSelectorProvider(sourceType, sourceIsInput, worldX, worldY, atCenter);
+    private void populateNodeSelector(ItemSelectorWidget.Builder builder, FlowDataType sourceType, TypeExpr typedSource,
+                                      boolean sourceIsInput, int worldX, int worldY, boolean atCenter) {
+        NodeSelectorProvider provider = createNodeSelectorProvider(sourceType, typedSource, sourceIsInput, worldX, worldY, atCenter);
         builder.virtualItems(provider, provider.catalogKey(), this::nodeSelectorCatalogKey);
     }
 
-    private NodeSelectorProvider createNodeSelectorProvider(FlowDataType sourceType, boolean sourceIsInput,
+    private NodeSelectorProvider createNodeSelectorProvider(FlowDataType sourceType, TypeExpr typedSource, boolean sourceIsInput,
                                                              int worldX, int worldY, boolean atCenter) {
         boolean typedProjection = hasTypedCatalogProjection();
-        ReSyncTypedInteractionProjection.Palette palette = typedProjection ? typedCatalogPalette().orElse(null) : null;
+        ReSyncTypedInteractionProjection interaction = typedProjection ? typedInteractionProjection().orElse(null) : null;
+        ReSyncTypedInteractionProjection.Palette palette = interaction != null ? interaction.palette(isWorldGenDocument()) : null;
         boolean legacyCompatibility = !typedProjection && legacyCatalogAllowed();
         NodeRegistry.SelectorCatalogSnapshot legacySnapshot = null;
         if (legacyCompatibility) {
@@ -20641,7 +21120,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         Object catalogKey = typedProjection ? palette != null ? palette.key() : null
             : legacySnapshot != null ? legacySnapshot.key() : null;
         return new NodeSelectorProvider(palette, legacySnapshot,
-            sourceType, sourceIsInput, worldX, worldY, atCenter, catalogKey, typedProjection,
+            sourceType, typedSource, sourceIsInput, worldX, worldY, atCenter, catalogKey, interaction,
             legacyCompatibility, strictTypeCompatibility, isActiveCoreCommandDocument());
     }
 

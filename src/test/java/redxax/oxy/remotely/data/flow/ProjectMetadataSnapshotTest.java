@@ -78,6 +78,7 @@ class ProjectMetadataSnapshotTest {
         ProjectMetadataSnapshot base = ProjectMetadataSnapshot.from(baseModel);
         ProjectMetadataSnapshot.Editor localEdit = base.edit();
         localEdit.put(new ProjectMetadataSnapshot.Resource("flow", "local", "Local Edit", "Flows", 0));
+        localEdit.put(new ProjectMetadataSnapshot.Resource("flow", "server", "server", "Moved", 0));
         ProjectMetadataSnapshot.Editor serverEdit = base.edit();
         serverEdit.put(new ProjectMetadataSnapshot.Resource("flow", "server", "Server Edit", "Flows", 1));
 
@@ -85,6 +86,7 @@ class ProjectMetadataSnapshotTest {
 
         assertEquals("Local Edit", rebased.resource("flow", "local").displayName());
         assertEquals("Server Edit", rebased.resource("flow", "server").displayName());
+        assertEquals("Moved", rebased.resource("flow", "server").path());
     }
 
     private static ReSyncProjectMetadata.ResourceEntry resource(String type, String id) {

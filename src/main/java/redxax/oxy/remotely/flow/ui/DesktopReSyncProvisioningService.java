@@ -22,6 +22,7 @@ import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.platform.jvm.JvmHttpClients;
 import restudio.rebase.util.Executors;
 
 import java.io.IOException;
@@ -59,7 +60,7 @@ public final class DesktopReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
     private static final String RESYNC_RELEASE_METADATA_URL = "https://restudiomc.net/api/releases/resync/latest?platform=universal";
     private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
-    private static final HttpClient RESYNC_HTTP_CLIENT = HttpClient.newHttpClient();
+    private static final HttpClient RESYNC_HTTP_CLIENT = JvmHttpClients.shared();
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
     private final Duration publicationTimeout;
     private final DesktopContentNetwork content = new DesktopContentNetwork();

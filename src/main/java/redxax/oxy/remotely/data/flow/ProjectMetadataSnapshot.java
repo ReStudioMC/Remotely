@@ -445,11 +445,22 @@ final class ProjectMetadataSnapshot {
         ProjectMetadataSnapshot previous = base != null ? base : from(new ReSyncProjectMetadata(server.serverId));
         Editor edit = server.edit();
         rebase(previous.folders.materialize(), local.ordered(local.folders, local.folderOrders), edit::put, edit::removeFolder);
-        rebase(previous.resources.materialize(), local.ordered(local.resources, local.resourceOrders), edit::put, edit::removeResource);
+        Map<String, Resource> previousResources = previous.resources.materialize();
+        rebase(previousResources, local.ordered(local.resources, local.resourceOrders), resource ->
+            edit.put(rebaseResource(previousResources.get(resource.key()), resource, server.resources.get(resource.key()))),
+            edit::removeResource);
         rebase(previous.bundles.materialize(), local.ordered(local.bundles, local.bundleOrders), edit::put, edit::removeBundle);
         rebase(previous.documents.materialize(), local.ordered(local.documents, local.documentOrders), edit::put, edit::removeDocument);
         if (!Objects.equals(previous.selectedResourceKey, local.selectedResourceKey)) edit.selectedResourceKey(local.selectedResourceKey);
         return edit.freeze();
+    }
+
+    private static Resource rebaseResource(Resource base, Resource local, Resource server) {
+        if (base == null || server == null) return local;
+        return new Resource(local.type(), local.id(),
+            Objects.equals(base.displayName(), local.displayName()) ? server.displayName() : local.displayName(),
+            Objects.equals(base.path(), local.path()) ? server.path() : local.path(),
+            base.sortOrder() == local.sortOrder() ? server.sortOrder() : local.sortOrder());
     }
 
     ProjectFolderLayout folderLayout() {

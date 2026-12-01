@@ -9,6 +9,7 @@ import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.ui.FlowGraphDesignerScreen;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.util.Notification;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -16,26 +17,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.Map;
+import java.util.UUID;
 
 public class FlowDebugController {
     private final FlowManager flowManager;
     private final Gson gson = new Gson();
-    private final Map<String, Set<String>> breakpoints = BrowserSafeState.map();
-    private final List<DebugRecord> recentRecords = new ArrayList<>();
-    private final Map<String, DebugSession> sessions = BrowserSafeState.map();
-    private volatile boolean enabled;
+    private final Map<String, ServerDebugState> servers = BrowserSafeState.map();
 
     public FlowDebugController(FlowManager flowManager) {
         this.flowManager = flowManager;
     }
 
-    public boolean isEnabled() {
-        return enabled;
+    public boolean isEnabled(String serverId) {
+        return state(serverId).enabled;
     }
 
     public void setEnabled(String serverId, boolean enabled) {
-        this.enabled = enabled;
+        state(serverId).enabled = enabled;
         send(serverId, enabled ? "enable" : "disable", Map.of());
     }
 
@@ -44,7 +42,9 @@ public class FlowDebugController {
     }
 
     public void resume(String serverId, String sessionId) {
-        send(serverId, sessionId == null || sessionId.isBlank() ? "resumeAll" : "resume", Map.of("sessionId", safe(sessionId)));
+        if (sessionId != null && !sessionId.isBlank()) {
+            send(serverId, "resume", Map.of("sessionId", sessionId));
+        }
     }
 
     public void stepInto(String serverId, String sessionId) {
@@ -64,8 +64,9 @@ public class FlowDebugController {
     }
 
     public void clear(String serverId) {
-        synchronized (recentRecords) {
-            recentRecords.clear();
+        ServerDebugState state = state(serverId);
+        synchronized (state) {
+            state.records.clear();
         }
         send(serverId, "clear", Map.of());
         notifyEditor(serverId);
@@ -77,7 +78,12 @@ public class FlowDebugController {
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("graphId", graph.getId());
+        payload.put("resourceType", graph.getResourceType());
+        payload.put("revision", Long.toString(graph.getResourceRevision()));
+        payload.put("checksum", graph.getResourceHash());
         payload.put("nodeId", safe(nodeId));
+        payload.put("invocationId", UUID.randomUUID().toString());
+        payload.put("timeoutMillis", 30000L);
         send(serverId, "testRun", payload);
     }
 
@@ -85,7 +91,8 @@ public class FlowDebugController {
         if (graph == null || graph.getId() == null || nodeId == null || nodeId.isBlank()) {
             return false;
         }
-        Set<String> graphBreakpoints = breakpoints.computeIfAbsent(graph.getId(), ignored -> BrowserSafeState.set());
+        ServerDebugState state = state(serverId);
+        Set<String> graphBreakpoints = state.breakpoints.computeIfAbsent(graphKey(graph), ignored -> BrowserSafeState.set());
         boolean enabledBreakpoint;
         if (graphBreakpoints.contains(nodeId)) {
             graphBreakpoints.remove(nodeId);
@@ -94,75 +101,45 @@ public class FlowDebugController {
             graphBreakpoints.add(nodeId);
             enabledBreakpoint = true;
         }
-        sendBreakpoints(serverId, graph.getId());
+        send(serverId, "breakpoints", Map.of("graphId", graph.getId(), "resourceType", graph.getResourceType(),
+            "nodeIds", List.copyOf(graphBreakpoints)));
         notifyEditor(serverId);
         return enabledBreakpoint;
     }
 
-    public boolean hasBreakpoint(FlowGraph graph, String nodeId) {
-        return graph != null && graph.getId() != null && breakpoints.getOrDefault(graph.getId(), Set.of()).contains(nodeId);
+    public boolean hasBreakpoint(String serverId, FlowGraph graph, String nodeId) {
+        return graph != null && graph.getId() != null
+            && state(serverId).breakpoints.getOrDefault(graphKey(graph), Set.of()).contains(nodeId);
     }
 
-    public Set<String> getBreakpoints(FlowGraph graph) {
-        return graph != null && graph.getId() != null ? Set.copyOf(breakpoints.getOrDefault(graph.getId(), Set.of())) : Set.of();
-    }
-
-    public List<DebugRecord> getRecentRecords() {
-        synchronized (recentRecords) {
-            return List.copyOf(recentRecords);
+    public List<DebugRecord> getRecentRecords(String serverId, FlowGraph graph) {
+        ServerDebugState state = state(serverId);
+        synchronized (state) {
+            return state.records.stream().filter(record -> matches(graph, record.resourceType(), record.graphId(), record.revision())).toList();
         }
     }
 
-    public DebugSession getActiveSession() {
-        return sessions.values().stream()
+    public DebugSession getPausedSession(String serverId, FlowGraph graph) {
+        List<DebugSession> paused = state(serverId).sessions.values().stream()
             .filter(session -> "paused".equals(session.status()))
-            .findFirst()
-            .orElse(sessions.values().stream().findFirst().orElse(null));
+            .filter(session -> matches(graph, session.resourceType(), session.graphId(), session.revision()))
+            .limit(2).toList();
+        return paused.size() == 1 ? paused.getFirst() : null;
     }
 
-    public boolean isPausedAt(String graphId, String nodeId) {
-        return sessions.values().stream()
+    public boolean isPausedAt(String serverId, FlowGraph graph, String nodeId) {
+        return state(serverId).sessions.values().stream()
             .anyMatch(session -> "paused".equals(session.status())
-                && safe(graphId).equals(safe(session.currentGraphId()).isBlank() ? session.graphId() : session.currentGraphId())
+                && matches(graph, session.resourceType(), session.graphId(), session.revision())
                 && safe(nodeId).equals(session.currentNodeId()));
     }
 
-    public DebugRecord getLatestRecordForNode(String graphId, String nodeId) {
-        synchronized (recentRecords) {
-            for (int i = recentRecords.size() - 1; i >= 0; i--) {
-                DebugRecord record = recentRecords.get(i);
-                if (safe(graphId).equals(record.graphId()) && safe(nodeId).equals(record.nodeId())) {
-                    return record;
-                }
-            }
-        }
-        return null;
-    }
-
-    public DebugRecord getLatestConnection(String graphId, String sourceNodeId, String sourcePin, String targetNodeId, String targetPin) {
-        synchronized (recentRecords) {
-            for (int i = recentRecords.size() - 1; i >= 0; i--) {
-                DebugRecord record = recentRecords.get(i);
-                if (!"connection".equals(record.eventType())) {
-                    continue;
-                }
-                if (safe(graphId).equals(record.graphId())
-                    && safe(sourceNodeId).equals(record.sourceNodeId())
-                    && safe(sourcePin).equals(record.sourcePin())
-                    && safe(targetNodeId).equals(record.targetNodeId())
-                    && safe(targetPin).equals(record.targetPin())) {
-                    return record;
-                }
-            }
-        }
-        return null;
-    }
-
-    public DebugRecord getLatestConnection(String graphId) {
-        synchronized (recentRecords) {
-            for (int i = recentRecords.size() - 1; i >= 0; i--) {
-                DebugRecord record = recentRecords.get(i);
-                if ("connection".equals(record.eventType()) && safe(graphId).equals(record.graphId())) {
+    public DebugRecord getLatestConnection(String serverId, FlowGraph graph) {
+        ServerDebugState state = state(serverId);
+        synchronized (state) {
+            for (int i = state.records.size() - 1; i >= 0; i--) {
+                DebugRecord record = state.records.get(i);
+                if ("connection".equals(record.eventType()) && matches(graph, record.resourceType(), record.graphId(), record.revision())) {
                     return record;
                 }
             }
@@ -171,15 +148,15 @@ public class FlowDebugController {
     }
 
     public void applyTraceSnapshot(String serverId, String json) {
-        synchronized (recentRecords) {
-            recentRecords.clear();
+        ServerDebugState state = state(serverId);
+        synchronized (state) {
+            state.records.clear();
             JsonArray array = gson.fromJson(json, JsonArray.class);
             if (array != null) {
                 for (JsonElement element : array) {
                     DebugRecord record = parseRecord(element);
                     if (record != null) {
-                        recentRecords.add(record);
-                        upsertSession(record);
+                        addRecord(state, record);
                     }
                 }
             }
@@ -192,13 +169,10 @@ public class FlowDebugController {
         if (record == null) {
             return;
         }
-        synchronized (recentRecords) {
-            recentRecords.add(record);
-            while (recentRecords.size() > 300) {
-                recentRecords.removeFirst();
-            }
+        ServerDebugState state = state(serverId);
+        synchronized (state) {
+            addRecord(state, record);
         }
-        upsertSession(record);
         notifyEditor(serverId);
     }
 
@@ -207,15 +181,20 @@ public class FlowDebugController {
         if (root == null) {
             return;
         }
-        enabled = bool(root, "enabled");
+        ServerDebugState state = state(serverId);
+        state.enabled = bool(root, "enabled");
+        String error = string(root, "testError");
+        if (!error.isBlank()) {
+            ScreenManager.getInstance().execute(() -> new Notification("Run Failed", error, Notification.Type.ERROR));
+        }
         JsonObject breakpointRoot = object(root, "breakpoints");
         if (breakpointRoot != null) {
-            breakpoints.clear();
+            state.breakpoints.clear();
             for (Map.Entry<String, JsonElement> entry : breakpointRoot.entrySet()) {
-                breakpoints.put(entry.getKey(), nodeSet(entry.getValue()));
+                state.breakpoints.put(entry.getKey(), nodeSet(entry.getValue()));
             }
         }
-        sessions.clear();
+        state.sessions.clear();
         JsonArray sessionArray = array(root, "sessions");
         if (sessionArray != null) {
             for (JsonElement element : sessionArray) {
@@ -224,6 +203,8 @@ public class FlowDebugController {
                     DebugSession session = new DebugSession(
                         string(item, "sessionId"),
                         string(item, "graphId"),
+                        string(item, "resourceType"),
+                        revision(item),
                         string(item, "currentGraphId"),
                         string(item, "currentNodeId"),
                         string(item, "currentNodeType"),
@@ -231,19 +212,24 @@ public class FlowDebugController {
                         string(item, "reason"),
                         integer(item, "depth")
                     );
-                    sessions.put(session.sessionId(), session);
+                    state.sessions.put(session.sessionId(), session);
                 }
             }
         }
         notifyEditor(serverId);
     }
 
-    private void sendBreakpoints(String serverId, String graphId) {
-        Set<String> nodes = breakpoints.getOrDefault(graphId, Set.of());
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("graphId", graphId);
-        payload.put("nodeIds", new ArrayList<>(nodes));
-        send(serverId, "breakpoints", payload);
+    private ServerDebugState state(String serverId) {
+        return servers.computeIfAbsent(safe(serverId), ignored -> new ServerDebugState());
+    }
+
+    private static String graphKey(FlowGraph graph) {
+        return graph.getResourceType() + "/" + graph.getId();
+    }
+
+    private static boolean matches(FlowGraph graph, String type, String id, long revision) {
+        return graph != null && id.equals(graph.getId()) && (type.isBlank() || type.equals(graph.getResourceType()))
+            && (revision < 0 || revision == graph.getResourceRevision());
     }
 
     private void send(String serverId, String action, Map<String, Object> payload) {
@@ -261,13 +247,26 @@ public class FlowDebugController {
         }
     }
 
-    private void upsertSession(DebugRecord record) {
+    private void addRecord(ServerDebugState state, DebugRecord record) {
+        state.records.add(record);
+        if (state.records.size() > 300) {
+            state.records.removeFirst();
+        }
         if (record.debugSessionId().isBlank()) {
             return;
         }
-        sessions.put(record.debugSessionId(), new DebugSession(
+        if ("runFinished".equals(record.eventType())) {
+            state.sessions.remove(record.debugSessionId());
+            return;
+        }
+        if (!Set.of("paused", "nodeEntered", "resumed", "autoResumed", "stopped", "cancelled").contains(record.eventType())) {
+            return;
+        }
+        state.sessions.put(record.debugSessionId(), new DebugSession(
             record.debugSessionId(),
             record.graphId(),
+            record.resourceType(),
+            record.revision(),
             record.graphId(),
             record.nodeId(),
             record.nodeType(),
@@ -288,6 +287,8 @@ public class FlowDebugController {
             string(root, "debugSessionId"),
             string(root, "eventType"),
             string(root, "graphId"),
+            string(root, "resourceType"),
+            revision(root),
             string(root, "nodeId"),
             string(root, "nodeType"),
             string(root, "status"),
@@ -348,14 +349,28 @@ public class FlowDebugController {
         return root != null && root.has(key) && !root.get(key).isJsonNull() ? root.get(key).getAsLong() : 0L;
     }
 
+    private long revision(JsonObject root) {
+        return root != null && root.has("graphRevision") && !root.get("graphRevision").isJsonNull()
+            ? root.get("graphRevision").getAsLong() : -1L;
+    }
+
     private String safe(String value) {
         return value != null ? value : "";
     }
 
-    public record DebugSession(String sessionId, String graphId, String currentGraphId, String currentNodeId, String currentNodeType, String status, String reason, int depth) {
+    private static final class ServerDebugState {
+        private final Map<String, Set<String>> breakpoints = BrowserSafeState.map();
+        private final Map<String, DebugSession> sessions = BrowserSafeState.map();
+        private final List<DebugRecord> records = new ArrayList<>();
+        private volatile boolean enabled;
     }
 
-    public record DebugRecord(long sequence, long timestamp, String debugSessionId, String eventType, String graphId, String nodeId,
+    public record DebugSession(String sessionId, String graphId, String resourceType, long revision, String currentGraphId,
+                               String currentNodeId, String currentNodeType, String status, String reason, int depth) {
+    }
+
+    public record DebugRecord(long sequence, long timestamp, String debugSessionId, String eventType, String graphId,
+                              String resourceType, long revision, String nodeId,
                               String nodeType, String status, String reason, String sourceNodeId, String sourcePin,
                               String targetNodeId, String targetPin, String inputSummary, String outputSummary,
                               String errorText, int executionDepth) {

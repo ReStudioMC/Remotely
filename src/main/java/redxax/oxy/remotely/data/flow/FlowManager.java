@@ -105,6 +105,7 @@ import restudio.resync.flow.protocol.AuthoringTemplateRequest;
 import restudio.resync.flow.protocol.AuthoringTemplateResponse;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceOperationKind;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.protocol.ProjectFolderLayout;
 import restudio.resync.protocol.ReSyncProtocolContract;
@@ -9276,13 +9277,18 @@ public class FlowManager {
     }
 
     public CoreCreationPreparation prepareCoreGraphCreation(String serverId, ReSyncResourceType type) {
-        ServerResourceLocator resource = coreGraphResource(serverId, type, newResourceId());
+        return prepareCoreGraphCreation(serverId, type, newResourceId());
+    }
+
+    public CoreCreationPreparation prepareCoreGraphCreation(String serverId, ReSyncResourceType type, String id) {
+        ServerResourceLocator resource = coreGraphResource(serverId, type, id);
         ServerConnectionToken token = captureServerConnectionToken(serverId);
         CatalogAuthoringPublication publication = resource != null ? activeAuthoringPublication(resource).orElse(null) : null;
         CoreCreationPreparation preparation = new CoreCreationPreparation(resource, token, publication);
         synchronized (coreCreationPreparations) {
             if (resource == null || closed || !isCurrentServerConnection(token) || publication == null
-                || coreCreationPreparations.size() >= CoreGraphDocumentAuthoringAdapter.MAX_PENDING_REQUESTS) {
+                || coreCreationPreparations.size() >= CoreGraphDocumentAuthoringAdapter.MAX_PENDING_REQUESTS
+                || coreCreationPreparations.containsKey(resource)) {
                 preparation.cancelled = true;
             } else coreCreationPreparations.put(resource, preparation);
         }
@@ -15107,13 +15113,8 @@ public class FlowManager {
         ReSyncResourceType type = getGraphType(serverId, flowId);
         if (type != null) {
             hydrateCoreGraphProjection(serverId, type, flowId);
-            if (coreGraphUiProjection.authoritative(serverId, type, flowId)) {
-                ProjectMetadataEdit metadata = editProjectMetadata(serverId);
-                ProjectResource resource = metadata.resource(type.typeId(), flowId);
-                metadata.putResource(type.typeId(), flowId, name,
-                    resource != null ? resource.path() : ReSyncResourceType.defaultFolderFor(type.typeId()),
-                    resource != null ? resource.sortOrder() : metadata.nextResourceSortOrder());
-                saveProjectMetadata(metadata, true);
+            if (coreGraphUiProjection.authoritative(serverId, type, flowId) || coreGraphAuthorityEnabled(serverId)) {
+                renamePresentation(serverId, type, flowId, name);
             } else {
                 flowStore.putName(serverId, type, flowId, name);
             }
@@ -15880,16 +15881,16 @@ public class FlowManager {
         return List.copyOf(references);
     }
 
-    public boolean renameGui(String serverId, String guiId, String newGuiId) {
-        return renamePresentation(serverId, ReSyncResourceType.GUI, guiId, newGuiId);
+    public boolean renameGui(String serverId, String guiId, String name) {
+        return renamePresentation(serverId, ReSyncResourceType.GUI, guiId, name);
     }
 
-    public boolean renameScoreboard(String serverId, String scoreboardId, String newScoreboardId) {
-        return renamePresentation(serverId, ReSyncResourceType.SCOREBOARD, scoreboardId, newScoreboardId);
+    public boolean renameScoreboard(String serverId, String scoreboardId, String name) {
+        return renamePresentation(serverId, ReSyncResourceType.SCOREBOARD, scoreboardId, name);
     }
 
-    public boolean renameTab(String serverId, String tabId, String newTabId) {
-        return renamePresentation(serverId, ReSyncResourceType.TAB, tabId, newTabId);
+    public boolean renameTab(String serverId, String tabId, String name) {
+        return renamePresentation(serverId, ReSyncResourceType.TAB, tabId, name);
     }
 
     public boolean renameCustomContent(String serverId, String contentId, String name) {
@@ -15901,25 +15902,30 @@ public class FlowManager {
     }
 
     private boolean renamePresentation(String serverId, ReSyncResourceType type, String id, String name) {
-        if (name == null || name.isBlank() || name.contains("/") || name.contains("\\") || name.contains("..")
-            || name.chars().anyMatch(Character::isISOControl)) {
-            return false;
+        Async<Void> result = renameResourcePresentation(serverId, type, id, name);
+        return !result.isDone() || result.failure() == null;
+    }
+
+    public Async<Void> renameResourcePresentation(String serverId, ReSyncResourceType type, String id, String name) {
+        if (serverId == null || serverId.isBlank() || type == null || id == null || id.isBlank()) {
+            return Async.failed(new IllegalArgumentException("Select A Resource To Rename"));
         }
-        ProjectMetadataEdit edit = editProjectMetadata(serverId);
-        ProjectResource resource = edit.resource(type.typeId(), id);
-        if (resource == null) {
-            return false;
+        String displayName;
+        try {
+            displayName = ResourceRenameRequest.normalizeDisplayName(Objects.toString(name, ""));
+        } catch (IllegalArgumentException failure) {
+            return Async.failed(new IllegalArgumentException("Enter A Display Name With 1 To 256 Characters", failure));
         }
-        String existing = resource.path();
-        int separator = existing.lastIndexOf('/');
-        String folder = existing.endsWith(".json") ? separator < 0 ? "" : existing.substring(0, separator) : existing;
-        String path = canonicalResourcePath(type, id, folder.isBlank() ? name + ".json" : folder + "/" + name + ".json");
-        if (edit.resources().stream().anyMatch(value -> !resource.key().equals(value.key()) && path.equals(value.path()))) {
-            return false;
+        ServerConnectionToken token = currentServerConnectionToken(serverId);
+        long epoch = connectionAuthorityEpoch(token);
+        if (epoch <= 0L) {
+            return Async.failed(new IllegalStateException("Connect To ReSync To Rename This Resource"));
         }
-        edit.putResource(type.typeId(), id, name, path, resource.sortOrder());
-        saveProjectMetadataSettled(edit, true);
-        return true;
+        ManagedResourceCatalog.Access access = managedResourceDescriptor(serverId, type.typeId()).operation(ManagedResourceCatalog.Operation.RENAME);
+        if (!access.available()) {
+            return Async.failed(new IllegalStateException(access.reason()));
+        }
+        return token.source().renameResourcePresentation(type, id, displayName, () -> connectionAuthorityEpoch(token) == epoch);
     }
 
     public boolean duplicateResource(String serverId, String type, String sourceId, String targetId) {

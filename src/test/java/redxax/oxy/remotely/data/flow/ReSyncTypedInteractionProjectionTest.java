@@ -341,7 +341,10 @@ class ReSyncTypedInteractionProjectionTest {
             CatalogCacheOpaque.of(CanonicalJson.canonicalBytes(Map.of(
                 "kind", "conversion",
                 "source", named("string"),
-                "target", named("number")))));
+                "target", named("number"),
+                "cost", 1,
+                "losslessness", "lossy",
+                "failure", "infallible"))));
         List<CatalogAuthoringPublication.SectionProjection> sections = new ArrayList<>();
         for (CatalogAuthoringPublication.Section section : CatalogAuthoringPublication.Section.values()) {
             sections.add(new CatalogAuthoringPublication.SectionProjection(section, true, true,
@@ -354,8 +357,10 @@ class ReSyncTypedInteractionProjectionTest {
         ReSyncTypedInteractionProjection interaction = ReSyncTypedInteractionProjection.from(
             catalog.active().orElseThrow(), authoring);
 
-        assertTrue(interaction.canConvert(FlowTypeRef.parse("string"), FlowTypeRef.parse("number")));
-        assertFalse(interaction.canConvert(FlowTypeRef.parse("number"), FlowTypeRef.parse("string")));
+        assertEquals(ReSyncTypedInteractionProjection.WireMatch.CONVERTED, interaction.wireMatch(
+            CoreGraphUiProjection.descriptorType("string"), CoreGraphUiProjection.descriptorType("number")));
+        assertEquals(ReSyncTypedInteractionProjection.WireMatch.INCOMPATIBLE, interaction.wireMatch(
+            CoreGraphUiProjection.descriptorType("list<item>"), CoreGraphUiProjection.descriptorType("list<number>")));
     }
 
     private static ReSyncTypedInteractionProjection interactionWithDrops(CatalogCacheKey key, long revision,

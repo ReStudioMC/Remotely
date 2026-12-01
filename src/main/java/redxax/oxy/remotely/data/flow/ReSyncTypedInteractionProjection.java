@@ -16,9 +16,14 @@ import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.type.ConversionGraph;
+import restudio.resync.flow.type.TypeCompatibility;
 import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypeValueCodec;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -34,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 
 public final class ReSyncTypedInteractionProjection {
+    private static final TypeExpr ANY = TypeExpr.named(TypeReference.of("builtin", "any"));
     private final CatalogCacheKey key;
     private final long revision;
     private final Map<ContractRef<NodeId>, ReSyncGenericDescriptorProjection.Projection> descriptors;
@@ -47,7 +53,8 @@ public final class ReSyncTypedInteractionProjection {
     private final Map<DropSemanticKey, DropAuthoring> dropAuthoring;
     private final Palette palette;
     private final Palette worldGenPalette;
-    private final Map<String, List<String>> conversions;
+    private final ConversionGraph conversions;
+    private final Map<WireTypes, WireMatch> wireMatches = BrowserSafeState.map();
 
     private ReSyncTypedInteractionProjection(CatalogCacheKey key,
                                               long revision,
@@ -252,40 +259,41 @@ public final class ReSyncTypedInteractionProjection {
         }
     }
 
-    public boolean canConvert(FlowTypeRef source, FlowTypeRef target) {
-        if (source == null || target == null) {
-            return false;
-        }
-        String sourceType = source.normalizedGenerics().toString();
-        String targetType = target.normalizedGenerics().toString();
-        if (sourceType.equals(targetType)) {
-            return true;
-        }
-        LinkedHashSet<String> visited = new LinkedHashSet<>();
-        ArrayList<String> pending = new ArrayList<>();
-        visited.add(sourceType);
-        pending.add(sourceType);
-        for (int index = 0; index < pending.size() && index < 256; index++) {
-            for (String candidate : conversions.getOrDefault(pending.get(index), List.of())) {
-                if (targetType.equals(candidate)) {
-                    return true;
-                }
-                if (visited.add(candidate)) {
-                    pending.add(candidate);
-                }
-            }
-        }
-        return false;
+    public enum WireMatch {
+        EXACT, DIRECT, ANY, CONVERTED, INCOMPATIBLE
     }
 
-    private static Map<String, List<String>> conversionIndex(CatalogAuthoringPublication publication) {
+    private record WireTypes(TypeExpr source, TypeExpr target) {}
+
+    public WireMatch wireMatch(TypeExpr source, TypeExpr target) {
+        if (source == null || target == null) return WireMatch.INCOMPATIBLE;
+        if (source.equals(target)) return WireMatch.EXACT;
+        if (TypeCompatibility.directlyAssignable(source, target)) {
+            return ANY.equals(source) || ANY.equals(target) ? WireMatch.ANY : WireMatch.DIRECT;
+        }
+        if (conversions.edges().isEmpty()) return WireMatch.INCOMPATIBLE;
+        WireTypes types = new WireTypes(source, target);
+        WireMatch cached = wireMatches.get(types);
+        if (cached != null) return cached;
+        WireMatch match;
+        try {
+            conversions.resolve(source, target);
+            match = WireMatch.CONVERTED;
+        } catch (ConversionGraph.ResolutionException exception) {
+            match = WireMatch.INCOMPATIBLE;
+        }
+        if (wireMatches.size() < 4096) wireMatches.putIfAbsent(types, match);
+        return match;
+    }
+
+    private static ConversionGraph conversionIndex(CatalogAuthoringPublication publication) {
+        ConversionGraph.Builder conversions = ConversionGraph.builder();
         if (publication == null || publication.section(CatalogAuthoringPublication.Section.CONVERSIONS).state()
             == CatalogCacheState.UNAVAILABLE) {
-            return Map.of();
+            return conversions.build();
         }
-        LinkedHashMap<String, LinkedHashSet<String>> values = new LinkedHashMap<>();
         for (CatalogAuthoringPublication.Entry entry : publication.conversions()) {
-            if (entry == null || entry.opaque() || entry.state() == CatalogCacheState.UNAVAILABLE) {
+            if (entry == null || entry.opaque() || entry.state() != CatalogCacheState.ACTIVE) {
                 continue;
             }
             try {
@@ -293,17 +301,19 @@ public final class ReSyncTypedInteractionProjection {
                 if (!(value instanceof JsonValue.JsonObject object)) {
                     continue;
                 }
-                String source = typeExpression(object.value("source").toJava());
-                String target = typeExpression(object.value("target").toJava());
-                if (!source.isBlank() && !target.isBlank()) {
-                    values.computeIfAbsent(source, ignored -> new LinkedHashSet<>()).add(target);
-                }
+                TypeExpr source = TypeValueCodec.INSTANCE.decodeType(object.value("source"));
+                TypeExpr target = TypeValueCodec.INSTANCE.decodeType(object.value("target"));
+                int cost = ((JsonValue.JsonNumber) object.value("cost")).value().intValueExact();
+                String losslessness = ((JsonValue.JsonString) object.value("losslessness")).value();
+                String failure = ((JsonValue.JsonString) object.value("failure")).value();
+                ConversionGraph.FailureBehavior behavior = Arrays.stream(ConversionGraph.FailureBehavior.values())
+                    .filter(candidate -> candidate.wireName().equals(failure)).findFirst().orElseThrow();
+                TypeReference id = TypeReference.of(entry.reference().ownerId(), entry.reference().localId());
+                conversions.add(id, source, target, cost, "lossless".equals(losslessness), behavior.rank());
             } catch (RuntimeException ignored) {
             }
         }
-        LinkedHashMap<String, List<String>> result = new LinkedHashMap<>();
-        values.forEach((source, targets) -> result.put(source, List.copyOf(targets)));
-        return Collections.unmodifiableMap(result);
+        return conversions.build();
     }
 
     private static void traceRejected(CatalogCacheKey key, int inputCount, int descriptorCount, String reason,

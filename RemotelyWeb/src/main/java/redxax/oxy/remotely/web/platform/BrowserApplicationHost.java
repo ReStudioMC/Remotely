@@ -49,10 +49,11 @@ public final class BrowserApplicationHost implements ApplicationHost {
     private final BrowserHostActionHandler hostActionHandler;
     private final BrowserReSyncLuckPermsProvider luckPermsProvider = new BrowserReSyncLuckPermsProvider();
     private final BrowserLaunchSession.Metadata metadata;
-    private final FlowManagerUiAdapter flowManagerUiAdapter = new BrowserFlowManagerUiAdapter();
     private MarketplaceDetailsProvider marketplaceDetailsProvider;
     private RemotelyClient serverScreenClient;
     private BrowserServerScreenHost serverScreenHost;
+    private final FlowManagerUiAdapter flowManagerUiAdapter = new BrowserFlowManagerUiAdapter(
+            server -> serverScreenHost == null ? null : serverScreenHost.worldMapWorkspace(server));
     private HttpTransport httpTransport;
     private BrowserReSyncProvisioningAdapter provisioningAdapter;
     private String reSyncServerContext = "";

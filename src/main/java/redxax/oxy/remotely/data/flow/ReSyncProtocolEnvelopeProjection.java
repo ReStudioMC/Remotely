@@ -5,6 +5,7 @@ import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.protocol.ProtocolBody;
 import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ResourceDocument;
+import restudio.resync.flow.protocol.ResourceRenameRequest;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -54,6 +55,7 @@ public final class ReSyncProtocolEnvelopeProjection {
         capabilities.add(RESOURCE_CAPABILITY);
         capabilities.add(RESOURCE_ACTIVATION_CAPABILITY);
         capabilities.add(RESOURCE_ACTIVATION_REFERENCE);
+        capabilities.add(ResourceRenameRequest.CAPABILITY.canonicalText());
         return Collections.unmodifiableSet(capabilities);
     }
 

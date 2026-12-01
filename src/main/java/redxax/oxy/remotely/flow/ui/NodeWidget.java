@@ -526,14 +526,18 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
 
     private int diagnosticPinBorder(String field) {
         long now = System.currentTimeMillis();
-        if (!hasEditorDiagnostic(field) || now >= diagnosticPulseUntil) {
+        if (!hasEditorDiagnostic(field)) {
             return 0;
+        }
+        int color = ThemeManager.getAccent("danger").getAccentColor() & 0x00FFFFFF;
+        if (now >= diagnosticPulseUntil) {
+            return 0xA0000000 | color;
         }
         long elapsed = DIAGNOSTIC_PULSE_DURATION_MILLIS - Math.max(0L, diagnosticPulseUntil - now);
         double progress = elapsed % DIAGNOSTIC_PULSE_CYCLE_MILLIS / (double) DIAGNOSTIC_PULSE_CYCLE_MILLIS;
         double pulse = 0.5 - 0.5 * Math.cos(progress * Math.PI * 2.0);
         int alpha = Math.clamp((int) Math.round(48 + pulse * 207), 0, 255);
-        return alpha << 24 | ThemeManager.getAccent("danger").getAccentColor() & 0x00FFFFFF;
+        return alpha << 24 | color;
     }
 
     public NodeWidget(int x, int y, FlowNode node, FlowGraph graph, String nodeId) {
@@ -2843,7 +2847,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         return pins;
     }
 
-    private String nodeTitle() {
+    String nodeTitle() {
         return definition != null ? definition.getDisplayName() : "Loading";
     }
 
@@ -5385,22 +5389,24 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     public FlowTypeRef getPinTypeRef(String pinName, boolean isInput) {
+        NodeDefinition.PinDefinition pin = wirePin(pinName, isInput);
+        return pin != null ? pin.getTypeRef() : null;
+    }
+
+    TypeExpr getTypedPinType(String pinName, boolean isInput) {
+        NodeDefinition.PinDefinition pin = wirePin(pinName, isInput);
+        return pin != null ? pin.getTypedType() : null;
+    }
+
+    private NodeDefinition.PinDefinition wirePin(String pinName, boolean isInput) {
         if (isInput) {
-            for (NodeDefinition.PinDefinition input : inputs) {
-                if (pinId(input).equals(pinName)) {
-                    return input.getTypeRef();
-                }
-            }
-        } else {
-            for (NodeDefinition.PinDefinition output : outputs) {
-                if (pinId(output).equals(pinName)) {
-                    return output.getTypeRef();
-                }
-            }
-            for (NodeDefinition.PinDefinition output : visibleOutputs) {
-                if (pinId(output).equals(pinName)) {
-                    return output.getTypeRef();
-                }
+            return findInputDefinition(pinName);
+        }
+        NodeDefinition.PinDefinition output = findOutputDefinition(pinName);
+        if (output != null) return output;
+        for (NodeDefinition.PinDefinition visible : visibleOutputs) {
+            if (pinId(visible).equals(pinName)) {
+                return visible;
             }
         }
         return null;

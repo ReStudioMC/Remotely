@@ -16,6 +16,7 @@ import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
 import restudio.resync.flow.graph.BranchBinding;
 import restudio.resync.flow.graph.BranchCase;
+import restudio.resync.flow.graph.FunctionBinding;
 import restudio.resync.flow.graph.GraphConnection;
 import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
@@ -76,6 +77,65 @@ final class CoreGraphEditorSessionTest {
         ContractRef.of(OWNER, ResourceTypeId.of("command")), "session");
     private static final ServerResourceLocator FUNCTION = new ServerResourceLocator(SERVER,
         ContractRef.of(OWNER, ResourceTypeId.of("function")), "session");
+
+    @Test
+    void extractionKeepsTypedBoundaryWiresAndPinsTheCreatedFunctionRevision() {
+        GraphNode entry = node("entry", 0, 0, OpaqueData.empty());
+        GraphNode middle = node("middle", 30, 0, OpaqueData.empty());
+        GraphNode exit = node("exit", 60, 0, OpaqueData.empty());
+        GraphConnection enter = wire(entry, "output_flow", middle, "flow");
+        GraphConnection leave = wire(middle, "output_flow", exit, "flow");
+        GraphConnection input = wire(entry, "text", middle, "text");
+        GraphConnection output = wire(middle, "result", exit, "result");
+        List<GraphConnection> wires = List.of(enter, leave, input, output);
+        List<GraphNode> nodes = List.of(entry, middle, exit);
+        ServerResourceLocator helper = new ServerResourceLocator(SERVER, FUNCTION.type(), "helper");
+        FunctionBinding dependency = new FunctionBinding(helper, 2L, List.of(), List.of());
+        GraphDocument flow = new GraphDocument(GraphDocument.CURRENT_SCHEMA_VERSION, FLOW, 1L, BINDING, Set.of(),
+            nodes, wires, List.of(dependency), OpaqueData.empty());
+        TypeExpr execution = TypeExpr.named(TypeReference.of("builtin", "execution"));
+        CoreFunctionExtraction plan = new CoreFunctionExtraction(flow, Set.of(middle.instanceId()),
+            (pin, incoming) -> (incoming ? "flow" : "output_flow").equals(pin.pinId().canonicalText()) ? execution : STRING,
+            ignored -> List.of());
+        GraphNode start = new GraphNode(NodeInstanceId.deterministic("extract-entry"),
+            ContractRef.of(OWNER, NodeId.of("function_start")), 1, Map.of());
+        GraphNode end = new GraphNode(NodeInstanceId.deterministic("extract-exit"),
+            ContractRef.of(OWNER, NodeId.of("function_end")), 1, Map.of());
+        FunctionLocator locator = new FunctionLocator(FUNCTION);
+        GraphDocument template = new GraphDocument(FUNCTION, 0L, BINDING, List.of(start, end), List.of());
+        CoreGraphEditorSession session = new CoreGraphEditorSession(new FunctionSourceDocument(
+            new FunctionSignature(locator, new FunctionRevision(0), List.of(), List.of()), template));
+        plan.initialize(session, new CoreFunctionExtraction.Boundary(start.definition(), PinId.of("output_flow")),
+            new CoreFunctionExtraction.Boundary(end.definition(), PinId.of("flow")), Set.of());
+        FunctionSourceDocument extracted = session.functionSourceDocument();
+        assertEquals(helper, extracted.graph().functions().getFirst().function());
+        assertEquals(2L, extracted.graph().functions().getFirst().revision());
+        FunctionParameterId inputId = extracted.signature().inputs().getFirst().id();
+        FunctionParameterId outputId = extracted.signature().outputs().getFirst().id();
+        assertTrue(extracted.graph().connections().stream().anyMatch(wire -> wire.connectionId().equals(input.connectionId())
+            && wire.source().equals(new GraphEndpoint(start.instanceId(), PinId.of("function-output-" + inputId)))
+            && wire.target().equals(input.target())));
+        GraphDocument rebound = new GraphDocument(flow.schemaVersion(), FLOW, 2L, NEXT_BINDING, Set.of(), nodes, wires,
+            List.of(new FunctionBinding(helper, 3L, List.of(), List.of())), OpaqueData.empty());
+        assertTrue(plan.matches(rebound));
+        GraphDocument committed = new GraphDocument(extracted.graph().schemaVersion(), FUNCTION, 4L, NEXT_BINDING, Set.of(),
+            extracted.graph().nodes(), extracted.graph().connections(), extracted.graph().functions(), OpaqueData.empty());
+        FunctionSourceDocument created = new FunctionSourceDocument(new FunctionSignature(locator, new FunctionRevision(4),
+            extracted.signature().inputs(), extracted.signature().outputs()), committed);
+        GraphNode call = node("generated-call", 30, 0, OpaqueData.empty());
+        GraphDocument replacement = plan.replace(rebound, call, Set.of(), created);
+        FunctionBinding createdBinding = replacement.functions().stream()
+            .filter(binding -> binding.function().equals(FUNCTION)).findFirst().orElseThrow();
+        assertEquals(4L, createdBinding.revision());
+        assertEquals(inputId, createdBinding.inputs().getFirst().parameterId());
+        assertTrue(replacement.connections().contains(new GraphConnection(output.connectionId(),
+            new GraphEndpoint(call.instanceId(), PinId.of("function-output-" + outputId)), output.target())));
+    }
+
+    private static GraphConnection wire(GraphNode source, String output, GraphNode target, String input) {
+        return new GraphConnection(ConnectionId.deterministic(source.instanceId() + output + target.instanceId() + input),
+            new GraphEndpoint(source.instanceId(), PinId.of(output)), new GraphEndpoint(target.instanceId(), PinId.of(input)));
+    }
 
     @Test
     void publicationChecksFollowPermissionReplacementAndRejectChangedAuthority() {

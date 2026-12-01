@@ -7,9 +7,17 @@ import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import restudio.rebase.capability.CapabilityPrincipal;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.platform.jvm.JvmHttpClients;
+import restudio.rebase.platform.jvm.JvmHttpTransport;
+import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
+import restudio.rebase.ui.worldmap.CapabilityTerrain;
+import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapScreen;
+import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.worldmap.HostedWorldMapSource;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -17,11 +25,17 @@ import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
 import restudio.rescreen.util.Notification;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 
 public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
+    private static final JvmHttpTransport WORLD_MAP_HTTP = new JvmHttpTransport(
+            JvmHttpClients.shared(HttpClient.Redirect.NEVER, Duration.ofSeconds(10)));
+
     private final Map<String, ArrayDeque<Notification>> pendingWorldSaveNotifications = new HashMap<>();
 
     @Override
@@ -88,16 +102,51 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
     @Override
     public boolean openWorldMap(FlowManager manager, ApplicationHost host, String serverId, ClientServerView server,
                                String worldName, Object parent) {
-        String actualServerId = ReSyncServerIdentity.from(serverId, server).serverId();
-        Instance instance = (Instance) manager.findInstanceByServerId(actualServerId, server);
-        if (instance == null) {
+        var identity = ReSyncServerIdentity.from(serverId, server);
+        String id = identity.serverId();
+        String type = identity.backendType();
+        if ((server == null || server.identifier == null || server.identifier.isBlank())
+                && id.startsWith("RESTUDIO_") && (type.isEmpty() || DesktopReSyncLocalInstances.hostedType(type))) {
+            id = id.substring("RESTUDIO_".length());
+            type = "RESTUDIO";
+        }
+        if (id.isBlank()) return false;
+        Instance instance = DesktopReSyncLocalInstances.findWorldMap(id, type);
+        boolean hosted = DesktopReSyncLocalInstances.hostedType(type)
+                || instance != null && !DesktopReSyncLocalInstances.hostedId(instance).isBlank()
+                || instance == null && type.isEmpty();
+        if (instance == null && !hosted) {
             host.notify("World Map Unavailable", "Instance Unavailable", ReSyncNotificationLevel.ERROR);
             return true;
         }
+        Object target = instance != null ? instance : server != null ? server : id;
+        String hostedId = hosted ? id : "";
         Screen parentScreen = parent instanceof Screen screen ? screen : host.getCurrentScreen();
-        WorldMapScreen mapScreen = PlayerManagementScreen.worldMap(parentScreen, instance, worldName, manager, actualServerId);
-        host.setScreen(mapScreen);
+        WorldMapScreen map = PlayerManagementScreen.worldMap(parentScreen, target, worldName, manager, id,
+                (selected, world, live) -> worldMapSource(selected, world, live, hostedId));
+        host.setScreen(map);
         return true;
+    }
+
+    @Override
+    public WorldMapSource worldMapSource(Object server, String worldName, WorldMapDataProvider live) {
+        String hostedId = "";
+        if (server instanceof Instance instance) {
+            hostedId = DesktopReSyncLocalInstances.hostedId(instance);
+        } else if (server instanceof ClientServerView view && DesktopReSyncLocalInstances.hostedType(view.backendType)) {
+            hostedId = ReSyncServerIdentity.from("", view).serverId();
+        }
+        return worldMapSource(server, worldName, live, hostedId);
+    }
+
+    private WorldMapSource worldMapSource(Object target, String worldName, WorldMapDataProvider live, String hostedId) {
+        if (hostedId.isBlank()) return new WorldMapSource(target, live);
+        ReStudio studio = ReStudio.getInstance();
+        ReStudio.ApiSession session = studio.apiSession();
+        if (session == null) return new WorldMapSource(target, live);
+        var hosted = new HostedWorldMapSource(WORLD_MAP_HTTP, URI.create(session.endpoint()), () -> studio.apiAuthorization(session),
+                new CapabilityPrincipal(session.userId()), hostedId, () -> session.equals(studio.apiSession()));
+        return new WorldMapSource(target, live, () -> 0, new CapabilityTerrain(hosted, worldName));
     }
 
     @Override

@@ -23,6 +23,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -72,6 +73,19 @@ class ReSyncConnectionManagerProfileResolutionTest {
         if (asyncPool != null) {
             asyncPool.shutdownNow();
         }
+    }
+
+    @Test
+    void hostedWorldMapUsesCanonicalIdentityAcrossSameNameInstances() {
+        var local = new Instance("Shared Name", "26.2", "/unused-local");
+        var other = new Instance("Shared Name", "26.2", "/unused-other");
+        other.setBackendConfig(new BackendConfig("RESTUDIO", Map.of("identifier", "other-hosted")));
+        var exact = new Instance("Different Name", "26.2", "/unused-exact");
+        exact.setBackendConfig(new BackendConfig("RESTUDIO", Map.of("identifier", "requested-hosted")));
+
+        assertNull(DesktopReSyncLocalInstances.findWorldMap(List.of(local, other), "requested-hosted", "RESTUDIO"));
+        assertNull(DesktopReSyncLocalInstances.findWorldMap(List.of(local), local.getInstanceId(), "RESTUDIO"));
+        assertSame(exact, DesktopReSyncLocalInstances.findWorldMap(List.of(local, other, exact), "requested-hosted", "RESTUDIO"));
     }
 
     @Test

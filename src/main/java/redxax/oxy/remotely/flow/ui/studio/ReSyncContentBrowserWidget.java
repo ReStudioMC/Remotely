@@ -3066,73 +3066,45 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     private void renameSelected() {
         BrowserSelection selection = browserSelection();
         if (!canRename(selection)) return;
-        selectedFolder = selection.folders().isEmpty() ? null : selection.folders().getFirst();
-        selectedResource = selection.resources().isEmpty() ? null : selection.resources().getFirst();
-        selectedProjectRoot = false;
-        PopupWidget.Builder builder = new PopupWidget.Builder(selectedFolder != null ? "Rename Folder" : "Rename " + resourceTypeName(selectedResource.getType())).setResizable(false);
+        ReSyncProjectMetadata.FolderEntry folder = selection.folders().isEmpty() ? null : selection.folders().getFirst();
+        ReSyncProjectMetadata.ResourceEntry resource = selection.resources().isEmpty() ? null : selection.resources().getFirst();
+        FlowManager manager = FlowManager.getInstance();
+        if (manager == null) return;
+        String serverId = screen.studioServerId();
+        PopupWidget.Builder builder = new PopupWidget.Builder(folder != null ? "Rename Folder" : "Rename " + resourceTypeName(resource.getType())).setResizable(false);
         TextInputWidget idInput = new TextInputWidget.Builder()
-            .text(selectedFolder != null ? selectedFolder.getName() : selectedResource.getDisplayName())
-            .placeholder(selectedFolder != null ? "Folder Name" : resourceTypeName(selectedResource.getType()) + " Name")
+            .text(folder != null ? folder.getName() : resource.getDisplayName())
+            .placeholder(folder != null ? "Folder Name" : resourceTypeName(resource.getType()) + " Name")
             .size(220, 22)
             .build();
         builder.addRow("Name", idInput);
 
         PopupWidget[] popupRef = new PopupWidget[1];
+        boolean[] pending = {false};
         Runnable save = () -> {
-                String value = idInput.getText() != null ? idInput.getText().trim() : "";
-                if (selectedFolder != null) {
-                    if (value.isBlank()) {
-                        new Notification("Folder Unavailable", "Use A Valid Name And Try Again", Notification.Type.ERROR);
-                        return;
-                    }
-                } else if (!ReSyncResourceCreator.validName(value)) {
-                    new Notification("Content Name Invalid", "Use A Valid Name And Try Again", Notification.Type.ERROR);
-                    return;
-                }
-                if (renameSelectedTo(value)) {
-                    if (popupRef[0] != null) {
+            if (pending[0]) return;
+            String value = idInput.getText() != null ? idInput.getText().trim() : "";
+            if (folder != null) {
+                if (renameSelectedFolder(manager, folder, value)) popupRef[0].hide();
+                return;
+            }
+            pending[0] = true;
+            manager.renameResourcePresentation(serverId, ReSyncResourceType.byTypeId(resource.getType()), resource.getId(), value)
+                .whenComplete((saved, failure) -> ScreenManager.getInstance().execute(() -> {
+                    pending[0] = false;
+                    if (failure == null) {
                         popupRef[0].hide();
+                    } else if (failure instanceof ReSyncFlowClient.RenameAwaitingRecovery) {
+                        new Notification("Rename Pending", failure.getMessage(), Notification.Type.WARN);
+                    } else {
+                        new Notification("Rename Failed", Objects.toString(failure.getMessage(), "Resource Rename Could Not Be Confirmed"), Notification.Type.ERROR);
                     }
-                }
-            };
+                }));
+        };
         builder.addTitleAction("Save", save, PopupWidget.TitleActionRole.PRIMARY);
         popupRef[0] = builder.build();
         screen.addDrawableChild(popupRef[0]);
         popupRef[0].show();
-    }
-
-    private boolean renameSelectedTo(String name) {
-        FlowManager manager = FlowManager.getInstance();
-        if (manager == null) {
-            return false;
-        }
-        if (selectedFolder != null) {
-            return renameSelectedFolder(manager, name);
-        }
-        if (selectedResource == null || !ReSyncResourceCreator.validName(name)) {
-            return false;
-        }
-        String type = selectedResource.getType();
-        String id = selectedResource.getId();
-        String folder = resourceFolderPath(selectedResource.getPath(), id);
-        String path = canonicalResourcePath(folder, name);
-        FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
-        FlowManager.ProjectResource entry = metadata.resource(type, id);
-        if (entry == null) {
-            return false;
-        }
-        if (metadata.resources().stream().anyMatch(resource -> !resource.key().equals(entry.key()) && path.equals(resource.path()))) {
-            new Notification("Rename Failed", "Choose Another Name Or A Different Folder", Notification.Type.ERROR);
-            return false;
-        }
-        metadata.putResource(type, id, name, path, entry.sortOrder());
-        manager.saveProjectMetadataSettled(metadata, false).thenAccept(saved -> {
-            if (saved) {
-                rebuild();
-                screen.refreshStudioResourcePanel();
-            }
-        });
-        return true;
     }
 
     private List<ReSyncProjectMetadata.ResourceEntry> selectedDeleteResources(BrowserSelection selection) {
@@ -3705,15 +3677,15 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         return command.toJson();
     }
 
-    private boolean renameSelectedFolder(FlowManager manager, String newName) {
+    private boolean renameSelectedFolder(FlowManager manager, ReSyncProjectMetadata.FolderEntry folder, String newName) {
         String name = newName == null ? "" : newName.trim();
         if (name.isBlank() || name.contains("/") || name.contains("\\")) {
             new Notification("Folder Unavailable", "Use A Valid Name And Try Again", Notification.Type.ERROR);
             return false;
         }
         FlowManager.ProjectMetadataEdit metadata = manager.editProjectMetadata(screen.studioServerId());
-        String oldPath = selectedFolder.getPath();
-        String parent = selectedFolder.getParentPath();
+        String oldPath = folder.getPath();
+        String parent = folder.getParentPath();
         String newPath = parent.isBlank() ? name : parent + "/" + name;
         if (!oldPath.equals(newPath) && metadata.folder(newPath) != null) {
             new Notification("Folder Unavailable", "Choose Another Folder Name", Notification.Type.ERROR);

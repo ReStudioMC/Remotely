@@ -1,8 +1,5 @@
 package redxax.oxy.remotely.flow.ui;
 
-import redxax.oxy.remotely.flow.ui.studio.ReSyncResourceCreator;
-
-import redxax.oxy.remotely.util.BrowserSafeState;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -14,6 +11,7 @@ import redxax.oxy.remotely.data.flow.ManagedResourceCatalog;
 import redxax.oxy.remotely.data.flow.ManagedResourceEditorModel;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
+import redxax.oxy.remotely.data.flow.ReSyncResourceRevisionReconciler;
 import redxax.oxy.remotely.data.flow.ReSyncValueTypeCatalog;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncResourceCreator;
@@ -23,6 +21,7 @@ import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
 import redxax.oxy.remotely.flow.ui.studio.StudioSaveProvider;
 import redxax.oxy.remotely.flow.ui.studio.StudioSelectorView;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -42,7 +41,12 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
+import restudio.resync.flow.cache.GraphResourceState;
+import restudio.resync.flow.graph.ScheduleFlowEntry;
 import restudio.resync.flow.identity.ServerId;
+import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ResourceActivationState;
+import restudio.resync.flow.protocol.ResourceLoadRequest;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -66,6 +70,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private static final int HEADER_HEIGHT = 36;
     private static final int NAVIGATION_WIDTH = 258;
     private static final int CONTROL_WIDTH = 150;
+    private static final String SCHEDULE_TARGET_STATUS = "scheduleTargetStatus";
 
     private final Screen parent;
     private final String serverId;
@@ -101,6 +106,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private String navigationFilter = "";
     private boolean contentBrowserHidden;
     private MountableButtonWidget validationRow;
+    private AnimatedButton openScheduleFlow;
     private DropDownWidget<String> targetIdInput;
     private AnimatedButton valueTypeBrowse;
     private ItemSelectorWidget valueTypeSelector;
@@ -108,6 +114,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private AnimatedWidget addAction;
     private AnimatedWidget deleteAction;
     private Setting validationSetting;
+    private volatile ScheduleTarget scheduleTarget;
+    private ScheduleTargetReport scheduleTargetReport;
+    private boolean scheduleTargetPending;
     private PendingCreation pendingCreation;
     private ReSyncResourceCreator.Result completedCreation;
     private SaveAcknowledgement saveAcknowledgement;
@@ -271,6 +280,10 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         deleteAction = null;
         validationRow = null;
         validationSetting = null;
+        openScheduleFlow = null;
+        scheduleTarget = null;
+        scheduleTargetPending = false;
+        scheduleTargetReport = null;
         definitionGroups.clear();
         definitionEntries.clear();
         mountedFormType = null;
@@ -557,6 +570,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         targetIdInput = null;
         validationRow = null;
         validationSetting = null;
+        openScheduleFlow = null;
         mountedFormType = type;
         mountedFormCreating = creating;
         mountedFormHasDocument = document != null;
@@ -585,6 +599,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             }
             case AutomationDefinitionDraft.SCHEDULE -> {
                 addSection("When It Fires", List.of("targetId"));
+                addScheduleTargetStatus(fieldRows.get("targetId").setting());
                 addSection("Timing", List.of("timingMode", "duration", "unit", "initialDelay", "dateTime",
                     "timeZone", "cron"));
                 addSection("If A Run Is Already Active", List.of("overlapPolicy", "existingTaskPolicy"));
@@ -616,6 +631,21 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         addRow(validationSetting, "validation", 30, validationRow);
         validationSetting.fitContentHeight();
         workspace.addWidget(validationSetting);
+    }
+
+    private void addScheduleTargetStatus(Setting section) {
+        MountableButtonWidget.Builder status = new MountableButtonWidget.Builder("Schedule Event Required");
+        if (parent instanceof StudioScreen studio) {
+            openScheduleFlow = new AnimatedButton.Builder().label("Open Target Flow").size(116, 18)
+                .onClick(() -> studio.openWorkspaceResource("flow", raw("targetId"))).build();
+            ReSyncStudioPanelState.disableEntrance(openScheduleFlow);
+            status.addWidget(openScheduleFlow);
+        }
+        MountableButtonWidget widget = status.build();
+        widget.setHeight(30);
+        ReSyncStudioPanelState.disableEntrance(widget);
+        addRow(section, SCHEDULE_TARGET_STATUS, 30, widget);
+        fieldRows.put(SCHEDULE_TARGET_STATUS, new FieldRow(section, SCHEDULE_TARGET_STATUS, widget));
     }
 
     private void addSection(String title, List<String> fields) {
@@ -876,7 +906,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
 
     private void updateActionState() {
         Validation validation = validateCurrent();
+        syncScheduleTarget(validation);
         boolean busy = savePending || creationPending || deletePending;
+        updateScheduleTargetStatus(busy);
         formControls.forEach(control -> control.setActive(!busy));
         if (addAction != null) {
             addAction.setActive(!busy && !creating);
@@ -913,6 +945,138 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             validationRow.setHiddenText("");
         }
         workspace.updateWidgetPositions();
+    }
+
+    private void syncScheduleTarget(Validation validation) {
+        AutomationDefinitionDraft.Target target = validation.valid() ? validation.prepared().target() : null;
+        FlowManager manager = FlowManager.getInstance();
+        ScheduleTarget selected = null;
+        if (!creating && targetsFlow(target) && ScheduleFlowEntry.required(currentId()) && manager != null) {
+            FlowManager.ServerConnectionToken connection = manager.currentServerConnectionToken(serverId);
+            if (manager.isCurrentServerConnection(connection)) {
+                selected = new ScheduleTarget(manager, connection, target.locator(ServerId.parseCanonicalText(serverId)), currentId());
+            }
+        }
+        if (!Objects.equals(scheduleTarget, selected)) {
+            scheduleTarget = selected;
+            scheduleTargetReport = null;
+            scheduleTargetPending = false;
+            checkScheduleTarget(true);
+        }
+    }
+
+    private void checkScheduleTarget(boolean load) {
+        ScheduleTarget selected = scheduleTarget;
+        AsyncTaskWorker currentWorker = worker;
+        if (selected == null || currentWorker == null || scheduleTargetPending) {
+            return;
+        }
+        ScheduleTargetReport previous = scheduleTargetReport;
+        scheduleTargetPending = true;
+        try {
+            currentWorker.execute(() -> {
+                try {
+                    if (scheduleTarget != selected || !selected.manager().isCurrentServerConnection(selected.connection())) {
+                        publishScheduleTarget(selected, new ScheduleTargetReport(null, ScheduleTargetState.UNAVAILABLE));
+                        return;
+                    }
+                    ReSyncFlowClient client = selected.connection().source();
+                    ScheduleTargetReport current = readScheduleTarget(selected, previous);
+                    if (current.head() != null || !load) {
+                        publishScheduleTarget(selected, current);
+                        return;
+                    }
+                    client.requestCoreResource(new ResourceLoadRequest(selected.flow()), () -> scheduleTarget == selected
+                        && selected.manager().isCurrentServerConnection(selected.connection()))
+                        .whenComplete((response, error) -> {
+                            if (error != null) {
+                                publishScheduleTarget(selected, current);
+                                return;
+                            }
+                            ScreenManager.getInstance().execute(() -> {
+                                if (!disposed && scheduleTarget == selected) {
+                                    scheduleTargetPending = false;
+                                    checkScheduleTarget(false);
+                                }
+                            });
+                        });
+                } catch (RuntimeException ignored) {
+                    publishScheduleTarget(selected, new ScheduleTargetReport(null, ScheduleTargetState.UNAVAILABLE));
+                }
+            });
+        } catch (RuntimeException ignored) {
+            publishScheduleTarget(selected, new ScheduleTargetReport(null, ScheduleTargetState.UNAVAILABLE));
+        }
+    }
+
+    private static ScheduleTargetReport readScheduleTarget(ScheduleTarget selected, ScheduleTargetReport previous) {
+        var revisions = selected.connection().source().resourceRevisionReconciler();
+        var head = revisions.graphHead(selected.flow()).orElse(null);
+        GraphResourceState state = revisions.graphState(selected.flow()).orElse(null);
+        if (head == null || head.deleted() || state == null || state.graphDocument() == null
+            || head.revision() != state.revision() || !head.mutationId().equals(state.mutationId())
+            || !head.payloadHash().equals(state.protocolHash())) {
+            return new ScheduleTargetReport(head, ScheduleTargetState.UNAVAILABLE);
+        }
+        if (previous != null && head.equals(previous.head()) && previous.state() != ScheduleTargetState.UNAVAILABLE) {
+            return previous;
+        }
+        if (ScheduleFlowEntry.find(state.graphDocument(), selected.scheduleId()).isEmpty()) {
+            return new ScheduleTargetReport(head, ScheduleTargetState.MISSING_EVENT);
+        }
+        return new ScheduleTargetReport(head, state.activationState() == ResourceActivationState.ACTIVE
+            ? ScheduleTargetState.READY : ScheduleTargetState.DISABLED);
+    }
+
+    private void publishScheduleTarget(ScheduleTarget selected, ScheduleTargetReport report) {
+        ScreenManager.getInstance().execute(() -> {
+            if (disposed || scheduleTarget != selected) {
+                return;
+            }
+            scheduleTargetPending = false;
+            if (!Objects.equals(scheduleTargetReport, report)) {
+                scheduleTargetReport = report;
+                updateActionState();
+            }
+        });
+    }
+
+    private void updateScheduleTargetStatus(boolean busy) {
+        FieldRow row = fieldRows.get(SCHEDULE_TARGET_STATUS);
+        if (row == null) return;
+        MountableButtonWidget status = row.widget();
+        ScheduleTargetReport report = scheduleTargetReport;
+        boolean visible = creating ? "flow".equals(raw("targetType")) && !raw("targetId").isBlank()
+            : scheduleTarget != null && (report == null || report.state() != ScheduleTargetState.READY);
+        setFieldVisible(SCHEDULE_TARGET_STATUS, visible);
+        row.setting().fitContentHeight();
+        boolean canOpen = visible && !creating && report != null && openScheduleFlow != null;
+        if (openScheduleFlow != null) {
+            openScheduleFlow.setVisible(canOpen);
+            openScheduleFlow.setActive(!busy);
+        }
+        status.setActive(canOpen && !busy);
+        if (!visible) return;
+        if (creating) {
+            status.setName("Schedule Event Required");
+            status.setDescription("After Creating, Add A Schedule Event To The Target Flow And Select This Schedule");
+        } else if (report == null) {
+            status.setName("Checking Target Flow");
+            status.setDescription("Looking For A Schedule Event That Selects This Schedule");
+        } else if (report.state() == ScheduleTargetState.MISSING_EVENT) {
+            status.setName("Schedule Event Required");
+            status.setDescription("Add A Schedule Event And Select This Schedule");
+        } else if (report.state() == ScheduleTargetState.DISABLED) {
+            status.setName("Target Flow Is Disabled");
+            status.setDescription("Enable The Target Flow Before Starting This Schedule");
+        } else {
+            status.setName("Target Flow Could Not Be Checked");
+            status.setDescription("Open The Target Flow To Check Its Schedule Event");
+        }
+    }
+
+    private static boolean targetsFlow(AutomationDefinitionDraft.Target target) {
+        return target != null && "flow".equals(target.type().id().value());
     }
 
     private void setValidationVisible(boolean visible) {
@@ -1662,6 +1826,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         }
         lastRefreshAt = System.currentTimeMillis();
         requestDefinitionData();
+        checkScheduleTarget(false);
         long generation = refreshGate.request();
         if (generation == 0L) {
             return;
@@ -2357,7 +2522,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             case "defaultDuration" -> "How long the timer runs when Start does not pass a duration.";
             case "defaultUnit" -> "Unit for the default duration and tick interval.";
             case "tickInterval" -> "Optional heartbeat. Zero means no tick events.";
-            case "targetId" -> "Choose the Function, Flow, or Command this schedule runs. Create that resource once and reuse it from any schedule.";
+            case "targetId" -> "Choose the Function, Flow, or Command to run. A Flow needs a Schedule Event for this Schedule.";
             case "timingMode" -> "Choose when this schedule should fire.";
             case "duration" -> "How long to wait, or how often a repeating schedule runs.";
             case "unit" -> "Unit for the wait or repeat interval.";
@@ -2562,5 +2727,19 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         private boolean valid() {
             return prepared != null;
         }
+    }
+
+    private record ScheduleTarget(FlowManager manager, FlowManager.ServerConnectionToken connection,
+                                  ServerResourceLocator flow, String scheduleId) {
+    }
+
+    private record ScheduleTargetReport(ReSyncResourceRevisionReconciler.GraphHead head, ScheduleTargetState state) {
+    }
+
+    private enum ScheduleTargetState {
+        READY,
+        MISSING_EVENT,
+        DISABLED,
+        UNAVAILABLE
     }
 }

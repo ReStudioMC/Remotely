@@ -918,6 +918,7 @@ public class ReSyncFlowClient {
     private final Set<UUID> aggregatePrimaryResponses = BrowserSafeState.set();
     private final Set<UUID> aggregatePrimarySettlements = BrowserSafeState.set();
     private final Map<UUID, PendingAggregateCreateReplay> pendingAggregateCreateReplays = BrowserSafeState.map();
+    private final Set<RenameMetadataRead> pendingRenameMetadataReads = BrowserSafeState.set();
     private volatile int mutationReservationGeneration = -1;
     private volatile RecoveryAdmission mutationRecoveryAdmission;
 
@@ -1960,6 +1961,63 @@ public class ReSyncFlowClient {
             && catalogAuthorityAllowsTypedDescriptorResolution(catalogAuthority)
             && (!mutation || catalogAuthorityAllowsTypedMutation(catalogAuthority))
             && supportsGenericResource(type, operation, mutation);
+    }
+
+    public static final class RenameAwaitingRecovery extends IllegalStateException {
+        private RenameAwaitingRecovery(Throwable cause) {
+            super("Reconnect To Check The Original Rename", cause);
+        }
+    }
+
+    Async<Void> renameResourcePresentation(ReSyncResourceType type, String id, String name, BooleanSupplier current) {
+        ServerResourceLocator resource = resourceLocator(type, id);
+        if (resource == null || type == ReSyncResourceType.PROJECT_METADATA || !current.getAsBoolean()
+            || !resourceOperationAvailable(type, ResourceOperationKind.RENAME)) {
+            return Async.failed(new IllegalStateException("Resource Rename Is Unavailable In This Session"));
+        }
+        if (pendingResourceRename(resource)) {
+            return Async.failed(new RenameAwaitingRecovery(null));
+        }
+        long epoch = authorityEpochForTypedEnvelope();
+        long revision = renameRevision(resource, type, epoch);
+        Async<Long> baseline = revision > 0L ? Async.completed(revision)
+            : requestResource(new ResourceLoadRequest(resource), current).thenApply(loaded ->
+                loaded.deleted() ? 0L : renameRevision(resource, type, epoch));
+        return baseline.thenCompose(expected -> {
+            if (expected <= 0L) {
+                return Async.failed(new IllegalStateException("The Resource Is Unavailable In The Current Revision"));
+            }
+            UUID mutationId = UUID.randomUUID();
+            return requestResource(new ResourceRenameRequest(resource, expected, name, mutationId), current).<Void>thenApply(response -> {
+                if (response.kind() == ProtocolEnvelope.Kind.CONFLICT) {
+                    requestProjectMetadata(serverId);
+                    String message = response.revision() > 0L
+                        ? "The Resource Changed To Revision " + response.revision() + ". Review Its Current Name And Try Again"
+                        : "The Resource Is No Longer Available";
+                    throw new IllegalStateException(message);
+                }
+                if (response.kind() != ProtocolEnvelope.Kind.ACK || response.deleted() || !mutationId.equals(response.mutationId())) {
+                    throw new IllegalStateException("The Resource Rename Could Not Be Confirmed");
+                }
+                return null;
+            }).exceptionallyCompose(failure -> storedMutationIntents.containsKey(mutationId)
+                ? Async.failed(new RenameAwaitingRecovery(failure))
+                : Async.failed(failure));
+        });
+    }
+
+    private long renameRevision(ServerResourceLocator resource, ReSyncResourceType type, long epoch) {
+        if (type.isGraph()) {
+            ReSyncResourceRevisionReconciler.GraphHead head = resourceRevisionReconciler.graphHead(resource).orElse(null);
+            return head != null && head.authorityEpoch() == epoch && !head.deleted() ? head.revision() : 0L;
+        }
+        ReSyncResourceRevisionReconciler.Stamp head = resourceRevisionReconciler.stamp(serverId, type.typeId(), resource.id());
+        return head != null && head.authorityEpoch() == epoch && !head.deleted() ? head.revision() : 0L;
+    }
+
+    private boolean pendingResourceRename(ServerResourceLocator resource) {
+        return storedMutationIntents.values().stream().anyMatch(mutation ->
+            mutation.operation() == ResourceOperationKind.RENAME && resource.equals(mutation.resource()));
     }
 
     public Async<ProtocolEnvelope<Map<String, Object>>> requestResource(ResourceOperation operation, BooleanSupplier admission) {
@@ -4409,8 +4467,22 @@ public class ReSyncFlowClient {
         if (retained != null && acceptedStoredMutationResponse(retained, envelope, generation)) return;
         PendingCoreGraphRequest core = retained == null ? null : retainedCoreRequest(retained.requestId());
         PendingTypedResourceRequest typed = retained == null ? null : retainedTypedRequest(retained.requestId());
+        if (retained != null && retained.operation() == ResourceOperationKind.RENAME) {
+            if (core != null) {
+                pendingCoreGraphRequests.remove(core.requestId(), core);
+                coreRequestRecoveries.remove(core.requestId());
+                retainedCoreTransportMutations.remove(core.requestId(), core);
+            }
+            if (typed != null) {
+                retainedTypedTransportMutations.remove(typed.requestId(), typed);
+                abandonTypedResourceRequest(typed);
+            }
+            cancelPendingSend(retained.requestId().toString());
+            settleStoredMutationResponse(retained, envelope, generation, core, typed, false);
+            return;
+        }
         handleDecodedProtocolEnvelope(envelope, generation);
-        if (retained != null) settleStoredMutationResponse(retained, envelope, generation, core, typed);
+        if (retained != null) settleStoredMutationResponse(retained, envelope, generation, core, typed, false);
     }
 
     private void handleDecodedProtocolEnvelope(ProtocolEnvelope<Map<String, Object>> envelope, int generation) {
@@ -4984,7 +5056,7 @@ public class ReSyncFlowClient {
         }
         ReSyncCatalogPublicationCache.RetainedMutation retained = matchingStoredMutationResponse(envelope, replay.generation);
         if (retained != null) {
-            settleStoredMutationResponse(retained, envelope, replay.generation, replay.core, replay.typed);
+            settleStoredMutationResponse(retained, envelope, replay.generation, replay.core, replay.typed, false);
             if (pendingAggregateCreateReplays.get(envelope.requestId()) == replay) {
                 scheduleAggregateCreateReplay(envelope.requestId(), "aggregate_outcome_pending");
             }
@@ -12301,11 +12373,16 @@ public class ReSyncFlowClient {
         if (manager == null || !manager.isCurrentServerConnection(token)) {
             return;
         }
-        if (!acceptLegacyReadAuthorityEpoch(event.authorityEpoch())) {
-            return;
-        }
         ReSyncResourceType type = ReSyncResourceType.byTypeId(event.type());
         if (!isProtocolResourceType(type) || event.resourceId().isBlank()) {
+            return;
+        }
+        if (!type.isGraph() && object.has("revision") && object.has("mutationId") && object.has("deleted")
+            && !legacyReadCompatibilityAllowed()) {
+            handleStampedResourceInvalidation(object, event, type, deleted, generation);
+            return;
+        }
+        if (!acceptLegacyReadAuthorityEpoch(event.authorityEpoch())) {
             return;
         }
         if (object.has("invalidation") && object.get("invalidation").getAsBoolean() || !legacyReadCompatibilityAllowed()) {
@@ -12336,6 +12413,31 @@ public class ReSyncFlowClient {
             recordResourceRevision(type, event.resourceId(), revision);
             executeCurrentServerUi(manager, token, () -> manager.refreshStudioWorkspace(serverId, true));
         } catch (RuntimeException exception) {
+            requestResource(type, event.resourceId(), false);
+        }
+    }
+
+    private void handleStampedResourceInvalidation(JsonObject object, ResourceEvent event, ReSyncResourceType type,
+                                                  boolean deleted, int generation) {
+        long epoch = authorityEpochForTypedEnvelope();
+        if (!typedResourceDocumentFenceCurrent(generation, epoch)
+            || event.authorityEpoch() != epoch
+            || deleted != FlowJson.bool(object, "deleted", !deleted)
+            || type == ReSyncResourceType.PROJECT_METADATA && !serverId.equals(event.resourceId())) return;
+        long revision;
+        UUID mutationId;
+        try {
+            revision = Long.parseLong(FlowJson.string(object, "revision", ""));
+            mutationId = UUID.fromString(FlowJson.string(object, "mutationId", ""));
+        } catch (IllegalArgumentException failure) {
+            return;
+        }
+        ReSyncResourceRevisionReconciler.Stamp head = resourceRevisionReconciler.stamp(serverId, type.typeId(), event.resourceId());
+        if (revision < 1L || head != null && head.authorityEpoch() == epoch && head.revision() >= revision) return;
+        collaboration.applyResourceChange(new ReSyncCollaborationClient.ResourceChange(event.type(), event.resourceId(),
+            event.authorSessionId(), event.author(), event.changedAt(), deleted));
+        ReSyncCatalogPublicationCache.RetainedMutation ownRename = storedMutationIntents.get(mutationId);
+        if (ownRename == null || ownRename.operation() != ResourceOperationKind.RENAME) {
             requestResource(type, event.resourceId(), false);
         }
     }
@@ -17401,7 +17503,7 @@ public class ReSyncFlowClient {
     static boolean resourceMutationOperation(ResourceOperationKind operation) {
         return operation == ResourceOperationKind.CREATE || operation == ResourceOperationKind.SAVE
             || operation == ResourceOperationKind.DELETE || operation == ResourceOperationKind.ACTIVATE
-            || operation == ResourceOperationKind.DUPLICATE;
+            || operation == ResourceOperationKind.DUPLICATE || operation == ResourceOperationKind.RENAME;
     }
 
     private static String normalizeOptionalText(String value) {
@@ -18132,6 +18234,11 @@ public class ReSyncFlowClient {
             copied.add(ReSyncProtocolContract.RESOURCE_CREATE_PRESENTATION_CAPABILITY);
             capabilities = Set.copyOf(copied);
         }
+        if (kind == ResourceOperationKind.RENAME) {
+            LinkedHashSet<ContractRef<CapabilityId>> renamed = new LinkedHashSet<>(capabilities);
+            renamed.add(ResourceRenameRequest.CAPABILITY);
+            capabilities = Set.copyOf(renamed);
+        }
         return capabilities;
     }
 
@@ -18619,17 +18726,25 @@ public class ReSyncFlowClient {
                                     Map<String, Object> serverContext, String clockInstant, String zoneId, long timeoutMillis,
                                     Consumer<JsonObject> callback) {
         if (shutdownRequested) return;
-        requestFunctionTest(graphId, null, name, inputs, expectedOutputs, serverContext, clockInstant, zoneId, timeoutMillis, callback);
+        requestFunctionTest(graphId, null, null, name, inputs, expectedOutputs, serverContext, clockInstant, zoneId, timeoutMillis, callback);
     }
 
     public void requestFunctionTest(FlowGraph graph, String name, Map<String, Object> inputs, Map<String, Object> expectedOutputs,
                                     Map<String, Object> serverContext, String clockInstant, String zoneId, long timeoutMillis,
                                     Consumer<JsonObject> callback) {
         if (shutdownRequested) return;
-        requestFunctionTest(graph != null ? graph.getId() : "", graph, name, inputs, expectedOutputs, serverContext, clockInstant, zoneId, timeoutMillis, callback);
+        requestFunctionTest(graph != null ? graph.getId() : "", graph, null, name, inputs, expectedOutputs, serverContext, clockInstant, zoneId, timeoutMillis, callback);
     }
 
-    private void requestFunctionTest(String graphId, FlowGraph graph, String name, Map<String, Object> inputs, Map<String, Object> expectedOutputs,
+    public void requestFunctionTest(FunctionSourceDocument source, String name, Map<String, Object> inputs,
+                                    Map<String, Object> expectedOutputs, Map<String, Object> serverContext,
+                                    String clockInstant, String zoneId, long timeoutMillis, Consumer<JsonObject> callback) {
+        requestFunctionTest(source.graph().resource().id(), null, source, name, inputs, expectedOutputs,
+            serverContext, clockInstant, zoneId, timeoutMillis, callback);
+    }
+
+    private void requestFunctionTest(String graphId, FlowGraph graph, FunctionSourceDocument source,
+                                     String name, Map<String, Object> inputs, Map<String, Object> expectedOutputs,
                                      Map<String, Object> serverContext, String clockInstant, String zoneId, long timeoutMillis,
                                      Consumer<JsonObject> callback) {
         if (graphId == null || graphId.isBlank() || callback == null) {
@@ -18650,9 +18765,14 @@ public class ReSyncFlowClient {
         }
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("requestId", requestId);
+        request.put("invocationId", UUID.randomUUID().toString());
         request.put("graphId", graphId);
         if (graph != null) {
             request.put("graph", JsonTreeParser.parse(FlowSerializer.serialize(graph)));
+        }
+        if (source != null) {
+            request.put("sourceRevision", Long.toString(source.graph().revision()));
+            request.put("sourceChecksum", source.checksum().canonicalText());
         }
         request.put("name", name != null && !name.isBlank() ? name : "Fixture");
         request.put("inputs", inputs != null ? inputs : Map.of());
@@ -18665,7 +18785,10 @@ public class ReSyncFlowClient {
         ByteBuffer buffer = ByteBuffer.allocate(1 + jsonBytes.length);
         buffer.put(ReSyncProtocolContract.FLOW_PACKET_FUNCTION_TEST_REQUEST);
         buffer.put(jsonBytes);
-        sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID));
+        if (!sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID))) {
+            settleFunctionTest(requestId, callback, errorResult("FUNCTION_TEST_DELIVERY_FAILED", "Function test could not be sent"));
+            return;
+        }
         heartbeatScheduler.schedule(() -> {
             Consumer<JsonObject> pending = functionTestCallbacks.get(requestId);
             if (pending != null) {
@@ -20124,6 +20247,14 @@ public class ReSyncFlowClient {
         if (genericResourceContractVersion == null || (mutation && !hasDurableEnvelopeAuthority(protocol))) {
             return false;
         }
+        if (operation == ResourceOperationKind.RENAME) {
+            JsonObject contract = protocol.has("genericResourceContract") && protocol.get("genericResourceContract").isJsonObject()
+                ? protocol.getAsJsonObject("genericResourceContract") : null;
+            String capability = ResourceRenameRequest.CAPABILITY.id().value();
+            if (!hasCapability(protocol, capability) && (contract == null || !hasCapability(contract, capability))) {
+                return false;
+            }
+        }
         String advertised = switch (operation) {
             case LIST -> "list";
             case QUERY -> "query";
@@ -20133,6 +20264,7 @@ public class ReSyncFlowClient {
             case DELETE -> "delete";
             case ACTIVATE -> "activate";
             case DUPLICATE -> "duplicate";
+            case RENAME -> "rename";
             default -> "";
         };
         return !advertised.isBlank() && hasResourceOperation(protocol, mutation, advertised);
@@ -20704,6 +20836,8 @@ public class ReSyncFlowClient {
         if (envelope.kind() != ProtocolEnvelope.Kind.ACK
             || envelope.status() != ProtocolEnvelope.Status.OK && envelope.status() != ProtocolEnvelope.Status.ACCEPTED
             || !retained.mutationId().equals(envelope.mutationId())
+            || retained.operation() == ResourceOperationKind.RENAME
+                && (envelope.deleted() || !envelope.capabilities().contains(ResourceRenameRequest.CAPABILITY))
             || envelope.revision() <= (retained.operation() == ResourceOperationKind.DUPLICATE ? 0L : retained.expectedRevision())) return null;
         if (envelope.body() instanceof ProtocolBody.ResourceCreateResponse response) {
             return original.body() instanceof ProtocolBody.ResourceRequest request
@@ -20749,7 +20883,7 @@ public class ReSyncFlowClient {
 
     private void settleStoredMutationResponse(ReSyncCatalogPublicationCache.RetainedMutation retained,
         ProtocolEnvelope<Map<String, Object>> envelope, int generation, PendingCoreGraphRequest core,
-        PendingTypedResourceRequest typed) {
+        PendingTypedResourceRequest typed, boolean renameMetadataReconciled) {
         if (matchingStoredMutationResponse(envelope, generation) == null
             || acceptedStoredMutationResponse(retained, envelope, generation)
             || coreSaveSessionSettlementRecoveries.containsKey(retained.mutationId())) return;
@@ -20771,10 +20905,29 @@ public class ReSyncFlowClient {
             if (!aggregatePresentationMatches(type, retained.resource().id(), metadata, response.result().presentation())
                 || !reconcileStoredDocument(aggregatePrimaryEnvelope(envelope, metadata), metadata, generation)) return;
         }
+        boolean rename = retained.operation() == ResourceOperationKind.RENAME;
         if (document != null && !reconcileStoredDocument(envelope.body() instanceof ProtocolBody.ResourceCreateResponse
             ? aggregatePrimaryEnvelope(envelope, document) : envelope, document, generation,
                 envelope.kind() == ProtocolEnvelope.Kind.ACK ? typed : null,
-                envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DUPLICATE)) return;
+                rename || envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DUPLICATE)) {
+            if (rename && (core != null || typed != null)) retryStoredMutation(retained, generation, 0);
+            return;
+        }
+        if (rename && envelope.kind() == ProtocolEnvelope.Kind.ACK && !renameMetadataReconciled
+            && !renameMetadataCurrent(retained.mutationId(), envelope.authorityEpoch())) {
+            RenameMetadataRead read = new RenameMetadataRead(retained.mutationId(), generation);
+            if (pendingRenameMetadataReads.add(read)) {
+                reconcileRenameMetadata(generation, envelope.authorityEpoch()).whenComplete((ignored, failure) -> {
+                    pendingRenameMetadataReads.remove(read);
+                    if (failure == null) {
+                        settleStoredMutationResponse(retained, envelope, generation, core, typed, true);
+                    } else if (core != null || typed != null) {
+                        retryStoredMutation(retained, generation, 0);
+                    }
+                });
+            }
+            return;
+        }
         if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.ACTIVATE
             && !completeStoredActivation(retained, document, generation)) return;
         if (envelope.kind() == ProtocolEnvelope.Kind.ACK && retained.operation() == ResourceOperationKind.DELETE
@@ -21644,6 +21797,29 @@ public class ReSyncFlowClient {
         return call.result;
     }
 
+    private record RenameMetadataRead(UUID mutationId, int generation) {
+    }
+
+    private boolean renameMetadataCurrent(UUID mutationId, long epoch) {
+        ReSyncResourceRevisionReconciler.Stamp metadata = resourceRevisionReconciler.stamp(serverId,
+            ReSyncResourceType.PROJECT_METADATA.typeId(), serverId);
+        return metadata != null && metadata.authorityEpoch() == epoch && !metadata.deleted()
+            && mutationId.toString().equals(metadata.mutationId());
+    }
+
+    private Async<Void> reconcileRenameMetadata(int generation, long epoch) {
+        ServerResourceLocator metadata = resourceLocator(ReSyncResourceType.PROJECT_METADATA, serverId);
+        return loadStoredMutationHead(metadata, generation, epoch).thenAccept(response -> {
+            if (!typedResourceDocumentFenceCurrent(generation, epoch) || !currentMutationClient()
+                || response.authorityEpoch() != epoch
+                || !(response.body() instanceof ProtocolBody.ResourceDocumentResponse result)
+                || result.document().deleted() || !metadata.equals(result.document().resource())
+                || !reconcileStoredDocument(response, castResourceDocument(result.document()), generation)) {
+                throw new IllegalStateException("The Renamed Resource's Project Metadata Is Awaiting Refresh");
+            }
+        });
+    }
+
     private Async<Void> reconcileStoredMutationHead(ReSyncCatalogPublicationCache.RetainedMutation retained,
         EncodedRequest original, ProtocolBody.ControlResponse receipt, int generation, long epoch) {
         long revision;
@@ -21674,7 +21850,7 @@ public class ReSyncFlowClient {
             if (!retained.resource().equals(document.resource()) || document.revision() < revision
                 || document.revision() == revision && (!retained.mutationId().equals(document.mutationId())
                     || !hash.equals(document.payloadHash().canonicalText()) || deleted != document.deleted())
-                || !reconcileStoredDocument(response, document, generation)) {
+                || !reconcileStoredDocument(response, document, generation, null, retained.operation() == ResourceOperationKind.RENAME)) {
                 return Async.<Void>failed(new IllegalStateException("Resource Recovery Head Did Not Match Its Receipt"));
             }
             if (retained.operation() == ResourceOperationKind.ACTIVATE
@@ -21688,6 +21864,10 @@ public class ReSyncFlowClient {
             }
             if (!settleRetainedTypedSave(retained, document, generation, epoch).accepted()) {
                 return Async.<Void>failed(new IllegalStateException("Resource Save Is Awaiting Draft Reconciliation"));
+            }
+            if (retained.operation() == ResourceOperationKind.RENAME) {
+                return renameMetadataCurrent(retained.mutationId(), epoch)
+                    ? Async.completed(null) : reconcileRenameMetadata(generation, epoch);
             }
             if (original != null && original.envelope().body() instanceof ProtocolBody.ResourceRequest request
                 && request.operation() instanceof ResourceCreateRequest<?> create && create.presentation() != null) {

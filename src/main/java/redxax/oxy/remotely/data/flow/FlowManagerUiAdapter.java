@@ -3,6 +3,8 @@ package redxax.oxy.remotely.data.flow;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
 import redxax.oxy.remotely.host.ApplicationHost;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
+import restudio.rebase.ui.worldmap.WorldMapDataProvider;
+import restudio.rebase.ui.worldmap.WorldMapSource;
 import restudio.rescreen.ui.core.Screen;
 
 public interface FlowManagerUiAdapter {
@@ -25,6 +27,10 @@ public interface FlowManagerUiAdapter {
     default boolean openWorldMap(FlowManager manager, ApplicationHost host, String serverId, ClientServerView server,
                                  String worldName, Object parent) {
         return false;
+    }
+
+    default WorldMapSource worldMapSource(Object server, String worldName, WorldMapDataProvider live) {
+        return new WorldMapSource(server, live);
     }
 
     default void onWorldAuditSnapshot(ApplicationHost host, String serverId, Object data) {

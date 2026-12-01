@@ -22,6 +22,49 @@ public final class DesktopReSyncLocalInstances {
     private DesktopReSyncLocalInstances() {
     }
 
+    static Instance findWorldMap(String id, String backendType) {
+        try {
+            return findWorldMap(instances(), id, backendType);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    static Instance findWorldMap(List<Instance> instances, String id, String backendType) {
+        if (id.isBlank()) return null;
+        Instance match = null;
+        for (Instance instance : instances) {
+            if (instance == null) continue;
+            var config = instance.getBackendConfig();
+            String type = config == null ? "" : config.type;
+            String hostedId = hostedId(instance);
+            boolean hosted = hostedType(type);
+            if (!backendType.isBlank() && !(hosted && hostedType(backendType)) && !backendType.equalsIgnoreCase(type)) continue;
+            if (!(hosted ? id.equals(hostedId) : id.equals(instance.getInstanceId()))) continue;
+            if (match != null && match != instance) return null;
+            match = instance;
+        }
+        return match;
+    }
+
+    static String hostedId(Instance instance) {
+        var config = instance.getBackendConfig();
+        if (config == null || !hostedType(config.type) || config.credentials == null) return "";
+        String id = config.credentials.get("identifier");
+        return id == null ? "" : id;
+    }
+
+    static boolean hostedType(String type) {
+        return "RESTUDIO".equalsIgnoreCase(type) || "REACTOR".equalsIgnoreCase(type);
+    }
+
+    private static List<Instance> instances() {
+        InstanceManager manager = Rebase.get().getInstanceManager();
+        List<Instance> result = new ArrayList<>(manager.getLocalInstances());
+        for (var host : manager.getRemoteHosts()) result.addAll(manager.getRemoteInstances(host));
+        return result;
+    }
+
     public static void install() {
         ReSyncLocalInstances.access = new ReSyncLocalInstances.Access() {
             @Override
@@ -55,11 +98,7 @@ public final class DesktopReSyncLocalInstances {
                     return null;
                 }
                 try {
-                    InstanceManager instanceManager = Rebase.get().getInstanceManager();
-                    List<Instance> instances = new ArrayList<>(instanceManager.getLocalInstances());
-                    for (var host : instanceManager.getRemoteHosts()) {
-                        instances.addAll(instanceManager.getRemoteInstances(host));
-                    }
+                    List<Instance> instances = instances();
                     for (Instance instance : instances) {
                         if (instance == null) {
                             continue;
