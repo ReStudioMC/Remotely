@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.data.playerdata.sources;
 
 import restudio.rebase.minecraft.player.PlayerData;
+import restudio.rebase.minecraft.player.PlayerDataParser;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import redxax.oxy.remotely.util.AsyncTools;

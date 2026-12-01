@@ -6,6 +6,7 @@ import redxax.oxy.remotely.util.AsyncTools;
 
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import restudio.rebase.minecraft.player.PlayerData;
+import restudio.rebase.minecraft.player.PlayerDataParser;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import restudio.rebase.api.RebaseAPI;
@@ -18,7 +19,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
@@ -29,10 +29,12 @@ public class WorldPlayerDataSource implements PlayerDataSource {
 
     private final Instance instance;
     private final RebaseAPI api;
+    private final int priority;
 
-    public WorldPlayerDataSource(Instance instance, RebaseAPI api) {
+    public WorldPlayerDataSource(Instance instance, RebaseAPI api, int priority) {
         this.instance = instance;
         this.api = api;
+        this.priority = priority;
     }
 
     @Override
@@ -42,7 +44,7 @@ public class WorldPlayerDataSource implements PlayerDataSource {
 
     @Override
     public int getPriority() {
-        return 40;
+        return priority;
     }
 
     @Override
@@ -66,35 +68,16 @@ public class WorldPlayerDataSource implements PlayerDataSource {
         List<Path> statsPaths = MinecraftWorldPaths.statsDirs(worldRoot).stream().map(dir -> dir.resolve(uuid + ".json")).toList();
         return loadFirstPlayerData(playerDataPaths, 0).thenCompose(data -> {
             if (data == null) return Async.completed(null);
-            return readFirstText(statsPaths).thenApply(statsJson -> {
-                if (data == null) return null;
-                if (statsJson != null && !statsJson.isBlank()) {
-                    Map<String, Object> stats = PlayerDataParser.parseStats(statsJson);
-                    return new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(),
-                            data.experienceProgress(), data.totalExperience(), data.location(), data.gameMode(),
-                            data.flying(), data.fallFlying(), data.inventory(), data.armor(), data.offhand(),
-                            data.enderChest(), data.effects(), data.attributes(), stats,
-                            PlayerDataParser.flattenStats(stats), data.lastModified(), data.onlineOnly(), data.selectedSlot(), data.absorption());
-                }
-                return data;
-            });
+            return readFirstText(statsPaths).thenApply(stats -> PlayerDataParser.withStatistics(data, PlayerDataParser.parseStats(stats), System.currentTimeMillis()));
         });
     }
 
     private Async<PlayerData> loadFirstPlayerData(List<Path> paths, int index) {
         if (index >= paths.size()) return Async.completed(null);
-        return readBytes(paths.get(index)).thenCompose(raw -> {
+        return readBytes(paths.get(index)).exceptionally(failure -> null).thenCompose(raw -> {
             if (raw == null || raw.length == 0) return loadFirstPlayerData(paths, index + 1);
             return PlayerDataParser.parsePlayerData(raw).thenCompose(data -> data != null ? Async.completed(data) : loadFirstPlayerData(paths, index + 1));
         });
-    }
-
-    private Async<byte[]> readFirstBytes(List<Path> paths) {
-        Async<byte[]> result = Async.completed(null);
-        for (Path path : paths) {
-            result = result.thenCompose(raw -> raw != null && raw.length > 0 ? Async.completed(raw) : readBytes(path));
-        }
-        return result;
     }
 
     private Async<String> readFirstText(List<Path> paths) {
@@ -141,6 +124,7 @@ public class WorldPlayerDataSource implements PlayerDataSource {
                 for (int attempt = 0; attempt < 3; attempt++) {
                     long modified = Files.getLastModifiedTime(path).toMillis();
                     long size = Files.size(path);
+                    if (size > PlayerDataParser.MAX_SAVED_BYTES) return null;
                     byte[] data = Files.readAllBytes(path);
                     if (modified == Files.getLastModifiedTime(path).toMillis() && size == Files.size(path)) return data;
                 }
