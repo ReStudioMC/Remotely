@@ -49,10 +49,11 @@ public final class DesktopServerClientSettingsProvider implements ServerClientSe
             instance.setHidden(!instance.isHidden());
             instance.save();
             refreshSettings();
-        }, () -> AsyncTools.run(TaskSchedulers.current(), () -> {
+        }, () -> AsyncTools.supply(TaskSchedulers.current(), () -> {
             try {
-                QuickServerSyncManager.stopAndSyncBack(instance);
-                manager.removeInstance(instance);
+                if (!QuickServerSyncManager.deleteToTrash(instance, manager)) return instance.getName();
+                String recovery = instance.isImported() ? "Server Files Remain At " + instance.getPath() : "Recover Server Files From Trash";
+                return instance.getName() + "\nWorld Sync Was Skipped. " + recovery;
             } catch (IOException exception) {
                 throw new IllegalStateException(exception);
             }

@@ -32,7 +32,7 @@ public interface ServerClientSettingsProvider {
         return List.of();
     }
 
-    record QuickServer(String name, String version, boolean hidden, Runnable toggleVisibility, Supplier<Async<Void>> delete) {
+    record QuickServer(String name, String version, boolean hidden, Runnable toggleVisibility, Supplier<Async<String>> delete) {
     }
 
     record HiddenServer(String name, String location, String version, Runnable show) {

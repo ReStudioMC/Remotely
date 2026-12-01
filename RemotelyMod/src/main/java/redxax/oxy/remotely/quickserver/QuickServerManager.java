@@ -20,6 +20,8 @@ import redxax.oxy.remotely.servers.QuickServerSyncManager;
 import redxax.oxy.remotely.servers.ReProxyManager;
 import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import restudio.rebase.Rebase;
+import restudio.rebase.backend.FileSystemProvider;
+import restudio.rebase.backend.impl.LocalHostFileSystem;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceFactory;
 import restudio.rebase.instance.InstanceManager;
@@ -34,7 +36,6 @@ import restudio.rebase.resource.provider.OnlineResource;
 import restudio.rebase.resource.provider.OnlineResourceVersion;
 import restudio.rebase.util.RebaseLogger;
 import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.util.FileUtils;
 import restudio.rescreen.util.Notification;
 
 import java.io.ByteArrayOutputStream;
@@ -48,13 +49,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -401,7 +404,7 @@ public final class QuickServerManager {
             return existing;
         }
         Path instancePath = QUICK_SERVERS_DIR.resolve(sanitizePathName(world.worldName()) + "-" + world.worldId()).normalize();
-        Files.createDirectories(instancePath);
+        QuickServerSyncManager.await(LocalHostFileSystem.device().createDirectory(instancePath));
         Instance instance = new Instance(world.worldName() + " | Quick Server", resolveGameVersion(), instancePath.toString());
         instance.setServer(true);
         instance.setHidden(true);
@@ -789,8 +792,7 @@ public final class QuickServerManager {
     private static void backupSourceWorld(WorldContext world, Instance instance) throws IOException {
         saveCurrentWorld();
         String stamp = Instant.now().toString().replace(':', '-').replace('.', '-');
-        Path backup = Path.of(instance.getPath()).resolve("source-backups").resolve(stamp);
-        QuickServerSyncManager.syncWorld(world.worldPath(), backup);
+        QuickServerSyncManager.syncToServer(world.worldPath(), instance, Path.of("source-backups", stamp));
     }
 
     private static long newestWorldModifiedMillis(Path root) {
@@ -818,49 +820,58 @@ public final class QuickServerManager {
         change(notification, "Syncing Mods", instance.getName(), Notification.Type.INFO, null, true);
         Path gameDir = resolveSourceGameDir(instance);
         Path source = gameDir.resolve("mods");
-        if (!Files.isDirectory(source)) {
-            return;
-        }
-        Path target = Path.of(instance.getPath()).resolve("mods");
-        Files.createDirectories(target);
-        Map<String, ModEntry> previous = readModManifest(instance);
+        LocalHostFileSystem.Observation sourceDirectory = LocalHostFileSystem.device().inspect(source);
+        if (!sourceDirectory.exists()) return;
+        if (!sourceDirectory.directory()) throw new IOException("The Selected Mods Folder Changed");
+        Path root = Path.of(instance.getPath());
+        Path target = root.resolve("mods");
+        FileSystemProvider files = QuickServerSyncManager.files(instance);
+        Runnable current = files.captureFileView();
+        QuickServerSyncManager.await(files.createDirectory(target));
+        Map<String, ModEntry> previous = readModManifest(files, root);
         Map<String, ModEntry> next = new HashMap<>();
+        Map<Path, LocalHostFileSystem.Observation> uploads = new LinkedHashMap<>();
         int skipped = 0;
         List<Path> mods;
         try (var stream = Files.list(source)) {
             mods = stream.filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")).toList();
         }
-        Map<Path, ModMirrorDecision> decisions = resolveModMirrorDecisions(mods);
+        Map<Path, ModSelection> decisions = resolveModMirrorDecisions(mods);
         for (Path mod : mods) {
-            ModMirrorDecision decision = decisions.get(mod.toAbsolutePath().normalize());
-            if (decision == null || !decision.serverCompatible()) {
+            ModSelection selected = decisions.get(mod.toAbsolutePath().normalize());
+            if (selected == null) continue;
+            if (!selected.decision().serverCompatible()) {
                 skipped++;
                 continue;
             }
-            ModEntry entry = ModEntry.from(mod);
+            ModCandidate candidate = selected.candidate();
+            ModEntry entry = new ModEntry(candidate.stamp().bytes(), candidate.stamp().modified(), candidate.hash());
             next.put(mod.getFileName().toString(), entry);
             ModEntry old = previous.get(mod.getFileName().toString());
             Path targetFile = target.resolve(mod.getFileName().toString());
-            if (!entry.equals(old) || !Files.exists(targetFile)) {
-                Files.copy(mod, targetFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+            if (!entry.equals(old) || !QuickServerSyncManager.await(files.exists(targetFile))) {
+                uploads.put(candidate.path(), candidate.stamp());
             }
         }
-        try (var stream = Files.list(target)) {
-            for (Path mod : stream.filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")).toList()) {
-                if (!next.containsKey(mod.getFileName().toString())) {
-                    Files.deleteIfExists(mod);
-                }
+        if (!sourceDirectory.equals(LocalHostFileSystem.device().inspect(source))) throw new IOException("The Selected Mods Folder Changed");
+        QuickServerSyncManager.publishBatch(source, uploads, files, target, current::run);
+        if (!sourceDirectory.equals(LocalHostFileSystem.device().inspect(source))) throw new IOException("The Selected Mods Folder Changed");
+        for (FileSystemProvider.FileEntry entry : QuickServerSyncManager.await(files.ls(target))) {
+            Path mod = entry.path;
+            String name = mod.getFileName().toString();
+            if (!entry.isDirectory && name.toLowerCase(Locale.ROOT).endsWith(".jar") && !next.containsKey(name)) {
+                QuickServerSyncManager.deleteEntry(files, mod, current::run);
             }
         }
-        writeModManifest(instance, next);
+        writeModManifest(files, root, next);
         instance.getSettings().setProperty(LAST_MOD_SYNC_KEY, Instant.now().toString());
         if (skipped > 0) {
             change(notification, "Syncing Mods", "Skipped " + skipped + " Unsafe Mods", Notification.Type.INFO, null, true);
         }
     }
 
-    private static Map<Path, ModMirrorDecision> resolveModMirrorDecisions(List<Path> mods) {
-        Map<Path, ModMirrorDecision> decisions = new HashMap<>();
+    private static Map<Path, ModSelection> resolveModMirrorDecisions(List<Path> mods) throws IOException {
+        Map<Path, ModSelection> decisions = new HashMap<>();
         if (mods.isEmpty()) {
             return decisions;
         }
@@ -870,25 +881,42 @@ public final class QuickServerManager {
         }
         populateResourceMetadata(candidates);
         for (ModCandidate candidate : candidates) {
-            decisions.put(candidate.path(), resolveModMirrorDecision(candidate));
+            ModMirrorDecision decision = resolveModMirrorDecision(candidate);
+            requireModStamp(candidate.path(), candidate.stamp());
+            decisions.put(candidate.path(), new ModSelection(candidate, decision));
         }
         return decisions;
     }
 
-    private static List<ModCandidate> collectModCandidates(List<Path> mods) {
+    private static List<ModCandidate> collectModCandidates(List<Path> mods) throws IOException {
         List<ModCandidate> candidates = new ArrayList<>();
+        LocalHostFileSystem device = LocalHostFileSystem.device();
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-1");
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IOException("Quick Server Mod Checks Are Unavailable", unavailable);
+        }
         for (Path mod : mods) {
-            try {
-                Path normalized = mod.toAbsolutePath().normalize();
-                String fileName = normalized.getFileName().toString();
-                String hash = FileUtils.calculateSHA1(normalized);
-                long fingerprint = calculateCurseForgeFingerprint(normalized);
-                candidates.add(new ModCandidate(normalized, fileName, hash, fingerprint));
-            } catch (IOException e) {
-                RebaseLogger.log("Could not hash quick server mod " + mod.getFileName() + ": " + e.getMessage());
+            Path normalized = mod.toAbsolutePath().normalize();
+            LocalHostFileSystem.Observation stamp = device.inspect(normalized);
+            if (stamp.directory()) continue;
+            if (!stamp.regular()) throw new IOException("Quick Server Mod Is Not A Regular File: " + mod.getFileName());
+            String fileName = normalized.getFileName().toString();
+            byte[] bytes;
+            try (InputStream input = device.openBytes(normalized, stamp.bytes())) {
+                bytes = input.readAllBytes();
             }
+            String hash = HexFormat.of().formatHex(digest.digest(bytes));
+            long fingerprint = calculateCurseForgeFingerprint(bytes);
+            requireModStamp(normalized, stamp);
+            candidates.add(new ModCandidate(normalized, fileName, hash, fingerprint, stamp));
         }
         return candidates;
+    }
+
+    private static void requireModStamp(Path path, LocalHostFileSystem.Observation expected) throws IOException {
+        if (!expected.equals(LocalHostFileSystem.device().inspect(path))) throw new IOException("The Selected Mod Changed While Checking Compatibility: " + path.getFileName());
     }
 
     private static void populateResourceMetadata(List<ModCandidate> candidates) {
@@ -1185,11 +1213,9 @@ public final class QuickServerManager {
         return current;
     }
 
-    private static long calculateCurseForgeFingerprint(Path path) throws IOException {
-        byte[] source = Files.readAllBytes(path);
-        byte[] data = new byte[source.length];
+    private static long calculateCurseForgeFingerprint(byte[] data) {
         int length = 0;
-        for (byte value : source) {
+        for (byte value : data) {
             int unsigned = value & 0xff;
             if (unsigned != 9 && unsigned != 10 && unsigned != 13 && unsigned != 32) {
                 data[length++] = value;
@@ -1251,13 +1277,15 @@ public final class QuickServerManager {
                 continue;
             }
             change(notification, "Syncing " + displayDirectory(directory), instance.getName(), Notification.Type.INFO, null, true);
-            QuickServerSyncManager.syncWorld(source, Path.of(instance.getPath()).resolve(directory));
+            QuickServerSyncManager.syncToServer(source, instance, Path.of(directory));
             next.add(directory);
             synced++;
         }
         for (String directory : previous) {
             if (!next.contains(directory) && SUPPORT_SYNC_DIRS.contains(directory)) {
-                deleteDirectory(Path.of(instance.getPath()).resolve(directory));
+                Path target = Path.of(instance.getPath()).resolve(directory);
+                FileSystemProvider files = QuickServerSyncManager.files(instance);
+                if (QuickServerSyncManager.await(files.exists(target))) QuickServerSyncManager.await(files.delete(List.of(target)));
             }
         }
         instance.getSettings().setProperty(SUPPORT_SYNC_DIRS_KEY, String.join(",", next));
@@ -1278,17 +1306,6 @@ public final class QuickServerManager {
             }
         }
         return result;
-    }
-
-    private static void deleteDirectory(Path directory) throws IOException {
-        if (!Files.exists(directory)) {
-            return;
-        }
-        try (var stream = Files.walk(directory)) {
-            for (Path path : stream.sorted((a, b) -> b.getNameCount() - a.getNameCount()).toList()) {
-                Files.deleteIfExists(path);
-            }
-        }
     }
 
     private static Path resolveSourceGameDir(Instance instance) {
@@ -1905,23 +1922,26 @@ public final class QuickServerManager {
         properties.setProperty("instanceId", instance.getInstanceId());
         properties.setProperty("instancePath", instance.getPath());
         properties.setProperty("worldId", world.worldId());
-        try (var output = Files.newOutputStream(world.worldPath().resolve(METADATA_FILE))) {
+        try (var output = new ByteArrayOutputStream()) {
             properties.store(output, "Remotely Quick Server");
+            Path file = world.worldPath().resolve(METADATA_FILE);
+            FileSystemProvider files = QuickServerSyncManager.files(file);
+            QuickServerSyncManager.await(files.writeAtomic(file, output.toString(StandardCharsets.ISO_8859_1)));
         } catch (IOException ignored) {
         }
     }
 
-    private static Map<String, ModEntry> readModManifest(Instance instance) {
-        Path file = Path.of(instance.getPath()).resolve(MOD_MANIFEST_FILE);
-        if (!Files.isRegularFile(file)) {
-            return new HashMap<>();
-        }
+    private static Map<String, ModEntry> readModManifest(FileSystemProvider files, Path root) throws IOException {
+        Path file = root.resolve(MOD_MANIFEST_FILE);
+        if (!QuickServerSyncManager.await(files.exists(file))) return new HashMap<>();
+        String text = QuickServerSyncManager.await(files.read(file));
         try {
-            JsonObject root = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+            JsonObject saved = JsonParser.parseString(text).getAsJsonObject();
             Map<String, ModEntry> manifest = new HashMap<>();
-            for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
+            for (Map.Entry<String, JsonElement> entry : saved.entrySet()) {
                 JsonObject value = entry.getValue().getAsJsonObject();
-                manifest.put(entry.getKey(), new ModEntry(value.get("size").getAsLong(), value.get("modified").getAsLong()));
+                String hash = value.has("sha1") ? value.get("sha1").getAsString() : null;
+                manifest.put(entry.getKey(), new ModEntry(value.get("size").getAsLong(), value.get("modified").getAsLong(), hash));
             }
             return manifest;
         } catch (Exception ignored) {
@@ -1929,15 +1949,16 @@ public final class QuickServerManager {
         }
     }
 
-    private static void writeModManifest(Instance instance, Map<String, ModEntry> manifest) throws IOException {
-        JsonObject root = new JsonObject();
+    private static void writeModManifest(FileSystemProvider files, Path root, Map<String, ModEntry> manifest) throws IOException {
+        JsonObject saved = new JsonObject();
         for (Map.Entry<String, ModEntry> entry : manifest.entrySet()) {
             JsonObject value = new JsonObject();
             value.addProperty("size", entry.getValue().size());
             value.addProperty("modified", entry.getValue().modified());
-            root.add(entry.getKey(), value);
+            value.addProperty("sha1", entry.getValue().hash());
+            saved.add(entry.getKey(), value);
         }
-        Files.writeString(Path.of(instance.getPath()).resolve(MOD_MANIFEST_FILE), GSON.toJson(root));
+        QuickServerSyncManager.await(files.writeAtomic(root.resolve(MOD_MANIFEST_FILE), GSON.toJson(saved)));
     }
 
     private static Instance resolveInstance(String instanceId) {
@@ -2185,14 +2206,11 @@ public final class QuickServerManager {
     private record SourceRuntime(String versionId, ModLoader loader, String loaderVersion, Path instancePath, Path gameDir) {
     }
 
-    private record ModEntry(long size, long modified) {
-        private static ModEntry from(Path file) throws IOException {
-            return new ModEntry(Files.size(file), Files.getLastModifiedTime(file).toMillis());
-        }
-    }
+    private record ModEntry(long size, long modified, String hash) { }
 
-    private record ModCandidate(Path path, String fileName, String hash, long fingerprint) {
-    }
+    private record ModCandidate(Path path, String fileName, String hash, long fingerprint, LocalHostFileSystem.Observation stamp) { }
+
+    private record ModSelection(ModCandidate candidate, ModMirrorDecision decision) { }
 
     private record ModMirrorDecision(boolean serverCompatible, boolean known, String source) {
         private static ModMirrorDecision server(String source) {

@@ -259,7 +259,7 @@ public class ServerClientSettingsController {
             .autoSlideOut(false)
             .build();
         server.delete().get()
-            .whenComplete((unused, throwable) -> ScreenManager.getInstance().execute(() -> {
+            .whenComplete((description, throwable) -> ScreenManager.getInstance().execute(() -> {
                 if (throwable != null) {
                     Throwable error = throwable.getCause() != null ? throwable.getCause() : throwable;
                     notification.update()
@@ -273,7 +273,7 @@ public class ServerClientSettingsController {
                 }
                 notification.update()
                     .message("Quick Server Deleted")
-                    .description(server.name())
+                    .description(description)
                     .type(Notification.Type.SUCCESS)
                     .loading(false)
                     .autoSlideOut(true)
