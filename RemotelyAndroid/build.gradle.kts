@@ -21,7 +21,10 @@ android {
     namespace = "redxax.oxy.remotely.android"
     compileSdk = 36
 
+    buildFeatures.buildConfig = true
+
     defaultConfig {
+        buildConfigField("boolean", "RECOLLAB_DIRECT", providers.gradleProperty("restudio.android.recollabDirect").map { (it == "true").toString() }.orElse("false").get())
         applicationId = "redxax.oxy.remotely.android"
         minSdk = 34
         targetSdk = 36

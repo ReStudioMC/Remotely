@@ -78,7 +78,7 @@ public final class RemotelyApplication extends Application {
         networks.start();
         http = new AndroidHttpTransport();
         drain = new AndroidHttpTransport(false);
-        sockets = new AndroidWebSocketTransport();
+        sockets = new AndroidWebSocketTransport(BuildConfig.RECOLLAB_DIRECT ? this : null);
         scheduler = new AndroidScheduler();
         AndroidReStudioHost.install(this, http, drain, sockets);
     }
