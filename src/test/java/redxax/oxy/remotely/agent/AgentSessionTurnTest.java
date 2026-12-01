@@ -1,13 +1,24 @@
 package redxax.oxy.remotely.agent;
 
+import restudio.rebase.agent.AgentSession;
+import restudio.rebase.agent.AgentService;
+import restudio.rebase.agent.JvmAgentService;
+import restudio.rebase.agent.AgentPrompt;
+import restudio.rebase.agent.AgentUpdate;
+import restudio.rebase.agent.AgentToggles;
+import restudio.rebase.agent.AgentProfile;
+import restudio.rebase.agent.AgentAccess;
+import restudio.rebase.agent.AgentTargets;
+
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
-import redxax.oxy.remotely.agent.transport.AcpAgentTransport;
-import redxax.oxy.remotely.agent.transport.AgentMcpEndpoint;
-import redxax.oxy.remotely.agent.transport.AgentTransport;
-import redxax.oxy.remotely.agent.transport.SessionMcpBridge;
+import restudio.rebase.agent.transport.AcpAgentTransport;
+import restudio.rebase.agent.transport.AgentMcpEndpoint;
+import restudio.rebase.agent.transport.AgentTransport;
+import restudio.rebase.agent.transport.SessionMcpBridge;
 import redxax.oxy.remotely.data.flow.ReSyncAccess;
+import redxax.oxy.remotely.agent.resync.ReSyncAgentContributions;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import restudio.rebase.agent.AgentAuthority;
 import restudio.rebase.agent.AgentAvailability;
@@ -68,7 +79,7 @@ class AgentSessionTurnTest {
         var refreshed = targets.select(server);
         assertNotEquals(first.revision(), refreshed.revision());
         assertEquals("updated", refreshed.targets().getFirst().revision());
-        assertNotEquals(second.revision(), targets.select(missing).revision());
+        assertSame(second, targets.select(missing));
         assertSame(refreshed, targets.select(server));
     }
 
@@ -128,17 +139,17 @@ class AgentSessionTurnTest {
             @Override public String unavailableReason(String id) { return "Unavailable"; }
             @Override public Async<ReSyncFlowClient> acquire(String id, BooleanSupplier admission) { return Async.failed(new IllegalStateException("Unavailable")); }
         };
-        AgentService.Ports ports = new AgentService.Ports(new Registry(), files, timer, id -> null, resync, access);
+        AgentService.Ports ports = new AgentService.Ports(new Registry(), files, timer, id -> null, ReSyncAgentContributions.from(resync), access);
         AgentService.Connector connector = new AgentService.Connector() {
             @Override public AgentAvailability availability(AgentProfile profile) { return AgentAvailability.ready(); }
             @Override public AgentTransport create(AgentSession session) { throw new AssertionError("Captured Connection Is Required"); }
             @Override public Async<AgentTransport> prepare(AgentSession session, AgentProfile profile, long generation, BooleanSupplier current, Consumer<Throwable> onClosed) {
-                return Async.completed(new AcpAgentTransport(harness, timer, new SessionMcpBridge(session), current, "/workspace", true,
+                return Async.completed(new AcpAgentTransport(harness, timer, new SessionMcpBridge(session, timer), current, "/workspace", true,
                         List.of(), update -> session.update(generation, update), onClosed, "test-scope"));
             }
         };
         AgentToggles toggles = AgentToggles.ready();
-        try (AgentService service = new AgentService("app", "definitions", AgentContext.Runtime.DESKTOP, ports, connector, Runnable::run)) {
+        try (AgentService service = new JvmAgentService("app", "definitions", AgentContext.Runtime.DESKTOP, ports, connector, Runnable::run)) {
             AgentSession session = service.open("session", new AgentProfile("qa", "QA", "manual", toggles), toggles, toggles, Set.of("server"), Map.of());
             assertEquals(AgentSession.State.READY, session.snapshot().state());
             Async<JsonObject> first = session.prompt("Finish The Work");
@@ -178,6 +189,7 @@ class AgentSessionTurnTest {
             }
             @Override public Identity identity() { return identity.get(); }
             @Override public AgentAuthority.Decision authorize(AgentContext context, AgentCapability capability, AgentTarget target, AgentInvocation invocation) {
+                if (invocation.arguments().has("needsApproval")) return new AgentAuthority.Decision(true, true, "Review This Read");
                 return AgentAuthority.Decision.allow();
             }
         };
@@ -189,12 +201,12 @@ class AgentSessionTurnTest {
         try (AgentSession session = new AgentSession("session", profile, settings, new AgentTargets(registry), access, "definitions", List.of(echoTool(), statusTool()), Runnable::run)) {
             long generation = session.connecting();
             assertTrue(session.connected(generation, transport, new AgentSession.Protocol("acp", true)));
-            JsonObject status = new SessionMcpBridge(session).call("actions.status", new JsonObject(), new JsonObject()).value().value();
+            JsonObject status = new SessionMcpBridge(session, TaskScheduler.unavailable()).call("actions.status", new JsonObject(), new JsonObject()).value().value();
             String statusText = status.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
             assertEquals(JsonParser.parseString("{\"status\":\"SUCCEEDED\",\"data\":{\"state\":\"RUNNING\",\"ready\":true}}"), JsonParser.parseString(statusText));
             JsonObject malformed = new JsonObject();
             malformed.addProperty("includeTools", "true");
-            JsonObject rejected = new SessionMcpBridge(session).call("capabilities.context", malformed, new JsonObject()).value().value();
+            JsonObject rejected = new SessionMcpBridge(session, TaskScheduler.unavailable()).call("capabilities.context", malformed, new JsonObject()).value().value();
             assertTrue(rejected.get("isError").getAsBoolean());
             assertTrue(rejected.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString().contains("INVALID"));
             JsonObject batch = JsonParser.parseString("""
@@ -205,7 +217,7 @@ class AgentSessionTurnTest {
                       {"name":"capabilities.search","arguments":{"query":"qa.echo","limit":1,"includeSchemas":true}}
                     ]}
                     """).getAsJsonObject();
-            JsonObject reply = new SessionMcpBridge(session).call("capabilities.batch", batch, new JsonObject()).value().value();
+            JsonObject reply = new SessionMcpBridge(session, TaskScheduler.unavailable()).call("capabilities.batch", batch, new JsonObject()).value().value();
             assertFalse(reply.get("isError").getAsBoolean());
             String content = reply.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
             var results = JsonParser.parseString(content).getAsJsonObject().getAsJsonObject("data").getAsJsonArray("results");
@@ -218,9 +230,26 @@ class AgentSessionTurnTest {
             JsonObject call = JsonParser.parseString("""
                     {"name":"qa.echo","arguments":{"path":"skyreach.json","name":"Skyreach"}}
                     """).getAsJsonObject();
-            JsonObject echo = new SessionMcpBridge(session).call("capabilities.call", call, new JsonObject()).value().value();
+            JsonObject echo = new SessionMcpBridge(session, TaskScheduler.unavailable()).call("capabilities.call", call, new JsonObject()).value().value();
             String projected = echo.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
             assertEquals(JsonParser.parseString("{\"status\":\"SUCCEEDED\",\"data\":{\"revision\":\"2\"}}"), JsonParser.parseString(projected));
+            var bridge = new SessionMcpBridge(session, TaskScheduler.unavailable());
+            JsonObject gated = JsonParser.parseString("""
+                    {"calls":[{"name":"qa.echo","arguments":{"needsApproval":true}},{"name":"qa.echo","arguments":{}}]}
+                    """).getAsJsonObject();
+            var mixed = bridge.call("capabilities.batch", gated, new JsonObject());
+            assertTrue(mixed.isDone());
+            var items = JsonParser.parseString(mixed.value().value().getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString())
+                    .getAsJsonObject().getAsJsonObject("data").getAsJsonArray("results");
+            assertEquals("SUCCEEDED", items.get(1).getAsJsonObject().get("status").getAsString());
+            assertEquals("APPROVAL_REQUIRED", items.get(0).getAsJsonObject().get("status").getAsString());
+            var approval = items.get(0).getAsJsonObject().getAsJsonObject("data");
+            assertEquals("Review This Read", approval.get("reason").getAsString());
+            var resume = gated.getAsJsonArray("calls").get(0).getAsJsonObject().deepCopy();
+            resume.add("approvalId", approval.get("approvalId"));
+            session.answerApproval(approval.get("approvalId").getAsString(), true);
+            var resumed = bridge.call("capabilities.call", resume, new JsonObject()).value().value();
+            assertFalse(resumed.get("isError").getAsBoolean());
             Async<JsonObject> first = session.prompt("Save", "");
             assertFalse(first.isDone());
             assertTrue(transport.admissions.dispatch().current());

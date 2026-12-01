@@ -1,6 +1,7 @@
 package redxax.oxy.remotely;
 
-import redxax.oxy.remotely.agent.AgentService;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.controller.ControllerOwner;
 import redxax.oxy.remotely.agent.ui.AgentAssistant;
 import redxax.oxy.remotely.agent.ui.AgentEmbeds;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
@@ -28,6 +29,7 @@ import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.ui.screens.editor.completion.skript.SkriptMinecraftValues;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.platform.TaskScheduler;
@@ -142,11 +144,18 @@ public final class RemotelyComposition {
     private final KeyValueStore storageBreakdownStore;
     private final int storageBreakdownMaxChars;
     private final Function<RemotelyClient, CollaborationComposition> collaborationFactory;
-    private final Function<RemotelyClient, AgentService> agentServiceFactory;
+    private final Function<RemotelyClient, AgentClient> agentServiceFactory;
     private final Consumer<RemotelyClient> agentPreparationHook;
     private final Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory;
-    private volatile AgentService agentService;
+    private volatile AgentClient agentService;
     private final Object agentLock = new Object();
+    private Supplier<AgentRoute> agentRuntime;
+    private Runnable stopAgentObservation;
+    private Object agentOwner;
+    private Runnable agentCleanup;
+    private Supplier<Async<Void>> agentFlush;
+    private Async<Void> agentDrained = Async.completed(null);
+    private Supplier<Async<Void>> drainingAgent;
     private AgentAssistant assistant;
     private volatile boolean agentsClosed;
 
@@ -452,29 +461,105 @@ public final class RemotelyComposition {
         return storageBreakdownMaxChars;
     }
 
-    public AgentService agents(RemotelyClient client) {
-        if (agentPreparationHook != null) agentPreparationHook.accept(client);
-        return prepareAgents(client);
+    public AgentClient agents(RemotelyClient client) {
+        if (agentPreparationHook == null) return prepareAgents(client);
+        if (agentsClosed) return null;
+        AgentClient current = agentService;
+        if (current == null) agentPreparationHook.accept(client);
+        return current;
     }
 
-    AgentService prepareAgents(RemotelyClient client) {
+    AgentClient prepareAgents(RemotelyClient client) {
         if (agentsClosed || agentServiceFactory == null) return null;
-        AgentService current = agentService;
-        if (current != null) return current;
         synchronized (agentLock) {
-            synchronized (this) {
-                if (agentsClosed) return null;
-                if (agentService != null) return agentService;
+            if (agentsClosed) return null;
+            if (agentRuntime != null) return refreshAgents();
+            if (agentService == null) agentService = agentServiceFactory.apply(client);
+            return agentService;
+        }
+    }
+
+    public record AgentRoute(Object owner, Supplier<AgentConnection> connect) { }
+
+    public record AgentConnection(AgentClient client, Runnable cleanup, Supplier<Async<Void>> flush) { }
+
+    public AgentClient bindAgentRuntime(Supplier<AgentRoute> runtime, Function<Runnable, Runnable> observe) {
+        synchronized (agentLock) {
+            if (agentsClosed) return null;
+            if (agentRuntime == null) {
+                if (observe != null) stopAgentObservation = observe.apply(this::invalidateAgentRuntime);
+                agentRuntime = Objects.requireNonNull(runtime);
             }
-            AgentService created = Objects.requireNonNull(agentServiceFactory.apply(client), "agentService");
-            synchronized (this) {
-                if (!agentsClosed) {
-                    agentService = created;
-                    return created;
-                }
+            return refreshAgents();
+        }
+    }
+
+    private void invalidateAgentRuntime() {
+        synchronized (agentLock) {
+            if (agentsClosed || agentRuntime == null || agentService == null) return;
+            AgentRoute route = agentRuntime.get();
+            if (route == null || !Objects.equals(agentOwner, route.owner())) retireAgentClient();
+        }
+    }
+
+    private AgentClient refreshAgents() {
+        AgentRoute route = agentRuntime.get();
+        if (route != null && Objects.equals(agentOwner, route.owner()) && agentService != null) return agentService;
+        retireAgentClient();
+        if (route == null || !agentDrained.isDone() || agentDrained.failure() != null) return null;
+        AgentConnection connected = route.connect().get();
+        agentCleanup = connected.cleanup();
+        agentFlush = connected.flush();
+        agentService = connected.client();
+        agentOwner = route.owner();
+        return agentService;
+    }
+
+    private void retireAgentClient() {
+        AgentClient previous = agentService;
+        Runnable cleanup = agentCleanup;
+        Supplier<Async<Void>> flush = agentFlush;
+        agentService = null;
+        agentCleanup = null;
+        agentFlush = null;
+        agentOwner = null;
+        try {
+            if (previous != null) previous.close();
+        } catch (RuntimeException failure) {
+            if (flush != null) {
+                agentDrained = flush.get().thenCompose(ignored -> Async.failed(failure));
+                return;
             }
-            created.close();
-            return null;
+            throw failure;
+        } finally {
+            if (cleanup != null) cleanup.run();
+        }
+        if (flush != null) {
+            drainingAgent = flush;
+            flushAgent();
+        }
+    }
+
+    private void flushAgent() {
+        Supplier<Async<Void>> flush = drainingAgent;
+        agentDrained = flush.get();
+        agentDrained.whenComplete((ignored, failure) -> {
+            synchronized (agentLock) {
+                if (failure == null && drainingAgent == flush) drainingAgent = null;
+            }
+        });
+    }
+
+    Async<Void> drainLocalAgent() {
+        synchronized (agentLock) {
+            if (agentOwner == ControllerOwner.CLIENT) retireAgentClient();
+            else if (drainingAgent != null && agentDrained.isDone() && agentDrained.failure() != null) flushAgent();
+            Async<Void> settlement = Async.pending();
+            agentDrained.whenComplete((value, failure) -> {
+                if (failure == null) settlement.complete(value);
+                else settlement.fail(failure);
+            });
+            return settlement;
         }
     }
 
@@ -515,12 +600,10 @@ public final class RemotelyComposition {
     }
 
     public void closeAgents() {
-        AgentService previous;
         AgentAssistant previousAssistant;
         StartSources previousSources;
         synchronized (this) {
             agentsClosed = true;
-            previous = agentService;
             previousAssistant = assistant;
             previousSources = startSources;
             startSources = null;
@@ -530,14 +613,14 @@ public final class RemotelyComposition {
             if (previousAssistant != null) previousAssistant.close();
         } finally {
             try {
-                if (previous != null) previous.close();
+                synchronized (agentLock) {
+                    if (stopAgentObservation != null) stopAgentObservation.run();
+                    stopAgentObservation = null;
+                    agentRuntime = null;
+                    retireAgentClient();
+                }
             } finally {
                 if (previousSources != null) previousSources.close();
-            }
-        }
-        if (previous != null) {
-            synchronized (this) {
-                if (agentService == previous) agentService = null;
             }
         }
     }
@@ -581,7 +664,7 @@ public final class RemotelyComposition {
         private KeyValueStore storageBreakdownStore;
         private int storageBreakdownMaxChars = 1_500_000;
         private Function<RemotelyClient, CollaborationComposition> collaborationFactory;
-        private Function<RemotelyClient, AgentService> agentServiceFactory;
+        private Function<RemotelyClient, AgentClient> agentServiceFactory;
         private Consumer<RemotelyClient> agentPreparationHook;
         private Function<RemotelyClient, AgentEmbeds> agentEmbedsFactory = client -> AgentEmbeds.CARDS;
         private Consumer<String> startupMarker = stage -> { };
@@ -690,7 +773,7 @@ public final class RemotelyComposition {
             return this;
         }
 
-        public Builder agentServiceFactory(Function<RemotelyClient, AgentService> factory) {
+        public Builder agentServiceFactory(Function<RemotelyClient, AgentClient> factory) {
             agentServiceFactory = Objects.requireNonNull(factory, "agentServiceFactory");
             return this;
         }

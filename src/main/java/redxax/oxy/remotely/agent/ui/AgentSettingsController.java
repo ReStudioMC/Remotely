@@ -3,19 +3,19 @@ package redxax.oxy.remotely.agent.ui;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import redxax.oxy.remotely.agent.AgentApproval;
-import redxax.oxy.remotely.agent.AgentAccess;
-import redxax.oxy.remotely.agent.AgentProfile;
-import redxax.oxy.remotely.agent.AgentService;
-import redxax.oxy.remotely.agent.AgentSession;
-import redxax.oxy.remotely.agent.AgentTaskView;
-import redxax.oxy.remotely.agent.AgentTargets;
-import redxax.oxy.remotely.agent.AgentToggles;
-import redxax.oxy.remotely.agent.AgentToggles.Mode;
-import redxax.oxy.remotely.agent.AgentUpdate;
-import redxax.oxy.remotely.agent.runtime.AgentConsent;
-import redxax.oxy.remotely.config.RemotelyConfigStore;
+import restudio.rebase.agent.AgentApproval;
+import restudio.rebase.agent.AgentAccess;
+import restudio.rebase.agent.AgentProfile;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.agent.AgentControllerConnection;
+import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentThreadStore;
+import restudio.rebase.agent.AgentTaskView;
+import restudio.rebase.agent.AgentTargets;
+import restudio.rebase.agent.AgentToggles;
+import restudio.rebase.agent.AgentToggles.Mode;
+import restudio.rebase.agent.AgentUpdate;
+import restudio.rebase.agent.runtime.AgentConsent;
 import restudio.rebase.agent.AgentAvailability;
 import restudio.rebase.agent.AgentRedaction;
 import restudio.rebase.agent.AuthorityFence;
@@ -57,15 +57,23 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public final class AgentSettingsController {
+    private static final String USER_DISCONNECTED = "Disconnected By You";
     private enum Scope { PRODUCT, PROFILE, SESSION }
 
-    private record PendingOpen(long operation, AgentService service, AgentSession previous, long sessionGeneration,
-                               AgentProfile profile, AgentAccess.Identity identity, AgentConsent.Principal principal, String serverId) { }
+    private record PendingOpen(long operation, AgentClient service, AgentThread previous, long sessionGeneration,
+                               AgentProfile profile, AgentAccess.Identity identity, AgentConsent.Principal principal, String serverId, boolean explicit) { }
+    private record ConnectionAttempt(AgentClient service, AgentThread thread, long previousGeneration) { }
+    private record OpenChoice(AgentClient service, AgentProfile profile) { }
+    private record OpenFailure(OpenChoice choice, String detail) { }
     private PendingOpen pendingOpen;
+    private ConnectionAttempt connectionAttempt;
+    private OpenChoice automaticOpen;
+    private OpenChoice requestedProfile;
+    private OpenFailure openFailure;
+    private String panelServer = "";
     private long openOperation;
 
-    private final Supplier<AgentService> services;
-    private final RemotelyConfigStore config;
+    private final Supplier<AgentClient> services;
     private final AgentForm connection = new AgentForm.Builder("Agent Connection").build();
     private final AgentForm access = new AgentForm.Builder("Tools And Access").build();
     private final AgentForm approvals = new AgentForm.Builder("Approvals").build();
@@ -85,13 +93,12 @@ public final class AgentSettingsController {
     private final Map<String, MountableButtonWidget> notes = new LinkedHashMap<>();
     private final Map<String, PopupRow> noteRows = new LinkedHashMap<>();
     private final MountableButtonWidget status = text("Agent Host Unavailable");
-    private final AnimatedButton connect = action("Connect", this::connect);
-    private final AnimatedButton reconnect = action("Reconnect", () -> operate(() -> service().reconnect()));
+    private final AnimatedButton reconnect = action("Retry Connection", () -> retryFromPanel(panelServer));
     private final AnimatedButton disconnect = action("Disconnect", this::disconnect);
     private final DropDownWidget<AgentProfile.Access> accessMode;
     private final DropDownWidget<Scope> scope;
     private final AnimatedButton clearTools = action("Disable All", () -> operate(() -> {
-        AgentSession owner = requireSession();
+        AgentThread owner = requireSession();
         for (AgentCapability tool : owner.activeTools()) owner.setToolEnabled(tool.id(), false);
     }));
     private final MountableButtonWidget toolSummary = card("No Tools Enabled", "");
@@ -115,24 +122,25 @@ public final class AgentSettingsController {
     private ReScreen screen;
     private Runnable refresh = () -> {};
     private AgentForm detailPopup;
-    private AgentSession detailOwner;
+    private AgentThread detailOwner;
     private AgentContext detailContext;
-    private AgentService service;
-    private AgentSession session;
+    private AgentClient service;
+    private AgentThread session;
     private View view;
     private boolean active;
     private boolean requested;
     private boolean accessRequested;
     private boolean loading;
     private boolean syncing;
-    private boolean savingConfig;
-    private boolean configSavePending;
-    private AgentSession observedSession;
-    private AgentService backgroundService;
-    private AgentSession backgroundSession;
+    private AgentThread observedSession;
+    private Runnable stopObservation = () -> {};
+    private AgentClient backgroundService;
+    private AgentThread backgroundSession;
     private AgentProfile backgroundProfile;
-    private boolean backgroundOpened;
-    private final Consumer<AgentSession.Snapshot> sessionListener = snapshot -> ScreenManager.getInstance().execute(() -> {
+    private AgentClient backgroundOpened;
+    private record BackgroundSelection(AgentThreadStore.Owner owner, String server, String id, AgentProfile profile, AgentThread.Settings settings) { }
+    private BackgroundSelection backgroundSelection;
+    private final Consumer<AgentThread.Snapshot> sessionListener = snapshot -> ScreenManager.getInstance().execute(() -> {
         if (!active || session == null || observedSession != session || !session.snapshot().equals(snapshot)) return;
         taskRows.values().forEach(TaskRow::validateDetails);
         nextRefresh = 0;
@@ -148,10 +156,9 @@ public final class AgentSettingsController {
 
     private final Consumer<AgentForm> present;
 
-    public AgentSettingsController(Supplier<AgentService> services, RemotelyConfigStore config, Consumer<AgentForm> present) {
+    public AgentSettingsController(Supplier<AgentClient> services, Consumer<AgentForm> present) {
         this.present = present;
         this.services = Objects.requireNonNull(services, "services");
-        this.config = Objects.requireNonNull(config, "config");
         syncing = true;
         toolSearch.setOnChange(() -> {
             serverStamp = null;
@@ -161,7 +168,7 @@ public final class AgentSettingsController {
         accessMode = new DropDownWidget.Builder<>(List.of(AgentProfile.Access.FULL_ACCESS, AgentProfile.Access.ASK))
                 .selectedItem(AgentProfile.Access.FULL_ACCESS).displayFunction(value -> value == AgentProfile.Access.FULL_ACCESS ? "Full Access" : "Ask")
                 .onSelectionChanged(value -> { if (!syncing && value != null) changeAccess(value); }).size(150, 18).entranceAnimation(false).build();
-        accessMode.setHint("Full Access Auto Approves Actions Allowed By Your Account. Ask Waits For Your Decision Before Each Tool Action");
+        accessMode.setHint("Full Access Runs Allowed Actions Automatically. Features Set To Ask Still Require Approval");
         scope = new DropDownWidget.Builder<>(Arrays.asList(Scope.values())).selectedItem(Scope.PROFILE)
                 .displayFunction(AgentSettingsController::scopeName).onSelectionChanged(value -> {
                     if (syncing) return;
@@ -180,52 +187,101 @@ public final class AgentSettingsController {
         toolSummary.addMountedWidget(clearTools);
         connection.setRows(List.of(row("status", status), new PopupRow.Builder("Agent Access", accessMode).id("access-mode").build(), row("process-permissions", card("Agent Process Access",
                 "The Agent Uses Your Computer Account. Tool Consent Does Not Create An OS Sandbox")),
-                row("connection-actions", connect, disconnect, reconnect)));
+                row("connection-actions", disconnect, reconnect)));
         approvals.setRows(List.of(emptyApproval));
         tasks.setRows(List.of(emptyTask));
         access.setRows(List.of(row("search", toolSearch), note("access-empty", "Open An Agent Session To Configure Tools And Access", "")));
-        connect.setActive(false);
         reconnect.setActive(false);
+        reconnect.setVisible(false);
         disconnect.setActive(false);
         clearTools.setActive(false);
         syncing = false;
     }
 
     void backgroundFromPanel(String serverId) {
-        AgentService owner = services.get();
+        panelServer = serverId;
+        AgentClient owner = services.get();
         if (!active || owner == null) return;
         resumeOpen();
-        if (pendingOpen != null || owner.historyState().state() != AgentService.HistoryState.READY
+        AgentProfile selected = owner.directory().snapshot().selectedProfile();
+        boolean selectedHere = matches(requestedProfile, owner, selected);
+        if (!selectedHere) requestedProfile = null;
+        if (pendingOpen != null || owner.historyState().state() != AgentClient.HistoryState.READY
                 || owner.targets().admission() != AgentServerRegistry.Admission.READY) return;
-        AgentSession current = owner.session();
-        if (current == null) {
-            if (backgroundOpened || owner.conversationOwner() == null) return;
-            AgentProfile selected = owner.directory().snapshot().selectedProfile();
-            if (selected == null || owner.availability(selected).state() != AgentAvailability.State.READY) return;
-            backgroundOpened = true;
-            operate(() -> open(owner, serverId, null, selected));
+        AgentThread current = owner.session();
+        if (current == null && !selectedHere && backgroundOpened != owner) {
+            BackgroundSelection previous = backgroundSelection;
+            if (previous != null && previous.owner().equals(owner.conversationOwner()) && previous.server().equals(serverId)) {
+                for (AgentThread candidate : owner.sessions()) {
+                    AgentThread.Snapshot observed = candidate.snapshot();
+                    if (!observed.id().equals(previous.id()) || !observed.profile().equals(previous.profile())
+                            || !candidate.settings().equals(previous.settings())) continue;
+                    operate(() -> owner.selectSession(previous.id()), false);
+                    return;
+                }
+            }
+        }
+        AgentThread.Snapshot captured = current == null ? null : current.snapshot();
+        if (captured == null || captured.state() == AgentThread.State.CLOSED || selectedHere && !sameLaunch(captured.profile(), selected)) {
+            if ((!selectedHere && backgroundOpened == owner) || matches(automaticOpen, owner, selected) || selected == null || owner.conversationOwner() == null) return;
+            requestedProfile = null;
+            AgentAvailability availability = owner.availability(selected);
+            if (availability.state() != AgentAvailability.State.READY) {
+                if (selectedHere) openFailure = new OpenFailure(new OpenChoice(owner, selected), availability.reason());
+                return;
+            }
+            backgroundOpened = owner;
+            automaticOpen = new OpenChoice(owner, selected);
+            startOpen(owner, serverId, current, selected, false);
             return;
         }
-        backgroundOpened = true;
-        AgentSession.Snapshot captured = current.snapshot();
+        requestedProfile = null;
+        backgroundOpened = owner;
         AgentProfile saved = captured.profile();
-        if (backgroundService == owner && backgroundSession == current && backgroundProfile != null
-                && backgroundProfile.id().equals(saved.id()) && backgroundProfile.agentId().equals(saved.agentId())
-                && backgroundProfile.launch().equals(saved.launch()) && backgroundProfile.integrations().equals(saved.integrations())) return;
+        AgentThreadStore.Owner currentOwner = owner.conversationOwner();
+        BackgroundSelection previous = backgroundSelection;
+        AgentThread.Settings settings = current.settings();
+        if (currentOwner != null && (previous == null || !currentOwner.equals(previous.owner()) || !serverId.equals(previous.server())
+                || !captured.id().equals(previous.id()) || !saved.equals(previous.profile()) || !settings.equals(previous.settings()))) {
+            backgroundSelection = new BackgroundSelection(currentOwner, serverId, captured.id(), saved, settings);
+        }
+        if (backgroundService == owner && backgroundSession == current && sameLaunch(saved, backgroundProfile)) return;
         if (owner.availability(saved).state() != AgentAvailability.State.READY) return;
         backgroundService = owner;
         backgroundSession = current;
         backgroundProfile = saved;
-        if (captured.state() == AgentSession.State.NEW || captured.state() == AgentSession.State.DISCONNECTED
-                && !captured.detail().equals("Disconnected By You")) operate(owner::reconnect);
+        if (!current.recoveryAvailable() && (captured.state() == AgentThread.State.NEW || captured.state() == AgentThread.State.DISCONNECTED
+                && !captured.detail().equals(USER_DISCONNECTED))) operate(owner::reconnectInBackground, false);
     }
 
     void panelHidden() {
-        backgroundOpened = false;
+        backgroundOpened = null;
     }
 
-    public void connectFromPanel() { connect(); }
-    public void connectFromPanel(String serverId) { connect(serverId); }
+    void profileSelectedFromPanel(String serverId) {
+        AgentClient owner = services.get();
+        if (owner == null) return;
+        AgentProfile selected = owner.directory().snapshot().selectedProfile();
+        if (selected == null) return;
+        requestedProfile = new OpenChoice(owner, selected);
+        automaticOpen = null;
+        openFailure = null;
+        backgroundFromPanel(serverId);
+    }
+
+    void sessionSelectedFromPanel() {
+        pendingOpen = null;
+        requestedProfile = null;
+        connectionAttempt = null;
+        openFailure = null;
+        openOperation++;
+    }
+
+    boolean connectionPending() { return pendingOpen != null || requestedProfile != null; }
+
+    String connectionFailure(AgentClient owner, AgentProfile selected) {
+        return openFailure != null && matches(openFailure.choice(), owner, selected) ? openFailure.detail() : "";
+    }
 
     List<PopupRow> approvalRows() {
         try {
@@ -244,7 +300,7 @@ public final class AgentSettingsController {
     public Map<String, List<AgentForm>> sections() {
         requested = true;
         Map<String, List<AgentForm>> sections = new LinkedHashMap<>();
-        sections.put("Conversation", List.of(connection, activity));
+        sections.put("Connection", List.of(connection));
         sections.put("Approvals", List.of(approvals));
         sections.put("Tools And Access", List.of(access));
         sections.put("Tasks", List.of(tasks, recovery));
@@ -278,6 +334,8 @@ public final class AgentSettingsController {
 
     public void cleanup() {
         pendingOpen = null;
+        connectionAttempt = null;
+        requestedProfile = null;
         openOperation++;
         active = false;
         toolRows.values().forEach(ToolRow::retire);
@@ -294,6 +352,7 @@ public final class AgentSettingsController {
     public void tick() {
         if (!active || !requested) return;
         resumeOpen();
+        reportConnectionFailure();
         if (detailPopup != null) {
             try {
                 if (detailOwner != requireSession() || !detailContext.equals(detailOwner.context()) || !detailContext.authority().current()) closeDetails();
@@ -336,16 +395,16 @@ public final class AgentSettingsController {
     }
 
     private View read(String consentTarget) {
-        AgentService owner = services.get();
+        AgentClient owner = services.get();
         if (owner == null) return null;
-        AgentSession current = owner.session();
+        AgentThread current = owner.session();
         AgentServerRegistry.Snapshot servers = owner.targets().snapshot();
         ConsentView consent = consent(owner, consentTarget);
         if (current == null) {
             return new View(owner, null, null, null, null, servers, List.of(), List.of(), List.of(), owner.directory().snapshot().selectedProfile() == null ? AgentAvailability.unavailable("Choose An Agent Profile") : owner.availability(owner.directory().snapshot().selectedProfile()), consent, consentTarget, List.of(), List.of());
         }
-        AgentSession.Snapshot snapshot = current.snapshot();
-        if (snapshot.state() == AgentSession.State.CLOSED) {
+        AgentThread.Snapshot snapshot = current.snapshot();
+        if (snapshot.state() == AgentThread.State.CLOSED) {
             return new View(owner, current, snapshot, null, null, servers, List.of(), List.of(), List.of(), null, consent, consentTarget, List.of(), List.of());
         }
         if (owner.targets().admission() != AgentServerRegistry.Admission.READY) {
@@ -353,7 +412,7 @@ public final class AgentSettingsController {
         }
         EffectiveCapabilityCatalog effective = current.catalog();
         List<AgentTaskView> taskViews = current.taskViews();
-        AgentSession.Settings controls = current.settings();
+        AgentThread.Settings controls = current.settings();
         List<AgentApproval> decisions = current.approvals();
         List<AgentCapability> exact = current.activeTools();
         if (!snapshot.equals(current.snapshot()) || !effective.context().equals(current.context()) || !controls.equals(current.settings())
@@ -364,7 +423,7 @@ public final class AgentSettingsController {
                 owner.availability(snapshot.profile()), consent(owner, consentTarget), consentTarget, current.history(), current.recoveries());
     }
 
-    private static ConsentView consent(AgentService owner, String target) {
+    private static ConsentView consent(AgentClient owner, String target) {
         if (!(owner.access() instanceof AgentConsent consent)) return null;
         return new ConsentView(consent, consent.principal(), consent.choices(), consent.grants(""), target, consent.grants(target));
     }
@@ -380,7 +439,7 @@ public final class AgentSettingsController {
             status.setDescription(message(failure));
             return;
         }
-        AgentSession previous = session;
+        AgentThread previous = session;
         service = next == null ? null : next.service();
         session = next == null ? null : next.session();
         view = next;
@@ -405,19 +464,21 @@ public final class AgentSettingsController {
             serverStamp = null;
         }
         boolean hostReady = next != null && next.host() != null && next.host().state() == AgentAvailability.State.READY;
-        String name = next == null ? "Agent Host Unavailable" : session == null
-                ? hostReady ? "Ready To Connect" : "Agent Host Unavailable" : title(next.snapshot().state().name());
+        AgentProfile selectedProfile = service == null ? null : service.directory().snapshot().selectedProfile();
+        String failure = connectionFailure(service, selectedProfile);
+        String name = !failure.isBlank() ? "Connection Failed" : connectionPending() ? "Connecting" : next == null ? "Agent Host Unavailable"
+                : session != null ? title(next.snapshot().state().name()) : selectedProfile == null ? "Choose An Agent" : hostReady ? "Starting Agent" : "Agent Host Unavailable";
         status.setName(name);
         status.setMessage(name);
-        status.setDescription(next == null ? "No Agent Service Has Been Connected To This Application" : session == null
-                ? "Choose A Saved Profile In Home, Then Connect" : next.snapshot().profile().title() + " · " + next.snapshot().detail());
+        status.setDescription(!failure.isBlank() ? failure : next == null ? "Agent Service Is Unavailable" : session == null
+                ? selectedProfile == null ? "Choose An Agent To Begin" : selectedProfile.title() : next.snapshot().profile().title() + " · " + next.snapshot().detail());
         if (next != null && next.host() != null && next.host().state() != AgentAvailability.State.READY) status.setDescription(next.host().reason());
-        boolean connecting = next != null && next.snapshot() != null && next.snapshot().state() == AgentSession.State.CONNECTING;
-        boolean ready = next != null && next.snapshot() != null && next.snapshot().state() == AgentSession.State.READY;
-        boolean historyReady = service != null && service.historyState().state() == AgentService.HistoryState.READY;
+        boolean connecting = next != null && next.snapshot() != null && next.snapshot().state() == AgentThread.State.CONNECTING;
+        boolean ready = next != null && next.snapshot() != null && next.snapshot().state() == AgentThread.State.READY;
+        boolean historyReady = service != null && service.historyState().state() == AgentClient.HistoryState.READY;
         if (service != null && !historyReady) {
-            AgentService.History history = service.historyState();
-            String historyName = history.state() == AgentService.HistoryState.LOADING ? "Loading Conversations" : "Conversations Unavailable";
+            AgentClient.History history = service.historyState();
+            String historyName = history.state() == AgentClient.HistoryState.LOADING ? "Loading Conversations" : "Conversations Unavailable";
             status.setName(historyName);
             status.setMessage(historyName);
             status.setDescription(history.detail());
@@ -431,8 +492,11 @@ public final class AgentSettingsController {
                 status.setDescription(availability.detail());
             }
         }
-        connect.setActive(historyReady && hostReady && !connecting && !ready);
-        reconnect.setActive(session != null && hostReady && !connecting && !ready && next.snapshot().state() != AgentSession.State.CLOSED);
+        boolean retry = service != null && historyReady && !connectionPending() && !connecting && (!failure.isBlank()
+                || hostReady && session != null && !ready && next.snapshot().state() != AgentThread.State.CLOSED && !session.recoveryAvailable());
+        reconnect.setText(session != null && next.snapshot().detail().equals(USER_DISCONNECTED) && failure.isBlank() ? "Reconnect" : "Retry Connection");
+        reconnect.setActive(retry);
+        reconnect.setVisible(retry);
         disconnect.setActive(session != null && (connecting || ready));
         syncing = true;
         try {
@@ -466,7 +530,7 @@ public final class AgentSettingsController {
     }
 
     private boolean current(View next) {
-        AgentService owner = services.get();
+        AgentClient owner = services.get();
         if (next == null) return owner == null;
         String selected = chosenServer;
         if (owner != next.service() || owner.session() != next.session() || !selected.equals(next.selection())
@@ -474,7 +538,7 @@ public final class AgentSettingsController {
                 || !Objects.equals(next.consent(), consent(owner, selected))) return false;
         if (next.session() == null) return true;
         if (!next.snapshot().equals(next.session().snapshot())) return false;
-        if (next.catalog() == null) return next.snapshot().state() == AgentSession.State.CLOSED || owner.targets().admission() != AgentServerRegistry.Admission.READY;
+        if (next.catalog() == null) return next.snapshot().state() == AgentThread.State.CLOSED || owner.targets().admission() != AgentServerRegistry.Admission.READY;
         AgentContext captured = next.catalog().context();
         return captured.equals(next.session().context()) && next.controls().equals(next.session().settings())
                 && next.snapshot().equals(next.session().snapshot()) && captured.authority().current();
@@ -565,7 +629,7 @@ public final class AgentSettingsController {
 
     private void openServer(String id) {
         operate(() -> {
-            AgentSession owner = requireSession();
+            AgentThread owner = requireSession();
             AgentServerRegistry.Server server = server(id);
             if (server == null) throw new IllegalStateException("This Server Is No Longer Available");
             AgentContext captured = owner.context();
@@ -612,7 +676,7 @@ public final class AgentSettingsController {
 
     private void renderPacks() {
         if (view == null || view.catalog() == null) return;
-        AgentSession.Settings controls = view.controls();
+        AgentThread.Settings controls = view.controls();
         Scope selectedScope = scope.getSelectedItem() == null ? Scope.PROFILE : scope.getSelectedItem();
         List<Object> stamp = List.of(view.catalog().revision(), view.catalog().generation(), controls, view.snapshot().profile(), selectedScope, chosenServer);
         if (stamp.equals(packStamp)) return;
@@ -648,7 +712,7 @@ public final class AgentSettingsController {
         if (view == null || view.catalog() == null) return;
         String stamp = view.catalog().revision() + ":" + view.catalog().generation() + ":" + view.servers().revision() + ":" + view.active().stream().map(AgentCapability::id).sorted().collect(Collectors.joining(","));
         if (!stamp.equals(displayedCatalog)) {
-            AgentSession owner = session;
+            AgentThread owner = session;
             AgentContext captured = view.catalog().context();
             Map<String, List<EffectiveCapabilityCatalog.Entry>> grouped = new LinkedHashMap<>();
             for (EffectiveCapabilityCatalog.Entry entry : view.catalog().entries()) grouped.computeIfAbsent(entry.capability().id(), ignored -> new ArrayList<>()).add(entry);
@@ -713,7 +777,7 @@ public final class AgentSettingsController {
     }
 
     private final class ToolRow {
-        private AgentSession owner;
+        private AgentThread owner;
         private AgentContext context;
         private EffectiveCapabilityCatalog.Entry entry;
         private String search = "";
@@ -737,7 +801,7 @@ public final class AgentSettingsController {
             row = row("tool:" + id, widget);
         }
         private boolean matches(String query) { return search.contains(query); }
-        private void bind(AgentSession owner, AgentContext context, List<EffectiveCapabilityCatalog.Entry> entries, boolean selected) {
+        private void bind(AgentThread owner, AgentContext context, List<EffectiveCapabilityCatalog.Entry> entries, boolean selected) {
             this.owner = owner;
             this.context = context;
             List<EffectiveCapabilityCatalog.Entry> ready = entries.stream().filter(EffectiveCapabilityCatalog.Entry::ready).toList();
@@ -777,13 +841,13 @@ public final class AgentSettingsController {
                 : entry.availability().state() == AgentAvailability.State.READY ? "Ready" : entry.availability().reason();
     }
 
-    private void requireContext(AgentSession owner, AgentContext captured) {
+    private void requireContext(AgentThread owner, AgentContext captured) {
         if (requireSession() != owner || !captured.equals(owner.context()) || !captured.authority().current()) {
             throw new IllegalStateException("Agent Context Changed. Review The Current Controls");
         }
     }
 
-    private void toolDetails(AgentSession owner, AgentContext captured, EffectiveCapabilityCatalog.Entry entry) {
+    private void toolDetails(AgentThread owner, AgentContext captured, EffectiveCapabilityCatalog.Entry entry) {
         operate(() -> {
             requireContext(owner, captured);
             closeDetails();
@@ -804,7 +868,7 @@ public final class AgentSettingsController {
 
     private void reviewReadAccess() {
         operate(() -> {
-            AgentSession owner = requireSession();
+            AgentThread owner = requireSession();
             if (view == null || view.catalog() == null || !current(view)) throw new IllegalStateException("Agent Access Is Refreshing");
             AgentServerRegistry.Server chosen = server(chosenServer);
             if (chosen == null) throw new IllegalStateException("Choose A Server First");
@@ -835,23 +899,23 @@ public final class AgentSettingsController {
                         if (!principal.equals(consent.principal())) throw new IllegalStateException("Your Agent Session Changed");
                         List<AgentCapability> selected = reads.stream().filter(tool -> tool.pack().equals(ServerAgentTools.OVERVIEW) ? overview.getValue() : logs.getValue()).toList();
                         if (selected.isEmpty()) throw new IllegalStateException("Choose At Least One Read Capability");
-                        AgentSession.Settings controls = owner.settings();
+                        AgentThread.Settings controls = owner.settings();
                         AgentToggles product = controls.product();
                         AgentToggles profile = owner.snapshot().profile().toggles();
                         AgentToggles sessionPacks = controls.session();
                         AgentToggles local = controls.targetPacks().getOrDefault(chosen.id(), AgentToggles.ready());
                         for (String pack : selected.stream().map(AgentCapability::pack).distinct().toList()) {
-                            product = product.with(pack, Mode.ASK);
-                            profile = profile.with(pack, Mode.ASK);
-                            sessionPacks = sessionPacks.with(pack, Mode.ASK);
-                            local = local.with(pack, Mode.ASK);
+                            product = enableReviewedReads(product, pack);
+                            profile = enableReviewedReads(profile, pack);
+                            sessionPacks = enableReviewedReads(sessionPacks, pack);
+                            local = enableReviewedReads(local, pack);
                         }
                         Set<String> targets = new LinkedHashSet<>(controls.targets());
                         targets.add(chosen.id());
                         Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(controls.targetPacks());
                         targetPacks.put(chosen.id(), local);
                         closeDetails();
-                        owner.configure(owner.snapshot().profile().withToggles(profile), new AgentSession.Settings(controls.application(), controls.runtime(),
+                        owner.configure(owner.snapshot().profile().withToggles(profile), new AgentThread.Settings(controls.application(), controls.runtime(),
                                 product, sessionPacks, targets, targetPacks));
                         for (String grant : selected.stream().flatMap(tool -> tool.requiredGrants().stream()).distinct().toList()) {
                             consent.grant(principal, chosen.id(), grant, true);
@@ -860,7 +924,7 @@ public final class AgentSettingsController {
                         exact.addAll(selected.stream().map(AgentCapability::id).toList());
                         owner.activate(exact);
                         saveToggles("product", product);
-                        persistConfig();
+                        persistPacks();
                         AgentProfile saved = service().directory().snapshot().profiles().get(owner.snapshot().profile().id());
                         if (saved == null) throw new IllegalStateException("Read Access Is Applied In This Conversation. The Saved Profile Is Unavailable");
                         AgentToggles committedProfile = profile;
@@ -890,6 +954,11 @@ public final class AgentSettingsController {
         if (previous != null) previous.setVisible(false);
     }
 
+    private static AgentToggles enableReviewedReads(AgentToggles toggles, String pack) {
+        if (toggles.mode(pack) != Mode.DISABLED) return toggles;
+        return toggles.with(pack, pack.equals(ServerAgentTools.LOGS) ? Mode.ASK : Mode.ENABLED);
+    }
+
     private void renderApprovals() {
         List<AgentApproval> values = view == null ? List.of() : view.approvals();
         if (values.equals(approvalStamp) && !approvalRows.isEmpty()) return;
@@ -901,7 +970,7 @@ public final class AgentSettingsController {
         });
         List<PopupRow> rows = new ArrayList<>();
         for (AgentApproval approval : values) {
-            AgentSession owner = session;
+            AgentThread owner = session;
             AgentApprovalRow current = approvalRows.computeIfAbsent(approval.id(), ignored -> new AgentApprovalRow(approval,
                     (id, answer) -> operate(() -> {
                         if (requireSession() != owner || view == null || !current(view)) throw new IllegalStateException("Agent Session Changed");
@@ -957,7 +1026,7 @@ public final class AgentSettingsController {
 
     private void renderActivity() {
         List<AgentUpdate> history = view == null ? List.of() : view.history();
-        AgentSession owner = session;
+        AgentThread owner = session;
         AgentContext captured = view == null || view.catalog() == null ? null : view.catalog().context();
         ActivityStamp stamp = new ActivityStamp(owner == null ? "" : owner.snapshot().id(), captured, history);
         if (stamp.equals(activityStamp)) return;
@@ -992,7 +1061,7 @@ public final class AgentSettingsController {
         private final String key;
         private final MountableButtonWidget widget;
         private final PopupRow row;
-        private AgentSession owner;
+        private AgentThread owner;
         private AgentContext context;
         private List<AgentUpdate> updates = List.of();
         private String details;
@@ -1004,7 +1073,7 @@ public final class AgentSettingsController {
             row = row("activity:" + key, widget);
         }
 
-        private void bind(AgentSession owner, AgentContext context) {
+        private void bind(AgentThread owner, AgentContext context) {
             this.owner = owner;
             this.context = context;
         }
@@ -1023,7 +1092,7 @@ public final class AgentSettingsController {
         private void details() {
             operate(() -> {
                 if (!active || activityRows.get(key) != this) throw new IllegalStateException("Agent Activity Changed");
-                AgentSession capturedOwner = owner;
+                AgentThread capturedOwner = owner;
                 AgentContext captured = context;
                 requireContext(capturedOwner, captured);
                 closeDetails();
@@ -1078,8 +1147,8 @@ public final class AgentSettingsController {
         taskStamp = values;
     }
 
-    static void applyAccess(AgentService service, AgentProfile.Access mode, Consumer<Throwable> failure) {
-        AgentSession owner = service.session();
+    static void applyAccess(AgentClient service, AgentProfile.Access mode, Consumer<Throwable> failure) {
+        AgentThread owner = service.session();
         AgentProfile current = owner == null ? service.directory().snapshot().selectedProfile() : owner.snapshot().profile();
         if (current == null) throw new IllegalStateException("Choose An Agent Profile");
         if (current.access() == mode) return;
@@ -1098,8 +1167,8 @@ public final class AgentSettingsController {
 
     private void changePack(String pack, Mode mode, boolean server) {
         operate(() -> {
-            AgentSession owner = requireSession();
-            AgentSession.Settings current = owner.settings();
+            AgentThread owner = requireSession();
+            AgentThread.Settings current = owner.settings();
             AgentProfile profile = owner.snapshot().profile();
             AgentToggles product = current.product();
             AgentToggles sessionPacks = current.session();
@@ -1113,7 +1182,7 @@ public final class AgentSettingsController {
                 case PROFILE -> profile = profile.withToggles(profile.toggles().with(pack, mode));
                 case SESSION -> sessionPacks = sessionPacks.with(pack, mode);
             }
-            owner.configure(profile, new AgentSession.Settings(current.application(), current.runtime(), product, sessionPacks, current.targets(), targetPacks));
+            owner.configure(profile, new AgentThread.Settings(current.application(), current.runtime(), product, sessionPacks, current.targets(), targetPacks));
             saveToggles("product", product);
             if (!server && selectedScope == Scope.PROFILE) {
                 AgentProfile saved = service().directory().snapshot().profiles().get(profile.id());
@@ -1123,78 +1192,87 @@ public final class AgentSettingsController {
                             if (failure != null && active) Notification.error("Profile Access Not Saved", message(failure), failure);
                         }));
             }
-            persistConfig();
+            persistPacks();
         });
     }
 
     private void selectTarget(String id, boolean enabled) {
         operate(() -> {
-            AgentSession owner = requireSession();
+            AgentThread owner = requireSession();
             if (id.isBlank()) throw new IllegalStateException("Choose A Server");
-            AgentSession.Settings current = owner.settings();
+            AgentThread.Settings current = owner.settings();
             Set<String> selected = new LinkedHashSet<>(current.targets());
             Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(current.targetPacks());
             if (enabled) {
                 if (selected.add(id)) targetPacks.put(id, targetPacks.getOrDefault(id, AgentToggles.ready()).withDefaults());
             } else selected.remove(id);
-            owner.configure(owner.snapshot().profile(), new AgentSession.Settings(current.application(), current.runtime(),
+            owner.configure(owner.snapshot().profile(), new AgentThread.Settings(current.application(), current.runtime(),
                     current.product(), current.session(), selected, targetPacks));
         });
         serverStamp = null;
     }
 
-    private void persistConfig() {
-        configSavePending = true;
-        if (savingConfig) return;
-        configSavePending = false;
-        savingConfig = true;
-        Async.supplyAsync(() -> {
-            config.save();
-            return null;
-        }).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-            savingConfig = false;
+    private void persistPacks() {
+        service().savePacks().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
             if (failure != null && active) Notification.error("Agent Preferences Not Saved", message(failure), failure);
-            if (configSavePending) persistConfig();
         }));
     }
 
-    private void connect() { connect(""); }
-
-    private void connect(String serverId) {
-        pendingOpen = null;
-        openOperation++;
+    void retryFromPanel(String serverId) {
         operate(() -> {
-            AgentService owner = service();
+            AgentClient owner = service();
             AgentProfile selected = owner.directory().snapshot().selectedProfile();
-            if (selected == null) throw new IllegalStateException("Select An Agent Profile In Home");
-            AgentSession current = owner.session();
-            if (current != null && current.snapshot().state() != AgentSession.State.CLOSED) {
-                AgentProfile captured = current.snapshot().profile();
-                if (captured.id().equals(selected.id()) && captured.agentId().equals(selected.agentId())
-                        && captured.launch().equals(selected.launch()) && captured.integrations().equals(selected.integrations())) {
-                    if (current.snapshot().state() == AgentSession.State.READY || current.snapshot().state() == AgentSession.State.CONNECTING) return;
-                    owner.reconnect();
-                    return;
-                }
+            AgentThread current = owner.session();
+            boolean retrySelected = !connectionFailure(owner, selected).isBlank();
+            if (!retrySelected && current != null && current.snapshot().state() != AgentThread.State.CLOSED) {
+                reconnect(owner, current);
+                return;
             }
-            open(owner, serverId, current, selected);
+            if (selected == null) throw new IllegalStateException("Choose An Agent To Begin");
+            PendingOpen pending = pendingOpen;
+            if (pending != null && pending.service() == owner && pending.profile().equals(selected) && pending.previous() == current
+                    && pending.serverId().equals(serverId)) return;
+            pendingOpen = null;
+            openOperation++;
+            automaticOpen = new OpenChoice(owner, selected);
+            startOpen(owner, serverId, current, selected, true);
         });
     }
 
-    private void open(AgentService owner, String serverId, AgentSession previous, AgentProfile profile) {
+    private static boolean matches(OpenChoice choice, AgentClient owner, AgentProfile profile) {
+        return choice != null && choice.service() == owner && profile != null && sameLaunch(choice.profile(), profile);
+    }
+
+    private static boolean sameLaunch(AgentProfile first, AgentProfile second) {
+        return second != null && first.id().equals(second.id()) && first.agentId().equals(second.agentId()) && first.launch().equals(second.launch())
+                && first.integrations().equals(second.integrations());
+    }
+
+    private void startOpen(AgentClient owner, String serverId, AgentThread previous, AgentProfile profile, boolean explicit) {
+        openFailure = null;
+        try { open(owner, serverId, previous, profile, explicit); }
+        catch (RuntimeException failure) {
+            pendingOpen = null;
+            failOpen(owner, profile, explicit, failure);
+        }
+        nextRefresh = 0;
+    }
+
+    private void open(AgentClient owner, String serverId, AgentThread previous, AgentProfile profile, boolean explicit) {
         if (owner.targets().admission() == AgentServerRegistry.Admission.FAILED) owner.targets().retryAdmission();
         AgentAccess.Identity identity = owner.access().identity();
         AgentConsent.Principal principal = owner.access() instanceof AgentConsent consent ? consent.principal() : null;
         PendingOpen request = new PendingOpen(++openOperation, owner, previous, previous == null ? -1 : previous.snapshot().generation(),
-                profile, identity, principal, serverId);
+                profile, identity, principal, serverId, explicit);
         pendingOpen = request;
+        if (owner.historyState().state() == AgentClient.HistoryState.FAILED) owner.reloadHistory();
         resumeOpen();
     }
 
     private void resumeOpen() {
         PendingOpen request = pendingOpen;
         if (request == null) return;
-        AgentService owner = services.get();
+        AgentClient owner = services.get();
         try {
             if (!active || request.operation() != openOperation || owner != request.service()
                     || !request.profile().equals(owner.directory().snapshot().selectedProfile())) { pendingOpen = null; return; }
@@ -1208,16 +1286,16 @@ public final class AgentSettingsController {
                 pendingOpen = null;
                 return;
             }
-            AgentService.History history = owner.historyState();
-            if (history.state() == AgentService.HistoryState.LOADING) return;
-            if (history.state() == AgentService.HistoryState.FAILED) throw new IllegalStateException(history.detail());
+            AgentClient.History history = owner.historyState();
+            if (history.state() == AgentClient.HistoryState.LOADING) return;
+            if (history.state() == AgentClient.HistoryState.FAILED) throw new IllegalStateException(history.detail());
             if (owner.session() != request.previous() || request.previous() != null
                     && request.previous().snapshot().generation() != request.sessionGeneration()) { pendingOpen = null; return; }
             AgentServerRegistry.Admission admission = owner.targets().admission();
             if (admission == AgentServerRegistry.Admission.LOADING) return;
             if (admission == AgentServerRegistry.Admission.FAILED) {
                 String detail = owner.targets().admissionFailure();
-                throw new IllegalStateException(detail.isBlank() ? "Server Access Could Not Be Loaded. Connect To Retry" : detail + ". Connect To Retry");
+                throw new IllegalStateException(detail.isBlank() ? "Server Access Could Not Be Loaded" : detail);
             }
             pendingOpen = null;
             AuthorityFence fence = owner.access().fence();
@@ -1227,12 +1305,18 @@ public final class AgentSettingsController {
             openAdmitted(owner, request.serverId(), origin);
         } catch (RuntimeException failure) {
             pendingOpen = null;
-            status.setDescription(message(failure));
-            Notification.error("Agent Connection Failed", message(failure), failure);
+            failOpen(request.service(), request.profile(), request.explicit(), failure);
         }
     }
 
-    private void openAdmitted(AgentService owner, String serverId, AuthorityFence.Stamp origin) {
+    private void failOpen(AgentClient owner, AgentProfile profile, boolean explicit, RuntimeException failure) {
+        String detail = message(failure);
+        openFailure = new OpenFailure(new OpenChoice(owner, profile), detail);
+        status.setDescription(detail);
+        if (explicit && !AgentControllerConnection.recoverable(failure)) Notification.error("Agent Connection Failed", detail, failure);
+    }
+
+    private void openAdmitted(AgentClient owner, String serverId, AuthorityFence.Stamp origin) {
         AgentServerRegistry.Snapshot snapshot = owner.targets().snapshot();
         Set<String> selected = snapshot.servers().stream().map(AgentServerRegistry.Server::id)
                 .filter(id -> !(owner.access() instanceof AgentConsent consent) || consent.owns(id))
@@ -1244,60 +1328,93 @@ public final class AgentSettingsController {
         Map<String, AgentToggles> targetPacks = selected.stream().collect(Collectors.toUnmodifiableMap(id -> id, id -> AgentToggles.ready()));
         if (owner.targets().admission() != AgentServerRegistry.Admission.READY || !snapshot.revision().equals(owner.targets().snapshot().revision())) throw new IllegalStateException("Server Access Changed. Try Connecting Again");
         origin.requireCurrent();
-        owner.openSelected("remotely-agent-" + UUID.randomUUID(), readToggles("product"), AgentToggles.ready(), selected, targetPacks, serverId);
+        String id = "remotely-agent-" + UUID.randomUUID();
+        AgentToggles product = readToggles("product");
+        AgentThread thread = owner.openSelected(id, product, AgentToggles.ready(), selected, targetPacks, serverId);
+        connectionAttempt = new ConnectionAttempt(owner, thread, -1);
+    }
+
+    private void reconnect(AgentClient owner, AgentThread thread) {
+        long previous = thread.snapshot().generation();
+        owner.reconnect();
+        connectionAttempt = new ConnectionAttempt(owner, thread, previous);
+    }
+
+    private void reportConnectionFailure() {
+        ConnectionAttempt attempt = connectionAttempt;
+        if (attempt == null) return;
+        AgentClient owner = services.get();
+        if (owner != attempt.service()) {
+            connectionAttempt = null;
+            return;
+        }
+        AgentThread.Snapshot snapshot = attempt.thread().snapshot();
+        if (owner.session() != attempt.thread()) {
+            connectionAttempt = null;
+            if (attempt.previousGeneration() == -1 && sameLaunch(snapshot.profile(), owner.directory().snapshot().selectedProfile())
+                    && !owner.sessions().contains(attempt.thread())) {
+                failOpen(owner, snapshot.profile(), false, new IllegalStateException("The Conversation Could Not Be Opened"));
+            }
+            return;
+        }
+        if (snapshot.generation() <= attempt.previousGeneration() || snapshot.state() == AgentThread.State.NEW
+                || snapshot.state() == AgentThread.State.CONNECTING) return;
+        connectionAttempt = null;
+        if (snapshot.state() != AgentThread.State.FAILED) return;
+        String detail = AgentRedaction.text(snapshot.detail());
+        new Notification("Could Not Connect To " + snapshot.profile().title(),
+                detail.isBlank() ? "Review The Agent Connection Settings And Try Again" : detail, Notification.Type.ERROR);
     }
 
     private void disconnect() {
-        pendingOpen = null;
-        openOperation++;
+        sessionSelectedFromPanel();
         operate(() -> {
-            AgentSession owner = requireSession();
-            owner.disconnected(owner.snapshot().generation(), "Disconnected By You");
+            AgentThread owner = requireSession();
+            owner.disconnected(owner.snapshot().generation(), USER_DISCONNECTED);
         });
     }
 
-    private void observeSession(AgentSession owner) {
+    private void observeSession(AgentThread owner) {
         if (observedSession == owner) return;
-        if (observedSession != null) observedSession.removeListener(sessionListener);
+        stopObservation.run();
+        stopObservation = () -> {};
         observedSession = owner;
-        if (owner != null && active && owner.snapshot().state() != AgentSession.State.CLOSED) owner.addListener(sessionListener);
+        if (owner != null && active && owner.snapshot().state() != AgentThread.State.CLOSED) stopObservation = service().observe(owner, sessionListener);
     }
 
-    private AgentService service() {
-        AgentService owner = services.get();
+    private AgentClient service() {
+        AgentClient owner = services.get();
         if (owner == null) throw new IllegalStateException("Agent Host Is Unavailable");
         return owner;
     }
 
-    private AgentSession requireSession() {
-        AgentSession current = service().session();
+    private AgentThread requireSession() {
+        AgentThread current = service().session();
         if (current == null || current != session) throw new IllegalStateException("Agent Session Changed");
         return current;
     }
 
     private void operate(Runnable action) {
+        operate(action, true);
+    }
+
+    private void operate(Runnable action, boolean explicit) {
         try {
             action.run();
         } catch (RuntimeException failure) {
             packStamp = null;
             grantStamp = null;
-            Notification.error("Agent Action Failed", message(failure), failure);
+            if (explicit && !AgentControllerConnection.recoverable(failure)) Notification.error("Agent Action Failed", message(failure), failure);
         }
         nextRefresh = 0;
     }
 
     private AgentToggles readToggles(String scope) {
-        String raw = config.get("remotely.agent.packs.v1." + scope, "{}");
-        try {
-            if (raw.length() > 32768) return AgentToggles.disabled();
-            return AgentToggles.read(JsonParser.parseString(raw).getAsJsonObject());
-        } catch (RuntimeException invalid) {
-            return AgentToggles.disabled();
-        }
+        return service().readPacks(scope);
     }
 
     private void saveToggles(String scope, AgentToggles values) {
-        config.set("remotely.agent.packs.v1." + scope, values.json().toString());
+        service().writePacks(scope, values);
     }
 
     private PopupRow note(String id, String title, String detail) {
@@ -1329,7 +1446,7 @@ public final class AgentSettingsController {
         private DetailRequest details;
 
         private TaskRow(String id) {
-            AgentSession owner = session;
+            AgentThread owner = session;
             cancel = action("Cancel", () -> operate(() -> {
                 if (requireSession() != owner) throw new IllegalStateException("Agent Session Changed");
                 owner.cancel(id).whenComplete((accepted, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -1376,9 +1493,9 @@ public final class AgentSettingsController {
             if (details != request || !active || screen == null || request.generation() != generation || session != request.owner()
                     || service().session() != request.owner() || taskRows.get(request.id()) != this
                     || !request.target().equals(selectedTarget()) || !request.context().equals(request.owner().context())) return null;
-            AgentTask task = request.owner().task(request.id());
+            AgentTaskView task = request.owner().taskView(request.id());
             if (task == null || !request.context().equals(request.owner().context())) return null;
-            return AgentTaskView.of(task);
+            return task;
         }
 
         private void validateDetails() {
@@ -1431,12 +1548,12 @@ public final class AgentSettingsController {
     private final class GrantRow {
         private final AgentConsent owner;
         private final AgentConsent.Principal principal;
-        private final AgentSession session;
+        private final AgentThread session;
         private final ToggleWidget toggle;
         private final MountableButtonWidget widget;
         private boolean updating = true;
 
-        private GrantRow(AgentConsent owner, AgentConsent.Principal principal, AgentSession session, String targetId, AgentConsent.Grant grant) {
+        private GrantRow(AgentConsent owner, AgentConsent.Principal principal, AgentThread session, String targetId, AgentConsent.Grant grant) {
             this.owner = owner;
             this.principal = principal;
             this.session = session;
@@ -1538,12 +1655,12 @@ public final class AgentSettingsController {
         return cause.getMessage() == null ? "Agent Action Failed" : cause.getMessage();
     }
 
-    private record View(AgentService service, AgentSession session, AgentSession.Snapshot snapshot, AgentSession.Settings controls,
+    private record View(AgentClient service, AgentThread session, AgentThread.Snapshot snapshot, AgentThread.Settings controls,
                         EffectiveCapabilityCatalog catalog, AgentServerRegistry.Snapshot servers, List<AgentApproval> approvals,
                         List<AgentCapability> active, List<AgentTaskView> tasks, AgentAvailability host, ConsentView consent, String selection, List<AgentUpdate> history, List<RetainedTask> recoveries) {}
 
     private record ConsentView(AgentConsent owner, AgentConsent.Principal principal, List<AgentConsent.Grant> choices,
                                Set<String> global, String target, Set<String> local) {}
 
-    private record DetailRequest(String id, AgentSession owner, AgentContext context, long generation, String target) {}
+    private record DetailRequest(String id, AgentThread owner, AgentContext context, long generation, String target) {}
 }

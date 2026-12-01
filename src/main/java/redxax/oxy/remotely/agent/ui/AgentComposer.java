@@ -4,7 +4,7 @@ import restudio.rebase.ui.widgets.editor.EditorDocumentSnapshot;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rebase.ui.widgets.editor.plugins.EditorPlugin;
 import restudio.rescreen.config.Config;
-import redxax.oxy.remotely.agent.AgentPrompt;
+import restudio.rebase.agent.AgentPrompt;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.ClipboardHandler;
 import restudio.rescreen.platform.HostActionHandler;

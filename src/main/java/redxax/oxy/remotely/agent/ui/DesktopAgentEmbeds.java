@@ -480,7 +480,8 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         InstanceState[] renderedState = {null};
         slot.ticker(() -> {
             InstanceState state = state(instance);
-            AgentServerRegistry.Server server = servers.get().snapshot().server(binding.metadata().id());
+            AgentServerRegistry registry = servers.get();
+            AgentServerRegistry.Server server = registry == null ? null : registry.snapshot().server(binding.metadata().id());
             if (server != null && !server.generation().equals(binding.generation())) server = null;
             if (rendered[0] != server || renderedState[0] != state) {
                 rendered[0] = server;

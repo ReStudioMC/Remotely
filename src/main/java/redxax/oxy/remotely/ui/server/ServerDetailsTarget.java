@@ -13,6 +13,7 @@ public interface ServerDetailsTarget {
     Object value();
     String id();
     String name();
+    default String agentTargetId() { return id(); }
 
     default ControllerUiAccess controllerAccess() { return null; }
     default ControllerUiAccess recoveryAccess() { return controllerAccess(); }

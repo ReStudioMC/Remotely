@@ -1,17 +1,19 @@
 package redxax.oxy.remotely.agent.ui;
 
+import restudio.rebase.agent.AgentLaunchSettings;
 import com.google.gson.GsonBuilder;
-import redxax.oxy.remotely.agent.AgentService;
-import redxax.oxy.remotely.agent.AgentProfile;
-import redxax.oxy.remotely.agent.AgentSession;
-import redxax.oxy.remotely.agent.AgentTargets;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory;
-import redxax.oxy.remotely.agent.transport.AgentControls;
-import redxax.oxy.remotely.agent.transport.AgentTransport.Login;
-import redxax.oxy.remotely.agent.transport.AgentControls.Choice;
-import redxax.oxy.remotely.agent.transport.AgentControls.Config;
-import redxax.oxy.remotely.agent.transport.AgentControls.Permission;
-import redxax.oxy.remotely.agent.transport.AgentControls.Selector;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.agent.AgentProfile;
+import restudio.rebase.agent.AgentRedaction;
+import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentTargets;
+import restudio.rebase.agent.catalog.AgentDirectory;
+import restudio.rebase.agent.transport.AgentControls;
+import restudio.rebase.agent.transport.AgentTransport.Login;
+import restudio.rebase.agent.transport.AgentControls.Choice;
+import restudio.rebase.agent.transport.AgentControls.Config;
+import restudio.rebase.agent.transport.AgentControls.Permission;
+import restudio.rebase.agent.transport.AgentControls.Selector;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
@@ -41,14 +43,14 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 final class AgentConnectionPanel {
-    private final Supplier<AgentService> services;
+    private final Supplier<AgentClient> services;
     private final Runnable refresh;
     private final Consumer<String> compose;
     private final AgentForm loginPanel = new AgentForm.Builder("Agent Login").build();
     private ReScreen screen;
     private AgentForm authReview;
     private Login login;
-    private AgentSession loginOwner;
+    private AgentThread loginOwner;
     private AgentContext loginContext;
     private long loginGeneration;
     private TerminalWidget terminal;
@@ -57,7 +59,7 @@ final class AgentConnectionPanel {
     private final AgentForm integrations = new AgentForm.Builder("Connected Integrations").build();
     private final AgentModelPicker modelPicker;
     private List<AgentControls.Command> commands = List.of();
-    private AgentSession session;
+    private AgentThread session;
     private long generation = -1;
     private long revision = -1;
     private volatile boolean active;
@@ -78,8 +80,8 @@ final class AgentConnectionPanel {
     private final PopupRow accessRow = new PopupRow.Builder("Agent Access", accessMode).id("access-mode").build();
     private boolean syncingSendMode;
     private boolean savingSendMode;
-    private final DropDownWidget<AgentSession.SendMode> sendMode = new DropDownWidget.Builder<>(List.of(AgentSession.SendMode.STEER, AgentSession.SendMode.QUEUE))
-            .displayFunction(mode -> mode == AgentSession.SendMode.STEER ? "Steer" : "Queue").selectedItem(AgentSession.SendMode.STEER)
+    private final DropDownWidget<AgentThread.SendMode> sendMode = new DropDownWidget.Builder<>(List.of(AgentThread.SendMode.STEER, AgentThread.SendMode.QUEUE))
+            .displayFunction(mode -> mode == AgentThread.SendMode.STEER ? "Steer" : "Queue").selectedItem(AgentThread.SendMode.STEER)
             .onSelectionChanged(mode -> { if (!syncingSendMode && mode != null) setDefaultSendMode(mode); }).size(110, 18).entranceAnimation(false).build();
     private final MountableButtonWidget sendModeCard = new MountableButtonWidget.Builder("Default Send Mode")
             .description("Enter Uses This Mode. Ctrl+Enter Uses The Other Mode. Shift+Enter Adds A Line").addWidget(sendMode).build();
@@ -88,11 +90,11 @@ final class AgentConnectionPanel {
     private Config fastConfig;
     private String fastOn = "";
     private String fastOff = "";
-    private record Binding(AgentSession owner, AgentContext context, long generation, long revision) { }
+    private record Binding(AgentThread owner, AgentContext context, long generation, long revision) { }
 
     private final Consumer<AgentForm> present;
 
-    AgentConnectionPanel(Supplier<AgentService> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present, Runnable instructions, AgentModelPicker modelPicker) {
+    AgentConnectionPanel(Supplier<AgentClient> services, Runnable refresh, Consumer<String> compose, Consumer<AgentForm> present, Runnable instructions, AgentModelPicker modelPicker) {
         this.present = present;
         this.services = services;
         this.refresh = refresh;
@@ -115,13 +117,13 @@ final class AgentConnectionPanel {
         return requests.values().stream().flatMap(request -> request.rows.stream()).toList();
     }
 
-    AgentSession.SendMode defaultSendMode() {
+    AgentThread.SendMode defaultSendMode() {
         AgentDirectory directory = directory();
-        try { return directory == null ? AgentSession.SendMode.STEER : directory.sendMode(); }
-        catch (IllegalStateException unavailable) { return AgentSession.SendMode.STEER; }
+        try { return directory == null ? AgentThread.SendMode.STEER : directory.sendMode(); }
+        catch (IllegalStateException unavailable) { return AgentThread.SendMode.STEER; }
     }
 
-    void setDefaultSendMode(AgentSession.SendMode mode) {
+    void setDefaultSendMode(AgentThread.SendMode mode) {
         AgentDirectory directory = directory();
         if (directory == null || savingSendMode) return;
         savingSendMode = true;
@@ -139,7 +141,7 @@ final class AgentConnectionPanel {
     }
 
     private void changeAccess(AgentProfile.Access value) {
-        AgentService service = services.get();
+        AgentClient service = services.get();
         if (service == null) return;
         try { AgentSettingsController.applyAccess(service, value, failure -> ScreenManager.getInstance().execute(() ->
                 Notification.error("Agent Access Not Saved", "Reload The Profile And Retry", failure))); }
@@ -149,7 +151,7 @@ final class AgentConnectionPanel {
     private void syncSendMode() {
         syncingSendMode = true;
         try {
-            AgentSession.SendMode value = defaultSendMode();
+            AgentThread.SendMode value = defaultSendMode();
             if (sendMode.getSelectedItem() != value) sendMode.setSelectedItem(value);
             sendMode.setActive(directory() != null && !savingSendMode);
         } finally { syncingSendMode = false; }
@@ -231,15 +233,15 @@ final class AgentConnectionPanel {
     void tick() {
         if (!active) return;
         syncSendMode();
-        AgentService service = services.get();
-        AgentSession owner = service == null ? null : service.session();
+        AgentClient service = services.get();
+        AgentThread owner = service == null ? null : service.session();
         syncingAccess = true;
         try {
             AgentProfile profile = owner != null ? owner.snapshot().profile() : service == null ? null : service.directory().snapshot().selectedProfile();
             AgentProfile.Access access = profile == null ? AgentProfile.Access.FULL_ACCESS : profile.access();
             if (accessMode.getSelectedItem() != access) accessMode.setSelectedItem(access);
             accessMode.setActive(profile != null);
-            accessMode.setHint("Full Access Auto Approves Actions Allowed By Your Account. Ask Waits For Each Tool Decision");
+            accessMode.setHint("Full Access Runs Allowed Actions Automatically. Features Set To Ask Still Require Approval");
         } finally { syncingAccess = false; }
         AgentControls.View controls = owner == null ? AgentControls.View.unavailable("Connect A Saved Agent Profile") : owner.controls();
         AgentContext captured = null;
@@ -253,7 +255,8 @@ final class AgentConnectionPanel {
             try { captured = owner.observedContext(); }
             catch (RuntimeException unavailable) { controls = AgentControls.View.unavailable("Agent Access Requires A Current Sign-In And Context"); }
         }
-        long nextGeneration = owner == null ? 0 : owner.snapshot().generation();
+        AgentThread.Snapshot snapshot = owner == null ? null : owner.snapshot();
+        long nextGeneration = snapshot == null ? 0 : snapshot.generation();
         updateLogin(owner, captured, nextGeneration);
         if (owner == session && generation == nextGeneration && revision == controls.revision() && Objects.equals(captured, contextStamp) && failure.equals(unavailableDetail)
                 && (captured == null || captured.authority().current())) return;
@@ -275,15 +278,22 @@ final class AgentConnectionPanel {
         rows.add(accessRow);
         rows.add(instructionsRow);
         String status = !failure.isEmpty() ? failure : controls.connected() ? "Connected" : controls.authentication() == AgentControls.Authentication.IN_PROGRESS ? "Signing In"
-                : controls.authentication() == AgentControls.Authentication.REQUIRED ? "Sign In To Continue" : owner == null ? "Choose An Agent" : switch (owner.snapshot().state()) {
+                : controls.authentication() == AgentControls.Authentication.REQUIRED ? "Sign In To Continue" : snapshot == null ? "Choose An Agent" : switch (snapshot.state()) {
                     case NEW -> "Not Connected";
                     case CONNECTING -> "Connecting";
                     case DISCONNECTED, CLOSED -> "Disconnected";
                     case FAILED -> "Connection Failed";
                     case READY -> "Access Unavailable";
                 };
-        rows.add(message("identity", controls.identity().title().isBlank() ? "Connection" : controls.identity().title(), status));
-        messages.get("identity").widget.setHint(controls.detail());
+        String identity = controls.identity().title().isBlank() ? "Connection" : controls.identity().title();
+        String hint = controls.detail();
+        if (snapshot != null && snapshot.state() == AgentThread.State.FAILED) {
+            identity = "Connection Failed";
+            hint = AgentRedaction.text(snapshot.detail());
+            status = hint.isBlank() ? "Try Connecting Again" : hint;
+        }
+        rows.add(message("identity", identity, status));
+        messages.get("identity").widget.setHint(hint);
         boolean signingIn = !controls.connected() && controls.authentication() == AgentControls.Authentication.REQUIRED;
         if (!signingIn) actions.entrySet().stream().filter(entry -> entry.getKey().startsWith("auth:")).forEach(entry -> entry.getValue().button.setActive(false));
         for (AgentControls.AuthMethod method : signingIn ? controls.authMethods() : List.<AgentControls.AuthMethod>of()) {
@@ -295,7 +305,7 @@ final class AgentConnectionPanel {
             rows.add(item.row);
         }
         if (signingIn && controls.authMethods().isEmpty()) rows.add(message("auth-empty", "Sign In", "The Agent Has Not Offered A Sign-In Method"));
-        boolean preparing = owner != null && owner.snapshot().state() == AgentSession.State.CONNECTING;
+        boolean preparing = owner != null && owner.snapshot().state() == AgentThread.State.CONNECTING;
         Selector models = controls.models();
         Config reasoning = controls.configs().stream().filter(config -> !config.type().equals("boolean") && reasoning(config)).findFirst().orElse(null);
         AgentModelPicker.Options thinking = reasoning == null ? null : new AgentModelPicker.Options(reasoning.options(),
@@ -365,7 +375,7 @@ final class AgentConnectionPanel {
     }
 
     private Async<Void> choose(Binding binding, AgentDirectory.Preference preference, Supplier<Async<Void>> operation) {
-        if (binding.owner().snapshot().state() != AgentSession.State.CONNECTING) return remember(binding, preference, operation.get());
+        if (binding.owner().snapshot().state() != AgentThread.State.CONNECTING) return remember(binding, preference, operation.get());
         if (preference == null) return Async.failed(new IllegalStateException("This Agent Choice Requires A Connected Agent"));
         AgentDirectory directory = directory();
         if (directory == null) return Async.failed(new IllegalStateException("Saved Agent Choices Are Unavailable"));
@@ -393,12 +403,12 @@ final class AgentConnectionPanel {
 
     private AgentDirectory directory() {
         try {
-            AgentService service = services.get();
+            AgentClient service = services.get();
             return service == null ? null : service.directory();
         } catch (IllegalStateException unavailable) { return null; }
     }
 
-    private void reviewAuthentication(AgentSession owner, AgentContext captured, long expected, long controlsRevision, AgentControls.AuthMethod method) {
+    private void reviewAuthentication(AgentThread owner, AgentContext captured, long expected, long controlsRevision, AgentControls.AuthMethod method) {
         if (!current(owner, captured, expected) || owner.controls().revision() != controlsRevision) return;
         if (!method.type().equals("terminal")) {
             run(owner, captured, expected, controlsRevision, () -> owner.authenticate(controlsRevision, method.id()));
@@ -434,7 +444,7 @@ final class AgentConnectionPanel {
         if (previous != null) previous.setVisible(false);
     }
 
-    private void updateLogin(AgentSession owner, AgentContext captured, long expected) {
+    private void updateLogin(AgentThread owner, AgentContext captured, long expected) {
         Login next = owner == null || captured == null || !captured.authority().current() ? null : owner.login();
         if (next == login && (next == null || owner == loginOwner && expected == loginGeneration && Objects.equals(captured, loginContext)
                 && current(owner, captured, expected))) return;
@@ -504,7 +514,7 @@ final class AgentConnectionPanel {
 
     private PopupRow selection(String id, String title, Selector value, Binding binding, boolean model) {
         SelectionRow item = selections.computeIfAbsent(id, SelectionRow::new);
-        item.bind(title, value.detail(), value.options(), value.current(), false, false, (value.available() || binding.owner() != null && binding.owner().snapshot().state() == AgentSession.State.CONNECTING) && binding.context() != null, binding,
+        item.bind(title, value.detail(), value.options(), value.current(), false, false, (value.available() || binding.owner() != null && binding.owner().snapshot().state() == AgentThread.State.CONNECTING) && binding.context() != null, binding,
                 selected -> choose(binding, preference(binding.owner().controls(), id, id, "select", title, value.options(), selected.id()),
                         () -> model ? binding.owner().setModel(binding.revision(), selected.id()) : binding.owner().setMode(binding.revision(), selected.id())), ignored -> Async.completed(null));
         return item.row();
@@ -663,7 +673,7 @@ final class AgentConnectionPanel {
         private void retire() { binding = null; permission = null; review = null; exact.setText(""); preview.setText(""); diffLines.clear(); buttons.values().forEach(button -> button.setActive(false)); }
     }
 
-    private void renderIntegrations(AgentSession owner, AgentControls.View controls) {
+    private void renderIntegrations(AgentThread owner, AgentControls.View controls) {
         List<PopupRow> rows = new ArrayList<>();
         rows.add(message("integrations-builtin", "ReStudio Tools", "Tools Use Your Existing Session Permissions"));
         if (owner != null) {
@@ -675,15 +685,15 @@ final class AgentConnectionPanel {
         integrations.setRows(rows);
     }
 
-    private boolean current(AgentSession owner, AgentContext captured, long expected) {
+    private boolean current(AgentThread owner, AgentContext captured, long expected) {
         try {
-            AgentService service = services.get();
+            AgentClient service = services.get();
             return active && owner != null && service != null && service.session() == owner && owner.snapshot().generation() == expected
                     && captured != null && captured.authority().current() && captured.equals(owner.observedContext());
         } catch (RuntimeException unavailable) { return false; }
     }
 
-    private Async<Void> run(AgentSession owner, AgentContext captured, long expected, long controlsRevision, Supplier<Async<Void>> operation) {
+    private Async<Void> run(AgentThread owner, AgentContext captured, long expected, long controlsRevision, Supplier<Async<Void>> operation) {
         if (!current(owner, captured, expected) || owner.controls().revision() != controlsRevision) {
             new Notification("Agent Context Changed", "Review The Current Connection And Retry", Notification.Type.ERROR);
             revision = -1;

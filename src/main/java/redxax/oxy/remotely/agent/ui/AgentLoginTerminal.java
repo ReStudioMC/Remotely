@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
-import redxax.oxy.remotely.agent.transport.AgentTransport.Login;
+import restudio.rebase.agent.transport.AgentTransport.Login;
 import restudio.rebase.backend.TerminalSession;
 import restudio.rebase.backend.TerminalSize;
 import restudio.rebase.backend.TerminalTransport;

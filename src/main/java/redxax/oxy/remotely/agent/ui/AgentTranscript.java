@@ -2,8 +2,8 @@ package redxax.oxy.remotely.agent.ui;
 
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rescreen.text.rich.GameAssetSprites;
-import redxax.oxy.remotely.agent.AgentSession;
-import redxax.oxy.remotely.agent.AgentUpdate;
+import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentUpdate;
 import redxax.oxy.remotely.data.player.model.PlayerHead;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.IDrawContext;
@@ -70,7 +70,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     private AgentEmbeds embeds = AgentEmbeds.CARDS;
     private List<AgentUpdate> admitted = List.of();
     private Builder builder;
-    private AgentSession owner;
+    private AgentThread owner;
     private List<Item> visible = List.of();
     private List<Widget> children = List.of();
     private String conversation = "";
@@ -153,7 +153,7 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
     }
     void setViewportHeight(int height) { setHeight(Math.max(1, height)); }
 
-    void history(AgentSession owner, String id, List<AgentUpdate> history) {
+    void history(AgentThread owner, String id, List<AgentUpdate> history) {
         if (this.owner == owner && conversation.equals(id) && admitted == history) {
             buildRows();
             return;

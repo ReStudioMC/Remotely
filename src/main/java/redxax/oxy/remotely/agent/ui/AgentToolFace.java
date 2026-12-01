@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
-import redxax.oxy.remotely.agent.AgentUpdate;
+import restudio.rebase.agent.AgentUpdate;
 
 import java.util.ArrayList;
 import java.util.List;

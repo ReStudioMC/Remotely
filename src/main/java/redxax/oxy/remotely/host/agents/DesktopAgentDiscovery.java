@@ -1,14 +1,14 @@
 package redxax.oxy.remotely.host.agents;
 
 import com.google.gson.JsonObject;
-import redxax.oxy.remotely.host.DesktopAgentSocketSecurity;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Candidate;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.CandidateKey;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.HostAvailability;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.SourceSnapshot;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Status;
-import redxax.oxy.remotely.agent.catalog.AgentLaunch;
+import restudio.rebase.agent.runtime.AgentSocketSecurity;
+import restudio.rebase.agent.catalog.AgentDirectory;
+import restudio.rebase.agent.catalog.AgentDirectory.Candidate;
+import restudio.rebase.agent.catalog.AgentDirectory.CandidateKey;
+import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
+import restudio.rebase.agent.catalog.AgentDirectory.SourceSnapshot;
+import restudio.rebase.agent.catalog.AgentDirectory.Status;
+import restudio.rebase.agent.catalog.AgentLaunch;
 import restudio.rebase.process.ContainedProcess;
 import restudio.rescreen.platform.Async;
 
@@ -62,7 +62,7 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
     public DesktopAgentDiscovery(Executor executor, Path managedRoot, Supplier<AgentDirectory.Snapshot> directory) {
         this.executor = Objects.requireNonNull(executor, "executor");
         Path legacyRoot = Objects.requireNonNull(managedRoot, "managedRoot").toAbsolutePath().normalize();
-        this.managedRoot = DesktopAgentSocketSecurity.storageRoot(legacyRoot);
+        this.managedRoot = AgentSocketSecurity.storageRoot(legacyRoot);
         managedRoots = this.managedRoot.equals(legacyRoot) ? List.of(this.managedRoot) : List.of(this.managedRoot, legacyRoot);
         this.directory = Objects.requireNonNull(directory, "directory");
     }
@@ -250,8 +250,10 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
                 boolean intact = expected.equals(actual);
                 Map<String, String> environment = DesktopAgentFiles.environment(value.getAsJsonObject("environment"));
                 AgentLaunch launch = launch(command, environment);
-                Status status = intact && ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE;
+                boolean reinstall = DesktopAgentArchive.needsClaudeReinstall(entry, value);
+                Status status = intact && !reinstall && ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE;
                 String detail = !intact ? "Managed Agent Files Changed. Review And Install The Distribution Again"
+                        : reinstall ? DesktopAgentArchive.CLAUDE_REINSTALL
                         : !ContainedProcess.support().available() ? ContainedProcess.support().detail() : "Agent Installed. Authentication Is Checked On Connect";
                 Map<String, String> facts = new LinkedHashMap<>();
                 facts.put("Authentication", "Unknown. Connect To Negotiate Agent Authentication");

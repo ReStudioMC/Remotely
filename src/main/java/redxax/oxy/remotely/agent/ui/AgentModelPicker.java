@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
-import redxax.oxy.remotely.agent.transport.AgentControls.Choice;
+import restudio.rebase.agent.transport.AgentControls.Choice;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReFocusEvent;

@@ -1,7 +1,8 @@
 package redxax.oxy.remotely.agent.ui;
 
+import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import redxax.oxy.remotely.agent.AgentApproval;
+import restudio.rebase.agent.AgentApproval;
 import restudio.rebase.agent.PreparedInvocation;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffPlugin;
@@ -22,6 +23,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 final class AgentApprovalRow {
+    private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private final BiConsumer<String, Boolean> decide;
     private final MountableButtonWidget widget;
     private final CodeEditorWidget exact = new CodeEditorWidget(0, 0, 300, 120);
@@ -83,13 +85,20 @@ final class AgentApprovalRow {
         diffLines.clear();
         if (diff != null) diffLines.putAll(diff.lines());
         preview.setText(diff == null ? "" : diff.text());
-        String target = prepared.target() == null ? "Application" : prepared.target().id();
+        String target = prepared.target() == null ? "Application" : prepared.target().name().isBlank() ? prepared.target().id() : prepared.target().name();
         widget.setName(prepared.capability().title());
-        widget.setDescription(target + " · " + title(prepared.capability().effect().name()) + " · " + title(prepared.capability().risk().name()));
-        widget.setHiddenText("Approve This Exact Action Once Or Deny It");
-        exact.setText(String.join("\n", "Action: " + prepared.capability().title(), "Target: " + target,
-                "Expected Revision: " + prepared.invocation().expectedRevision(), "Mutation: " + prepared.invocation().mutationId(),
-                "Arguments:", new GsonBuilder().setPrettyPrinting().create().toJson(prepared.invocation().arguments())));
+        widget.setDescription(target + " · " + title(prepared.capability().effect().name()) + " · " + title(prepared.capability().risk().name()) + " Risk");
+        widget.setHiddenText(prepared.approvalReason().isBlank() ? "Approve This Exact Action Once Or Deny It" : prepared.approvalReason());
+        List<String> details = new ArrayList<>();
+        details.add(prepared.capability().summary());
+        if (!prepared.approvalReason().isBlank()) details.add(prepared.approvalReason());
+        if (!prepared.invocation().expectedRevision().isBlank()) details.add("Expected Revision " + prepared.invocation().expectedRevision());
+        if (!prepared.invocation().mutationId().isBlank()) details.add("Mutation " + prepared.invocation().mutationId());
+        if (!prepared.invocation().arguments().isEmpty()) {
+            details.add("Arguments");
+            details.add(JSON.toJson(prepared.invocation().arguments()));
+        }
+        exact.setText(String.join("\n", details));
         exact.setHint("Accepted Actions Can Continue After Disconnect");
         boolean pending = value.state() == AgentApproval.State.PENDING;
         deny.setActive(pending);

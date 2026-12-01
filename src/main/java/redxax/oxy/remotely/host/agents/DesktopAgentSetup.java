@@ -2,17 +2,17 @@ package redxax.oxy.remotely.host.agents;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import redxax.oxy.remotely.host.DesktopAgentSocketSecurity;
-import redxax.oxy.remotely.agent.AgentProfile;
-import redxax.oxy.remotely.agent.AgentCommandFailure;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Candidate;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Distribution;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.HostAvailability;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.InstallReview;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.InstallProgress;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Operation;
-import redxax.oxy.remotely.agent.catalog.AgentLaunch;
+import restudio.rebase.agent.runtime.AgentSocketSecurity;
+import restudio.rebase.agent.AgentProfile;
+import restudio.rebase.agent.AgentCommandFailure;
+import restudio.rebase.agent.catalog.AgentDirectory;
+import restudio.rebase.agent.catalog.AgentDirectory.Candidate;
+import restudio.rebase.agent.catalog.AgentDirectory.Distribution;
+import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallReview;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallProgress;
+import restudio.rebase.agent.catalog.AgentDirectory.Operation;
+import restudio.rebase.agent.catalog.AgentLaunch;
 import restudio.rebase.process.ContainedProcess;
 import restudio.rescreen.platform.Async;
 
@@ -66,7 +66,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
     public DesktopAgentSetup(Executor executor, Path managedRoot, Supplier<AgentDirectory.Snapshot> directory, Consumer<String> invalidateSource) {
         this.executor = Objects.requireNonNull(executor, "executor");
         Path legacyRoot = Objects.requireNonNull(managedRoot, "managedRoot").toAbsolutePath().normalize();
-        this.managedRoot = DesktopAgentSocketSecurity.storageRoot(legacyRoot);
+        this.managedRoot = AgentSocketSecurity.storageRoot(legacyRoot);
         managedRoots = this.managedRoot.equals(legacyRoot) ? List.of(this.managedRoot) : List.of(this.managedRoot, legacyRoot);
         this.directory = Objects.requireNonNull(directory, "directory");
         this.invalidateSource = Objects.requireNonNull(invalidateSource, "invalidateSource");
@@ -213,6 +213,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         DesktopAgentFiles.privateDirectory(stages);
         List<String> identityParts = new ArrayList<>(List.of("managed-payload-2", review.candidate().providerId(), review.candidate().id(), review.sourceRevision(), review.distribution().id(),
                 review.distribution().kind().name(), review.distribution().platform(), review.distribution().executable(), review.distribution().archiveUrl(), review.distribution().sha256()));
+        if (DesktopAgentArchive.bundledClaude(review.distribution())) identityParts.add("bundled-claude-executable");
         identityParts.add(DesktopAgentFiles.sequence(review.distribution().arguments()));
         review.distribution().environment().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(value -> { identityParts.add(value.getKey()); identityParts.add(value.getValue()); });
         String identity = DesktopAgentFiles.digest(DesktopAgentFiles.sequence(identityParts));
@@ -580,6 +581,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
             }
             String payload = expectedPayload == null ? receipt.get("payloadHash").getAsString() : expectedPayload;
             DesktopAgentFiles.verifyInventory(root, receipt, payload, cancelled);
+            if (DesktopAgentArchive.needsClaudeReinstall(root, receipt)) throw new IOException(DesktopAgentArchive.CLAUDE_REINSTALL);
             if (!committedReceipt.equals(DesktopAgentFiles.digest(DesktopAgentFiles.json(root.resolve("agent.json")).toString()))) {
                 throw new IOException("Managed Agent Receipt Changed During Verification");
             }

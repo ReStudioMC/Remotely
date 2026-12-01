@@ -1,14 +1,18 @@
 package redxax.oxy.remotely.host.agents;
 
+import com.google.gson.JsonObject;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Distribution;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.InstallProgress;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.InstallReview;
+import restudio.rebase.agent.catalog.AgentDirectory.Distribution;
+import restudio.rebase.agent.catalog.AgentDirectory.DistributionKind;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallProgress;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallReview;
+import restudio.rebase.agent.catalog.registry.AcpRegistry;
+import restudio.rebase.platform.jvm.JvmHttpClients;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -23,6 +27,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
@@ -38,9 +43,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
-import javax.net.ssl.SSLParameters;
 
 final class DesktopAgentArchive {
+    static final String CLAUDE_REINSTALL = "Reinstall Claude From The Agent Registry To Repair Its Executable";
+    private static final Set<String> CLAUDE_ADAPTER = Set.of("claude-agent-acp", "./claude-agent-acp");
+    private static final String CLAUDE_RELEASES = "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/";
     private static final long MAX_DOWNLOAD = 256L * 1024 * 1024;
     private static final long MAX_EXPANDED = 1024L * 1024 * 1024;
     private static final int MAX_ENTRIES = 20000;
@@ -59,6 +66,21 @@ final class DesktopAgentArchive {
             return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && ORIGINS.contains(uri.getHost().toLowerCase(Locale.ROOT))
                     && uri.getUserInfo() == null && uri.getFragment() == null && (uri.getPort() == -1 || uri.getPort() == 443);
         } catch (RuntimeException failure) { return false; }
+    }
+
+    static boolean bundledClaude(Distribution distribution) {
+        return distribution.kind() == DistributionKind.ARCHIVE && distribution.platform().startsWith("darwin-")
+                && CLAUDE_ADAPTER.contains(distribution.executable()) && !distribution.sha256().isBlank()
+                && distribution.archiveUrl().startsWith(CLAUDE_RELEASES) && distribution.archiveUrl().endsWith(".zip");
+    }
+
+    static boolean needsClaudeReinstall(Path root, JsonObject receipt) {
+        String platform = DesktopAgentFiles.platform();
+        if (!platform.startsWith("darwin-") || !receipt.has("sourceProvider") || !AcpRegistry.ID.equals(receipt.get("sourceProvider").getAsString())
+                || !receipt.has("sourceCandidate") || !"claude-acp".equals(receipt.get("sourceCandidate").getAsString())
+                || !receipt.has("distributionId") || !("binary-" + platform).equals(receipt.get("distributionId").getAsString())) return false;
+        Path helper = root.resolve("claude");
+        return Files.isRegularFile(helper, LinkOption.NOFOLLOW_LINKS) && !Files.isExecutable(helper);
     }
 
     static Path install(Distribution distribution, Path stage, BooleanSupplier cancelled) throws Exception { return install(distribution, stage, cancelled, ignored -> { }); }
@@ -108,6 +130,11 @@ final class DesktopAgentArchive {
         check(cancelled, deadline);
         if (!Files.isRegularFile(executable)) throw new IOException("Reviewed Agent Executable Is Missing From The Archive");
         if (!DesktopAgentFiles.windows() && !executable.toFile().setExecutable(true, true)) throw new IOException("Agent Executable Permission Could Not Be Set");
+        if (bundledClaude(distribution)) {
+            Path helper = content.resolve("claude");
+            if (!Files.isRegularFile(helper, LinkOption.NOFOLLOW_LINKS)) throw new IOException("The Bundled Claude Executable Is Missing From The Archive");
+            executable(helper, 0700);
+        }
         Files.delete(archive);
         return new Captured(content, digest);
     }
@@ -116,66 +143,63 @@ final class DesktopAgentArchive {
         URI current = source;
         long now = System.nanoTime();
         Deadline deadline = new Deadline(now + Math.min(DOWNLOAD_LIMIT.toNanos(), overall.expires() - now), "Agent Download");
-        SSLParameters tls = new SSLParameters();
-        tls.setEndpointIdentificationAlgorithm("HTTPS");
-        try (HttpClient client = HttpClient.newBuilder().sslParameters(tls).connectTimeout(Duration.ofSeconds(20)).followRedirects(HttpClient.Redirect.NEVER).build()) {
-            for (int redirects = 0; redirects <= 3; redirects++) {
-                check(cancelled, deadline);
-                validateUrl(current);
-                check(cancelled, deadline);
-                Duration timeout = Duration.ofNanos(Math.max(1, Math.min(Duration.ofSeconds(90).toNanos(), deadline.expires() - System.nanoTime())));
-                HttpRequest request = HttpRequest.newBuilder(current).timeout(timeout).header("Accept", "application/octet-stream").GET().build();
-                HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
-                var timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
-                AtomicLong advanced = new AtomicLong(System.nanoTime());
-                AtomicReference<String> stopped = new AtomicReference<>();
-                try (InputStream body = response.body()) {
-                    if (!current.equals(response.uri())) throw new IOException("Agent Download Target Does Not Match The Reviewed Request");
-                    timer.scheduleAtFixedRate(() -> {
+        HttpClient client = JvmHttpClients.shared(HttpClient.Redirect.NEVER, true, null, Duration.ofSeconds(20));
+        for (int redirects = 0; redirects <= 3; redirects++) {
+            check(cancelled, deadline);
+            validateUrl(current);
+            check(cancelled, deadline);
+            Duration timeout = Duration.ofNanos(Math.max(1, Math.min(Duration.ofSeconds(90).toNanos(), deadline.expires() - System.nanoTime())));
+            HttpRequest request = HttpRequest.newBuilder(current).timeout(timeout).header("Accept", "application/octet-stream").GET().build();
+            HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            var timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory());
+            AtomicLong advanced = new AtomicLong(System.nanoTime());
+            AtomicReference<String> stopped = new AtomicReference<>();
+            try (InputStream body = response.body()) {
+                if (!current.equals(response.uri())) throw new IOException("Agent Download Target Does Not Match The Reviewed Request");
+                timer.scheduleAtFixedRate(() -> {
+                    long sampled = System.nanoTime();
+                    String reason = cancelled.getAsBoolean() ? "Agent Download Was Cancelled"
+                            : sampled - deadline.expires() >= 0 ? "Agent Download Exceeded Its Time Limit"
+                            : sampled - advanced.get() >= STALL_LIMIT.toNanos() ? "Agent Download Stalled For 30 Seconds" : null;
+                    if (reason != null) {
+                        stopped.compareAndSet(null, reason);
+                        try { body.close(); } catch (IOException ignored) { }
+                    }
+                }, 0, 100, TimeUnit.MILLISECONDS);
+                if (response.statusCode() >= 300 && response.statusCode() <= 399) {
+                    URI next = current.resolve(response.headers().firstValue("location").orElseThrow(() -> new IOException("Agent Download Redirect Has No Destination")));
+                    if (!current.getHost().equalsIgnoreCase(next.getHost()) && !(REDIRECT_HOSTS.contains(current.getHost()) && REDIRECT_HOSTS.contains(next.getHost()))) {
+                        throw new IOException("Agent Download Redirect Changed Provider Host. Review The Original Source");
+                    }
+                    current = next;
+                    continue;
+                }
+                if (response.statusCode() != 200) throw new IOException("Agent Download Returned HTTP " + response.statusCode());
+                long expected = response.headers().firstValueAsLong("Content-Length").orElse(0);
+                if (expected > MAX_DOWNLOAD) throw new IOException("Agent Download Exceeds 256 MiB");
+                int total = (int) Math.max(0, expected);
+                progress.accept(new InstallProgress("Downloading Archive", 0, total));
+                long[] notified = { System.nanoTime() };
+                long received;
+                try (OutputStream output = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
+                    received = transfer(body, output, MAX_DOWNLOAD, cancelled, deadline, bytes -> {
                         long sampled = System.nanoTime();
-                        String reason = cancelled.getAsBoolean() ? "Agent Download Was Cancelled"
-                                : sampled - deadline.expires() >= 0 ? "Agent Download Exceeded Its Time Limit"
-                                : sampled - advanced.get() >= STALL_LIMIT.toNanos() ? "Agent Download Stalled For 30 Seconds" : null;
-                        if (reason != null) {
-                            stopped.compareAndSet(null, reason);
-                            try { body.close(); } catch (IOException ignored) { }
+                        advanced.set(sampled);
+                        if (sampled - notified[0] >= TimeUnit.MILLISECONDS.toNanos(100) || total > 0 && bytes >= total) {
+                            if (total == 0 || bytes <= total) progress.accept(new InstallProgress("Downloading Archive", (int) bytes, total));
+                            notified[0] = sampled;
                         }
-                    }, 0, 100, TimeUnit.MILLISECONDS);
-                    if (response.statusCode() >= 300 && response.statusCode() <= 399) {
-                        URI next = current.resolve(response.headers().firstValue("location").orElseThrow(() -> new IOException("Agent Download Redirect Has No Destination")));
-                        if (!current.getHost().equalsIgnoreCase(next.getHost()) && !(REDIRECT_HOSTS.contains(current.getHost()) && REDIRECT_HOSTS.contains(next.getHost()))) {
-                            throw new IOException("Agent Download Redirect Changed Provider Host. Review The Original Source");
-                        }
-                        current = next;
-                        continue;
-                    }
-                    if (response.statusCode() != 200) throw new IOException("Agent Download Returned HTTP " + response.statusCode());
-                    long expected = response.headers().firstValueAsLong("Content-Length").orElse(0);
-                    if (expected > MAX_DOWNLOAD) throw new IOException("Agent Download Exceeds 256 MiB");
-                    int total = (int) Math.max(0, expected);
-                    progress.accept(new InstallProgress("Downloading Archive", 0, total));
-                    long[] notified = { System.nanoTime() };
-                    long received;
-                    try (OutputStream output = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
-                        received = transfer(body, output, MAX_DOWNLOAD, cancelled, deadline, bytes -> {
-                            long sampled = System.nanoTime();
-                            advanced.set(sampled);
-                            if (sampled - notified[0] >= TimeUnit.MILLISECONDS.toNanos(100) || total > 0 && bytes >= total) {
-                                if (total == 0 || bytes <= total) progress.accept(new InstallProgress("Downloading Archive", (int) bytes, total));
-                                notified[0] = sampled;
-                            }
-                        });
-                    }
-                    check(cancelled, deadline);
-                    if (stopped.get() != null) throw new IOException(stopped.get());
-                    if (total > 0 && received != total) throw new IOException("Agent Download Size Does Not Match Its Declared Length");
-                    progress.accept(new InstallProgress("Downloading Archive", (int) received, total));
-                    return;
-                } catch (IOException failure) {
-                    if (stopped.get() != null) throw new IOException(stopped.get());
-                    throw failure;
-                } finally { timer.shutdownNow(); }
-            }
+                    });
+                }
+                check(cancelled, deadline);
+                if (stopped.get() != null) throw new IOException(stopped.get());
+                if (total > 0 && received != total) throw new IOException("Agent Download Size Does Not Match Its Declared Length");
+                progress.accept(new InstallProgress("Downloading Archive", (int) received, total));
+                return;
+            } catch (IOException failure) {
+                if (stopped.get() != null) throw new IOException(stopped.get());
+                throw failure;
+            } finally { timer.shutdownNow(); }
         }
         throw new IOException("Agent Download Exceeded Its Redirect Limit");
     }

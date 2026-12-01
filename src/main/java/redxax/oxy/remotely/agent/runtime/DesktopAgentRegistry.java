@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.runtime;
 
+import restudio.rebase.agent.runtime.AgentWorkspace;
 import restudio.rebase.agent.AgentAuthority.TaskOwner;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.agent.AgentException;
@@ -35,6 +36,7 @@ import restudio.rebase.backend.feature.ResourceCollectionFeature;
 import restudio.rebase.backend.feature.ServerHealthFeature;
 import restudio.rebase.backend.feature.ResourceUsageFeature;
 import restudio.rebase.backend.impl.LocalBackend;
+import restudio.rebase.backend.impl.ReStudioBackend;
 import restudio.rebase.backend.impl.SshBackend;
 import restudio.rebase.health.ServerHealth;
 import restudio.rebase.instance.Instance;
@@ -54,23 +56,35 @@ import restudio.resync.contract.canonical.CanonicalDigests;
 
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.IdentityHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFileRegistry, AutoCloseable {
     private final InstanceManager instances;
     private final Executor worker;
+    private final Supplier<List<Instance>> hostedInstances;
     private final OwnerPublications authority = new OwnerPublications();
     private final Object publicationLock = new Object();
     private final Runnable invalidation = this::refresh;
+    private final AtomicLong hostedRevision = new AtomicLong();
+    private final Runnable hostedInvalidation = () -> {
+        hostedRevision.incrementAndGet();
+        refresh();
+    };
+    private Catalog selectedCatalog;
     private volatile Prepared resident = new Prepared("", new Snapshot("loading", List.of()), Map.of(), Map.of(), true, "Server Catalog Is Loading");
     private long generation;
     private String requestedRevision;
@@ -79,38 +93,82 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private Async<?> preparation;
     private Async<Void> admissionReady = Async.pending();
     private Async<Void> admissionRefresh = Async.completed(null);
-    private DesktopAgentWorkspace workspaces;
+    private AgentWorkspace workspaces;
     private final Map<String, ControllerObservation> controllerObservations = new LinkedHashMap<>();
 
     public DesktopAgentRegistry(InstanceManager instances) {
-        this(instances, Executors.IO);
+        this(instances, Executors.IO, List::of);
     }
 
-    DesktopAgentRegistry(InstanceManager instances, Executor worker) {
+    DesktopAgentRegistry(InstanceManager instances, Executor worker, Supplier<List<Instance>> hostedInstances) {
         this.worker = Objects.requireNonNull(worker, "worker");
         this.instances = Objects.requireNonNull(instances, "instances");
+        this.hostedInstances = Objects.requireNonNull(hostedInstances, "hostedInstances");
         instances.addCatalogListener(invalidation);
         refresh();
     }
 
     @Override
     public Snapshot snapshot() {
+        refresh();
         return resident.snapshot();
     }
+
+    private Catalog catalog() {
+        synchronized (publicationLock) {
+            Catalog previous = selectedCatalog;
+            if (closed) return previous;
+            InstanceManager.Catalog local = instances.catalog();
+            List<Instance> hosted = hostedInstances.get();
+            Set<Instance> members = previous == null ? Set.of() : previous.members();
+            if (previous == null || previous.hosted() != hosted) {
+                Set<Instance> updated = Collections.newSetFromMap(new IdentityHashMap<>());
+                updated.addAll(hosted);
+                for (Instance instance : members) if (!updated.contains(instance)) instance.removeBackendListener(hostedInvalidation);
+                for (Instance instance : updated) if (!members.contains(instance)) instance.addBackendListener(hostedInvalidation);
+                members = updated;
+                hostedRevision.incrementAndGet();
+            }
+            long revision = hostedRevision.get();
+            if (previous != null && previous.local() == local && previous.hosted() == hosted && previous.hostedRevision() == revision) return previous;
+            Map<String, Instance.Binding> bindings = new LinkedHashMap<>(local.index());
+            Map<String, Instance.Binding> hostedBindings = new LinkedHashMap<>();
+            Set<String> ambiguous = new HashSet<>();
+            for (Instance instance : hosted) {
+                Instance.Binding binding = instance.catalogBinding();
+                if (binding == null || !hosted(binding) || !binding.current()) continue;
+                String id = agentId(binding);
+                if (bindings.putIfAbsent(id, binding) != null) ambiguous.add(id);
+                else hostedBindings.put(id, binding);
+            }
+            ambiguous.forEach(bindings::remove);
+            ambiguous.forEach(hostedBindings::remove);
+            selectedCatalog = new Catalog(local, hosted, members, revision, local.revision() + ":hosted:" + revision,
+                    List.copyOf(bindings.values()), Map.copyOf(bindings), Map.copyOf(hostedBindings));
+            return selectedCatalog;
+        }
+    }
+
+    private boolean catalogCurrent(Catalog catalog) {
+        return catalog == catalog() && instances.catalogCurrent(catalog.local());
+    }
+
+    private record Catalog(InstanceManager.Catalog local, List<Instance> hosted, Set<Instance> members, long hostedRevision,
+                           String revision, List<Instance.Binding> bindings, Map<String, Instance.Binding> index, Map<String, Instance.Binding> hostedBindings) { }
 
     @Override
     public boolean ready() {
         Prepared prepared = resident;
-        InstanceManager.Catalog catalog = instances.catalog();
-        return !closed && !prepared.loading() && prepared.detail().isEmpty() && prepared.revision().equals(catalog.revision()) && instances.catalogCurrent(catalog);
+        Catalog catalog = catalog();
+        return !closed && !prepared.loading() && prepared.detail().isEmpty() && prepared.revision().equals(catalog.revision()) && catalogCurrent(catalog);
     }
 
     @Override
     public Admission admission() {
         Prepared prepared = resident;
-        InstanceManager.Catalog catalog = instances.catalog();
+        Catalog catalog = catalog();
         if (closed) return Admission.FAILED;
-        if (prepared.loading() || !prepared.revision().equals(catalog.revision()) || !instances.catalogCurrent(catalog)) return Admission.LOADING;
+        if (prepared.loading() || !prepared.revision().equals(catalog.revision()) || !catalogCurrent(catalog)) return Admission.LOADING;
         return prepared.detail().isEmpty() ? Admission.READY : Admission.FAILED;
     }
 
@@ -126,7 +184,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         AdmissionChange change = null;
         synchronized (publicationLock) {
             Admission state = admission();
-            if (state == Admission.LOADING && admissionReady.isDone()) change = requestAdmission(instances.catalog().revision());
+            if (state == Admission.LOADING && admissionReady.isDone()) change = requestAdmission(catalog().revision());
             pending = admissionReady;
         }
         beginAdmission(change);
@@ -148,7 +206,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         AdmissionChange change;
         synchronized (publicationLock) {
             if (closed) return;
-            change = requestAdmission(instances.catalog().revision());
+            change = requestAdmission(catalog().revision());
             admissionRefresh = refreshed;
         }
         beginAdmission(change);
@@ -175,8 +233,8 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
     public CapabilityDescriptor availability() {
         Prepared prepared = resident;
-        InstanceManager.Catalog catalog = instances.catalog();
-        String detail = prepared.revision().equals(catalog.revision()) && instances.catalogCurrent(catalog) ? prepared.detail() : "Server Catalog Is Loading";
+        Catalog catalog = catalog();
+        String detail = prepared.revision().equals(catalog.revision()) && catalogCurrent(catalog) ? prepared.detail() : "Server Catalog Is Loading";
         return detail.isEmpty() ? CapabilityDescriptor.supported("agent.servers") : CapabilityDescriptor.unavailable("agent.servers", detail);
     }
 
@@ -192,16 +250,16 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         AdmissionChange change;
         synchronized (publicationLock) {
             if (closed) return;
-            InstanceManager.Catalog catalog = instances.catalog();
+            Catalog catalog = catalog();
             String revision = catalog.revision();
             if (!force && revision.equals(requestedRevision)) return;
             Prepared previous = resident;
             if (!force && !admitting && !previous.loading() && previous.detail().isEmpty()
-                    && catalog.bindings().size() == previous.entries().size() && instances.catalogCurrent(catalog)
+                    && catalog.bindings().size() == previous.entries().size() && catalogCurrent(catalog)
                     && catalog.bindings().stream().allMatch(binding -> {
-                        Entry entry = previous.entries().get(binding.metadata().id());
+                        Entry entry = previous.entries().get(agentId(binding));
                         return entry != null && entry.binding.equals(binding) && binding.current() && entry.controllerCurrent();
-                    }) && resident == previous && instances.catalogCurrent(catalog)) {
+                    }) && resident == previous && catalogCurrent(catalog)) {
                 requestedRevision = revision;
                 resident = new Prepared(revision, previous.snapshot(), previous.entries(), previous.resources(), false, "");
                 return;
@@ -255,13 +313,13 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private void admit() {
         long ticket;
         Prepared previous;
-        InstanceManager.Catalog catalog;
+        Catalog catalog;
         Async<Void> refreshed;
         synchronized (publicationLock) {
             if (closed) return;
             ticket = generation;
             previous = resident;
-            catalog = instances.catalog();
+            catalog = catalog();
             refreshed = admissionRefresh;
         }
         try {
@@ -276,7 +334,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             AdmissionCompletion completion = null;
             synchronized (publicationLock) {
                 if (closed) return;
-                if (ticket == generation && instances.catalogCurrent(catalog) && prepared.revision().equals(requestedRevision)) {
+                if (ticket == generation && catalogCurrent(catalog) && prepared.revision().equals(requestedRevision)) {
                     try (OwnerPublications.Scope ignored = authority.open()) {
                         resident = prepared;
                         admitting = false;
@@ -292,7 +350,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             AdmissionCompletion completion = null;
             synchronized (publicationLock) {
                 if (closed) return;
-                if (ticket == generation && instances.catalogCurrent(catalog) && catalog.revision().equals(requestedRevision)) {
+                if (ticket == generation && catalogCurrent(catalog) && catalog.revision().equals(requestedRevision)) {
                     try (OwnerPublications.Scope ignored = authority.open()) {
                         resident = new Prepared(requestedRevision, new Snapshot(requestedRevision + ":unavailable", List.of()), resident.entries(), resident.resources(), false, "Server Catalog Is Unavailable");
                         admitting = false;
@@ -341,9 +399,9 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private record AdmissionCompletion(Async<Void> pending, Async<Void> outcome, long ticket) {
     }
 
-    private void requireAdmission(long ticket, InstanceManager.Catalog catalog) {
+    private void requireAdmission(long ticket, Catalog catalog) {
         synchronized (publicationLock) {
-            if (closed || ticket != generation || !instances.catalogCurrent(catalog) || !catalog.revision().equals(requestedRevision)) {
+            if (closed || ticket != generation || !catalogCurrent(catalog) || !catalog.revision().equals(requestedRevision)) {
                 throw new CancellationException("Server Catalog Admission Changed");
             }
         }
@@ -379,6 +437,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             if (closed) return;
             try (OwnerPublications.Scope ignored = authority.open()) {
                 closed = true;
+                selectedCatalog.members().forEach(instance -> instance.removeBackendListener(hostedInvalidation));
                 generation++;
                 resident = new Prepared("closed", new Snapshot("closed", List.of()), Map.of(), Map.of(), false, "Server Catalog Is Closed");
                 pending = preparation;
@@ -396,13 +455,13 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         observations.forEach(ControllerObservation::close);
     }
 
-    private Prepared prepare(InstanceManager.Catalog catalog, Prepared previous, long ticket, long deadline) {
+    private Prepared prepare(Catalog catalog, Prepared previous, long ticket, long deadline) {
         AgentFileDisclosure disclosure = AgentConfigurationDisclosure.prepare();
         Map<String, Entry> next = new LinkedHashMap<>();
         Map<String, ResourceAgentTarget> markets = new LinkedHashMap<>();
         for (Instance.Binding binding : catalog.bindings()) {
             requireAdmission(ticket, catalog);
-            Entry prior = previous.entries().get(binding.metadata().id());
+            Entry prior = previous.entries().get(agentId(binding));
             Entry entry = prior != null && prior.binding.equals(binding) && prior.controllerCurrent() ? prior : new Entry(binding, disclosure, prior, ticket, deadline);
             requireAdmission(ticket, catalog);
             next.put(entry.server.id(), entry);
@@ -417,7 +476,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         return new Prepared(catalog.revision(), new Snapshot(revision, servers), next, markets, false, "");
     }
 
-    private void observeControllers(InstanceManager.Catalog catalog, long ticket) {
+    private void observeControllers(Catalog catalog, long ticket) {
         List<ControllerObservation> retired;
         synchronized (publicationLock) {
             requireAdmission(ticket, catalog);
@@ -515,7 +574,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                     if (next != null && !closed && controllerObservations.get(binding.metadata().id()) == this && binding.current()
                             && !stamp.equals(next)) {
                         stamp = next;
-                        change = requestAdmission(instances.catalog().revision());
+                        change = requestAdmission(catalog().revision());
                     }
                 }
                 beginAdmission(change);
@@ -564,7 +623,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         return entry == null || !entry.connected() ? null : prepared.resources().get(targetId);
     }
 
-    public synchronized void workspaces(DesktopAgentWorkspace owner) {
+    public synchronized void workspaces(AgentWorkspace owner) {
         if (workspaces != null) throw new IllegalStateException("Agent Workspace Owner Is Already Set");
         workspaces = Objects.requireNonNull(owner, "owner");
     }
@@ -578,10 +637,10 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     @Override
     public Workspace workspace(String sessionId, String targetId, AgentContext.Runtime runtime) {
         Entry entry = current(targetId);
-        DesktopAgentWorkspace owner;
+        AgentWorkspace owner;
         synchronized (this) { owner = workspaces; }
         if (entry == null || entry.roots.isEmpty()) return null;
-        DesktopAgentWorkspace.View view = runtime == AgentContext.Runtime.DESKTOP && owner != null ? owner.view(sessionId) : null;
+        AgentWorkspace.View view = runtime == AgentContext.Runtime.DESKTOP && owner != null ? owner.view(sessionId) : null;
         return new Workspace("server", entry.server.backend(), runtime == AgentContext.Runtime.DESKTOP ? localDirectory(targetId) : "",
                 view == null ? "" : view.directory(), view == null ? "" : view.scratch(), view == null ? "" : view.targetId());
     }
@@ -602,6 +661,8 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
     @Override
     public TaskOwner turnOwner(AgentTarget target) {
+        Entry entry = current(target.id());
+        if (entry != null && hosted(entry.binding) && entry.server.generation().equals(target.connectionGeneration())) return entry::ownedBinding;
         return owner(target.id(), false, target.connectionGeneration());
     }
 
@@ -679,9 +740,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private Entry current(Prepared prepared, String id) {
         if (closed || prepared.loading() || !prepared.detail().isEmpty()) return null;
         Entry entry = prepared.entries().get(id);
-        Instance.Binding binding = instances.currentBinding(id);
-        if (entry == null || binding == null || !binding.generation().equals(entry.server.generation())
-                || !entry.ownedBinding() || !entry.controllerCurrent()) return null;
+        if (entry == null || !entry.ownedBinding() || !entry.controllerCurrent()) return null;
         return entry;
     }
 
@@ -700,6 +759,14 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         return local(binding.metadata()) && binding.backend() instanceof LocalBackend
                 || "SSH".equalsIgnoreCase(binding.metadata().backend()) && binding.backend() != null
                 && binding.backend().getClass() == SshBackend.class;
+    }
+
+    private static boolean hosted(Instance.Binding binding) {
+        return "RESTUDIO".equalsIgnoreCase(binding.metadata().backend()) && binding.backend() instanceof ReStudioBackend;
+    }
+
+    private static String agentId(Instance.Binding binding) {
+        return hosted(binding) ? ((ReStudioBackend) binding.backend()).getServerId() : binding.metadata().id();
     }
 
     private static String text(String value) {
@@ -729,6 +796,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             backend = binding.backend();
             connection = supported(binding) && backend instanceof SshBackend ssh ? ssh.captureConnection() : null;
             boolean supported = supported(binding) && connectionCurrent();
+            boolean readable = supported || hosted(binding);
             controllerAccess = supported ? backend.getFeature(ControllerUiAccess.class).orElse(null) : null;
             ControllerBinding owner = controllerAccess == null ? null : controllerAccess.binding();
             ControllerCatalogue catalogue = controllerAccess == null ? null : await(controllerAccess.catalogueAsync(), ticket, deadline);
@@ -754,7 +822,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                     software = new Software(text(values.software()), text(values.version()), text(values.build()), text(values.loader()), text(values.loaderVersion()));
                 }
             } else softwareRevision = null;
-            server = new Server(metadata.id(), text(metadata.name()), text(metadata.backend()), binding.generation(),
+            server = new Server(agentId(binding), text(metadata.name()), text(metadata.backend()), binding.generation(),
                     binding.generation() + ":" + (catalogue == null ? "legacy" : catalogue.stamp()), software);
             FileSystemProvider files = supported ? backend.getFileSystem() : null;
             RemotePath root = metadata.path() == null || metadata.path().isBlank() ? null : RemotePath.of(metadata.path());
@@ -762,7 +830,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             RootedFileSystem rooted = mapped && files != null ? files.rooted() : null;
             roots = root == null ? List.of() : List.of(new Root("server", "Server Files", binding.generation(),
                     new FileSpace(metadata.backend(), supported ? local(metadata) ? "local" : "instance:" + metadata.id() : "", metadata.id(), "", root.value()), root, rooted, disclosure));
-            InstanceLogger logger = supported ? binding.owner().getLogger() : null;
+            InstanceLogger logger = readable ? binding.owner().getLogger() : null;
             output = logger == null ? null : query -> {
                 if (!connected()) return Async.failed(new IllegalStateException("The Server Connection Changed"));
                 InstanceLogger.LiveSnapshot snapshot = logger.snapshotLiveLog(query.maxLines(), query.maxBytes());
@@ -770,7 +838,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
                         snapshot.lines().stream().map(line -> new AgentServerLogs.Line(line.number(), line.text(), line.partial())).toList(),
                         snapshot.scannedBytes(), snapshot.truncated()));
             };
-            playerOwner = supported ? backend.getFeature(PlayerManagementFeature.class).orElse(null) : null;
+            playerOwner = readable ? backend.getFeature(PlayerManagementFeature.class).orElse(null) : null;
             players = playerOwner == null ? null : () -> {
                 if (!connected() || backend.getFeature(PlayerManagementFeature.class).orElse(null) != playerOwner) return Async.failed(new IllegalStateException("The Player Provider Changed"));
                 return JvmAsyncBridge.fromFuture(playerOwner.snapshot()).thenApply(snapshot -> {
@@ -818,7 +886,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
         @Override
         public boolean connected() {
-            return ownedBinding() && (connection != null || backend.isConnected());
+            return ownedBinding() && (connection != null || hosted(binding) || backend.isConnected());
         }
 
         private boolean connectionCurrent() {
@@ -828,9 +896,9 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
         private boolean ownedBinding() {
             Prepared prepared = resident;
             if (closed || prepared.loading() || !prepared.detail().isEmpty() || prepared.entries().get(server.id()) != this) return false;
-            Instance.Binding live = instances.currentBinding(server.id());
+            Instance.Binding live = hosted(binding) ? catalog().hostedBindings().get(server.id()) : instances.currentBinding(server.id());
             return live != null && binding.current() && live.generation().equals(server.generation())
-                    && live.backend() == backend && supported(binding) && connectionCurrent();
+                    && live.backend() == backend && (supported(binding) || hosted(binding)) && connectionCurrent();
         }
 
         @Override
@@ -866,7 +934,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
         @Override
         public ExecutionControl executionControl() {
-            return connected() ? backend.getFeature(ExecutionControl.class).orElse(null) : null;
+            return supported(binding) && connected() ? backend.getFeature(ExecutionControl.class).orElse(null) : null;
         }
 
         @Override

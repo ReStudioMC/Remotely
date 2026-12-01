@@ -3,6 +3,7 @@ package redxax.oxy.remotely.host;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.backend.feature.ControllerUiAccess;
+import restudio.rebase.backend.impl.ReStudioBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.ui.widgets.TerminalWidget;
@@ -18,6 +19,9 @@ final class DesktopServerDetailsTarget implements ServerDetailsTarget {
 
     @Override public Object value() { return instance; }
     @Override public String id() { return instance == null || instance.getInstanceId() == null ? "" : instance.getInstanceId(); }
+    @Override public String agentTargetId() {
+        return instance != null && instance.currentBackend() instanceof ReStudioBackend hosted ? hosted.getServerId() : id();
+    }
     @Override public String name() { return instance == null || instance.getName() == null || instance.getName().isBlank() ? id() : instance.getName(); }
     @Override public ControllerUiAccess controllerAccess() {
         Instance.Binding binding = instance == null ? null : instance.catalogBinding();

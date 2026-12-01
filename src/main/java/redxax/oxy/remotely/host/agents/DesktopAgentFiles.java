@@ -3,7 +3,7 @@ package redxax.oxy.remotely.host.agents;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import redxax.oxy.remotely.host.DesktopAgentSocketSecurity;
+import restudio.rebase.agent.runtime.AgentSocketSecurity;
 
 import java.io.File;
 import java.io.ByteArrayOutputStream;
@@ -204,7 +204,7 @@ final class DesktopAgentFiles {
     }
 
     static void privateDirectory(Path path) throws IOException {
-        DesktopAgentSocketSecurity.privateDirectory(path.toAbsolutePath().normalize());
+        AgentSocketSecurity.privateDirectory(path.toAbsolutePath().normalize());
     }
 
     static JsonObject json(Path file) throws IOException {

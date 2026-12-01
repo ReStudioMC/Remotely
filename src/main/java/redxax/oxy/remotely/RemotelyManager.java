@@ -2,6 +2,7 @@ package redxax.oxy.remotely;
 
 import restudio.rebase.instance.Instance;
 
+import redxax.oxy.remotely.agent.RemotelyAgentStore;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.config.DesktopRemotelyConfigManager;
 import restudio.rebase.backend.impl.ReStudioBackend;
@@ -126,6 +127,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final Map<DesktopSshController, SshSetup> sshSetups = new IdentityHashMap<>();
     private final Runnable controllerInstances = this::enrollLocalServers;
     private final AtomicBoolean controllerChangePending = new AtomicBoolean();
+    private final AtomicBoolean localAgentFenced = new AtomicBoolean();
     private final Runnable controllerChanges = this::controllerProjectionChanged;
     private volatile boolean controllerStarted;
     private CompletableFuture<Void> controllerStartup;
@@ -470,6 +472,16 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         }
     }
 
+    public boolean localAgentFenced() { return localAgentFenced.get(); }
+
+    private CompletableFuture<Void> drainLocalAgent(Instant deadline) {
+        localAgentFenced.set(true);
+        return CompletableFuture.supplyAsync(() -> {
+            RemotelyClient client = RemotelyClient.INSTANCE;
+            return client == null ? CompletableFuture.<Void>completedFuture(null) : JvmAsyncBridge.toFuture(client.getComposition().drainLocalAgent());
+        }).thenCompose(flushed -> flushed).orTimeout(Math.max(1, Duration.between(Instant.now(), deadline).toMillis()), TimeUnit.MILLISECONDS);
+    }
+
     private synchronized CompletableFuture<Void> connectController(long generation, Instant deadline, int remaining) {
         CompletableFuture<Void> work;
         try {
@@ -479,7 +491,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                 controllerInventory = null;
                 controllerProfile = null;
                 long connecting = Profiler.start();
-                controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(), deadline)
+                controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(new RemotelyAgentStore(configManager), this::drainLocalAgent), deadline)
                         .thenComposeAsync(workspace -> JvmAsyncBridge.toFuture(contentPacks.restoreCreatedServers(workspace, failure ->
                                 ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Could Not Restore Saved Server", failure)))
                                 .thenApply(ignored -> workspace))

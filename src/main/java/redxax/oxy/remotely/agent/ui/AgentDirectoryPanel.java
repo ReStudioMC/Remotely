@@ -1,19 +1,20 @@
 package redxax.oxy.remotely.agent.ui;
 
+import restudio.rebase.agent.AgentLaunchSettings;
 import com.google.gson.GsonBuilder;
-import redxax.oxy.remotely.agent.AgentProfile;
-import redxax.oxy.remotely.agent.AgentService;
-import redxax.oxy.remotely.agent.AgentSession;
-import redxax.oxy.remotely.agent.AgentToggles;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Candidate;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.CandidateKey;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Distribution;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.HostAvailability;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.InstallReview;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory.Operation;
-import redxax.oxy.remotely.agent.catalog.AgentIntegration;
-import redxax.oxy.remotely.agent.catalog.AgentLaunch;
+import restudio.rebase.agent.AgentProfile;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentToggles;
+import restudio.rebase.agent.catalog.AgentDirectory;
+import restudio.rebase.agent.catalog.AgentDirectory.Candidate;
+import restudio.rebase.agent.catalog.AgentDirectory.CandidateKey;
+import restudio.rebase.agent.catalog.AgentDirectory.Distribution;
+import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallReview;
+import restudio.rebase.agent.catalog.AgentDirectory.Operation;
+import restudio.rebase.agent.catalog.AgentIntegration;
+import restudio.rebase.agent.catalog.AgentLaunch;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.render.TextRenderer;
@@ -49,7 +50,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 final class AgentDirectoryPanel {
-    private final Supplier<AgentService> services;
+    private final Supplier<AgentClient> services;
     private final Consumer<String> selectTab;
     private final Runnable refresh;
     private final AgentForm home = new AgentForm.Builder("Installed Agents").build();
@@ -71,7 +72,7 @@ final class AgentDirectoryPanel {
     private AgentDirectory.Snapshot snapshot;
     private String displayed = "";
     private String query = "";
-    private List<AgentSession.Snapshot> sessionStamp;
+    private List<AgentThread.Snapshot> sessionStamp;
     private long nextSessionRead;
     private Map<String, String> indexedSources = Map.of();
     private Map<CandidateKey, String> searchIndex = Map.of();
@@ -85,6 +86,8 @@ final class AgentDirectoryPanel {
     private Predicate<AgentDirectory.Snapshot> popupCurrent;
     private boolean active;
     private long generation;
+    private boolean installedRequested;
+    private boolean registryRequested;
     private boolean registryOpened;
     private boolean compact;
     private final Map<String, PopupRow> fixedRows = new LinkedHashMap<>();
@@ -103,9 +106,11 @@ final class AgentDirectoryPanel {
     private final Map<String, String> pickerSearch = new LinkedHashMap<>();
 
     private final Consumer<AgentForm> present;
+    private final Runnable profileSelected;
 
-    AgentDirectoryPanel(Supplier<AgentService> services, Consumer<String> selectTab, Runnable refresh, Consumer<AgentForm> present) {
+    AgentDirectoryPanel(Supplier<AgentClient> services, Consumer<String> selectTab, Runnable refresh, Consumer<AgentForm> present, Runnable profileSelected) {
         this.present = present;
+        this.profileSelected = profileSelected;
         this.services = services;
         this.selectTab = selectTab;
         this.refresh = refresh;
@@ -121,14 +126,7 @@ final class AgentDirectoryPanel {
     void compact() { compact = true; }
 
     void firstOpen() {
-        if (!active) return;
-        operate(() -> {
-            requireDirectory();
-            HostAvailability installed = snapshot.providers().get("desktop-installed");
-            if (installed != null && installed.available() && !snapshot.sources().containsKey("desktop-installed") && !snapshot.refreshing().contains("desktop-installed")) {
-                complete(directoryOwner.refresh("desktop-installed"), "Agents Refreshed");
-            }
-        });
+        if (active) installedRequested = true;
     }
 
     Map<String, List<AgentForm>> sections() {
@@ -150,48 +148,70 @@ final class AgentDirectoryPanel {
     }
 
     void enter(String tab) {
-        if (!active || !tab.equals("Registry") || registryOpened) return;
-        registryOpened = true;
-        operate(() -> {
-            requireDirectory();
-            if (!snapshot.sources().containsKey("acp-registry") && !snapshot.refreshing().contains("acp-registry")) {
-                complete(directoryOwner.refresh("acp-registry"), "");
-            }
-        });
+        if (active && tab.equals("Registry") && !registryOpened) registryRequested = true;
     }
 
     void close() {
         active = false;
+        cancelSetup();
+        screen = null;
+    }
+
+    private void cancelSetup() {
         generation++;
         if (preparing != null) preparing.cancel();
         preparing = null;
         closePopup();
-        screen = null;
     }
 
     void tick() {
         if (!active) return;
-        AgentService owner = services.get();
+        AgentClient owner = services.get();
         if (owner == null) {
             if (!displayed.equals("unavailable")) {
-                home.setRows(List.of(message("service-unavailable", "Agent Service Unavailable", "This Application Has No Agent Service")));
+                cancelSetup();
+                directoryOwner = null;
+                snapshot = null;
+                registryRequested |= registryOpened;
+                registryOpened = false;
+                home.setRows(List.of(message("home-loading", "Waiting For Agent Service", "")));
+                profiles.setRows(List.of(message("profiles-loading", "Waiting For Agent Service", "")));
+                sessions.setRows(List.of(message("sessions-loading", "Waiting For Agent Service", "")));
+                registry.setRows(List.of(message("registry-loading", "Waiting For Agent Service", "")));
+                sessionStamp = null;
                 displayed = "unavailable";
                 refresh.run();
             }
             return;
         }
         if (directoryOwner != owner.directory()) {
+            cancelSetup();
             edited();
-                directoryOwner = owner.directory();
+            directoryOwner = owner.directory();
             displayed = "";
             indexedSources = Map.of();
             indexedChoiceSources = null;
             choiceStamp = "";
-            closePopup();
+            registryRequested |= registryOpened;
+            registryOpened = false;
         }
         AgentDirectory.Snapshot next = directoryOwner.snapshot();
         if (popupCurrent != null && !popupCurrent.test(next)) closePopup();
         snapshot = next;
+        if (installedRequested) {
+            installedRequested = false;
+            HostAvailability installed = next.providers().get("desktop-installed");
+            if (installed != null && installed.available() && !next.sources().containsKey("desktop-installed") && !next.refreshing().contains("desktop-installed")) {
+                operate(() -> complete(directoryOwner.refresh("desktop-installed"), "Agents Refreshed"));
+            }
+        }
+        if (registryRequested && !registryOpened) {
+            registryRequested = false;
+            registryOpened = true;
+            if (!next.sources().containsKey("acp-registry") && !next.refreshing().contains("acp-registry")) {
+                operate(() -> complete(directoryOwner.refresh("acp-registry"), ""));
+            }
+        }
         if (!next.revision().equals(displayed)) {
             Map<String, String> sourceRevisions = next.sources().entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> entry.getValue().revision()));
             if (!sourceRevisions.equals(indexedSources)) {
@@ -213,15 +233,15 @@ final class AgentDirectoryPanel {
         }
         if (System.nanoTime() < nextSessionRead) return;
         nextSessionRead = System.nanoTime() + 250_000_000L;
-        List<AgentSession.Snapshot> current = owner.sessions().stream().map(AgentSession::snapshot).toList();
+        List<AgentThread.Snapshot> current = owner.threads();
         if (!current.equals(sessionStamp)) {
             List<PopupRow> rows = new ArrayList<>();
-            for (AgentSession.Snapshot session : current) {
+            for (AgentThread.Snapshot session : current) {
                 SessionRow item = sessionRows.computeIfAbsent(session.id(), ignored -> new SessionRow());
                 item.bind(session);
                 rows.add(item.row);
             }
-            sessionRows.keySet().retainAll(current.stream().map(AgentSession.Snapshot::id).toList());
+            sessionRows.keySet().retainAll(current.stream().map(AgentThread.Snapshot::id).toList());
             if (rows.isEmpty()) rows.add(message("no-conversations", "No Conversations Yet", "Choose An Agent To Start"));
             sessions.setRows(rows);
             sessionStamp = current;
@@ -240,17 +260,16 @@ final class AgentDirectoryPanel {
     }
 
     List<PopupRow> choices() {
-        if (snapshot == null) return List.of(message("loading", "Loading Agents", ""));
+        if (snapshot == null) return List.of(message("loading", "Waiting For Agent Service", ""));
         String stamp = snapshot.revision();
         if (stamp.equals(choiceStamp)) return choices;
         if (!Objects.equals(indexedChoiceSources, indexedSources)) {
             Map<String, Candidate> agents = new LinkedHashMap<>();
             snapshot.candidates().values().stream().sorted(Comparator.comparing(Candidate::title).thenComparing(value -> value.key().id())).forEach(candidate -> {
                 Candidate previous = agents.get(candidate.agentId());
-                if (previous == null || candidate.launch().configured() && !previous.launch().configured()
-                        || !previous.launch().configured() && !candidate.distributions().isEmpty() && previous.distributions().isEmpty()) agents.put(candidate.agentId(), candidate);
+                if (previous == null || choicePriority(candidate) < choicePriority(previous)) agents.put(candidate.agentId(), candidate);
             });
-            indexedChoices = agents.values().stream().sorted(Comparator.comparing((Candidate value) -> !value.launch().configured()).thenComparing(Candidate::title)).toList();
+            indexedChoices = agents.values().stream().sorted(Comparator.comparingInt(AgentDirectoryPanel::choicePriority).thenComparing(Candidate::title)).toList();
             indexedChoiceSources = indexedSources;
             pickerSearch.clear();
             for (Candidate value : indexedChoices) pickerSearch.put("choice:" + value.agentId(), (value.title() + " " + value.agentId() + " " + value.detail()).toLowerCase(Locale.ROOT));
@@ -258,13 +277,18 @@ final class AgentDirectoryPanel {
         List<PopupRow> rows = new ArrayList<>();
         rows.add(fixed("picker-search", () -> row("picker-search", search)));
         HostAvailability host = snapshot.host().get(Operation.INSTALL);
-        String status = snapshot.installing() ? "Installing Agent" : snapshot.refreshing().isEmpty() ? "" : "Finding Agents";
+        String status = snapshot.installing() ? "Installing Agent" : checkingInstalled() ? "Checking Installed Agents" : snapshot.refreshing().isEmpty() ? "" : "Finding Agents";
         String detail = snapshot.installing() ? "Setup Is Running. You Can Keep Working" : host != null && !host.available() ? host.reason()
                 : snapshot.failures().isEmpty() ? "Select An Installed Agent Or Install One From The ACP Registry" : String.join(". ", snapshot.failures().values());
         if (!status.isEmpty() || !snapshot.failures().isEmpty() || host != null && !host.available()) rows.add(message("picker-status", status.isEmpty() ? "Agent Setup" : status, detail));
+        if (snapshot.failures().containsKey("profiles")) {
+            PopupRow retry = fixed("picker-reload-profiles", () -> row("picker-reload-profiles", action("Reload Profiles", this::reloadProfiles)));
+            ((AnimatedWidget) retry.getWidgets().getFirst()).setActive(!snapshot.loading() && !snapshot.saving());
+            rows.add(retry);
+        }
         AgentProfile selected = snapshot.selectedProfile();
         List<Candidate> ordered = indexedChoices.stream().sorted(Comparator.comparing((Candidate value) -> selected == null
-                || !value.launch().configured() || !value.agentId().equals(selected.agentId())).thenComparing(value -> !value.launch().configured()).thenComparing(Candidate::title)).toList();
+                || !selectable(value) || !value.agentId().equals(selected.agentId())).thenComparingInt(AgentDirectoryPanel::choicePriority).thenComparing(Candidate::title)).toList();
         for (Candidate candidate : ordered) {
             CandidateRow item = pickerRows.computeIfAbsent(candidate.agentId(), ignored -> new CandidateRow("choice:" + candidate.agentId()));
             item.bind(candidate);
@@ -282,6 +306,19 @@ final class AgentDirectoryPanel {
         return text == null || search.getText().isBlank() || text.contains(search.getText().strip().toLowerCase(Locale.ROOT));
     }
 
+    private boolean checkingInstalled() {
+        return snapshot.refreshing().contains("desktop-installed");
+    }
+
+    private static boolean selectable(Candidate candidate) {
+        return candidate.status() == AgentDirectory.Status.AVAILABLE && candidate.launch().configured();
+    }
+
+    private static int choicePriority(Candidate candidate) {
+        if (selectable(candidate)) return 0;
+        return candidate.distributions().isEmpty() ? 2 : 1;
+    }
+
     void refreshSources() {
         operate(() -> {
             requireDirectory();
@@ -295,7 +332,7 @@ final class AgentDirectoryPanel {
     private void renderHome() {
         List<PopupRow> rows = new ArrayList<>();
         PopupRow actions = fixed("home-actions", () -> row("home-actions", action("Refresh Installed", this::firstRefresh),
-                action("Reload Profiles", () -> operate(() -> complete(directoryOwner.reloadProfiles(), "Profiles Reloaded")))));
+                action("Reload Profiles", this::reloadProfiles)));
         HostAvailability provider = snapshot.providers().get("desktop-installed");
         AnimatedWidget discover = (AnimatedWidget) actions.getWidgets().getFirst();
         discover.setActive(provider != null && provider.available() && !snapshot.refreshing().contains("desktop-installed"));
@@ -312,7 +349,19 @@ final class AgentDirectoryPanel {
         refresh.run();
     }
 
-    private void firstRefresh() { operate(() -> complete(directoryOwner.refresh("desktop-installed"), "Agents Refreshed")); }
+    private void firstRefresh() {
+        operate(() -> {
+            requireDirectory();
+            complete(directoryOwner.refresh("desktop-installed"), "Agents Refreshed");
+        });
+    }
+
+    private void reloadProfiles() {
+        operate(() -> {
+            requireDirectory();
+            complete(directoryOwner.reloadProfiles(), "Profiles Reloaded");
+        });
+    }
 
     private static String sourceName(String id) {
         return switch (id) {
@@ -350,19 +399,21 @@ final class AgentDirectoryPanel {
             widget.setMessage(candidate.title());
             Candidate installed = installed(candidate);
             boolean ready = installed != null;
+            boolean checking = !ready && !candidate.distributions().isEmpty() && checkingInstalled();
             Candidate registry = registry(candidate);
             String icon = registry == null ? candidate.facts().getOrDefault("Icon URL", "") : registry.facts().getOrDefault("Icon URL", "");
             String iconStamp = registry == null ? "" : snapshot.sources().get(registry.key().providerId()).revision();
             widget.bindIcon(icon, iconStamp);
             boolean selected = ready && snapshot.selectedProfile() != null && installed.agentId().equals(snapshot.selectedProfile().agentId())
                     && installed.launch().equals(snapshot.selectedProfile().launch());
-            widget.setDescription(selected ? "Selected" : ready ? AgentDirectoryPanel.this.update(candidate) == null ? "Installed" : "Update Available" : candidate.distributions().isEmpty() ? "Setup Unavailable" : "Available To Install");
+            widget.setDescription(checking ? "Checking Local Installation" : selected ? "Selected" : ready ? AgentDirectoryPanel.this.update(candidate) == null ? "Installed" : "Update Available" : candidate.distributions().isEmpty() ? "Setup Unavailable" : "Available To Install");
             widget.setHint(candidate.detail());
             use.setText(ready ? "Select" : "Install");
+            use.setVisible(!checking);
             use.setSelected(selected);
             use.setWidth(TextRenderer.cachedWidth(use.getMessage()) + 10);
             HostAvailability host = snapshot.host().get(ready ? Operation.CONNECT : Operation.INSTALL);
-            use.setActive(!snapshot.saving() && !snapshot.installing() && preparing == null && host != null && host.available() && (ready || !candidate.distributions().isEmpty()));
+            use.setActive(!checking && !snapshot.saving() && !snapshot.installing() && preparing == null && host != null && host.available() && (ready || !candidate.distributions().isEmpty()));
             use.setHint(host == null ? "Unavailable On This Host" : !host.available() ? host.reason() : ready ? "Use This Agent" : "Install This Agent");
             update.setVisible(AgentDirectoryPanel.this.update(candidate) != null);
             update.setActive(!snapshot.saving() && !snapshot.installing() && preparing == null);
@@ -370,16 +421,19 @@ final class AgentDirectoryPanel {
         }
         private void choose() {
             Candidate captured = value;
-            if (captured == null) return;
+            if (captured == null || snapshot == null) return;
             Candidate installed = installed(captured);
             if (installed != null) edit(installed);
-            else if (!captured.distributions().isEmpty()) prepare(captured, captured.distributions().getFirst());
+            else if (!captured.distributions().isEmpty()) {
+                if (!checkingInstalled()) prepare(captured, captured.distributions().getFirst());
+            }
             else details(captured);
         }
         private void inspect() { if (value != null) details(value); }
         private void update() {
-            Candidate captured = value == null ? null : installed(value);
-            Candidate available = value == null ? null : AgentDirectoryPanel.this.update(value);
+            if (value == null || snapshot == null) return;
+            Candidate captured = installed(value);
+            Candidate available = AgentDirectoryPanel.this.update(value);
             if (available != null) prepare(available, available.distributions().stream().filter(distribution -> distribution.id().equals(captured.facts().get("Distribution ID"))).findFirst().orElseThrow(), captured);
         }
     }
@@ -408,8 +462,8 @@ final class AgentDirectoryPanel {
             AgentProfile profile = value;
             operate(() -> {
                 requireProfile(profile);
-                if (profile.equals(snapshot.selectedProfile()) && compact) { selectTab.accept("Conversation"); return; }
-                AgentService owner = requireService();
+                if (profile.equals(snapshot.selectedProfile()) && compact) { profileSelected.run(); return; }
+                AgentClient owner = requireService();
                 AgentDirectory directory = directoryOwner;
                 long expected = generation;
                 Async<AgentDirectory.Snapshot> operation = owner.selectProfile(profile.id(), snapshot.saved().revision());
@@ -417,20 +471,20 @@ final class AgentDirectoryPanel {
                 operation.whenComplete((committed, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!compact || !active || failure != null || expected != generation || services.get() != owner || directoryOwner != directory) return;
                     AgentDirectory.Snapshot current = directory.snapshot();
-                    if (current.saved().revision().equals(committed.saved().revision()) && profile.equals(current.selectedProfile())) selectTab.accept("Conversation");
+                    if (current.saved().revision().equals(committed.saved().revision()) && profile.equals(current.selectedProfile())) profileSelected.run();
                 }));
             });
         }
     }
 
     private final class SessionRow {
-        private AgentSession.Snapshot value;
+        private AgentThread.Snapshot value;
         private final MountableButtonWidget widget = new MountableButtonWidget.Builder("").onClick(() -> operate(() -> {
             requireService().selectSession(value.id());
             selectTab.accept("Conversation");
         })).entranceAnimation(false).build();
         private final PopupRow row = row("session:" + UUID.randomUUID(), widget);
-        private void bind(AgentSession.Snapshot session) {
+        private void bind(AgentThread.Snapshot session) {
             value = session;
             widget.setName(session.profile().title());
             widget.setMessage(session.profile().title());
@@ -499,6 +553,10 @@ final class AgentDirectoryPanel {
         operate(() -> {
             requireCandidate(candidate);
             requireInstallation(installed);
+            if (installed(candidate) == null && checkingInstalled()) {
+                notice("Checking Installed Agents", "Wait For Local Agent Discovery To Finish", null);
+                return;
+            }
             if (preparing != null || snapshot.installing()) return;
             AgentDirectory owner = directoryOwner;
             long expected = generation;
@@ -514,6 +572,10 @@ final class AgentDirectoryPanel {
                 operate(() -> {
                     requireCandidate(candidate);
                     requireInstallation(installed);
+                    if (installed(candidate) == null && checkingInstalled()) {
+                        notice("Checking Installed Agents", "Wait For Local Agent Discovery To Finish", null);
+                        return;
+                    }
                     closePopup();
                     if (known(review)) install(review, candidate.title());
                     else confirmInstall(candidate, review, installed);
@@ -559,7 +621,7 @@ final class AgentDirectoryPanel {
     }
 
     private Candidate installed(Candidate candidate) {
-        if (!candidate.key().providerId().equals("acp-registry")) return candidate.status() == AgentDirectory.Status.AVAILABLE && candidate.launch().configured() ? candidate : null;
+        if (!candidate.key().providerId().equals("acp-registry")) return selectable(candidate) ? candidate : null;
         String latest = candidate.facts().getOrDefault("Version", "");
         return snapshot.candidates().values().stream().filter(value -> intact(value) && value.agentId().equals(candidate.agentId())
                         && candidate.key().providerId().equals(value.facts().get("Install Source")) && candidate.key().id().equals(value.facts().get("Install Entry")))
@@ -650,7 +712,7 @@ final class AgentDirectoryPanel {
     void instructions() {
         operate(() -> {
             requireDirectory();
-            AgentSession session = requireService().session();
+            AgentThread session = requireService().session();
             AgentProfile profile = session == null ? snapshot.selectedProfile() : snapshot.profiles().get(session.snapshot().profile().id());
             if (profile == null) throw new IllegalStateException("Choose A Saved Agent Profile To Edit Instructions");
             if (editOwner == directoryOwner && editing != null && editing.id().equals(profile.id())
@@ -685,13 +747,13 @@ final class AgentDirectoryPanel {
         instructionsDraft = editing.instructions();
         profileStatus.setName(editing.agentId());
         profileStatus.setMessage(editing.agentId());
-        profileStatus.setDescription("Save Your Changes Before Connecting");
-        profileStatus.setHint("Profile Revision: " + editing.revision() + " · Policy Changes Apply To Connected Conversations. Use Connect To Apply Launch And Integration Changes");
+        profileStatus.setDescription("Save Changes To Your Agent Profile");
+        profileStatus.setHint("Policy Changes Apply To Open Conversations. Select The Profile Again To Apply Launch And Integration Changes");
         editor.setRows(List.of(fixed("editor-status", () -> row("editor-status", profileStatus)),
                 message("editor-instructions-label", "Instructions", "Markdown Instructions Guide This Agent's Behavior Across Conversations. Up To 16,384 Characters"),
                 fixed("editor-instructions", () -> row("editor-instructions", instructions)),
                 fixed("editor-name", () -> field("editor-name", "Name", name)), fixed("editor-directory", () -> field("editor-directory", "Working Directory", directory)),
-                message("editor-auth", "Provider And Model", "Connect To See The Agent's Authentication And Model Choices"),
+                message("editor-auth", "Provider And Model", "Authentication And Model Choices Appear When The Agent Starts"),
                 fixed("editor-advanced", () -> row("editor-advanced", action("Command", this::advanced), action("Integrations", () -> selectTab.accept("Integrations")))),
                 fixed("editor-save", () -> row("editor-save", action("Save", () -> save(false)), action("Save And Select", () -> save(true))))));
         renderIntegrations();
@@ -707,7 +769,7 @@ final class AgentDirectoryPanel {
             AgentLaunch launch = new AgentLaunch(previous.executable(), previous.arguments(), directory.getText(), previous.allowDraft(), previous.environment());
             if (!launch.configured()) throw new IllegalArgumentException("Choose An ACP Agent And Working Directory");
             AgentProfile profile = new AgentProfile(editing.id(), name.getText(), editing.agentId(), editing.toggles(), launch, editing.integrations(), editing.revision(), editing.access(), instructionsDraft);
-            AgentService owner = requireService();
+            AgentClient owner = requireService();
             if (owner.directory() != directoryOwner) throw new IllegalStateException("Agent Directory Changed");
             SaveOperation operation = new SaveOperation(++saveSequence, generation, editStamp, owner, directoryOwner, profile, editRevision, select);
             Async<AgentDirectory.Snapshot> pending = operation.directory().save(profile, operation.storeRevision());
@@ -744,8 +806,8 @@ final class AgentDirectoryPanel {
         }
         if (sameOperation(operation)) saveOperation = null;
         notice(selectionFailure == null ? "Profile Saved" : "Agent Selection Failed", selectionFailure != null ? "Selection Failed. " + error(selectionFailure)
-                : current && operation.select() ? "Open Conversation To Connect" : operation.profile().title(), selectionFailure);
-        if (current && operation.select() && selectionFailure == null) selectTab.accept("Conversation");
+                : operation.profile().title(), selectionFailure);
+        if (current && operation.select() && selectionFailure == null) profileSelected.run();
     }
 
     private boolean sameOwner(SaveOperation operation) {
@@ -774,7 +836,7 @@ final class AgentDirectoryPanel {
 
     private void edited() { editStamp++; }
 
-    private record SaveOperation(long id, long screen, long edit, AgentService service, AgentDirectory directory,
+    private record SaveOperation(long id, long screen, long edit, AgentClient service, AgentDirectory directory,
                                  AgentProfile profile, String storeRevision, boolean select) { }
 
     private void advanced() {
@@ -912,8 +974,8 @@ final class AgentDirectoryPanel {
         if (!Objects.equals(snapshot.profiles().get(profile.id()), profile)) throw new IllegalStateException("Agent Profile Changed. Reload It");
     }
 
-    private AgentService requireService() {
-        AgentService service = services.get();
+    private AgentClient requireService() {
+        AgentClient service = services.get();
         if (!active || service == null) throw new IllegalStateException("Agent Service Is Unavailable");
         return service;
     }

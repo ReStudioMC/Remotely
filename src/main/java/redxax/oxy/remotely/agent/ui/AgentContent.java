@@ -9,7 +9,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
-import redxax.oxy.remotely.agent.AgentUpdate;
+import restudio.rebase.agent.AgentUpdate;
 import restudio.rebase.agent.AgentRedaction;
 import restudio.rescreen.text.rich.RichText;
 import restudio.rebase.rewind.RewindDiffDocument;
@@ -118,6 +118,7 @@ final class AgentContent {
 
     private static JsonElement reviewValue(AgentUpdate.Value value, boolean[] complete) {
         return switch (value) {
+            case null -> { complete[0] = false; yield JsonNull.INSTANCE; }
             case AgentUpdate.NullValue ignored -> JsonNull.INSTANCE;
             case AgentUpdate.ScalarValue scalar -> switch (scalar.type()) {
                 case "boolean" -> new JsonPrimitive(Boolean.parseBoolean(scalar.value()));

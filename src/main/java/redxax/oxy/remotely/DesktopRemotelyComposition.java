@@ -133,7 +133,10 @@ public final class DesktopRemotelyComposition {
                 .agentServiceFactory(client -> DesktopAgentRuntime.create(client, lane != null))
                 .agentPreparationHook(desktop::promoteAgents)
                 .agentEmbedsFactory(client -> new DesktopAgentEmbeds(client.getComposition()::createInstanceManager, host.serverScreenHost(client),
-                        client::getApiClient, () -> client.getComposition().agents(client).targets()))
+                        client::getApiClient, () -> {
+                            var agents = client.getComposition().agents(client);
+                            return agents == null ? null : agents.targets();
+                        }))
                 .collaboration(client -> collaboration(client, desktop))
                 .preparationHook(desktop::prepare)
                 .initializationHook(desktop::install)
@@ -224,7 +227,8 @@ public final class DesktopRemotelyComposition {
     private static final class DesktopState {
         private final DesktopStartup startup;
         private final StartupLane lane;
-        private StartupLane.Item agents;
+        private boolean agentPreparing;
+        private long retryAgentPreparation;
         private InstanceManager instances;
         private Runnable networksChanged;
         private Runnable rpcChanged;
@@ -243,14 +247,21 @@ public final class DesktopRemotelyComposition {
             if (closed || startup != null && startup.isStopping()) throw new Async.Cancellation();
         }
 
-        private void promoteAgents(RemotelyClient client) {
-            StartupLane.Item preparation;
-            synchronized (this) {
-                if (closed || lane == null) return;
-                if (agents == null) agents = lane.defer(0, "agents", () -> client.getComposition().prepareAgents(client));
-                preparation = agents;
-            }
-            preparation.prepare();
+        private synchronized void promoteAgents(RemotelyClient client) {
+            if (closed || agentPreparing || retryAgentPreparation != 0 && System.nanoTime() - retryAgentPreparation < 0) return;
+            agentPreparing = true;
+            Thread.ofVirtual().name("Remotely Agent Preparation").start(() -> {
+                try {
+                    if (!closed) client.getComposition().prepareAgents(client);
+                } catch (RuntimeException | LinkageError failure) {
+                    if (!closed) ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Regen Preparation Failed", failure);
+                } finally {
+                    synchronized (this) {
+                        agentPreparing = false;
+                        retryAgentPreparation = System.nanoTime() + 250_000_000L;
+                    }
+                }
+            });
         }
 
         private void prepare(RemotelyClient client) {
@@ -274,12 +285,8 @@ public final class DesktopRemotelyComposition {
                     StartupTiming.mark("remotely.desktop.instances.settled");
                 }
                 if (instances == null) return;
-                if (lane != null) {
-                    synchronized (this) {
-                        if (agents == null) agents = lane.defer(0, "agents", () -> client.getComposition().prepareAgents(client));
-                    }
-                } else {
-                    try { client.getComposition().agents(client); }
+                if (lane == null) {
+                    try { client.getComposition().prepareAgents(client); }
                     catch (RuntimeException failure) {
                         ReLog.logger(LogTypes.APPLICATION).component(DesktopRemotelyComposition.class).warn("Regen Preparation Failed", failure);
                     }

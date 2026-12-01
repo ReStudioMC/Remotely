@@ -1,6 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
-import redxax.oxy.remotely.agent.AgentToggles.Mode;
+import restudio.rebase.agent.AgentToggles.Mode;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 

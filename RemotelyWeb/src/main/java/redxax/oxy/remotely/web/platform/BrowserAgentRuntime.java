@@ -1,17 +1,22 @@
 package redxax.oxy.remotely.web.platform;
 
 import redxax.oxy.remotely.RemotelyClient;
-import redxax.oxy.remotely.agent.AgentService;
-import redxax.oxy.remotely.agent.AgentThreadStore;
+import redxax.oxy.remotely.agent.RemotelyAgentStore;
+import redxax.oxy.remotely.agent.resync.ReSyncAgentContributions;
+import restudio.rebase.agent.AgentService;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.agent.AgentPackStore;
+import restudio.rebase.agent.InProcessAgentClient;
+import restudio.rebase.agent.AgentThreadStore;
 import redxax.oxy.remotely.data.flow.ReSyncAccess;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import restudio.rescreen.platform.Async;
 import java.util.function.BooleanSupplier;
-import redxax.oxy.remotely.agent.catalog.AgentDirectory;
-import redxax.oxy.remotely.agent.catalog.registry.AcpRegistry;
-import redxax.oxy.remotely.agent.catalog.registry.AcpRegistryClient;
-import redxax.oxy.remotely.agent.ui.AgentLaunchSettings;
-import redxax.oxy.remotely.agent.runtime.AgentConsent;
+import restudio.rebase.agent.catalog.AgentDirectory;
+import restudio.rebase.agent.catalog.registry.AcpRegistry;
+import restudio.rebase.agent.catalog.registry.AcpRegistryClient;
+import restudio.rebase.agent.AgentLaunchSettings;
+import restudio.rebase.agent.runtime.AgentConsent;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.agent.files.AgentFileRegistry;
@@ -32,30 +37,31 @@ public final class BrowserAgentRuntime {
     private BrowserAgentRuntime() {
     }
 
-    public static AgentService create(RemotelyClient client) {
+    public static AgentClient create(RemotelyClient client) {
         Objects.requireNonNull(client, "client");
+        RemotelyAgentStore store = new RemotelyAgentStore(client.getComposition().configManager());
         AgentConsent access = new AgentConsent(BrowserAgentRuntime::principal, id -> false);
-        AgentService.Ports ports = new AgentService.Ports(TARGETS, TARGETS, client.getComposition().scheduler(), id -> null, new ReSyncAccess() {
+        AgentService.Ports ports = new AgentService.Ports(TARGETS, TARGETS, client.getComposition().scheduler(), id -> null, ReSyncAgentContributions.from(new ReSyncAccess() {
             @Override public ReSyncFlowClient current(String id) { return null; }
             @Override public String unavailableReason(String id) { return HOST_UNAVAILABLE; }
             @Override public Async<ReSyncFlowClient> acquire(String id, BooleanSupplier admission) {
                 return Async.failed(new UnsupportedOperationException(HOST_UNAVAILABLE));
             }
-        }, access);
+        }), access);
         BrowserAcpRegistryTransport transport = new BrowserAcpRegistryTransport();
         AcpRegistry registry = new AcpRegistry(new AcpRegistryClient(transport, client.getComposition().scheduler(),
                 transport.availability(), AcpRegistryClient.TransportPolicy.BOUNDED_CANCELLABLE_NO_REDIRECT), client.getComposition().scheduler(), "browser");
-        AgentLaunchSettings profiles = new AgentLaunchSettings(client.getComposition().configManager(), client.getComposition().scheduler());
+        AgentLaunchSettings profiles = new AgentLaunchSettings(store, client.getComposition().scheduler());
         AgentDirectory directory = new AgentDirectory(profiles, List.of(AgentDirectory.unavailableProvider("desktop-installed", HOST_UNAVAILABLE), registry), AgentDirectory.unavailableHost(HOST_UNAVAILABLE), client.getHost()::execute);
         profiles.bind(directory);
-        AgentService service = new AgentService("remotely", "acp-platform-v1", AgentContext.Runtime.BROWSER, ports,
-                AgentService.unavailable(HOST_UNAVAILABLE), client.getHost()::execute, directory,
-                new AgentThreadStore(client.getComposition().configManager(), client.getComposition().scheduler()::execute), () -> {
+        AgentService service = AgentService.unavailable("remotely", "acp-platform-v1", AgentContext.Runtime.BROWSER, ports,
+                HOST_UNAVAILABLE, client.getHost()::execute, directory,
+                new AgentThreadStore(store, client.getComposition().scheduler()::execute), () -> {
                     AgentConsent.Principal current = principal();
                     return current == null ? null : new AgentThreadStore.Owner(current.userId(), BrowserLaunchSession.backendOrigin() + "/api");
                 });
         service.own(transport);
-        return service;
+        return InProcessAgentClient.owning(service, new AgentPackStore(store));
     }
 
     private static AgentConsent.Principal principal() {

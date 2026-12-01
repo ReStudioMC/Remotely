@@ -2,11 +2,11 @@ package redxax.oxy.remotely.agent.ui;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import redxax.oxy.remotely.agent.AgentService;
-import redxax.oxy.remotely.agent.AgentPrompt;
-import redxax.oxy.remotely.agent.AgentSession;
-import redxax.oxy.remotely.agent.AgentAccess;
-import redxax.oxy.remotely.agent.AgentThreadStore;
+import restudio.rebase.agent.AgentClient;
+import restudio.rebase.agent.AgentPrompt;
+import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentAccess;
+import restudio.rebase.agent.AgentThreadStore;
 import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.agent.AgentContext;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
@@ -58,7 +58,7 @@ public final class AgentAssistant implements AutoCloseable {
             Workspace Reference Data
             selectedServers lists the servers in the tool selection. servers describes screen and mention references. currentScreen:true in a mention refers to currentScreen, which can contain an unsaved editor draft. Read other resource bodies with typed ReSync tools.
             """;
-    private final Supplier<AgentService> services;
+    private final Supplier<AgentClient> services;
     private BooleanSupplier prepared = () -> true;
     private final RemotelyConfigStore config;
     private final StartCatalog catalog;
@@ -74,7 +74,7 @@ public final class AgentAssistant implements AutoCloseable {
     private List<AgentFocus> resourceReferences = List.of();
     private AuthorityFence.VisibilityStamp resourceAuthority;
     private FlowManager resourceManager;
-    private AgentService resourceService;
+    private AgentClient resourceService;
     private String resourceTargets = "";
     private long resourceGeneration;
     private long resourceRetryAt;
@@ -82,10 +82,12 @@ public final class AgentAssistant implements AutoCloseable {
 
     private String user = "";
     private AgentThreadStore.Owner owner;
+    private AgentThreadStore.Owner draftOwner;
+    private AgentClient publishedDraftService;
     private record Draft(AgentPrompt payload, Map<String, AgentFocus> references, AuthorityFence.VisibilityStamp origin) {
         String text() { return payload.text(); }
     }
-    private record QueueKey(AgentSession owner, long id) {}
+    private record QueueKey(AgentThread owner, long id) {}
     private record QueuedDraft(Draft draft, AgentContext context) {}
     private final AutoCloseable editorRegistration;
     private boolean expanded;
@@ -94,19 +96,19 @@ public final class AgentAssistant implements AutoCloseable {
     private volatile AgentEmbeds embeds = AgentEmbeds.CARDS;
     private volatile boolean closed;
 
-    public AgentAssistant(Supplier<AgentService> services, RemotelyConfigStore config, Function<Object, String> serverIds) {
+    public AgentAssistant(Supplier<AgentClient> services, RemotelyConfigStore config, Function<Object, String> serverIds) {
         this(services, config, serverIds, new StartCatalog());
     }
 
-    public AgentAssistant(Supplier<AgentService> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog) {
+    public AgentAssistant(Supplier<AgentClient> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog) {
         this(services, config, serverIds, catalog, screen -> { });
     }
 
-    public AgentAssistant(Supplier<AgentService> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog, Consumer<ReScreen> contextOwner) {
+    public AgentAssistant(Supplier<AgentClient> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog, Consumer<ReScreen> contextOwner) {
         this(services, config, serverIds, catalog, contextOwner, () -> { });
     }
 
-    public AgentAssistant(Supplier<AgentService> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog, Consumer<ReScreen> contextOwner, Runnable refreshContext) {
+    public AgentAssistant(Supplier<AgentClient> services, RemotelyConfigStore config, Function<Object, String> serverIds, StartCatalog catalog, Consumer<ReScreen> contextOwner, Runnable refreshContext) {
         this.contextOwner = Objects.requireNonNull(contextOwner);
         this.refreshContext = Objects.requireNonNull(refreshContext);
         this.catalog = Objects.requireNonNull(catalog);
@@ -135,14 +137,13 @@ public final class AgentAssistant implements AutoCloseable {
         finally { Profiler.end("remotely.agent.panel.mount", started); }
     }
 
-    AgentService service() { return closed ? null : services.get(); }
+    AgentClient service() { return closed ? null : services.get(); }
     public AgentAssistant embeds(AgentEmbeds value) { embeds = value == null ? AgentEmbeds.CARDS : value; return this; }
     public AgentAssistant prepared(BooleanSupplier value) { prepared = Objects.requireNonNull(value); return this; }
     boolean prepared() { return prepared.getAsBoolean(); }
     public AgentAssistant visible(boolean value) { visible = value; return this; }
     boolean showRegenButtons() { return config.getShowRegenButtons(); }
     AgentEmbeds embeds() { return embeds; }
-    RemotelyConfigStore config() { return config; }
     StartCatalog catalog() { return catalog; }
     void mounted(ReScreen screen) { contextScreen = screen; contextOwner.accept(screen); }
     void detached(ReScreen screen) {
@@ -156,7 +157,7 @@ public final class AgentAssistant implements AutoCloseable {
     void expanded(boolean value) { expanded = value; }
 
     AuthorityFence.VisibilityStamp origin() {
-        AgentService service = Objects.requireNonNull(service(), "Agent Service Is Unavailable");
+        AgentClient service = Objects.requireNonNull(service(), "Agent Service Is Unavailable");
         AuthorityFence fence = service.access().fence();
         long epoch = fence.epoch();
         AgentAccess.Identity identity = service.access().identity();
@@ -165,23 +166,36 @@ public final class AgentAssistant implements AutoCloseable {
 
     void refresh() {
         refreshContext.run();
-        AgentService service = service();
+        AgentClient service = service();
         AgentThreadStore.Owner nextOwner = service == null ? null : service.conversationOwner();
         String next = nextOwner == null ? "" : nextOwner.userId();
         synchronized (this) {
-            if (!Objects.equals(owner, nextOwner)) {
+            user = next;
+            owner = nextOwner;
+            if (nextOwner == null) {
+                publishedDraftService = null;
+                return;
+            }
+            if (!nextOwner.equals(draftOwner)) {
                 drafts.clear();
                 queuedDrafts.clear();
-                user = next;
-                owner = nextOwner;
+                draftOwner = nextOwner;
+                publishedDraftService = null;
             }
             drafts.replaceAll((id, value) -> value.origin() != null && !value.origin().current()
                     ? new Draft(value.payload(), Map.of(), null) : value);
+            if (service.historyState().state() != AgentClient.HistoryState.READY) return;
+            if (publishedDraftService != service) {
+                publishedDraftService = service;
+                drafts.forEach((id, draft) -> {
+                    if (!id.equals("new")) service.draftPresent(id, !draft.payload().isBlank());
+                });
+            }
             if (!queuedDrafts.isEmpty()) {
-                List<AgentSession> sessions = service == null ? List.of() : service.sessions();
-                Map<AgentSession, AgentSession.Queue> queues = new IdentityHashMap<>();
-                queuedDrafts.keySet().removeIf(key -> !sessions.contains(key.owner()) || queues.computeIfAbsent(key.owner(), AgentSession::queue).messages().stream()
-                        .noneMatch(message -> message.id() == key.id() && message.state() == AgentSession.QueueState.WAITING));
+                List<AgentThread> sessions = service.sessions();
+                Map<AgentThread, AgentThread.Queue> queues = new IdentityHashMap<>();
+                queuedDrafts.keySet().removeIf(key -> !sessions.contains(key.owner()) || queues.computeIfAbsent(key.owner(), AgentThread::queue).messages().stream()
+                        .noneMatch(message -> message.id() == key.id() && message.state() == AgentThread.QueueState.WAITING));
             }
         }
     }
@@ -190,7 +204,7 @@ public final class AgentAssistant implements AutoCloseable {
     synchronized AgentThreadStore.Owner owner() { return owner; }
 
     synchronized void selected(String id) {
-        if (id == null || id.isEmpty() || drafts.containsKey(id)) return;
+        if (owner == null || id == null || id.isEmpty() || drafts.containsKey(id)) return;
         Draft pending = drafts.remove("new");
         if (pending != null) {
             drafts.put(id, pending);
@@ -200,35 +214,36 @@ public final class AgentAssistant implements AutoCloseable {
 
     private static String key(String id) { return id == null || id.isEmpty() ? "new" : id; }
     synchronized String draft(String id) {
-        return drafts.getOrDefault(key(id), EMPTY_DRAFT).text();
+        return promptDraft(id).text();
     }
-    synchronized AgentPrompt promptDraft(String id) { return drafts.getOrDefault(key(id), EMPTY_DRAFT).payload(); }
+    synchronized AgentPrompt promptDraft(String id) { return owner == null ? AgentPrompt.EMPTY : drafts.getOrDefault(key(id), EMPTY_DRAFT).payload(); }
     synchronized Map<String, AgentFocus> references(String id) {
+        if (owner == null) return Map.of();
         Draft value = drafts.getOrDefault(key(id), EMPTY_DRAFT);
         return value.origin() != null && value.origin().current() ? value.references() : Map.of();
     }
 
-    synchronized void queued(AgentSession owner, long id, AgentContext context, AgentPrompt payload) {
+    synchronized void queued(AgentThread owner, long id, AgentContext context, AgentPrompt payload) {
         queued(owner, id, context, payload.text());
     }
 
-    synchronized void queued(AgentSession owner, long id, AgentContext context, String text) {
+    synchronized void queued(AgentThread owner, long id, AgentContext context, String text) {
         Draft draft = drafts.get(context.sessionId());
         if (draft == null || !draft.text().equals(text) || draft.references().isEmpty() || draft.origin() == null || !draft.origin().current()) return;
-        if (owner.queue().messages().stream().noneMatch(value -> value.id() == id && value.state() == AgentSession.QueueState.WAITING)) return;
+        if (owner.queue().messages().stream().noneMatch(value -> value.id() == id && value.state() == AgentThread.QueueState.WAITING)) return;
         queuedDrafts.put(new QueueKey(owner, id), new QueuedDraft(draft, context));
     }
 
-    synchronized void forgetQueued(AgentSession owner, long id) {
+    synchronized void forgetQueued(AgentThread owner, long id) {
         queuedDrafts.remove(new QueueKey(owner, id));
     }
 
-    synchronized String undoQueued(AgentSession owner, long id) { return undoQueuedPrompt(owner, id).text(); }
+    synchronized String undoQueued(AgentThread owner, long id) { return undoQueuedPrompt(owner, id).text(); }
 
-    synchronized AgentPrompt undoQueuedPrompt(AgentSession owner, long id) {
+    synchronized AgentPrompt undoQueuedPrompt(AgentThread owner, long id) {
         Objects.requireNonNull(owner, "Conversation Is Unavailable");
         if (closed) throw new IllegalStateException("Regen Is Closed");
-        AgentService service = service();
+        AgentClient service = service();
         if (service == null || service.session() != owner) throw new IllegalStateException("The Conversation Changed");
         String sessionId = owner.snapshot().id();
         AgentPrompt current = promptDraft(sessionId);
@@ -236,7 +251,7 @@ public final class AgentAssistant implements AutoCloseable {
         AgentContext context = owner.context();
         QueueKey key = new QueueKey(owner, id);
         QueuedDraft retained = queuedDrafts.get(key);
-        AgentSession.QueuedMessage queued = owner.undoQueued(id);
+        AgentThread.QueuedMessage queued = owner.undoQueued(id);
         queuedDrafts.remove(key);
         Draft restored = retained == null ? null : retained.draft();
         if (restored == null || !restored.text().equals(queued.text()) || !retained.context().equals(context) || restored.origin() == null || !restored.origin().current()) {
@@ -311,13 +326,13 @@ public final class AgentAssistant implements AutoCloseable {
             if (entry.selection() != null && entry.selection().kind().equals("server")
                     && id.equals(entry.selection().facts().get("serverId"))) return AgentFocus.from(entry);
         }
-        AgentService service = service();
+        AgentClient service = service();
         AgentServerRegistry.Server server = service == null ? null : service.targets().snapshot().server(id);
         return new AgentFocus("server", id, "", "", "", server == null ? id : server.name(), id, Map.of("serverId", id), Identifier.icon("server.png"));
     }
 
     List<AgentFocus> resourceReferences(Set<String> servers, AgentFocus current) {
-        AgentService service = service();
+        AgentClient service = service();
         FlowManager manager = FlowManager.getInstance();
         if (service == null || manager == null || !service.targets().ready()) return List.of();
         AuthorityFence.VisibilityStamp authority;
@@ -485,7 +500,7 @@ public final class AgentAssistant implements AutoCloseable {
     synchronized void draft(String id, String value) { draft(id, promptDraft(id).withText(value)); }
 
     synchronized void draft(String id, AgentPrompt payload) {
-        if (closed) return;
+        if (closed || owner == null) return;
         String value = payload.text();
         Map<String, AgentFocus> retained = new LinkedHashMap<>(references(id));
         retained.keySet().removeIf(token -> !contains(value, token));
@@ -502,7 +517,7 @@ public final class AgentAssistant implements AutoCloseable {
     }
 
     private void publishDraft(String id, AgentPrompt payload) {
-        AgentService service = service();
+        AgentClient service = service();
         if (service != null && id != null && !id.isEmpty() && !id.equals("new")) service.draftPresent(id, !payload.isBlank());
     }
 
