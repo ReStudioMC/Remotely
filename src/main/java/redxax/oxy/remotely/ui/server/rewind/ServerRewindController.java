@@ -1276,6 +1276,8 @@ public final class ServerRewindController implements AutoCloseable {
         if (missing.provider() != null && !missing.provider().isBlank()) identity += " • " + missing.provider();
         if (missing.projectId() != null && !missing.projectId().isBlank()) identity += " • Project " + missing.projectId();
         if (missing.versionId() != null && !missing.versionId().isBlank()) identity += " • Version " + missing.versionId();
+        if (missing.fileId() != null && !missing.fileId().isBlank()) identity += " • File " + missing.fileId();
+        if (missing.bytes() != null && !missing.bytes().isBlank()) identity += " • " + missing.bytes() + " Bytes";
         if (missing.hash() != null && !missing.hash().isBlank()) identity += " • Hash " + missing.hash();
         return identity;
     }
