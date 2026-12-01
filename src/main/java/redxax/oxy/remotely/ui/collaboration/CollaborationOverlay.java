@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import restudio.rebase.collaboration.CollaborationService;
 import restudio.rescreen.platform.IDrawContext;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -22,6 +23,7 @@ import static restudio.rescreen.render.TextRenderer.tr;
 
 public final class CollaborationOverlay {
     private static final int MAX_MESSAGES = 4;
+    private static final long BUBBLE_FADE_MILLIS = 2500;
     private final AvatarProvider avatars;
     private final Consumer<Runnable> dispatcher;
     private final Map<String, CollaborationCursorWidget> cursors = new HashMap<>();
@@ -91,6 +93,9 @@ public final class CollaborationOverlay {
             messages.remove(presence.sessionId());
             return new Activity(List.of(), presence.typing());
         }
+        long fadeAt = bubbles.getFirst().expiresAt() - BUBBLE_FADE_MILLIS;
+        if (now < fadeAt) FrameSchedule.deadline(fadeAt);
+        else FrameSchedule.animate();
         return new Activity(bubbles.stream()
             .map(bubble -> new CollaborationActivityWidget.Message(
                 bubble.id(), bubble.message(), bubble.opacity(now)))
@@ -385,7 +390,7 @@ public final class CollaborationOverlay {
 
     private record ChatBubble(String id, String message, long expiresAt) {
         private float opacity(long now) {
-            return Math.clamp((expiresAt - now) / 2500f, 0f, 1f);
+            return Math.clamp((expiresAt - now) / (float) BUBBLE_FADE_MILLIS, 0f, 1f);
         }
     }
 }

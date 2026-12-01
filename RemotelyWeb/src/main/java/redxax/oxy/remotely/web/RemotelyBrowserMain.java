@@ -9,7 +9,6 @@ import redxax.oxy.remotely.web.platform.BrowserIntegrationCatalog;
 public final class RemotelyBrowserMain {
     private static RemotelyBrowserComposition.Runtime runtime;
     private static boolean startupInFlight;
-    private static boolean loopStarted;
 
     private RemotelyBrowserMain() {
     }
@@ -57,10 +56,7 @@ public final class RemotelyBrowserMain {
                     String invitation = invitationCode();
                     if (!metadata.demo() && !invitation.isBlank()) runtime.host().setScreen(new CollaborationScreen(runtime.root()).invitation(invitation));
                     startupInFlight = false;
-                    if (!loopStarted) {
-                        loopStarted = true;
-                        startLoop();
-                    }
+                    runtime.screenClient().startFrames();
                 } catch (Throwable error) {
                     startupInFlight = false;
                     fail(error.getMessage());
@@ -70,16 +66,6 @@ public final class RemotelyBrowserMain {
             startupInFlight = false;
             fail(error.getMessage());
         }
-    }
-
-    public static void renderFrame(double timestamp) {
-        if (runtime != null) {
-            runtime.screenClient().renderFrame(timestamp);
-        }
-    }
-
-    public static int nextFrameDelay() {
-        return runtime == null ? 100 : runtime.screenClient().nextFrameDelay();
     }
 
     public static void fail(String message) {
@@ -94,39 +80,4 @@ public final class RemotelyBrowserMain {
 
     @JSBody(params = {"message"}, script = "const value = String(message || 'Remotely Web Could Not Start').slice(0, 240); if (typeof window.__remotelySetStatus === 'function') { window.__remotelySetStatus(value); } else { document.title = 'Remotely'; }")
     private static native void setStatus(String message);
-
-    @JSBody(script = """
-            let frame = 0;
-            let timer = 0;
-            let due = Infinity;
-            function request(delay) {
-                const target = performance.now() + Math.max(0, delay);
-                if (frame || target >= due) return;
-                if (timer) window.clearTimeout(timer);
-                due = target;
-                if (delay <= 0) {
-                    due = Infinity;
-                    frame = window.requestAnimationFrame(loop);
-                } else {
-                    timer = window.setTimeout(() => {
-                        timer = 0;
-                        due = Infinity;
-                        frame = window.requestAnimationFrame(loop);
-                    }, delay);
-                }
-            }
-            function loop(timestamp) {
-                frame = 0;
-                const state = window.__reScreenBrowser.canvases['remotely-canvas'];
-                if (!state) return;
-                state.requestFrame = request;
-                try {
-                    javaMethods.get('redxax.oxy.remotely.web.RemotelyBrowserMain.renderFrame(D)V').invoke(timestamp);
-                } finally {
-                    request(javaMethods.get('redxax.oxy.remotely.web.RemotelyBrowserMain.nextFrameDelay()I').invoke());
-                }
-            }
-            request(0);
-            """)
-    private static native void startLoop();
 }

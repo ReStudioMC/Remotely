@@ -15,6 +15,7 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
@@ -305,11 +306,13 @@ public class NetworkTopologyWidget extends AnimatedWidget {
         NetworkRuntimeSnapshot runtime = snapshot();
         NetworkRuntimeConnectionState connectionState = runtime == null ? null : runtime.state();
         long now = Clock.system().millis();
+        long nextExpiry = Long.MAX_VALUE;
         for (NodeEntry node : nodes) {
             NetworkMember member = node.member;
             MountableButtonWidget button = node.button;
             String state = stateName(memberState == null ? null : memberState.apply(member));
             NetworkRuntimeNodePresence presence = livePresence(runtime, member, now).orElse(null);
+            if (presence != null) nextExpiry = Math.min(nextExpiry, presence.expiresAt());
             if (selectedHeat != NetworkTopologyHeat.STATUS && presence != null && (presence.status() == NetworkRuntimeNodeStatus.OFFLINE || presence.status() == NetworkRuntimeNodeStatus.REVOKED)) presence = null;
             int failures = selectedHeat == NetworkTopologyHeat.TRANSFER_FAILURES ? transferFailures(member) : 0;
             if (node.heat != selectedHeat || !Objects.equals(node.state, state) || !Objects.equals(node.presence, presence)
@@ -328,6 +331,7 @@ public class NetworkTopologyWidget extends AnimatedWidget {
                 node.power.updateState(state);
             }
         }
+        if (nextExpiry != Long.MAX_VALUE) FrameSchedule.deadline(nextExpiry);
     }
 
     private static int columns(int width) {

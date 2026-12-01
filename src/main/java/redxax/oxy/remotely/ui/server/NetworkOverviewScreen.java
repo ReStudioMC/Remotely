@@ -45,6 +45,7 @@ import restudio.rebase.ui.widgets.LifecycleButtonWidget;
 import redxax.oxy.remotely.ui.widgets.NetworkTopologyWidget;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
@@ -381,7 +382,7 @@ public class NetworkOverviewScreen extends ReScreen {
         for (NetworkMember member : network.members()) {
             if (member.isProxy()) continue;
             NetworkRuntimeNodePresence presence = runtimeSnapshot == null ? null : runtimeSnapshot.node(member.nodeId()).orElse(null);
-            if (presence != null && presence.fresh(now)) nextResourceExpiry = Math.min(nextResourceExpiry, presence.observedAt() + 20_001L);
+            if (presence != null && presence.fresh(now)) nextResourceExpiry = Math.min(nextResourceExpiry, presence.expiresAt());
             MountableButtonWidget row = resourceRows.get(member.nodeId());
             if (row == null) {
                 String nodeId = member.nodeId();
@@ -420,8 +421,9 @@ public class NetworkOverviewScreen extends ReScreen {
     @Override
     public void tick() {
         super.tick();
+        if (resourcesSetting == null) return;
         long now = Clock.system().millis();
-        if (now >= nextResourceExpiry && resourcesSetting != null) {
+        if (now >= nextResourceExpiry) {
             syncResourceRows();
             if (network != null && serversContainer != null) {
                 for (NetworkMember member : network.members()) {
@@ -430,6 +432,7 @@ public class NetworkOverviewScreen extends ReScreen {
                 }
             }
         }
+        if (nextResourceExpiry != Long.MAX_VALUE) FrameSchedule.deadline(nextResourceExpiry);
     }
 
     private TextInputWidget secretInput(int limit, Consumer<String> changed) {

@@ -13,8 +13,14 @@ public record NetworkRuntimeNodePresence(String networkId, String nodeId, Networ
         heapMaximum = Math.max(0, heapMaximum);
     }
 
+    private static final long FRESHNESS_MILLIS = 20_000;
+
     public boolean fresh(long now) {
-        return observedAt > 0 && observedAt >= now - 20_000 && observedAt <= now + 20_000;
+        return observedAt > 0 && observedAt >= now - FRESHNESS_MILLIS && observedAt <= now + FRESHNESS_MILLIS;
+    }
+
+    public long expiresAt() {
+        return observedAt + FRESHNESS_MILLIS + 1;
     }
 
     private static String required(String value, String name) {

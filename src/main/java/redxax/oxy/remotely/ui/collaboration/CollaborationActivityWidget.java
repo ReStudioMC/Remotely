@@ -3,8 +3,9 @@ package redxax.oxy.remotely.ui.collaboration;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.ITextRenderer;
-import restudio.rescreen.theme.Accent;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.theme.Accent;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -142,6 +143,7 @@ public final class CollaborationActivityWidget {
         if (!showsTyping()) {
             return;
         }
+        FrameSchedule.animate();
         int dotsWidth = 16;
         int startX = x + Math.max(0, (width - dotsWidth) / 2);
         int baseY = y + Math.max(0, (height - 4) / 2) - 1;

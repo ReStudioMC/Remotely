@@ -18,6 +18,7 @@ import restudio.rebase.ui.screens.git.GitUnifiedDiffDocument;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffPlugin;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -243,8 +244,9 @@ final class ServerDevelopmentPanel {
     }
 
     void tick() {
-        if (!panel.isVisible() || loading || disposed || !content.getSelectedWidgets().isEmpty() || System.currentTimeMillis() < nextRefreshAt) return;
-        refresh();
+        if (!panel.isVisible() || !canRefresh() || !content.getSelectedWidgets().isEmpty()) return;
+        if (System.currentTimeMillis() < nextRefreshAt) FrameSchedule.deadline(nextRefreshAt);
+        else refresh();
     }
 
     void dispose() {
@@ -391,9 +393,12 @@ final class ServerDevelopmentPanel {
         panel.hide();
     }
 
+    private boolean canRefresh() {
+        return source != null && workspace != null && !gitPreparing && !disposed && !loading;
+    }
+
     private void refresh() {
-        if (source == null || workspace == null || gitPreparing || disposed) return;
-        if (loading) return;
+        if (!canRefresh()) return;
         long nonce = ++requestNonce;
         loading = true;
         nextRefreshAt = System.currentTimeMillis() + REFRESH_INTERVAL_MS;

@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ResourcePricePreview;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.widgets.AnimatedButton;
@@ -65,6 +66,7 @@ final class ResourcePurchaseFlow {
     private final DropDownWidget<ResourcePoolModels.Offer> selector;
     private ResourcePoolModels.QuoteRequest pending;
     private ResourcePoolModels.Quote quote;
+    private Instant quoteExpiry;
     private boolean busy;
     private boolean ended;
     private boolean reviewing;
@@ -220,6 +222,7 @@ final class ResourcePurchaseFlow {
         revision++;
         pending = null;
         quote = null;
+        quoteExpiry = null;
         status("");
         review.setMessage("Continue");
         updatePreview();
@@ -247,13 +250,18 @@ final class ResourcePurchaseFlow {
         } else {
             availability = nextAvailability;
         }
-        if (reviewing && quote != null && !Instant.parse(quote.expiresAt()).isAfter(Instant.now())) {
-            edit();
-            status("Your Price Expired. Continue To Refresh It");
+        Instant now = Instant.now();
+        if (reviewing && quote != null) {
+            if (quoteExpiry.isAfter(now)) FrameSchedule.deadline(quoteExpiry.toEpochMilli());
+            else {
+                edit();
+                status("Your Price Expired. Continue To Refresh It");
+            }
             return;
         }
         if (busy || reviewing) return;
-        if (nextPriceChange != null && !Instant.now().isBefore(nextPriceChange)) changed();
+        if (nextPriceChange != null && !now.isBefore(nextPriceChange)) changed();
+        if (nextPriceChange != null) FrameSchedule.deadline(nextPriceChange.toEpochMilli());
     }
 
     private static boolean sameCapacity(ResourcePoolModels.Availability first, ResourcePoolModels.Availability second) {
@@ -442,6 +450,7 @@ final class ResourcePurchaseFlow {
                 return;
             }
             quote = result;
+            quoteExpiry = Instant.parse(result.expiresAt());
             showReview();
         }));
     }
@@ -483,7 +492,7 @@ final class ResourcePurchaseFlow {
             status("Resource Capacity Changed. Refresh Resources");
             return;
         }
-        if (!Instant.parse(quote.expiresAt()).isAfter(Instant.now())) {
+        if (!quoteExpiry.isAfter(Instant.now())) {
             edit();
             status("Your Price Expired. Continue To Refresh It");
             return;
