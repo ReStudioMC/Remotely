@@ -22,6 +22,9 @@ const executionLauncher = "restudio.rebase.process.ManagedProcessUnixLauncherMai
 func init() { controllerExecutionHostCommand = runControllerExecutionHost }
 
 func runControllerExecutionHost(args []string) error {
+	if handled, err := controllerSSHExecutionCommand(args); handled {
+		return err
+	}
 	if len(args) == 1 && args[0] == "--capability" {
 		fmt.Println("restudio-controller-execution-host/1")
 		return nil
@@ -169,7 +172,28 @@ func runControllerExecutionHost(args []string) error {
 	if err != nil {
 		return err
 	}
+	host.bootstrap = manifest.Bootstrap.SHA256
 	return serveExecutionHost(filepath.Join(root, "execution.sock"), host)
+}
+
+func controllerSSHExecutionImage(identity controllerProcessIdentity) bool {
+	stamp, err := controllerFileIdentity(identity.Executable)
+	return err == nil && stamp == identity.ExecutableIdentity
+}
+
+func startControllerSSHExecution(root, bootstrap string) error {
+	if err := controllerSecurePath("/usr/bin/systemd-run", false); err != nil {
+		return err
+	}
+	environment, err := controllerHostEnvironment("/usr/bin/systemctl")
+	if err != nil {
+		return err
+	}
+	_, err = runControllerHostWithEnvironment("/usr/bin/systemd-run", environment, "--user", "--quiet", "--collect",
+		"--unit="+controllerStartupName(root)+"-execution.service", "--property=Type=exec", "--property=UMask=0077",
+		"--property=UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS",
+		"--working-directory="+root, "--", bootstrap, "controller-execution-host", "--ssh-host")
+	return err
 }
 
 func detachExecutionHost() error {
@@ -181,66 +205,28 @@ func detachExecutionHost() error {
 	return nil
 }
 
-func serveExecutionHost(path string, host *executionHost) error {
+func listenExecutionSocket(path string) (*net.UnixListener, error) {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
-			return errors.New("Execution Socket Path Is Not A Private Socket")
+			return nil, errors.New("Execution Socket Path Is Not A Private Socket")
 		}
 		if err := os.Remove(path); err != nil {
-			return err
+			return nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer listener.Close()
-	if err := os.Chmod(path, 0600); err != nil {
-		return err
-	}
-	active := make(chan struct{}, 16)
-	for {
-		if host.park() {
-			return nil
-		}
-		if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
-			return err
-		}
-		conn, err := listener.AcceptUnix()
-		if err != nil {
-			var timeout net.Error
-			if !errors.As(err, &timeout) || !timeout.Timeout() {
-				return err
-			}
-			continue
-		}
-		select {
-		case active <- struct{}{}:
-			go func() {
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-				peer, err := executionPeer(conn)
-				var request executionRequest
-				if err != nil || readExecutionFrame(conn, &request) != nil {
-					<-active
-					return
-				}
-				if request.Action == "observe" {
-					<-active
-					_ = writeExecutionFrame(conn, host.handle(peer, request))
-					return
-				}
-				defer func() { <-active }()
-				_ = writeExecutionFrame(conn, host.handle(peer, request))
-			}()
-		default:
-			conn.Close()
-		}
-	}
-}
 
+	if err := os.Chmod(path, 0600); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	return listener, nil
+}
 func executionPeer(conn *net.UnixConn) (int, error) {
 	raw, err := conn.SyscallConn()
 	if err != nil {
@@ -257,54 +243,6 @@ func executionPeer(conn *net.UnixConn) (int, error) {
 		return 0, errors.New("Execution Socket Peer Is Not The Account Owner")
 	}
 	return int(credentials.Pid), nil
-}
-
-type executionLauncherConfig struct {
-	directory string
-	requests  string
-	java      string
-	classpath string
-	env       []string
-	current   func() error
-}
-
-func (config executionLauncherConfig) start(request executionRequest) (*executionProcess, error) {
-	spec := request.Start
-	if !validExecutionSize(request.Rows, request.Columns) || !filepath.IsAbs(spec.Directory) || filepath.Clean(spec.Directory) != spec.Directory ||
-		strings.ContainsAny(spec.Directory, "\x00\r\n") || spec.Witness == "" || len(spec.Witness) > 1024 || strings.ContainsAny(spec.Witness, "\x00\r\n") ||
-		len(spec.Command) < 1 || len(spec.Command) > 4096 || spec.Command[0] == "" {
-		return nil, errors.New("Guarded Execution Start Is Invalid")
-	}
-	for _, argument := range spec.Command {
-		if strings.ContainsRune(argument, 0) {
-			return nil, errors.New("Guarded Execution Argument Is Invalid")
-		}
-	}
-	env := append(append([]string(nil), config.env...), "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=xterm-256color")
-	for name, value := range spec.Env {
-		if name == "" || strings.HasPrefix(name, "LD_") || name == "JAVA_TOOL_OPTIONS" || name == "JDK_JAVA_OPTIONS" || name == "_JAVA_OPTIONS" || name == "LC_ALL" ||
-			strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, 0) {
-			return nil, errors.New("Guarded Execution Environment Is Invalid")
-		}
-		env = append(env, name+"="+value)
-	}
-	ready := filepath.Join(config.requests, request.OperationID+".cwd")
-	release := filepath.Join(config.requests, request.OperationID+".release")
-	if err := config.current(); err != nil {
-		return nil, err
-	}
-	guard, err := newExecutionGuard(config.requests, request.OperationID)
-	if err != nil {
-		return nil, err
-	}
-	if err := config.current(); err != nil {
-		return nil, err
-	}
-	arguments := []string{"-Xms16m", "-XX:+UseSerialGC", "-XX:CICompilerCount=2", "-Dfile.encoding=UTF-8", "-Djava.io.tmpdir=" + config.requests, "-cp", config.classpath, executionLauncher,
-		"--restudio-native-working-directory", spec.Directory, spec.Witness, ready, release}
-	command := exec.Command(config.java, append(arguments, spec.Command...)...)
-	command.Dir, command.Env = config.directory, env
-	return startExecutionPTY(command, request, ready, release, guard)
 }
 
 type executionGuard struct {
@@ -427,7 +365,7 @@ func (guard *executionGuard) forget(pid int) error {
 	return unix.Unlinkat(fd, guard.ready, 0)
 }
 
-func startExecutionPTY(command *exec.Cmd, request executionRequest, ready, release string, guard *executionGuard) (*executionProcess, error) {
+func (config executionLauncherConfig) startExecutionPTY(command *exec.Cmd, request executionRequest, ready, release string, guard *executionGuard) (*executionProcess, error) {
 	terminal, err := pty.StartWithSize(command, &pty.Winsize{Rows: request.Rows, Cols: request.Columns})
 	if err != nil {
 		return nil, err

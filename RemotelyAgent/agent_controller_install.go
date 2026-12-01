@@ -122,15 +122,19 @@ func cmdControllerInstall(args []string) {
 	manifestDigest := flags.String("manifest-sha256", "", "Authenticated manifest SHA-256")
 	payloadPath := flags.String("payload", "", "Uploaded package path")
 	filesPath := flags.String("files", "", "Verified sparse package directory")
+	download := flags.Bool("download", false, "Reuse or download an approved controller release")
+	delivery := flags.String("delivery", "", "Approved published controller delivery metadata")
 	if err := flags.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	var result map[string]string
 	var err error
-	if *filesPath != "" && *payloadPath == "" {
+	if *download && *filesPath == "" && *payloadPath == "" {
+		result, err = installControllerDelivery(*manifestPath, *manifestDigest, *delivery)
+	} else if !*download && *delivery == "" && *filesPath != "" && *payloadPath == "" {
 		result, err = installControllerFiles(*manifestPath, *manifestDigest, *filesPath)
-	} else if *filesPath == "" && *payloadPath != "" {
+	} else if !*download && *delivery == "" && *filesPath == "" && *payloadPath != "" {
 		result, err = installController(*manifestPath, *manifestDigest, *payloadPath)
 	} else {
 		err = errors.New("Select One Controller Payload Source")
@@ -150,19 +154,31 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if err != nil {
 		return nil, err
 	}
-	executable, err := os.Executable()
-	if err != nil {
+	if err := verifyControllerInstaller(manifest); err != nil {
 		return nil, err
 	}
-	if err := verifyControllerFile(executable, manifest.Bootstrap.SHA256, manifest.Bootstrap.Bytes); err != nil {
-		return nil, fmt.Errorf("Installer Identity Is Invalid: %w", err)
-	}
-	if err := verifyControllerFile(payloadPath, manifest.Payload.SHA256, manifest.Payload.Bytes); err != nil {
-		return nil, fmt.Errorf("Controller Package Is Invalid: %w", err)
-	}
-	root, err := controllerInstallRoot()
-	if err != nil {
+	payload, err := os.Lstat(payloadPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	var root string
+	if payload == nil {
+		account, err := controllerAccount()
+		if err != nil {
+			return nil, err
+		}
+		root = filepath.Join(account.LocatorDirectory, "installation")
+		if err := controllerPrivateRoot(root); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := verifyControllerFile(payloadPath, manifest.Payload.SHA256, manifest.Payload.Bytes); err != nil {
+			return nil, fmt.Errorf("Controller Package Is Invalid: %w", err)
+		}
+		root, err = controllerInstallRoot()
+		if err != nil {
+			return nil, err
+		}
 	}
 	upload, err := controllerUploadDirectory(root, manifestPath)
 	if err != nil {
@@ -171,26 +187,53 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if filepath.Clean(payloadPath) != filepath.Join(upload, "payload."+manifest.Payload.Format) {
 		return nil, errors.New("Controller Payload Upload Path Is Invalid")
 	}
+	return commitControllerPackage(root, manifestDigest, payloadPath, payload, manifest, raw)
+}
+
+func verifyControllerInstaller(manifest *controllerManifest) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := verifyControllerFile(executable, manifest.Bootstrap.SHA256, manifest.Bootstrap.Bytes); err != nil {
+		return fmt.Errorf("Installer Identity Is Invalid: %w", err)
+	}
+	return nil
+}
+
+func commitControllerPackage(root, manifestDigest, payloadPath string, payload os.FileInfo, manifest *controllerManifest, raw []byte) (map[string]string, error) {
 	unlock, err := controllerFileLock(filepath.Join(root, "install.lock"))
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	if payload != nil {
+		if err := controllerSecurePath(payloadPath, false); err != nil {
+			return nil, err
+		}
+		if !matchesControllerUpload(payloadPath, payload) {
+			return nil, errors.New("Controller Package Upload Changed")
+		}
+	}
 	releases := filepath.Join(root, "releases")
-	if err := controllerPrivateDirectory(releases); err != nil {
+	if payload == nil {
+		err = controllerPrivateRoot(releases)
+	} else {
+		err = controllerPrivateDirectory(releases)
+	}
+	if err != nil {
 		return nil, err
 	}
-	release := filepath.Join(releases, manifestDigest)
-	if _, err := os.Lstat(release); err == nil {
-		if err := verifyControllerRelease(release, manifest, raw); err != nil {
-			return nil, err
-		}
-		if err := publishControllerBootstrap(root, manifest); err != nil {
-			return nil, err
-		}
-		return map[string]string{"state": "INSTALLED", "manifestSha256": manifestDigest, "releaseId": manifest.ReleaseID, "buildId": manifest.BuildID}, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	resident, err := reuseControllerPackage(root, manifestDigest, manifest, raw)
+	if err != nil {
 		return nil, err
+	}
+	if resident {
+		discardControllerUpload(payloadPath, payload)
+		return installedControllerPackage(manifestDigest, manifest), nil
+	}
+	if payload == nil {
+		return nil, errors.New("Controller Package Upload Is Missing")
 	}
 	stage, err := os.MkdirTemp(releases, ".install-")
 	if err != nil {
@@ -225,7 +268,7 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if err := verifyControllerRelease(stage, manifest, raw); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(stage, release); err != nil {
+	if err := os.Rename(stage, filepath.Join(releases, manifestDigest)); err != nil {
 		return nil, err
 	}
 	if err := syncControllerDirectory(releases); err != nil {
@@ -234,7 +277,39 @@ func installController(manifestPath, manifestDigest, payloadPath string) (map[st
 	if err := publishControllerBootstrap(root, manifest); err != nil {
 		return nil, err
 	}
-	return map[string]string{"state": "INSTALLED", "manifestSha256": manifestDigest, "releaseId": manifest.ReleaseID, "buildId": manifest.BuildID}, nil
+	discardControllerUpload(payloadPath, payload)
+	return installedControllerPackage(manifestDigest, manifest), nil
+}
+
+func reuseControllerPackage(root, manifestDigest string, manifest *controllerManifest, raw []byte) (bool, error) {
+	release := filepath.Join(root, "releases", manifestDigest)
+	if _, err := os.Lstat(release); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if err := verifyControllerRelease(release, manifest, raw); err != nil {
+		return false, err
+	}
+	if err := publishControllerBootstrap(root, manifest); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func installedControllerPackage(manifestDigest string, manifest *controllerManifest) map[string]string {
+	return map[string]string{"state": "INSTALLED", "manifestSha256": manifestDigest, "releaseId": manifest.ReleaseID, "buildId": manifest.BuildID}
+}
+
+func discardControllerUpload(path string, admitted os.FileInfo) {
+	if admitted != nil && matchesControllerUpload(path, admitted) {
+		_ = os.Remove(path)
+	}
+}
+
+func matchesControllerUpload(path string, admitted os.FileInfo) bool {
+	current, err := os.Lstat(path)
+	return err == nil && os.SameFile(admitted, current) && admitted.Size() == current.Size() && admitted.ModTime().Equal(current.ModTime())
 }
 
 func readControllerManifest(path, expected string) (*controllerManifest, []byte, error) {

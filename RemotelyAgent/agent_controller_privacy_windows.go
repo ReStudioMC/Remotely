@@ -25,6 +25,7 @@ type controllerAnchorBinding struct {
 	Identity string `json:"identity"`
 }
 type controllerAnchorRecord struct {
+	scoped           bool
 	layout           *controllerAccountLayout
 	SchemaVersion    int                       `json:"schemaVersion"`
 	AccountID        string                    `json:"accountId"`
@@ -588,26 +589,50 @@ func controllerWindowsReadAnchor(account *controllerAccountIdentity) (*controlle
 		if err != nil || len(layout) > 65536 || controllerBytesDigest(layout) != record.LayoutSHA256 {
 			return nil, errors.New("Controller Anchored Layout Bytes Changed")
 		}
-		var selected controllerAccountLayout
-		if err := decodeControllerRecord(layout, &selected, []string{"schemaVersion", "accountId", "layoutId", "runtimePath", "userDataPath", "installPath"}); err != nil {
-			return nil, err
-		}
-		if selected.SchemaVersion != 1 || selected.AccountID != account.ID || !controllerActivationPattern.MatchString(selected.LayoutID) {
-			return nil, errors.New("Controller Anchored Layout Account Changed")
-		}
-		for _, path := range []string{selected.InstallPath, selected.RuntimePath, selected.UserDataPath} {
-			if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") {
-				return nil, errors.New("Controller Anchored Layout Path Is Invalid")
+		scope, scopeErr := parseScopedExecutionEnrollment(layout, account.ID)
+		if scopeErr == nil {
+			record.scoped = true
+			expected := layout
+			if len(scope.original) != 0 {
+				expected = scope.original
+			}
+			for _, binding := range record.RootBindings {
+				if binding.Role != "locator" {
+					continue
+				}
+				committed, err := controllerWindowsRead(filepath.Join(binding.Path, "layout.json"), 65536)
+				if err != nil || !bytes.Equal(committed, expected) {
+					return nil, errors.New("Original Scoped Controller Enrollment Changed")
+				}
+			}
+			if len(scope.original) != 0 {
+				layout = scope.original
 			}
 		}
-		if selected.InstallPath == selected.RuntimePath || selected.InstallPath == selected.UserDataPath || selected.RuntimePath == selected.UserDataPath {
-			return nil, errors.New("Controller Anchored Layout Roles Conflict")
-		}
-		record.layout = &selected
-		expected := map[string]string{"anchor": account.AnchorDirectory, "locator": filepath.Dir(selected.InstallPath), "runtime": selected.RuntimePath, "userData": selected.UserDataPath}
-		for _, binding := range record.RootBindings {
-			if binding.Path != expected[binding.Role] {
-				return nil, errors.New("Controller Anchor Layout Root Bindings Changed")
+		if !record.scoped || len(scope.original) != 0 {
+			var selected controllerAccountLayout
+			if err := decodeControllerRecord(layout, &selected, []string{"schemaVersion", "accountId", "layoutId", "runtimePath", "userDataPath", "installPath"}); err != nil {
+				return nil, err
+			}
+			if selected.SchemaVersion != 1 || selected.AccountID != account.ID || !controllerActivationPattern.MatchString(selected.LayoutID) {
+				return nil, errors.New("Controller Anchored Layout Account Changed")
+			}
+			for _, path := range []string{selected.InstallPath, selected.RuntimePath, selected.UserDataPath} {
+				if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") {
+					return nil, errors.New("Controller Anchored Layout Path Is Invalid")
+				}
+			}
+			if selected.InstallPath == selected.RuntimePath || selected.InstallPath == selected.UserDataPath || selected.RuntimePath == selected.UserDataPath {
+				return nil, errors.New("Controller Anchored Layout Roles Conflict")
+			}
+			if !record.scoped {
+				record.layout = &selected
+			}
+			expected := map[string]string{"anchor": account.AnchorDirectory, "locator": filepath.Dir(selected.InstallPath), "runtime": selected.RuntimePath, "userData": selected.UserDataPath}
+			for _, binding := range record.RootBindings {
+				if binding.Path != expected[binding.Role] {
+					return nil, errors.New("Controller Anchor Layout Root Bindings Changed")
+				}
 			}
 		}
 	}
@@ -710,7 +735,7 @@ func controllerWindowsAccount() (*controllerAccountIdentity, error) {
 			}
 		}
 	}
-	if record != nil && record.LayoutBase64 != "" {
+	if record != nil && record.LayoutBase64 != "" && !record.scoped {
 		if record.layout == nil {
 			return nil, errors.New("Controller Anchored Layout Admission Is Missing")
 		}

@@ -6,6 +6,11 @@ func controllerUnenrolledBrokerIdle(string, string, *controllerSelection) (bool,
 	return false, nil
 }
 
+func quiesceUnstartedControllerUpdate(root string, next *controllerSelection) bool {
+	idle, err := controllerActivationBrokerIdle(root, next)
+	return err == nil && idle
+}
+
 func controllerActivationBrokerIdle(root string, next *controllerSelection) (bool, error) {
 	receipt, err := requireControllerBrokerReceipt(root, next)
 	if err != nil || receipt.Kind != "launch-agent" {

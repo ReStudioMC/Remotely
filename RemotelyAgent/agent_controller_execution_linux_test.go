@@ -137,6 +137,10 @@ func TestControllerExecutionHostAdoptsNativePTY(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := `import os, pathlib, socket, sys, threading, time
+for name in ('JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS'):
+    assert os.environ[name] == '-XX:RestudioFixtureOption=1'
+assert not any(key.startswith('RESTUDIO_GUARDED_WORKLOAD_') for key in os.environ)
+assert os.environ['LC_ALL'] == 'C.UTF-8'
 s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen()
 def held():
     c, _ = s.accept()
@@ -245,6 +249,7 @@ for line in sys.stdin:
 		t.Fatal(err)
 	}
 	finished := make(chan error, 1)
+	host.bootstrap = strings.Repeat("a", 64)
 	go func() { finished <- serveExecutionHost(socket, host) }()
 	wait := func(predicate func() bool) {
 		t.Helper()
@@ -259,7 +264,7 @@ for line in sys.stdin:
 	}
 	wait(func() bool { _, err := os.Lstat(socket); return err == nil })
 	proof := first.call(executionRequest{Action: "grant"})
-	if proof.Error != "" || proof.Grant == "" || second.call(executionRequest{Action: "grant"}).Error == "" {
+	if proof.Error != "" || proof.Grant == "" || proof.Bootstrap != host.bootstrap || second.call(executionRequest{Action: "grant"}).Error == "" {
 		t.Fatal("native execution grant was not exclusive")
 	}
 	operation := "e5273ed0-6487-4b5b-8ff7-b8c324c18c64"
@@ -274,7 +279,9 @@ for line in sys.stdin:
 	}
 	start := request
 	start.Action, start.OperationID, start.Rows, start.Columns = "start", operation, 24, 80
-	start.Start = &executionSpec{Directory: instance, Witness: witness, Command: []string{python, "-u", "-c", script}}
+	start.Start = &executionSpec{Directory: instance, Witness: witness, Command: []string{python, "-u", "-c", script},
+		Env: map[string]string{"JAVA_TOOL_OPTIONS": "-XX:RestudioFixtureOption=1",
+			"JDK_JAVA_OPTIONS": "-XX:RestudioFixtureOption=1", "_JAVA_OPTIONS": "-XX:RestudioFixtureOption=1"}}
 	provisional := checked(first, start).Process
 	if provisional.Phase != executionProvisional || provisional.Released {
 		t.Fatal("guarded start was released before its journal acknowledgement")
@@ -314,6 +321,10 @@ for line in sys.stdin:
 	}
 	if retried := checked(first, ack).Process; *retried != *identity {
 		t.Fatal("release retry changed the original acknowledgement")
+	}
+	park := executionRequest{Action: "park-empty", Host: proof.Host, Grant: proof.Grant}
+	if first.call(park).Error != "Execution Host Still Owns Processes" {
+		t.Fatal("occupied execution host allowed retirement")
 	}
 	wait(func() bool { _, err := os.Stat(listener); return err == nil })
 	port, err := os.ReadFile(listener)
@@ -475,9 +486,8 @@ for line in sys.stdin:
 	if _, err := os.Lstat(identity.Ready); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("terminal forget left original guarded readiness marker")
 	}
-	host.mu.Lock()
-	host.emptySince = time.Now().Add(-executionIdle)
-	host.mu.Unlock()
+	park.Grant = status.Grant
+	checked(second, park)
 	select {
 	case err := <-finished:
 		if err != nil {

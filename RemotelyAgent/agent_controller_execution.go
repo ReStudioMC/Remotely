@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || windows
 
 package main
 
@@ -67,6 +67,7 @@ type executionStatus struct {
 type executionReply struct {
 	Host      string            `json:"host"`
 	Grant     string            `json:"grant,omitempty"`
+	Bootstrap string            `json:"bootstrap,omitempty"`
 	Error     string            `json:"error,omitempty"`
 	Process   *executionStatus  `json:"process,omitempty"`
 	Processes []executionStatus `json:"processes,omitempty"`
@@ -114,6 +115,7 @@ type executionHost struct {
 	mu         sync.Mutex
 	grantMu    sync.Mutex
 	id         string
+	bootstrap  string
 	service    string
 	owner      *executionOwner
 	grant      string
@@ -123,6 +125,7 @@ type executionHost struct {
 	start      func(executionRequest) (*executionProcess, error)
 	emptySince time.Time
 	closing    bool
+	parking    bool
 	revision   atomic.Uint64
 	changes    chan struct{}
 	observing  bool
@@ -140,7 +143,7 @@ func newExecutionHost(prove func(int) (*executionOwner, error), start func(execu
 func (host *executionHost) handle(pid int, request executionRequest) (reply executionReply) {
 	if request.Action == "grant" {
 		grant, err := host.admit(pid)
-		reply := executionReply{Host: host.id, Grant: grant, Revision: host.revision.Load()}
+		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, Revision: host.revision.Load()}
 		if err != nil {
 			reply.Error = err.Error()
 		}
@@ -170,6 +173,13 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 			reply.Processes = append(reply.Processes, process.status)
 			process.mu.Unlock()
 		}
+		return reply
+	}
+	if request.Action == "park-empty" {
+		if len(host.process) != 0 {
+			return fail("Execution Host Still Owns Processes")
+		}
+		host.parking = true
 		return reply
 	}
 	if !validExecutionProcessID(request.ProcessID) || request.Generation == 0 {
@@ -284,7 +294,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 }
 
 func (host *executionHost) requireGrant(pid int, request executionRequest) error {
-	if host.closing {
+	if host.closing || host.parking {
 		return errors.New("Execution Host Is Closing")
 	}
 	if host.owner == nil || request.Host != host.id || request.Grant != host.grant || host.owner.watch.identity().PID != int64(pid) {
@@ -384,7 +394,7 @@ func (host *executionHost) admit(pid int) (string, error) {
 	}()
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	if host.closing {
+	if host.closing || host.parking {
 		return "", errors.New("Execution Host Is Closing")
 	}
 	if err := claimed.watch.current(); err != nil {
@@ -404,6 +414,9 @@ func (host *executionHost) admit(pid int) (string, error) {
 				if err := host.owner.scoped.current(pid); err != nil {
 					return "", err
 				}
+			}
+			if host.bootstrap != "" && len(host.process) == 0 {
+				host.emptySince = time.Now()
 			}
 			return host.grant, nil
 		}
@@ -425,6 +438,9 @@ func (host *executionHost) admit(pid int) (string, error) {
 		host.owner.close()
 	}
 	host.owner, host.service, host.grant = claimed, claimed.service, id
+	if host.bootstrap != "" && len(host.process) == 0 {
+		host.emptySince = time.Now()
+	}
 	host.changed()
 	claimed = nil
 	return id, nil
@@ -433,7 +449,7 @@ func (host *executionHost) admit(pid int) (string, error) {
 func (host *executionHost) park() bool {
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	if len(host.process) != 0 || time.Since(host.emptySince) < executionIdle {
+	if host.parking || len(host.process) != 0 || !host.closing && time.Since(host.emptySince) < executionIdle {
 		return false
 	}
 	host.closing = true
@@ -443,6 +459,13 @@ func (host *executionHost) park() bool {
 		host.owner = nil
 	}
 	return true
+}
+
+func (host *executionHost) finishParking() {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	host.parking = false
+	host.closing = true
 }
 
 func (process *executionProcess) append(data []byte) {

@@ -9,6 +9,11 @@ func controllerUnenrolledBrokerIdle(string, string, *controllerSelection) (bool,
 	return false, nil
 }
 
+func quiesceUnstartedControllerUpdate(root string, next *controllerSelection) bool {
+	idle, err := controllerActivationBrokerIdle(root, next)
+	return err == nil && idle
+}
+
 func controllerActivationBrokerIdle(root string, next *controllerSelection) (bool, error) {
 	task, err := inspectControllerWindowsTask(root, 0, "")
 	if err != nil {

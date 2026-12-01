@@ -27,6 +27,31 @@ func controllerActivationBrokerIdle(root string, next *controllerSelection) (boo
 	return controllerLinuxActivationStopped(root, unit, receipt)
 }
 
+func quiesceUnstartedControllerUpdate(root string, next *controllerSelection) bool {
+	idle, err := controllerActivationBrokerIdle(root, next)
+	if err != nil || idle {
+		return idle
+	}
+	receipt, err := readControllerStartupReceipt(root)
+	if err != nil || receipt == nil || receipt.Kind != "systemd-user" || receipt.ManifestSHA256 != next.ManifestSHA256 || receipt.ServiceID != next.ServiceID {
+		return false
+	}
+	raw, err := readControllerBytes(receipt.Target, 65536)
+	if err != nil || controllerBytesDigest(raw) != receipt.SHA256 {
+		return false
+	}
+	unit, err := controllerLinuxUnit(root)
+	if err != nil || unit["FragmentPath"] != receipt.Target || unit["MainPID"] != "0" ||
+		unit["ActiveState"] != "activating" || !strings.HasPrefix(unit["SubState"], "auto-restart") {
+		return false
+	}
+	if _, err := runControllerHostCommand("/usr/bin/systemctl", "--user", "stop", controllerStartupName(root)+".service"); err != nil {
+		return false
+	}
+	idle, err = controllerActivationBrokerIdle(root, next)
+	return err == nil && idle
+}
+
 func controllerUnenrolledBrokerIdle(root, home string, next *controllerSelection) (bool, error) {
 	receipt, err := readControllerStartupReceipt(root)
 	if err != nil {

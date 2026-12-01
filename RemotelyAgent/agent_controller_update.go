@@ -3,19 +3,24 @@
 package main
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const controllerUpdateRecord = "ssh-update.json"
+const controllerSSHExecutionVersion = "restudio-controller-ssh-execution/1"
 
 type controllerUpdate struct {
 	Version     int                         `json:"version"`
@@ -29,6 +34,8 @@ type controllerUpdate struct {
 	Pause       string                      `json:"pause,omitempty"`
 	Rollback    bool                        `json:"rollback,omitempty"`
 	Servers     *controllerUpdateServerPlan `json:"servers,omitempty"`
+	Next        *controllerSelection        `json:"next,omitempty"`
+	Live        bool                        `json:"live,omitempty"`
 }
 
 func cmdControllerUpdate(args []string) {
@@ -39,7 +46,12 @@ func cmdControllerUpdate(args []string) {
 	expires := flags.Int64("expires-at", 0, "Approval expiry")
 	client := flags.String("client-id", "", "Registered client identity")
 	operation := flags.String("operation", "", "Host update operation")
+	flags.Bool("require-live", false, "Require a workload-preserving update")
 	_ = flags.Parse(args)
+	if *mode == "capability" {
+		_ = writeControllerResult(map[string]string{"liveUpdateVersion": "1"})
+		return
+	}
 	result, err := controllerUpdateAction(*mode, *digest, *observation, *expires, *client, *operation)
 	if err != nil {
 		var unavailable *controllerHostUnavailable
@@ -112,6 +124,7 @@ func controllerUpdateAction(mode, digest, observation string, expires int64, cli
 	} else if observation == "" {
 		return controllerUpdateStatus(update, digest), nil
 	} else {
+		previous := update
 		update, err = admitControllerUpdate(root, digest, observation, expires, client)
 		if err != nil {
 			return nil, err
@@ -123,10 +136,29 @@ func controllerUpdateAction(mode, digest, observation string, expires int64, cli
 			update.Phase = "DONE"
 			return controllerUpdateStatus(update, digest), nil
 		}
+		if previous != nil && previous.Phase == "PAUSED" && previous.Observation == update.Observation &&
+			previous.Manifest == digest && previous.Next != nil && !previous.Rollback {
+			update.Next, update.Live, update.Phase = previous.Next, previous.Live, "SWITCHING"
+		}
 	}
 	native, err := controllerUpdateExecutable(root, update.Manifest)
 	if err != nil {
 		return nil, err
+	}
+	if update.Phase == "CHECKING" || update.Version == 2 {
+		output, err := runControllerHostCommand(native, "controller-update", "--mode", "capability")
+		var capability struct {
+			LiveUpdateVersion string `json:"liveUpdateVersion"`
+		}
+		if err != nil || json.Unmarshal(output, &capability) != nil || capability.LiveUpdateVersion != "1" {
+			detail := "The Selected SSH Bootstrap Does Not Support Workload-Preserving Updates"
+			if update.Phase == "CHECKING" {
+				update.Phase, update.Pause, update.Failure = "PAUSED", detail, ""
+			} else {
+				update.Failure = detail
+			}
+			return controllerUpdateStatus(update, digest), writeControllerJSON(root, controllerUpdateRecord, update)
+		}
 	}
 	update.Failure = ""
 	if err := writeControllerJSON(root, controllerUpdateRecord, update); err != nil {
@@ -154,6 +186,8 @@ func controllerUpdateStatus(update *controllerUpdate, digest string) map[string]
 		detail = "Stopping Running Servers"
 	case "ACTIVATING":
 		detail = "Switching SSH Controller"
+	case "SWITCHING":
+		detail = "Transferring SSH Controller Ownership"
 	case "RESTARTING":
 		detail = "Restarting Servers"
 	case "RESTORING":
@@ -207,7 +241,7 @@ func readControllerUpdateRecord(root, path string) (*controllerUpdate, error) {
 	if err := json.Unmarshal(raw, &update); err != nil {
 		return nil, err
 	}
-	if update.Version != 1 || !controllerDigest(update.Manifest) || !controllerDigest(update.Observation) || update.Build == "" || update.Client == "" || update.Original.Modern == nil || update.Original.Layout.InstallPath != root {
+	if update.Version != 1 && update.Version != 2 || !controllerDigest(update.Manifest) || !controllerDigest(update.Observation) || update.Build == "" || update.Client == "" || update.Original.Modern == nil || update.Original.Layout.InstallPath != root {
 		return nil, errors.New("Stored SSH Controller Update Identity Changed")
 	}
 	if err := validateControllerOriginalObservation(&update.Original); err != nil {
@@ -215,8 +249,20 @@ func readControllerUpdateRecord(root, path string) (*controllerUpdate, error) {
 	}
 	switch update.Phase {
 	case "CHECKING", "DONE", "PAUSED":
+	case "SWITCHING":
+		if update.Version != 2 || update.Next == nil || update.Next.ManifestSHA256 != update.Manifest || update.Next.BuildID != update.Build ||
+			update.Next.ServiceID != update.Original.Modern.ServiceID || update.Next.Previous != update.Original.Modern.ManifestSHA256 || update.Next.Epoch != "" {
+			return nil, errors.New("Stored SSH Controller Handoff Identity Changed")
+		}
+		raw, err := json.Marshal(update.Next)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := parseControllerSelection(raw); err != nil {
+			return nil, err
+		}
 	case "STOPPING", "ACTIVATING", "RESTARTING", "RESTORING":
-		if update.Servers == nil || update.Servers.ClientID != update.Client || update.Servers.ServiceID != update.Original.Modern.ServiceID || update.Servers.Epoch != update.Original.Epoch || update.Servers.BuildID != update.Original.BuildID {
+		if update.Version != 1 || update.Servers == nil || update.Servers.ClientID != update.Client || update.Servers.ServiceID != update.Original.Modern.ServiceID || update.Servers.Epoch != update.Original.Epoch || update.Servers.BuildID != update.Original.BuildID {
 			return nil, errors.New("Stored SSH Server Restart Plan Changed")
 		}
 	default:
@@ -245,7 +291,7 @@ func admitControllerUpdate(root, digest, observation string, expires int64, clie
 		return nil, err
 	}
 	if original.Modern == nil || original.Layout.InstallPath != root {
-		return nil, errors.New("The Original Controller Cannot Restart Servers During An Update")
+		return nil, errors.New("The Original Controller Does Not Support A Verified SSH Update")
 	}
 	if original.ManifestSHA256 != digest {
 		prior, err := readControllerLegacyRetirement(root)
@@ -257,7 +303,7 @@ func admitControllerUpdate(root, digest, observation string, expires int64, clie
 	if err != nil {
 		return nil, err
 	}
-	return &controllerUpdate{Version: 1, Manifest: digest, Build: manifest.BuildID, Observation: observation, Original: original, Client: client, Phase: "CHECKING"}, nil
+	return &controllerUpdate{Version: 2, Manifest: digest, Build: manifest.BuildID, Observation: observation, Original: original, Client: client, Phase: "CHECKING"}, nil
 }
 
 func controllerUpdateExecutable(root, digest string) (string, error) {
@@ -265,15 +311,19 @@ func controllerUpdateExecutable(root, digest string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	name := "bootstrap-" + manifest.Bootstrap.SHA256
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	path := filepath.Join(root, "bootstrap", name)
+	path := controllerBootstrapPath(root, manifest)
 	if err := controllerSecurePath(path, false); err != nil {
 		return "", err
 	}
 	return path, verifyControllerFile(path, manifest.Bootstrap.SHA256, manifest.Bootstrap.Bytes)
+}
+
+func controllerBootstrapPath(root string, manifest *controllerManifest) string {
+	name := "bootstrap-" + manifest.Bootstrap.SHA256
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(root, "bootstrap", name)
 }
 
 func runControllerUpdate(root string, update *controllerUpdate) error {
@@ -284,6 +334,22 @@ func runControllerUpdate(root string, update *controllerUpdate) error {
 	}
 	if update.Phase == "CHECKING" {
 		update.Phase, update.Pause = "PAUSED", err.Error()
+	} else if update.Phase == "SWITCHING" {
+		var pending *controllerLegacyPending
+		switch {
+		case errors.As(err, &pending):
+			update.Phase, update.Pause = "PAUSED", pending.Detail
+		case update.Rollback || controllerUpdateSelectionRolledBack(root, update) || rollbackUnstartedControllerUpdate(root, update):
+			update.Rollback, update.Pause = true, err.Error()
+			if persistErr := persist(); persistErr != nil {
+				return errors.Join(err, persistErr)
+			}
+			if restored := restoreLiveControllerUpdate(root, update, persist); restored == nil {
+				return nil
+			} else {
+				err = restored
+			}
+		}
 	} else if update.Phase == "STOPPING" || update.Phase == "ACTIVATING" {
 		_, originalErr := controllerUpdateOriginal(root, update)
 		rollback := update.Phase == "ACTIVATING" && controllerUpdateSelectionRolledBack(root, update)
@@ -307,31 +373,19 @@ func runControllerUpdate(root string, update *controllerUpdate) error {
 }
 
 func advanceControllerUpdate(root string, update *controllerUpdate, persist func() error) error {
+	if update.Phase == "CHECKING" || update.Phase == "SWITCHING" {
+		return advanceLiveControllerUpdate(root, update, persist)
+	}
 	if update.Phase == "RESTORING" {
 		return restoreControllerUpdate(root, update, persist)
 	}
-	if update.Phase == "CHECKING" || update.Phase == "STOPPING" {
+	if update.Phase == "STOPPING" {
 		original, err := controllerUpdateOriginal(root, update)
 		if err != nil {
 			return err
 		}
-		if update.Phase == "CHECKING" {
-			if err := prepareControllerReleaseJava(root, update.Manifest); err != nil {
-				return err
-			}
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		if update.Phase == "CHECKING" {
-			update.Servers, err = collectControllerUpdateServers(ctx, original, update.Client)
-			if err != nil {
-				return err
-			}
-			update.Phase = "STOPPING"
-			if err := persist(); err != nil {
-				return err
-			}
-		}
 		if err := stopControllerUpdateServers(ctx, original, update.Servers, persist); err != nil {
 			return err
 		}
@@ -341,7 +395,7 @@ func advanceControllerUpdate(root string, update *controllerUpdate, persist func
 		}
 	}
 	if update.Phase == "ACTIVATING" {
-		if err := activateControllerUpdate(root, update); err != nil {
+		if err := activateControllerUpdate(root, update, ""); err != nil {
 			return err
 		}
 		update.Phase = "RESTARTING"
@@ -360,6 +414,267 @@ func advanceControllerUpdate(root string, update *controllerUpdate, persist func
 	}
 	update.Phase = "DONE"
 	return persist()
+}
+
+func advanceLiveControllerUpdate(root string, update *controllerUpdate, persist func() error) error {
+	if update.Phase == "CHECKING" {
+		if err := prepareLiveControllerUpdate(root, update); err != nil {
+			return err
+		}
+		update.Version, update.Phase, update.Servers = 2, "SWITCHING", nil
+		if err := persist(); err != nil {
+			return err
+		}
+	}
+	if update.Rollback {
+		return restoreLiveControllerUpdate(root, update, persist)
+	}
+	live := ""
+	if update.Live {
+		raw, err := json.Marshal(update.Next)
+		if err != nil {
+			return err
+		}
+		live = controllerBytesDigest(append(raw, '\n'))
+	}
+	if err := activateControllerUpdate(root, update, live); err != nil {
+		return err
+	}
+	if err := awaitControllerUpdateReady(update, update.Manifest, update.Build, update.Next.LaunchID); err != nil {
+		return err
+	}
+	update.Phase, update.Pause = "DONE", ""
+	return persist()
+}
+
+func prepareLiveControllerUpdate(root string, update *controllerUpdate) error {
+	original, err := controllerUpdateOriginal(root, update)
+	if err != nil {
+		return err
+	}
+	var features controllerLegacyFeatures
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := controllerLegacyRequest(ctx, original, http.MethodGet, "/features", nil, &features); err != nil {
+		return err
+	}
+	if !features.OK || features.Error != "" || !features.UpgradeDrain || !features.IdleUpgradeDrain || features.Protocol != 7 ||
+		features.MinimumProtocol != 6 || features.BuildID != original.BuildID || features.ActiveProcesses < 0 {
+		return errors.New("The Running Controller Does Not Support A Safe SSH Update")
+	}
+	release := filepath.Join(root, "releases", update.Manifest)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), update.Manifest)
+	if err != nil || manifest.BuildID != update.Build {
+		return errors.New("The Approved SSH Controller Package Changed")
+	}
+	if err := verifyControllerRelease(release, manifest, raw); err != nil {
+		return err
+	}
+	hasSSHExecution, err := inspectControllerUpdatePackage(release, manifest)
+	if err != nil {
+		return err
+	}
+	live := features.LiveExecutionRetirement && hasSSHExecution && controllerSSHExecutionPlatform(root)
+	if live {
+		native, err := controllerUpdateExecutable(root, update.Manifest)
+		if err != nil {
+			return err
+		}
+		output, err := runControllerHostCommand(native, "controller-execution-host", "--ssh-capability")
+		live = err == nil && strings.TrimSpace(string(output)) == controllerSSHExecutionVersion
+	}
+	selected, err := readControllerSelection(root)
+	if err != nil || selected == nil || selected.ManifestSHA256 != update.Original.Modern.ManifestSHA256 ||
+		selected.LaunchID != original.LaunchID || selected.Epoch != original.Epoch || selected.ServiceID != original.ServiceID {
+		return errors.New("The Approved SSH Controller Selection Changed Before Preparing The Update")
+	}
+	if live {
+		previous := filepath.Join(root, "releases", selected.ManifestSHA256)
+		source, raw, err := readControllerModernManifest(filepath.Join(previous, "manifest.json"), selected.ManifestSHA256)
+		if err != nil || source.BuildID != selected.BuildID || source.ReleaseID != selected.ReleaseID {
+			return errors.New("The Running SSH Controller Package Cannot Be Verified For Rollback")
+		}
+		if err := verifyControllerRelease(previous, source, raw); err != nil {
+			return err
+		}
+		if _, err := controllerUpdateExecutable(root, selected.ManifestSHA256); err != nil {
+			return err
+		}
+		if err := verifyControllerFile(selected.JavaPath, selected.JavaSHA256, selected.JavaBytes); err != nil {
+			return err
+		}
+	}
+	account, err := controllerAccount()
+	if err != nil {
+		return err
+	}
+	if err := preflightControllerHostBroker(account.Home); err != nil {
+		return err
+	}
+	java, digest, size, err := controllerReleaseJava(release, manifest, selected, "", "", 0)
+	var missing *controllerJavaRequired
+	if errors.As(err, &missing) {
+		if err := missing.provision(); err != nil {
+			return err
+		}
+		java, digest, size, err = controllerReleaseJava(release, manifest, selected, "", "", 0)
+	}
+	if err != nil {
+		return err
+	}
+	next, err := prepareControllerSelection(release, &update.Original.Layout, manifest, selected, "", java, digest, size, nil)
+	if err != nil {
+		return err
+	}
+	update.Next, update.Live = next, live
+	return nil
+}
+
+func inspectControllerUpdatePackage(release string, manifest *controllerManifest) (bool, error) {
+	const marker = "restudio/rebase/process/ManagedControllerExecutionHost$Ssh.class"
+	const identity = "META-INF/restudio/controller-build.properties"
+	foundSSH, foundIdentity := false, false
+	for _, path := range filepath.SplitList(controllerClasspath(release, manifest)) {
+		archive, err := zip.OpenReader(path)
+		if err != nil {
+			return false, err
+		}
+		for _, entry := range archive.File {
+			if entry.Name == marker && entry.UncompressedSize64 > 0 {
+				foundSSH = true
+			}
+			if entry.Name == identity {
+				if foundIdentity {
+					archive.Close()
+					return false, errors.New("The Selected SSH Controller Contains Multiple Build Identities")
+				}
+				if err := verifyControllerUpdateBuild(entry, manifest); err != nil {
+					archive.Close()
+					return false, err
+				}
+				foundIdentity = true
+			}
+		}
+		if err := archive.Close(); err != nil {
+			return false, err
+		}
+	}
+	if !foundIdentity {
+		return false, errors.New("The Selected SSH Controller Package Is Missing Its Build Identity")
+	}
+	return foundSSH, nil
+}
+
+func verifyControllerUpdateBuild(entry *zip.File, manifest *controllerManifest) error {
+	changed := errors.New("The Selected SSH Controller Build Does Not Match Its Package")
+	if entry.FileInfo().IsDir() || entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > 4096 {
+		return changed
+	}
+	input, err := entry.Open()
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	raw, err := io.ReadAll(io.LimitReader(input, 4097))
+	if err != nil || uint64(len(raw)) != entry.UncompressedSize64 {
+		return changed
+	}
+	expected := map[string]string{"buildId": manifest.BuildID, "closureSha256": manifest.Closure.SHA256,
+		"protocolVersion": strconv.Itoa(manifest.ProtocolVersion), "minimumProtocolVersion": strconv.Itoa(manifest.MinimumProtocolVersion)}
+	for _, line := range strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n"), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || value == "" || expected[key] != value {
+			return changed
+		}
+		delete(expected, key)
+	}
+	if len(expected) != 0 {
+		return changed
+	}
+	return nil
+}
+
+func rollbackUnstartedControllerUpdate(root string, update *controllerUpdate) bool {
+	account, err := controllerAccount()
+	if err != nil {
+		return false
+	}
+	gate, installation, err := lockControllerInstallation(account, root)
+	if err != nil {
+		return false
+	}
+	defer gate()
+	defer installation()
+	pending, _, err := readControllerActivation(root)
+	if err != nil || pending == nil || pending.Previous == nil || pending.Owner != nil ||
+		!sameControllerActivationSelection(update.Next, pending.Next) || pending.Previous.Epoch != update.Original.Epoch ||
+		pending.Previous.ServiceID != update.Original.Modern.ServiceID || pending.Previous.ManifestSHA256 != update.Original.Modern.ManifestSHA256 {
+		return false
+	}
+	runtimeDir := update.Original.Layout.RuntimePath
+	lock, err := retainControllerRuntimeLock(filepath.Join(runtimeDir, "service.lock"), pending.LockIdentity)
+	if err != nil {
+		return false
+	}
+	defer lock.close()
+	if err := lock.acquire(); err != nil {
+		return false
+	}
+	receipt, stamp, err := readControllerRetirement(runtimeDir)
+	if err != nil || stamp != pending.Prior || verifyControllerModernSettlement(&update.Original, receipt) != nil {
+		return false
+	}
+	if !quiesceUnstartedControllerUpdate(root, pending.Next) {
+		return false
+	}
+	return rollbackControllerActivationLocked(root, runtimeDir, pending.Previous, pending.Next, pending.Prior, nil, nil, "") == nil
+}
+
+func restoreLiveControllerUpdate(root string, update *controllerUpdate, persist func() error) error {
+	previous := update.Original.Modern
+	result, err := launchControllerRelease(previous.ManifestSHA256, "", "", 0)
+	if err != nil {
+		return err
+	}
+	if result["state"] != "READY" || result["buildId"] != previous.BuildID || result["serviceId"] != previous.ServiceID ||
+		result["epoch"] == update.Original.Epoch {
+		return errors.New("The Original SSH Controller Could Not Reattach After Rollback")
+	}
+	if err := awaitControllerUpdateReady(update, previous.ManifestSHA256, previous.BuildID, ""); err != nil {
+		return err
+	}
+	update.Phase, update.Failure = "PAUSED", ""
+	update.Pause += ". The Original Controller Reattached After Rollback"
+	return persist()
+}
+
+func awaitControllerUpdateReady(update *controllerUpdate, digest, build, launchID string) error {
+	runtimeDir := update.Original.Layout.RuntimePath
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		discovery, err := readControllerDiscovery(runtimeDir)
+		if err != nil {
+			return err
+		}
+		selected, err := readControllerSelection(update.Original.Layout.InstallPath)
+		if err != nil || selected == nil || selected.ManifestSHA256 != digest || selected.BuildID != build ||
+			selected.ServiceID != update.Original.Modern.ServiceID || discovery.ServiceID != selected.ServiceID ||
+			discovery.LaunchID != selected.LaunchID || launchID != "" && discovery.LaunchID != launchID ||
+			discovery.Epoch != selected.Epoch || discovery.Epoch == update.Original.Epoch {
+			return errors.New("SSH Controller Ownership Changed During Verification")
+		}
+		info, err := inspectControllerOwner(discovery)
+		if err != nil {
+			return err
+		}
+		if info.Ready == "READY" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("The Selected SSH Controller Did Not Finish Recovering Its Workload. " + info.Detail)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func restoreControllerUpdate(root string, update *controllerUpdate, persist func() error) error {
@@ -388,20 +703,20 @@ func restoreControllerUpdate(root string, update *controllerUpdate, persist func
 	return persist()
 }
 
-func activateControllerUpdate(root string, update *controllerUpdate) error {
+func activateControllerUpdate(root string, update *controllerUpdate, live string) error {
 	prior, err := readControllerLegacyRetirement(root)
 	if err != nil {
 		return err
 	}
 	if prior == nil || prior.State != "TERMINAL" || prior.Original.OperationID != update.Original.OperationID {
-		result, err := controllerLegacyAction("retire", update.Manifest, update.Observation, time.Now().Add(2*time.Minute).UnixMilli(), "")
+		result, err := controllerLegacyActionWithHandoff("retire", update.Manifest, update.Observation, time.Now().Add(2*time.Minute).UnixMilli(), "", live, update.Next)
 		if err != nil {
 			return err
 		}
 		switch value := result.(type) {
 		case map[string]any:
 			if detail, ok := value["detail"].(string); ok && detail != "" {
-				return errors.New(detail)
+				return &controllerLegacyPending{Detail: detail}
 			}
 			return errors.New("Original SSH Controller Retirement Is Unconfirmed")
 		case map[string]string:
@@ -413,7 +728,12 @@ func activateControllerUpdate(root string, update *controllerUpdate) error {
 			return errors.New("Original SSH Controller Retirement Is Unconfirmed")
 		}
 	}
-	result, err := launchControllerRelease(update.Manifest, "", "", 0)
+	var result map[string]string
+	if update.Next == nil {
+		result, err = launchControllerRelease(update.Manifest, "", "", 0)
+	} else {
+		result, err = launchControllerSelection(update.Manifest, update.Next.JavaPath, update.Next.JavaSHA256, update.Next.JavaBytes, "", false, update.Next)
+	}
 	if err != nil {
 		return err
 	}
@@ -439,18 +759,20 @@ func controllerUpdateOriginal(root string, update *controllerUpdate) (*controlle
 		return nil, err
 	}
 	if peer.Epoch != update.Original.Epoch || peer.SHA256 != update.Original.DiscoverySHA256 || peer.PID != update.Original.Process.PID {
-		return nil, errors.New("The Original SSH Controller Changed Before Servers Could Stop")
+		return nil, errors.New("The Original SSH Controller Changed Before The Update")
 	}
 	return peer, nil
 }
 
 func controllerUpdateSelectionRolledBack(root string, update *controllerUpdate) bool {
-	activation, _, err := readControllerActivation(root)
-	if err != nil || activation == nil || activation.State != "ROLLED_BACK" || activation.Previous == nil || activation.Next == nil {
+	_, raw, err := readControllerActivation(root)
+	var activation controllerActivation
+	if err != nil || json.Unmarshal(raw, &activation) != nil || activation.State != "ROLLED_BACK" || activation.Previous == nil || activation.Next == nil {
 		return false
 	}
 	previous := activation.Previous
-	return activation.Next.ManifestSHA256 == update.Manifest && previous.ManifestSHA256 == update.Original.Modern.ManifestSHA256 &&
+	return activation.Next.ManifestSHA256 == update.Manifest && (update.Next == nil || sameControllerActivationSelection(update.Next, activation.Next)) &&
+		previous.ManifestSHA256 == update.Original.Modern.ManifestSHA256 &&
 		previous.ServiceID == update.Original.Modern.ServiceID && previous.BuildID == update.Original.BuildID && previous.Epoch == update.Original.Epoch
 }
 

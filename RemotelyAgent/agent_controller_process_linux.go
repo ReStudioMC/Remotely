@@ -122,6 +122,9 @@ func (watch *controllerLinuxProcess) terminal() (bool, error) {
 	}
 	events := []unix.PollFd{{Fd: int32(watch.descriptor), Events: unix.POLLIN}}
 	_, err := unix.Poll(events, 0)
+	for errors.Is(err, unix.EINTR) {
+		_, err = unix.Poll(events, 0)
+	}
 	if err != nil {
 		return false, err
 	}

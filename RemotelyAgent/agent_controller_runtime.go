@@ -155,15 +155,18 @@ func cmdControllerPlan(args []string) {
 			if err := controllerPrepareUploadFile(filepath.Join(files,filepath.FromSlash(entry.Path))); err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
 		}
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"state":"PLANNED","runtimeResident":resident,"runtimeId":controllerRuntimeIdentity(manifest),"manifestSha256":*digest}); err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
+	_, releaseErr := os.Lstat(filepath.Join(root, "releases", *digest))
+	if releaseErr != nil && !errors.Is(releaseErr, os.ErrNotExist) { fmt.Fprintln(os.Stderr, releaseErr); os.Exit(1) }
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"state": "PLANNED", "runtimeResident": resident, "runtimeId": controllerRuntimeIdentity(manifest), "manifestSha256": *digest,
+		"releaseResident": releaseErr == nil, "deliveryVersion": 1, "liveUpdateVersion": 1,
+	}); err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
 }
 
 func installControllerFiles(manifestPath, digest, source string) (map[string]string,error) {
 	manifest, raw, err := readControllerModernManifest(manifestPath,digest)
 	if err != nil { return nil,err }
-	executable, err := os.Executable()
-	if err != nil { return nil,err }
-	if err := verifyControllerFile(executable,manifest.Bootstrap.SHA256,manifest.Bootstrap.Bytes); err != nil { return nil,err }
+	if err := verifyControllerInstaller(manifest); err != nil { return nil,err }
 	root, err := controllerInstallRoot()
 	if err != nil { return nil,err }
 	upload, err := controllerUploadDirectory(root,manifestPath)
@@ -182,7 +185,17 @@ func installControllerFiles(manifestPath, digest, source string) (map[string]str
 	if _, err := os.Lstat(release); err == nil {
 		if err := verifyControllerRelease(release,manifest,raw); err != nil { return nil,err }
 		if err := publishControllerBootstrap(root,manifest); err != nil { return nil,err }
-		return map[string]string{"state":"INSTALLED","manifestSha256":digest,"releaseId":manifest.ReleaseID,"buildId":manifest.BuildID},nil
+		for _, file := range manifest.Payload.Files {
+			if strings.HasPrefix(file.Path, "runtime/") {
+				continue
+			}
+			path := filepath.Join(source, filepath.FromSlash(file.Path))
+			admitted, err := os.Lstat(path)
+			if err == nil && controllerSecurePath(path, false) == nil && verifyControllerFile(path, file.SHA256, file.Bytes) == nil {
+				discardControllerUpload(path, admitted)
+			}
+		}
+		return installedControllerPackage(digest, manifest),nil
 	} else if !os.IsNotExist(err) { return nil,err }
 	stage, err := os.MkdirTemp(releases,".install-")
 	if err != nil { return nil,err }
@@ -199,7 +212,7 @@ func installControllerFiles(manifestPath, digest, source string) (map[string]str
 	if err := os.Rename(stage,release); err != nil { return nil,err }
 	if err := syncControllerDirectory(releases); err != nil { return nil,err }
 	if err := publishControllerBootstrap(root,manifest); err != nil { return nil,err }
-	return map[string]string{"state":"INSTALLED","manifestSha256":digest,"releaseId":manifest.ReleaseID,"buildId":manifest.BuildID},nil
+	return installedControllerPackage(digest, manifest),nil
 }
 
 func stageControllerFile(stage, source string, file controllerPayloadFile) error {

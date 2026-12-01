@@ -88,18 +88,21 @@ func cmdControllerLaunch(args []string) {
 	javaDigest := flags.String("java-sha256", "", "Explicit existing Java SHA-256")
 	javaBytes := flags.Int64("java-bytes", 0, "Explicit existing Java bytes")
 	resume := flags.String("resume-selected", "", "Resume The Committed Launch Identity")
+	preserve := flags.Bool("preserve-existing", false, "Preserve Any Existing Controller")
 	if err := flags.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	var result map[string]string
 	var err error
-	if *resume == "" {
+	if *preserve && *resume == "" {
+		result, err = launchControllerSelection(*digest, *javaPath, *javaDigest, *javaBytes, "", true, nil)
+	} else if *resume == "" {
 		result, err = launchInstalledController(*digest, *javaPath, *javaDigest, *javaBytes)
-	} else if !controllerActivationPattern.MatchString(*resume) || *javaPath != "" || *javaDigest != "" || *javaBytes != 0 {
+	} else if *preserve || !controllerActivationPattern.MatchString(*resume) || *javaPath != "" || *javaDigest != "" || *javaBytes != 0 {
 		err = errors.New("Committed Controller Resume Identity Is Invalid")
 	} else {
-		result, err = launchControllerSelection(*digest, "", "", 0, *resume)
+		result, err = launchControllerSelection(*digest, "", "", 0, *resume, false, nil)
 	}
 	if err != nil {
 		var unavailable *controllerHostUnavailable
@@ -167,11 +170,11 @@ func launchInstalledController(digest, selectedJava, selectedJavaDigest string, 
 }
 
 func launchControllerRelease(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64) (map[string]string, error) {
-	return launchControllerSelection(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, "")
+	return launchControllerSelection(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, "", false, nil)
 }
 
-func launchControllerSelection(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string) (map[string]string, error) {
-	result, err := launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume)
+func launchControllerSelection(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string, preserve bool, prepared *controllerSelection) (map[string]string, error) {
+	result, err := launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume, preserve, prepared)
 	var missing *controllerJavaRequired
 	if !errors.As(err, &missing) {
 		return result, err
@@ -179,10 +182,10 @@ func launchControllerSelection(digest, selectedJava, selectedJavaDigest string, 
 	if err := missing.provision(); err != nil {
 		return nil, err
 	}
-	return launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume)
+	return launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest, selectedJavaBytes, resume, preserve, prepared)
 }
 
-func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string) (map[string]string, error) {
+func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest string, selectedJavaBytes int64, resume string, preserve bool, prepared *controllerSelection) (map[string]string, error) {
 	if !controllerDigest(digest) {
 		return nil, errors.New("Installed Controller Identity Is Required")
 	}
@@ -229,6 +232,11 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 		return result
 	}
 	locked()
+	if preserve {
+		if err := requireUnstartedController(root, account); err != nil {
+			return nil, err
+		}
+	}
 	if resume != "" {
 		selected, err := readControllerSelection(root)
 		if err != nil {
@@ -276,6 +284,16 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 	if err != nil {
 		return nil, err
 	}
+	if prepared != nil {
+		pending, _, err := readControllerActivation(root)
+		if err != nil {
+			return nil, err
+		}
+		if pending != nil && !sameControllerActivationSelection(prepared, pending.Next) ||
+			selected != nil && selected.ManifestSHA256 == digest && !sameControllerActivationSelection(prepared, selected) {
+			return nil, errors.New("Prepared SSH Controller Selection Changed Before Activation")
+		}
+	}
 	if err := requireControllerResumeSelection(selected, digest, resume); err != nil {
 		return nil, err
 	}
@@ -310,7 +328,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 			}
 			return nil
 		}
-		if err := retireControllerLegacy(root, original.ManifestSHA256, account, original, 0, retirement, true, preparedHandoff); err != nil {
+		if err := retireControllerLegacy(root, original.ManifestSHA256, account, original, 0, retirement, true, preparedHandoff, ""); err != nil {
 			var pending *controllerLegacyPending
 			if errors.As(err, &pending) {
 				return map[string]string{"state": "UPDATE_PENDING", "detail": pending.Detail}, nil
@@ -533,35 +551,15 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 	if err := requireControllerRetirementFloor(selected, retired); err != nil {
 		return nil, err
 	}
-	previous := ""
-	serviceID := adoptedServiceID
-	schema := 1
-	if selected != nil {
-		previous = selected.ManifestSHA256
-		serviceID = selected.ServiceID
-		schema = selected.SchemaVersion
-	}
-	launchID, err := controllerUUID()
+	next, err := prepareControllerSelection(release, layout, manifest, selected, adoptedServiceID, java, javaDigest, javaBytes, prepared)
 	if err != nil {
-		return nil, err
-	}
-	next := controllerSelection{LaunchID: launchID, SchemaVersion: schema, ManifestSHA256: digest, ReleaseID: manifest.ReleaseID, BuildID: manifest.BuildID, ServiceID: serviceID, Previous: previous, CommittedAt: controllerNow(), JavaPath: java, JavaSHA256: javaDigest, JavaBytes: javaBytes}
-	next.Storage, err = controllerSelectionStorage(root, java, release, layout)
-	if err != nil {
-		return nil, err
-	}
-	next.JavaMode = "EXISTING"
-	if strings.HasPrefix(java, filepath.Join(root, "runtimes")+string(os.PathSeparator)) {
-		next.JavaMode = "PRIVATE"
-	}
-	if err := requireControllerSelectionFloor(selected, &next); err != nil {
 		return nil, err
 	}
 	lockIdentity, err := controllerFileIdentity(filepath.Join(runtimeDir, "service.lock"))
 	if err != nil {
 		return nil, err
 	}
-	pending := &controllerActivation{SchemaVersion: 1, State: "PREPARED", Previous: selected, Next: &next, Prior: retirementStamp, LockIdentity: lockIdentity}
+	pending := &controllerActivation{SchemaVersion: 1, State: "PREPARED", Previous: selected, Next: next, Prior: retirementStamp, LockIdentity: lockIdentity}
 	if err := archiveControllerActivation(root); err != nil {
 		return nil, err
 	}
@@ -591,10 +589,10 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 	ownerHeld = false
 	accountUnlock()
 	accountHeld = false
-	if err := startControllerHostBroker(root, &next, java, arguments, release); err != nil {
+	if err := startControllerHostBroker(root, next, java, arguments, release); err != nil {
 		var rollbackErr error
 		if !superseded {
-			rollbackErr = rollbackControllerActivation(root, runtimeDir, selected, &next, retirementStamp)
+			rollbackErr = rollbackControllerActivation(root, runtimeDir, selected, next, retirementStamp)
 		}
 		if superseded || rollbackErr != nil {
 			detail := controllerBrokerFailure(err).Error()
@@ -605,7 +603,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 			if err := writeControllerJSON(root, "activation.pending.json", pending); err != nil {
 				return nil, err
 			}
-			return controllerActivationPending(&next, "SELECTED", detail), nil
+			return controllerActivationPending(next, "SELECTED", detail), nil
 		}
 		return nil, err
 	}
@@ -635,6 +633,44 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 		return nil, err
 	}
 	return controllerActivationPending(pending.Next, "SELECTED", pending.Error), nil
+}
+
+func prepareControllerSelection(release string, layout *controllerAccountLayout, manifest *controllerManifest, selected *controllerSelection,
+	serviceID, java, javaDigest string, javaBytes int64, prepared *controllerSelection) (*controllerSelection, error) {
+	previous := ""
+	schema := 1
+	if selected != nil {
+		previous, serviceID, schema = selected.ManifestSHA256, selected.ServiceID, selected.SchemaVersion
+	}
+	var launchID, committedAt string
+	if prepared != nil {
+		launchID, committedAt = prepared.LaunchID, prepared.CommittedAt
+	} else {
+		var err error
+		launchID, err = controllerUUID()
+		if err != nil {
+			return nil, err
+		}
+		committedAt = controllerNow()
+	}
+	storage, err := controllerSelectionStorage(layout.InstallPath, java, release, layout)
+	if err != nil {
+		return nil, err
+	}
+	mode := "EXISTING"
+	if strings.HasPrefix(java, filepath.Join(layout.InstallPath, "runtimes")+string(os.PathSeparator)) {
+		mode = "PRIVATE"
+	}
+	next := &controllerSelection{LaunchID: launchID, SchemaVersion: schema, ManifestSHA256: filepath.Base(release), ReleaseID: manifest.ReleaseID,
+		BuildID: manifest.BuildID, ServiceID: serviceID, Previous: previous, CommittedAt: committedAt, JavaPath: java, JavaSHA256: javaDigest,
+		JavaBytes: javaBytes, JavaMode: mode, Storage: storage}
+	if err := requireControllerSelectionFloor(selected, next); err != nil {
+		return nil, err
+	}
+	if prepared != nil && !reflect.DeepEqual(prepared, next) {
+		return nil, errors.New("Prepared SSH Controller Selection Changed")
+	}
+	return next, nil
 }
 
 func requireControllerResumeSelection(selected *controllerSelection, digest, launchID string) error {
@@ -867,7 +903,13 @@ func cmdControllerJava(args []string) {
 }
 
 func cmdControllerDiscover(args []string) {
-	if len(args) != 0 {
+	setup := len(args) == 1 && args[0] == "--setup"
+	direct := len(args) == 1 && args[0] == "--configure-direct"
+	proof := len(args) == 2 && args[0] == "--setup-proof" && controllerSetupEnvironment(args[1])
+	enroll := (len(args) == 3 || len(args) == 4 && args[3] == "--approve-default-root") && args[0] == "--configure-direct-enroll" && controllerActivationPattern.MatchString(args[1]) && controllerSetupEnvironment(args[2])
+	renew := len(args) == 2 && args[0] == "--renew-direct" && controllerSetupEnvironment(args[1])
+	approve := len(args) == 2 && args[0] == "--approve-direct-root" && controllerSetupEnvironment(args[1])
+	if len(args) != 0 && !setup && !direct && !proof && !enroll && !renew && !approve {
 		fmt.Fprintln(os.Stderr, "Controller Discovery Does Not Accept Paths")
 		os.Exit(2)
 	}
@@ -880,10 +922,112 @@ func cmdControllerDiscover(args []string) {
 		}
 		result = map[string]any{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail}
 	}
+	if setup && result["state"] == "READY" {
+		result = map[string]any{"state": result["state"], "lifetime": result["lifetime"], "build": result["build"], "protocol": result["protocol"], "minimumProtocol": result["minimumProtocol"]}
+	}
+	if direct || proof || enroll || renew || approve {
+		if result["state"] != "READY" {
+			fmt.Fprintln(os.Stderr, "Controller Must Be Ready To Configure Direct Access")
+			os.Exit(1)
+		}
+		configured, err := setupDirectController(result, args)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(configured); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+type controllerDirectRegistration struct {
+	DeviceID         string `json:"deviceId"`
+	DeviceRevision   string `json:"deviceRevision"`
+	Endpoint         string `json:"endpoint"`
+	EndpointRevision string `json:"endpointRevision"`
+}
+
+func controllerSetupEnvironment(environment string) bool {
+	return environment == "PRODUCTION" || environment == "DEVELOPMENT"
+}
+
+func setupDirectController(observed map[string]any, args []string) (any, error) {
+	root, err := controllerInstallRoot()
+	if err != nil {
+		return nil, err
+	}
+	runtimeDir, err := controllerRuntimeDirectory(root)
+	if err != nil {
+		return nil, err
+	}
+	discovery, err := readControllerDiscovery(runtimeDir)
+	if err != nil {
+		return nil, err
+	}
+	if discovery.ServiceID != observed["serviceId"] || discovery.Epoch != observed["epoch"] || discovery.Port != observed["port"] {
+		return nil, errors.New("Controller Owner Changed Before Direct Configuration")
+	}
+	if args[0] == "--setup-proof" {
+		var proof struct {
+			DeviceID  string `json:"deviceId"`
+			PublicKey string `json:"publicKey"`
+		}
+		err = controllerGET(discovery, "/controller/direct/setup-proof?environment="+args[1], &proof)
+		return proof, err
+	}
+	if args[0] == "--renew-direct" {
+		changed, err := provisionDirectCertificate(discovery, runtimeDir, args[1], nil)
+		return map[string]bool{"renewed": changed}, err
+	}
+	if args[0] == "--approve-direct-root" {
+		var approved struct {
+			ProfileID string `json:"profileId"`
+		}
+		body := strings.NewReader(`{"environment":"` + args[1] + `"}`)
+		err := controllerOwnerRequest(discovery, http.MethodPost, "/controller/direct/approve-root", body, &approved)
+		return approved, err
+	}
+	var registered controllerDirectRegistration
+	body := []byte("{}")
+	if args[0] == "--configure-direct-enroll" {
+		ticket, readErr := io.ReadAll(io.LimitReader(os.Stdin, 257))
+		defer clear(ticket)
+		if readErr != nil || len(ticket) < 32 || len(ticket) > 256 || !setupTicketCharacters(ticket) {
+			return nil, errors.New("Controller Enrollment Ticket Is Invalid")
+		}
+		body = append([]byte(`{"attemptId":"`+args[1]+`","environment":"`+args[2]+`","ticket":"`), ticket...)
+		body = append(body, '"')
+		if len(args) == 4 {
+			body = append(body, `,"approveDefaultRoot":true`...)
+		}
+		body = append(body, '}')
+		defer clear(body)
+		managed, err := provisionDirectCertificate(discovery, runtimeDir, args[2], body)
+		if err != nil {
+			return nil, err
+		}
+		if managed {
+			body = []byte("{}")
+		}
+	}
+	err = controllerOwnerRequest(discovery, http.MethodPost, "/controller/direct/configure", bytes.NewReader(body), &registered)
+	return registered, err
+}
+
+func setupTicketCharacters(ticket []byte) bool {
+	for _, character := range ticket {
+		if !(character >= 'A' && character <= 'Z' || character >= 'a' && character <= 'z' || character >= '0' && character <= '9' || character == '-' || character == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func discoverController() (map[string]any, error) {
@@ -920,11 +1064,10 @@ func discoverController() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"state": "READY", "lifetime": "SSH_INDEPENDENT", "broker": broker, "port": discovery.Port, "streamPort": discovery.StreamPort, "token": discovery.Token, "serviceId": discovery.ServiceID, "epoch": discovery.Epoch, "build": discovery.Build, "protocol": discovery.Protocol}, nil
+	return map[string]any{"state": "READY", "lifetime": "SSH_INDEPENDENT", "broker": broker, "port": discovery.Port, "streamPort": discovery.StreamPort, "token": discovery.Token, "serviceId": discovery.ServiceID, "epoch": discovery.Epoch, "build": discovery.Build, "protocol": discovery.Protocol, "minimumProtocol": info.MinimumProtocolVersion}, nil
 }
 
 func discoverUnstartedController(root string) (map[string]any, error) {
-	recovery := errors.New("Controller Discovery Is Missing. Preserve Existing Controller Recovery Evidence")
 	account, err := controllerAccount()
 	if err != nil {
 		return nil, err
@@ -934,77 +1077,85 @@ func discoverUnstartedController(root string) (map[string]any, error) {
 		return nil, err
 	}
 	defer unlock()
+	if err := requireUnstartedController(root, account); err != nil {
+		return nil, err
+	}
+	return map[string]any{"state": "SETUP_PENDING"}, nil
+}
+
+func requireUnstartedController(root string, account *controllerAccountIdentity) error {
+	recovery := errors.New("Controller Discovery Is Missing. Preserve Existing Controller Recovery Evidence")
 	if root != filepath.Join(account.LocatorDirectory, "installation") {
-		return nil, recovery
+		return recovery
 	}
 	selected, err := readControllerSelection(root)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if selected != nil {
-		return nil, recovery
+		return recovery
 	}
 	_, activation, err := readControllerActivation(root)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(activation) != 0 {
 		var record controllerActivation
 		if err := json.Unmarshal(activation, &record); err != nil || record.State != "ROLLED_BACK" || record.Previous != nil {
-			return nil, recovery
+			return recovery
 		}
 	}
 	legacy := controllerLegacyEvidence(root)
 	for _, path := range []string{filepath.Join(root, "startup.json"), filepath.Join(legacy, "legacy-inspection.json"), filepath.Join(legacy, "legacy-retirement.json")} {
 		if _, err := os.Lstat(path); err == nil {
-			return nil, recovery
+			return recovery
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+			return err
 		}
 	}
 	claim, err := readControllerLayoutClaim(root)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var runtimes []string
 	allowMissing := false
 	if _, err := os.Lstat(filepath.Join(account.LocatorDirectory, "layout.json")); errors.Is(err, os.ErrNotExist) {
 		if claim != nil || len(activation) != 0 {
-			return nil, recovery
+			return recovery
 		}
 		runtimes, err = controllerKnownRuntimes(account)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		allowMissing = true
 	} else if err != nil {
-		return nil, err
+		return err
 	} else {
 		layout, err := readControllerAccountLayout(root)
 		if err != nil {
-			return nil, fmt.Errorf("Controller Account Layout Requires Recovery: %w", err)
+			return fmt.Errorf("Controller Account Layout Requires Recovery: %w", err)
 		}
 		if claim != nil && (claim.Layout != *layout || len(claim.ObservedProcesses) != 0) {
-			return nil, recovery
+			return recovery
 		}
 		runtimes = []string{layout.RuntimePath}
 	}
 	for _, runtimeDir := range runtimes {
 		if err := requireControllerUnclaimedRuntime(runtimeDir, allowMissing); err != nil {
-			return nil, fmt.Errorf("Controller Runtime Requires Recovery: %w", err)
+			return fmt.Errorf("Controller Runtime Requires Recovery: %w", err)
 		}
 	}
 	if err := preflightControllerHostBroker(account.Home); err != nil {
-		return nil, err
+		return err
 	}
 	idle, err := controllerActivationBrokerIdle(root, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !idle {
-		return nil, errors.New("Controller Discovery Is Missing And The User Service Could Not Be Ruled Out")
+		return errors.New("Controller Discovery Is Missing And The User Service Could Not Be Ruled Out")
 	}
-	return map[string]any{"state": "SETUP_PENDING"}, nil
+	return nil
 }
 
 func requireControllerUnclaimedRuntime(runtimeDir string, allowMissing bool) error {
@@ -1048,9 +1199,15 @@ func controllerArguments(release string, layout *controllerAccountLayout, manife
 	identity := []string{}
 	if launchID != "" {
 		identity = append(identity, "-Drestudio.controller.launchId="+launchID)
+		if controllerSSHExecutionPlatform(layout.InstallPath) {
+			identity = append(identity, "-Drestudio.controller.sshExecutionBootstrap="+controllerBootstrapPath(layout.InstallPath, manifest))
+		}
 	}
 	if controllerDefaultJVM() {
-		identity = append(identity, "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=40", "-XX:G1PeriodicGCInterval=60000", "-Djdk.nio.maxCachedBufferSize=262144")
+		identity = append(identity, "-Xmx1536m", "-XX:ParallelGCThreads=4", "-XX:ConcGCThreads=2", "-XX:CICompilerCount=4", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=40", "-XX:G1PeriodicGCInterval=60000", "-Djdk.nio.maxCachedBufferSize=262144")
+	}
+	if nmt := strings.ToLower(strings.TrimSpace(os.Getenv("RESTUDIO_CONTROLLER_NMT"))); nmt == "summary" || nmt == "detail" {
+		identity = append(identity, "-XX:NativeMemoryTracking="+nmt)
 	}
 	return append(identity, []string{"-Xms32m", "-Djava.awt.headless=true", "-Dfile.encoding=UTF-8", "-Drestudio.userDataDir=" + layout.UserDataPath, "-Drestudio.controller.releaseId=" + manifest.ReleaseID, "-Drestudio.controller.manifestSha256=" + filepath.Base(release), "-Drestudio.controller.selectionFile=" + filepath.Join(filepath.Dir(filepath.Dir(release)), "selected.json"), "-cp", controllerClasspath(release, manifest), manifest.MainClass, layout.RuntimePath}...)
 }
@@ -1562,29 +1719,72 @@ func readControllerDiscovery(runtimeDir string) (*controllerDiscovery, error) {
 }
 
 func controllerGET(discovery *controllerDiscovery, path string, result any) error {
+	return controllerOwnerRequest(discovery, http.MethodGet, path, nil, result)
+}
+
+func controllerOwnerRequest(discovery *controllerDiscovery, method, path string, body io.Reader, result any) error {
+	return controllerOwnerRequestContext(context.Background(), discovery, method, path, body, result)
+}
+
+func controllerOwnerRequestContext(parent context.Context, discovery *controllerDiscovery, method, path string, body io.Reader, result any) error {
 	if !strings.HasPrefix(path, "/controller/") || strings.ContainsAny(path, "\r\n\\") {
 		return errors.New("Controller Request Path Is Invalid")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	timeout := 10 * time.Second
+	direct := method == http.MethodPost && path == "/controller/direct/configure"
+	certificate := method == http.MethodPost && (path == "/controller/direct/certificate-plan" || path == "/controller/direct/certificate-challenge")
+	approval := method == http.MethodPost && path == "/controller/direct/approve-root"
+	setup := direct || certificate || approval || method == http.MethodGet && strings.HasPrefix(path, "/controller/direct/setup-proof?")
+	if direct {
+		timeout = 180 * time.Second
+	} else if certificate {
+		timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(discovery.Port)+path, nil)
+	request, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:"+strconv.Itoa(discovery.Port)+path, body)
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+discovery.Token)
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Controller Redirect Was Refused") }}
+	client := &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Controller Redirect Was Refused") }}
 	response, err := client.Do(request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK && !setup {
 		return errors.New("Controller Owner Request Was Refused")
 	}
 	if response.Header.Get("X-ReStudio-Controller-Epoch") != discovery.Epoch || response.Header.Get("X-ReStudio-Controller-Id") != discovery.ServiceID || discovery.LaunchID != "" && response.Header.Get("X-ReStudio-Controller-Launch") != discovery.LaunchID {
 		return errors.New("Controller Owner Identity Changed During Request")
+	}
+	if response.StatusCode != http.StatusOK {
+		var failed struct {
+			Error string `json:"error"`
+		}
+		if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&failed) == nil {
+			switch failed.Error {
+			case "Direct Controller Configuration Or TLS Files Are Missing",
+				"Direct Controller Configuration Is Invalid",
+				"Direct Controller Endpoint Could Not Start",
+				"Direct Controller Enrollment Was Rejected",
+				"Direct Controller Environment Changed",
+				"Managed Controller Certificates Are Unavailable",
+				"Controller Certificate Challenge Is Invalid",
+				"Controller Storage Approval Is Invalid",
+				"The Default Server Folder Is Already Approved For A Different Account",
+				"The Approved Server Folder Or Profile Is Unavailable",
+				"A Direct Controller Workspace Is Unavailable":
+				return errors.New(failed.Error)
+			}
+		}
+		return errors.New("The Controller Does Not Provide Direct Setup")
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 4194305))
 	if err != nil {
@@ -1612,8 +1812,8 @@ func inspectInstalledController(discovery *controllerDiscovery) (*controllerRemo
 	if err != nil {
 		return nil, err
 	}
-	if info.ProtocolVersion != 7 || info.MinimumProtocolVersion != 6 {
-		return nil, errors.New("Installed Controller Requires Protocol7 Minimum6. Preserve The Original Owner For Retirement")
+	if info.MinimumProtocolVersion < 1 || info.MinimumProtocolVersion > info.ProtocolVersion || info.ProtocolVersion < 6 || info.MinimumProtocolVersion > 7 {
+		return nil, errors.New("Installed Controller Has No Compatible Protocol. Preserve The Original Owner For Retirement")
 	}
 	if !controllerAttachable(info.Ready) {
 		if info.Detail == "" {

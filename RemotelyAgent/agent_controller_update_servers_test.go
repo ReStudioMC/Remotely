@@ -3,6 +3,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -12,6 +14,35 @@ import (
 	"testing"
 	"time"
 )
+
+func TestControllerUpdateRejectsMismatchedPackagedBuild(t *testing.T) {
+	manifest := &controllerManifest{BuildID: "candidate", ProtocolVersion: 7, MinimumProtocolVersion: 6}
+	manifest.Closure.SHA256 = strings.Repeat("a", 64)
+	var output bytes.Buffer
+	archive := zip.NewWriter(&output)
+	entry, err := archive.Create("META-INF/restudio/controller-build.properties")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := "buildId=candidate\nclosureSha256=" + manifest.Closure.SHA256 + "\nprotocolVersion=7\nminimumProtocolVersion=6\n"
+	if _, err := entry.Write([]byte(metadata)); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	packaged, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyControllerUpdateBuild(packaged.File[0], manifest); err != nil {
+		t.Fatalf("rejected matching package metadata: %v", err)
+	}
+	manifest.BuildID = "other-candidate"
+	if err := verifyControllerUpdateBuild(packaged.File[0], manifest); err == nil {
+		t.Fatal("accepted a package that identifies itself as a different controller build")
+	}
+}
 
 func TestControllerUpdateWaitsForRegisteredExecutionOwner(t *testing.T) {
 	const service = "test-service"

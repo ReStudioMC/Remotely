@@ -40,6 +40,7 @@ type controllerLegacyFeatures struct {
 	BuildID          string `json:"controllerBuildId"`
 	UpgradeDrain     bool   `json:"upgradeDrain"`
 	IdleUpgradeDrain bool   `json:"idleUpgradeDrain"`
+	LiveExecutionRetirement bool `json:"liveExecutionRetirement"`
 	ActiveProcesses  int    `json:"activeProcesses"`
 }
 type controllerLegacyInspection struct {
@@ -106,6 +107,10 @@ func cmdControllerLegacy(args []string) {
 }
 
 func controllerLegacyAction(mode, digest, expected string, expires int64, staged string) (any, error) {
+	return controllerLegacyActionWithHandoff(mode, digest, expected, expires, staged, "", nil)
+}
+
+func controllerLegacyActionWithHandoff(mode, digest, expected string, expires int64, staged, live string, next *controllerSelection) (any, error) {
 	defer controllerPhase("legacy.total")()
 	if !controllerDigest(digest) || mode != "inspect" && mode != "retire" && mode != "retire-stopped" {
 		return nil, errors.New("Controller Legacy Action Identity Is Invalid")
@@ -324,6 +329,28 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		}
 		return map[string]string{"state": "TERMINAL", "operationId": approved.OperationID, "observationSha256": expected}, nil
 	}
+	if next != nil {
+		selected, err := readControllerSelection(root)
+		if err != nil || selected == nil || approved.Modern == nil || selected.ManifestSHA256 != approved.Modern.ManifestSHA256 ||
+			selected.Epoch != approved.Epoch || selected.ServiceID != approved.Modern.ServiceID {
+			return nil, errors.New("Approved SSH Controller Selection Changed Before Retirement")
+		}
+		release := filepath.Dir(manifestPath)
+		manifest, raw, err := readControllerModernManifest(manifestPath, digest)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyControllerRelease(release, manifest, raw); err != nil {
+			return nil, err
+		}
+		java, hash, size, err := controllerReleaseJava(release, manifest, selected, next.JavaPath, next.JavaSHA256, next.JavaBytes)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := prepareControllerSelection(release, &approved.Layout, manifest, selected, "", java, hash, size, next); err != nil {
+			return nil, err
+		}
+	}
 	handoff := func(work func() error) error {
 		install()
 		install = nil
@@ -339,7 +366,7 @@ func controllerLegacyAction(mode, digest, expected string, expires int64, staged
 		if retained == nil || !reflect.DeepEqual(retained.Original, approved) || !retained.Recovery { return errors.New("Original Recovery Handoff Changed") }
 		return result
 	}
-	if err := retireControllerLegacy(root, digest, account, &approved, expires, prior, false, handoff); err != nil {
+	if err := retireControllerLegacy(root, digest, account, &approved, expires, prior, false, handoff, live); err != nil {
 		var pending *controllerLegacyPending
 		if errors.As(err, &pending) {
 			return map[string]any{"state": "UPDATE_PENDING", "phase": "PREPARED", "operationId": approved.OperationID, "observationSha256": expected, "ownerRunning": true, "detail": pending.Detail}, nil
@@ -376,7 +403,10 @@ func controllerLegacyRuntime(runtimeDir string) error {
 }
 
 func readControllerLegacyDiscovery(runtimeDir string) (*controllerLegacyDiscovery, error) {
-	path := filepath.Join(runtimeDir, "controller.properties")
+	return readControllerDiscoveryFile(filepath.Join(runtimeDir, "controller.properties"))
+}
+
+func readControllerDiscoveryFile(path string) (*controllerLegacyDiscovery, error) {
 	if err := controllerOriginalDiscovery(path); err != nil {
 		return nil, err
 	}
@@ -643,7 +673,7 @@ type controllerLegacyRefusal struct {
 
 func (refusal *controllerLegacyRefusal) Error() string { return refusal.Detail }
 
-func retireControllerLegacy(root, helperDigest string, account *controllerAccountIdentity, approved *controllerLegacyInspection, expires int64, prior *controllerLegacyRetirement, stoppedOnly bool, handoff func(func() error) error) error {
+func retireControllerLegacy(root, helperDigest string, account *controllerAccountIdentity, approved *controllerLegacyInspection, expires int64, prior *controllerLegacyRetirement, stoppedOnly bool, handoff func(func() error) error, live string) error {
 	defer controllerPhase("legacy.retire")()
 	originalLock, err := retainControllerRuntimeLock(filepath.Join(approved.Layout.RuntimePath, "service.lock"), approved.LockIdentity)
 	if err != nil {
@@ -760,6 +790,9 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 			if !features.IdleUpgradeDrain || idle || approved.Modern == nil {
 				return &controllerLegacyPending{Detail: "This Controller Build Requires A Stopped Owner Before It Can Be Replaced. Finish Managed Work Before Stopping The Controller And Retrying"}
 			}
+			if live != "" && (!features.LiveExecutionRetirement || !controllerDigest(live)) {
+				return &controllerLegacyPending{Detail: "The Running Controller Does Not Support Live Ownership Transfer. Retry When The Workload Is Idle"}
+			}
 			if prior == nil || prior.State == "TERMINAL" {
 				if err := archiveControllerOriginalRetirement(controllerLegacyEvidence(root)); err != nil {
 					return err
@@ -771,6 +804,7 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 			if time.Now().UnixMilli() >= expires {
 				return errors.New("Original Owner Approval Expired Before Drain")
 			}
+			request := controllerLegacyDrainRequest(approved.Epoch, approved.OperationID, live)
 			for {
 				if err := watch.current(); err != nil {
 					return err
@@ -779,7 +813,7 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 					return err
 				}
 				drain = controllerLegacyDrain{}
-				err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/drain", map[string]string{"epoch": approved.Epoch, "operationId": approved.OperationID}, &drain)
+				err := controllerLegacyRequest(ctx, discovery, http.MethodPost, "/drain", request, &drain)
 				if err != nil {
 					var refusal *controllerLegacyRefusal
 					if approved.Modern != nil && errors.As(err, &refusal) && refusal.Status == http.StatusConflict {
@@ -942,6 +976,14 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 		return err
 	}
 	return writeControllerLegacyJSON(root, "legacy-retirement.json", terminal)
+}
+
+func controllerLegacyDrainRequest(epoch, operation, live string) map[string]any {
+	request := map[string]any{"epoch": epoch, "operationId": operation}
+	if live != "" {
+		request["live"] = map[string]string{"selection": live}
+	}
+	return request
 }
 
 func archiveControllerLegacyInspection(root string) error {

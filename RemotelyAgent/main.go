@@ -34,6 +34,10 @@ func main() {
 		cmdControllerDiscover(os.Args[2:])
 	case "controller-startup":
 		cmdControllerStartup(os.Args[2:])
+	case "controller-webrtc":
+		if err := controllerPeer(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
 	case "controller-execution-host":
 		if controllerExecutionHostCommand == nil {
 			fmt.Fprintln(os.Stderr, "The Native Execution Host Is Unavailable")
